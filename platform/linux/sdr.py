@@ -93,6 +93,14 @@ def sniffer():
     return ROOT / 'services/sniffer/build/unit/w1700k-sniffd'
 
 
+def sigwatch():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/sigwatch/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('sigwatch did not build')
+    return ROOT / 'services/sigwatch/build/unit/w1700k-sigwatchd'
+
+
 def elrs():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -139,7 +147,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 

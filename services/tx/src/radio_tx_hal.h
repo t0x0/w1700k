@@ -44,6 +44,7 @@ static void on_usr1(int s) { (void)s; }
 
 struct dev {
 	int fd;
+	uint32_t caps;
 	void *map;
 	size_t map_len;
 	const struct w1700k_sdr_stream_ring *ring;
@@ -54,6 +55,31 @@ struct dev {
 	atomic_int done;
 	int rc, err;
 };
+
+static inline int dev_has_stream_tx(struct dev *d)
+{
+	if (!d || d->fd < 0) return 0;
+	if (!d->caps) {
+		struct w1700k_sdr_info info;
+		memset(&info, 0, sizeof(info));
+		if (ioctl(d->fd, W1700K_SDR_GET_INFO, &info) == 0)
+			d->caps = info.capabilities;
+	}
+	return (d->caps & W1700K_SDR_CAP_STREAM_TX) != 0;
+}
+
+static inline int dev_stream_tx_send(struct dev *d, const void *buf, size_t bytes, uint32_t timeout_ms)
+{
+	struct w1700k_sdr_stream_tx req;
+	memset(&req, 0, sizeof(req));
+	req.data = (uint64_t)(uintptr_t)buf;
+	req.bytes = (uint32_t)bytes;
+	req.chunk_bytes = W1700K_SDR_STREAM_TX_CHUNK_MAX;
+	req.timeout_ms = timeout_ms ? timeout_ms : 2000u;
+	if (ioctl(d->fd, W1700K_SDR_STREAM_TX, &req) < 0)
+		return -errno;
+	return req.result;
+}
 
 static inline double now_sec(void)
 {
@@ -383,6 +409,74 @@ static void adie_loopback_disable(const struct radio_io *io, uint32_t b)
 		aw(io, b, 0, 0x240, 0);
 		aw(io, b, 0, 0x241, 0);
 	}
+}
+
+enum tx_rf_mode {
+	TX_MODE_LOOPBACK = 0,
+	TX_MODE_DIGITAL  = 1,
+	TX_MODE_ANTENNA  = 2,
+};
+
+static inline const char *tx_mode_name(int mode)
+{
+	if (mode == TX_MODE_DIGITAL) return "digital";
+	if (mode == TX_MODE_ANTENNA) return "antenna";
+	return "loopback";
+}
+
+static inline int tx_mode_parse(const char *s)
+{
+	if (!s) return TX_MODE_LOOPBACK;
+	if (!strcmp(s, "digital")) return TX_MODE_DIGITAL;
+	if (!strcmp(s, "antenna")) return TX_MODE_ANTENNA;
+	return TX_MODE_LOOPBACK;
+}
+
+static void adie_tx_antenna_enable(const struct radio_io *io, uint32_t b)
+{
+	if (b == 0) {
+		for (uint32_t k = 0; k < 4; k++) {
+			armw(io, 0, k, 0x001, 0x00030300u, 0x00020300u);
+			armw(io, 0, k, 0x605, 0x1u, 0x1u);
+		}
+		aw(io, 0, 15, 0x070, 0x8888d005u);
+		aw(io, 0, 0, 0x600, 0x00010418u);
+		aw(io, 0, 0, 0x200, 0x00010010u);
+		aw(io, 0, 0, 0x010, 0x01f823c5u); /* ADIE_CHAIN_EN_TX (WF0) */
+		aw(io, 0, 1, 0x010, 0x000023c1u); /* STANDBY */
+		aw(io, 0, 2, 0x010, 0x000023c1u);
+		aw(io, 0, 3, 0x010, 0x000023c1u);
+		for (uint32_t k = 0; k < 4; k++) aw(io, 0, k, 0x011, 0x80000000u);
+		/* Enable external FEM/ePA on WF0 (MT7976 TOP 0x744: pin0=3, pins 2/7/9=2) */
+		armw(io, 0, 15, 0x744, 0x000cc033u, 0x00088023u);
+	} else {
+		for (uint32_t k = 0; k < 4; k++) {
+			armw(io, b, k, 0x001, 0x00030300u, 0x00020300u);
+			armw(io, b, k, 0x4a0, 0x00000600u, 0x00000400u);
+			armw(io, b, k, 0x477, 0x80000000u, 0x00000000u);
+		}
+		aw(io, b, 0, 0x600, 0x00010110u);
+		armw(io, b, 0, 0x240, 0x40000000u, 0x40000000u);
+		armw(io, b, 0, 0x241, 0x0fe00000u, 0x02800000u);
+		aw(io, b, 0, 0x010, 0x01f823c5u); /* ADIE_CHAIN_EN_TX (WF0) */
+		aw(io, b, 1, 0x010, 0x000023c1u);
+		aw(io, b, 2, 0x010, 0x000023c1u);
+		aw(io, b, 3, 0x010, 0x000023c1u);
+		for (uint32_t k = 0; k < 4; k++) aw(io, b, k, 0x011, 0x80000000u);
+		/* Enable external FEM/ePA on WF0 (MT7977 TOP 0x4a8: [4:0]=1<<0, then [5]=1) */
+		aw(io, b, 15, 0x4a8, 0x00000001u);
+		aw(io, b, 15, 0x4a8, 0x00000021u);
+	}
+}
+
+static void adie_tx_antenna_disable(const struct radio_io *io, uint32_t b)
+{
+	/* Turn off external FEM/ePA first before disarming A-die chains */
+	if (b == 0)
+		armw(io, 0, 15, 0x744, 0x000cc033u, 0x00000000u);
+	else
+		aw(io, b, 15, 0x4a8, 0x00000000u);
+	adie_loopback_disable(io, b);
 }
 
 static inline uint32_t pack_sample(int32_t i, int32_t q, int32_t it, int32_t qt)

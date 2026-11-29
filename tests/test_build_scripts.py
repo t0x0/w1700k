@@ -123,12 +123,12 @@ class TargetsTest(unittest.TestCase):
                 seen.append(name)
             self.assertEqual(len(seen), len(set(seen)))
         self.assertEqual(build.order(['all']), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs', 'loader', 'images',
-                                                'dumper', 'restorer', 'host', 'sniffer', 'elrs', 'esb', 'esb-video',
-                                                'droneid', 'hub', 'all'])
+                                                'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'elrs', 'esb',
+                                                'esb-video', 'droneid', 'hub', 'all'])
         self.assertEqual(build.order(['all'], with_tx=True), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs',
                                                               'loader', 'images', 'dumper', 'restorer', 'host',
-                                                              'sniffer', 'elrs', 'esb', 'esb-video', 'droneid',
-                                                              'hub', 'tx', 'all'])
+                                                              'sniffer', 'sigwatch', 'elrs', 'esb', 'esb-video',
+                                                              'droneid', 'hub', 'tx', 'all'])
         self.assertEqual(build.order(['rootfs', 'firmware']), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs'])
 
     def test_every_command_is_a_script_that_exists(self):
@@ -173,6 +173,7 @@ class TargetsTest(unittest.TestCase):
             self.assertIn(rel, tx_files)
         self.assertNotIn('w1700k-tx', rx_files['etc/inittab'][0].decode())
         self.assertIn('::respawn:/usr/sbin/w1700k-tx run', tx_files['etc/inittab'][0].decode())
+        self.assertIn('firmware', build.TX_AWARE_TARGETS)
         tx_cmd = build.container_command('docker', ['images'], 2, False, with_tx=True)
         self.assertIn('--with-tx', tx_cmd)
         rx_cmd = build.container_command('docker', ['images'], 2, False, with_tx=False)
@@ -189,7 +190,7 @@ class TargetsTest(unittest.TestCase):
             result = subprocess.run([sys.executable, str(Path(tmp) / 'build.py'), '--native', 'firmware', 'sniffer'],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
-            self.assertIn('firmware/build.py --out firmware/build failed (3)', result.stderr)
+            self.assertIn('firmware/build.py --out firmware/build --without-tx failed (3)', result.stderr)
             self.assertFalse((Path(tmp) / 'ran').exists())
 
 
@@ -281,7 +282,7 @@ class ContainerTest(unittest.TestCase):
         # builds on Linux only
         handed = {t for t in build.TARGETS if set(build.order([t])) & build.LINUX_ONLY}
         self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'all'})
-        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'sniffer', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx', 'check', 'sweep', 'bench', 'clean', 'distclean'})
+        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'sniffer', 'sigwatch', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx', 'check', 'sweep', 'bench', 'clean', 'distclean'})
 
     def test_no_container_program_is_said_plainly(self):
         env = dict(os.environ, PATH=str(self.tmp), W1700K_CONTAINER_ENGINE='')

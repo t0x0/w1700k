@@ -146,8 +146,8 @@ python3 host/soapy/examples/gnuradio_capture.py --freq 5250e6
 ```
 
 - **Capabilities:** 1 or 2 RX channels (`CS16` native full-scale `8192`, or `CF32`), rates `40 / 80 / 160 / 320 Msps`, antennas `2.4G / 5G / 6G`, `LNA` (`0–24 dB`) & `LPF` (`0–18 dB`) or AGC, analog bandwidth `20–320 MHz` (`0` = auto), settings `flatten` and `capture_640`, and live status sensors.
-- **TX Streaming (`--with-tx` images):** When running a unit built with `uv run build.py --with-tx`, GNU Radio (`TCP/UDP Sink`) and Python clients can stream raw `CS8`/`CS16`/`CF32` TX IQ to `w1700k-txd` on `:7701` with JSON control on `:7702` (loopback default, ePA OFF); see [tx-sdr.md](tx-sdr.md#7-sdr-ecosystem-tx-api--network-server).
-- **Device Arguments:** `stream=/w1700k-stream`, `packing=<mode>`, `controller=none` (read-only listener), `service=none` (do not auto-launch `w1700k-stream`). External commands are configured strictly via environment variables (`W1700K_CONTROLLER`, `W1700K_STREAM_SERVICE`), never via device arguments (safe under SoapyRemote).
+- **Full-Duplex TX (`--with-tx` images):** Pass `tx_host=<ip>` (or `tx=true`, defaulting to `10.77.0.1`) with optional `tx_port=7701`, `tx_ctl_port=7702`, and `tx_mode=loopback|digital` (defaulting strictly to `loopback`, ePA OFF) to enable `SOAPY_SDR_TX` channel 0 (`CS8` / `CS16` / `CF32`, `0.05–17.78 Msps`, `TX_DIGITAL` gain `-16.0..+15.875 dB`, `2.4G / 5G / 6G`) backed by `w1700k-txd`. Combine with `controller=none,service=none` for pure TX without running `w1700k-stream`. See [tx-sdr.md](tx-sdr.md#7-sdr-ecosystem-tx-api--network-server).
+- **Device Arguments:** `stream=/w1700k-stream`, `packing=<mode>`, `controller=none` (read-only listener), `service=none` (do not auto-launch `w1700k-stream`), plus optional `tx_host`, `tx`, `tx_port`, `tx_ctl_port`, `tx_mode`. External commands are configured strictly via environment variables (`W1700K_CONTROLLER`, `W1700K_STREAM_SERVICE`), never via device arguments (safe under SoapyRemote).
 - **Gap Semantics:** Lost or overwritten slices return `SOAPY_SDR_OVERFLOW` with monotonic sample-clock timestamps rather than silent zero-padding.
 
 ---

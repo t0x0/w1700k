@@ -538,10 +538,12 @@ static int cmd_relay(struct dev *d, const struct radio_io *io, uint32_t band_a, 
  *    Compatible with GNU Radio TCP/UDP Sink (CF32/CS16/CS8), SoapySDR, Python
  * ========================================================================= */
 struct srv_state {
+	pthread_mutex_t lock;
 	struct dev *d;
 	const struct radio_io *io;
+	const char *status_path;
 	uint32_t band;
-	int loopback;
+	int mode; /* TX_MODE_LOOPBACK | TX_MODE_DIGITAL | TX_MODE_ANTENNA */
 	double freq_mhz;
 	double rate_msps;
 	double gain_db;
@@ -550,25 +552,36 @@ struct srv_state {
 	int fmt; /* 0=cf32, 1=cs16, 2=cs8 */
 	int armed;
 	int streaming;
+	int use_dma_tx; /* 1 when kernel W1700K_SDR_CAP_STREAM_TX + WM TXBR bridge active */
 	uint32_t head;
+	int tcp_iq;
+	int udp_iq;
+	volatile int iq_stop;
 };
+
+static void srv_write_status(const char *path, const struct srv_state *s, const char *state_str);
 
 static void srv_disarm(struct srv_state *s)
 {
 	if (!s->armed) return;
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
+	if (s->use_dma_tx)
+		w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
 	w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
 	tx_dfe_disarm(s->io, s->band);
-	if (s->loopback) adie_loopback_disable(s->io, s->band);
+	if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(s->io, s->band);
+	else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_disable(s->io, s->band);
 	s->armed = 0;
 	s->streaming = 0;
+	srv_write_status(s->status_path, s, "ready");
 }
 
 static void srv_arm(struct srv_state *s)
 {
 	if (s->armed) return;
 	dsp_boot_tx(s->io, s->band);
-	if (s->loopback) adie_loopback_enable(s->io, s->band);
+	if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_enable(s->io, s->band);
+	else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_enable(s->io, s->band);
 	uint32_t idle = pack_sample(0, 0, s->i_bias, s->q_bias + 1024);
 	tx_dfe_arm(s->io, s->band, 0x1u, idle, (int)llround(s->gain_db * 8.0));
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
@@ -580,6 +593,7 @@ static void srv_arm(struct srv_state *s)
 	w32(s->io, dtcm + 0x3cu, (uint32_t)s->iq_phase);
 	w32(s->io, dtcm + 0x40u, (uint32_t)s->amp);
 	s->armed = 1;
+	srv_write_status(s->status_path, s, "active");
 }
 
 static int json_get_num(const char *s, const char *key, double *out)
@@ -630,15 +644,15 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 		}
 		snprintf(resp, rmax,
 			 "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"gain_db\":%.2f,"
-			 "\"format\":\"%s\",\"mode\":\"%s\",\"armed\":%d,\"state\":%u,\"samples_sent\":%u,\"underruns\":%u}\n",
+			 "\"format\":\"%s\",\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"state\":%u,\"samples_sent\":%u,\"underruns\":%u}\n",
 			 s->band, s->freq_mhz, s->rate_msps, s->gain_db,
 			 s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
-			 s->loopback ? "loopback" : "digital", s->armed, st, sent, und);
+			 tx_mode_name(s->mode), s->armed, s->use_dma_tx, st, sent, und);
 	} else if (!strcmp(cmd, "config")) {
 		double v; char str[32];
-		int need_rearm = 0;
+		int need_rearm = 0, band_changed = 0;
 		if (json_get_num(line, "band", &v) && (uint32_t)v <= 2 && (uint32_t)v != s->band) {
-			srv_disarm(s); s->band = (uint32_t)v; need_rearm = 1;
+			srv_disarm(s); s->band = (uint32_t)v; need_rearm = 1; band_changed = 1;
 		}
 		if (json_get_num(line, "rate_msps", &v) && v >= 0.05 && v <= 17.78) s->rate_msps = v;
 		if (json_get_num(line, "gain_db", &v)) { s->gain_db = v; need_rearm = 1; }
@@ -649,19 +663,22 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 			else if (!strcmp(str, "cs8")) s->fmt = 2;
 		}
 		if (json_get_str(line, "mode", str, sizeof(str))) {
-			int lb = strcmp(str, "digital") != 0;
-			if (lb != s->loopback) { srv_disarm(s); s->loopback = lb; need_rearm = 1; }
+			int nm = tx_mode_parse(str);
+			if (nm != s->mode) { srv_disarm(s); s->mode = nm; need_rearm = 1; }
 		}
 		if (json_get_num(line, "freq_mhz", &v) && v > 1000.0) {
 			s->freq_mhz = v;
 			struct radio_err err = { "" };
 			uint64_t hz = (uint64_t)llround(v * 1e6);
 			radio_rf(s->io, MT7996_PROBE_CTL_RF_TUNE, s->band, (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &err);
+		} else if (band_changed) {
+			s->freq_mhz = s->band == 0 ? 2442.0 : s->band == 1 ? 5180.0 : 6105.0;
 		}
 		if (need_rearm && s->armed) { srv_disarm(s); srv_arm(s); }
-		snprintf(resp, rmax, "{\"ok\":true,\"band\":%u,\"rate_msps\":%.3f,\"format\":\"%s\",\"mode\":\"%s\"}\n",
-			 s->band, s->rate_msps, s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
-			 s->loopback ? "loopback" : "digital");
+		srv_write_status(s->status_path, s, s->armed ? "active" : "ready");
+		snprintf(resp, rmax, "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"format\":\"%s\",\"mode\":\"%s\"}\n",
+			 s->band, s->freq_mhz, s->rate_msps, s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
+			 tx_mode_name(s->mode));
 	} else if (!strcmp(cmd, "tone")) {
 		double f_khz = 1250.0, amp = s->amp;
 		json_get_num(line, "freq_khz", &f_khz);
@@ -750,10 +767,26 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 	}
 }
 
+static void srv_ring_push(struct srv_state *s, uint32_t dtcm, const uint32_t *words, unsigned nw)
+{
+	if (!nw) return;
+	if (s->use_dma_tx) {
+		if (dev_stream_tx_send(s->d, words, (size_t)nw * 4u, 2000u) == 0) {
+			s->head += nw;
+			return;
+		}
+		/* Fall back cleanly to CTL+MEM_DMA if DMA TX reports an error */
+		w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
+		s->use_dma_tx = 0;
+	}
+	fast_ring_push(s->io, dtcm, words, nw, &s->head);
+}
+
 /* Convert incoming network IQ bytes (CF32 / CS16 / CS8) into DSP words and push to DTCM ring */
 static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t len)
 {
 	if (len < 4) return;
+	pthread_mutex_lock(&s->lock);
 	if (!s->armed) srv_arm(s);
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 	if (!s->streaming) {
@@ -765,6 +798,13 @@ static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t le
 		w32(s->io, dtcm + 0x24u, 0);
 		w32(s->io, dtcm + 0x28u, 0);
 		s->head = 0;
+		if (s->use_dma_tx) {
+			w32(s->io, MT7996_PROBE_TXBR_RING_BASE, dtcm + DSP_TX_BUF_OFFSET);
+			w32(s->io, MT7996_PROBE_TXBR_RING_MASK, RING_MASK);
+			w32(s->io, MT7996_PROBE_TXBR_HEAD_ADDR, dtcm + 0x20u);
+			w32(s->io, MT7996_PROBE_TXBR_TAIL_ADDR, dtcm + 0x24u);
+			w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_BRIDGE);
+		}
 		w32(s->io, dtcm + 0x08u, (s->fmt == 2) ? DSP_CMD_PLAY_RING_I8 : DSP_CMD_PLAY_RING);
 		s->streaming = 1;
 	}
@@ -778,7 +818,7 @@ static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t le
 						  (int32_t)llround(fp[2*i+1] * s->amp),
 						  s->i_bias, s->q_bias + 1024);
 			if (nw == WM_HELPER_MAX_WORDS) {
-				fast_ring_push(s->io, dtcm, words, nw, &s->head);
+				srv_ring_push(s, dtcm, words, nw);
 				nw = 0;
 			}
 		}
@@ -791,7 +831,7 @@ static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t le
 						  (int32_t)llround(sp[2*i+1] * sc),
 						  s->i_bias, s->q_bias + 1024);
 			if (nw == WM_HELPER_MAX_WORDS) {
-				fast_ring_push(s->io, dtcm, words, nw, &s->head);
+				srv_ring_push(s, dtcm, words, nw);
 				nw = 0;
 			}
 		}
@@ -801,12 +841,13 @@ static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t le
 		for (size_t i = 0; i < nwords; i++) {
 			words[nw++] = wp[i];
 			if (nw == WM_HELPER_MAX_WORDS) {
-				fast_ring_push(s->io, dtcm, words, nw, &s->head);
+				srv_ring_push(s, dtcm, words, nw);
 				nw = 0;
 			}
 		}
 	}
-	if (nw > 0) fast_ring_push(s->io, dtcm, words, nw, &s->head);
+	if (nw > 0) srv_ring_push(s, dtcm, words, nw);
+	pthread_mutex_unlock(&s->lock);
 }
 
 static int make_listen_sock(int port, int is_udp)
@@ -833,55 +874,31 @@ static void srv_write_status(const char *path, const struct srv_state *s, const 
 	FILE *f = fopen(tmp, "wb");
 	if (!f) return;
 	fprintf(f, "{\"state\":\"%s\",\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,"
-		   "\"mode\":\"%s\",\"armed\":%d}\n",
+		   "\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d}\n",
 		state_str, s->band, s->freq_mhz, s->rate_msps,
-		s->loopback ? "loopback" : "digital", s->armed);
+		tx_mode_name(s->mode), s->armed, s->use_dma_tx);
 	fclose(f);
 	rename(tmp, path);
 }
 
-static int cmd_serve(struct dev *d, const struct radio_io *io, int iq_port, int ctl_port,
-		     uint32_t band, int loopback, const char *status_path)
+/* Dedicated TX IQ feeder thread: services TCP/UDP :7701 continuously without blocking :7702 JSON/RX. */
+static void *srv_iq_thread(void *arg)
 {
-	if (ensure_radio_up(d, io, 0)) return -1;
-	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
-	int tcp_iq = make_listen_sock(iq_port, 0);
-	int udp_iq = make_listen_sock(iq_port, 1);
-	int tcp_ctl = make_listen_sock(ctl_port, 0);
-	if (tcp_iq < 0 || udp_iq < 0 || tcp_ctl < 0) {
-		perror("socket/bind");
-		return -1;
-	}
-
-	struct srv_state st = {
-		.d = d, .io = io, .band = band, .loopback = loopback,
-		.freq_mhz = band == 0 ? 2442.0 : band == 1 ? 5180.0 : 6105.0,
-		.rate_msps = 0.25, .gain_db = 0.0, .amp = 650,
-		.i_bias = 0, .q_bias = -1024, .iq_gain = 16384, .iq_phase = 0,
-		.fmt = 0,
-	};
-	srv_write_status(status_path, &st, "ready");
-	printf("w1700k-txd serve listening: IQ TCP/UDP :%d (CF32/CS16/CS8), Control TCP :%d (JSON), band=%u mode=%s\n",
-	       iq_port, ctl_port, band, loopback ? "loopback(ePA OFF)" : "digital(0mW)");
-	fflush(stdout);
-
-	int iq_cli = -1, ctl_cli = -1;
+	struct srv_state *st = (struct srv_state *)arg;
+	int iq_cli = -1;
 	uint8_t rxbuf[8192];
-	char linebuf[1024];
 
-	while (!g_stop) {
-		struct pollfd pfds[5] = {
-			{ .fd = tcp_iq,  .events = POLLIN },
-			{ .fd = udp_iq,  .events = POLLIN },
-			{ .fd = tcp_ctl, .events = POLLIN },
-			{ .fd = iq_cli,  .events = POLLIN },
-			{ .fd = ctl_cli, .events = POLLIN },
+	while (!g_stop && !st->iq_stop) {
+		struct pollfd pfds[3] = {
+			{ .fd = st->tcp_iq, .events = POLLIN },
+			{ .fd = st->udp_iq, .events = POLLIN },
+			{ .fd = iq_cli,     .events = POLLIN },
 		};
-		int r = poll(pfds, 5, 200);
+		int r = poll(pfds, 3, 100);
 		if (r <= 0) continue;
 
 		if (pfds[0].revents & POLLIN) {
-			int c = accept(tcp_iq, NULL, NULL);
+			int c = accept(st->tcp_iq, NULL, NULL);
 			if (c >= 0) {
 				if (iq_cli >= 0) close(iq_cli);
 				iq_cli = c;
@@ -890,41 +907,119 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, int iq_port, int 
 			}
 		}
 		if (pfds[1].revents & POLLIN) {
-			ssize_t n = recv(udp_iq, rxbuf, sizeof(rxbuf), 0);
-			if (n > 0) srv_push_iq_bytes(&st, rxbuf, (size_t)n);
+			ssize_t n = recv(st->udp_iq, rxbuf, sizeof(rxbuf), 0);
+			if (n > 0) srv_push_iq_bytes(st, rxbuf, (size_t)n);
 		}
-		if (pfds[2].revents & POLLIN) {
+		if (iq_cli >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+			ssize_t n = recv(iq_cli, rxbuf, sizeof(rxbuf), 0);
+			if (n <= 0) {
+				close(iq_cli);
+				iq_cli = -1;
+				pthread_mutex_lock(&st->lock);
+				srv_disarm(st);
+				pthread_mutex_unlock(&st->lock);
+			} else {
+				srv_push_iq_bytes(st, rxbuf, (size_t)n);
+			}
+		}
+	}
+	if (iq_cli >= 0) close(iq_cli);
+	return NULL;
+}
+
+static int cmd_serve(struct dev *d, const struct radio_io *io, int iq_port, int ctl_port,
+		     uint32_t band, int mode, const char *status_path)
+{
+	if (ensure_radio_up(d, io, 0)) return -1;
+	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
+
+	uint32_t txbr_magic = 0;
+	r32(io, MT7996_PROBE_TXBR_MAGIC, &txbr_magic);
+	int use_dma_tx = (dev_has_stream_tx(d) && txbr_magic == MT7996_PROBE_TXBR_MAGIC_VAL) ? 1 : 0;
+
+	int tcp_iq = make_listen_sock(iq_port, 0);
+	int udp_iq = make_listen_sock(iq_port, 1);
+	int tcp_ctl = make_listen_sock(ctl_port, 0);
+	if (tcp_iq < 0 || udp_iq < 0 || tcp_ctl < 0) {
+		perror("socket/bind");
+		if (tcp_iq >= 0) close(tcp_iq);
+		if (udp_iq >= 0) close(udp_iq);
+		if (tcp_ctl >= 0) close(tcp_ctl);
+		return -1;
+	}
+
+	struct srv_state st = {
+		.d = d, .io = io, .status_path = status_path, .band = band, .mode = mode,
+		.freq_mhz = band == 0 ? 2442.0 : band == 1 ? 5180.0 : 6105.0,
+		.rate_msps = 0.25, .gain_db = 0.0, .amp = 650,
+		.i_bias = 0, .q_bias = -1024, .iq_gain = 16384, .iq_phase = 0,
+		.fmt = 0, .use_dma_tx = use_dma_tx,
+		.tcp_iq = tcp_iq, .udp_iq = udp_iq, .iq_stop = 0,
+	};
+	pthread_mutex_init(&st.lock, NULL);
+	srv_write_status(status_path, &st, "ready");
+	printf("w1700k-txd serve listening (2-thread): IQ TCP/UDP :%d (CF32/CS16/CS8), Control TCP :%d (JSON), "
+	       "band=%u mode=%s path=%s\n",
+	       iq_port, ctl_port, band, tx_mode_name(mode),
+	       use_dma_tx ? "WFDMA0-TX17+MEM_DMA" : "CTL+MEM_DMA");
+	fflush(stdout);
+
+	pthread_t iq_tid;
+	int have_iq_tid = (pthread_create(&iq_tid, NULL, srv_iq_thread, &st) == 0);
+
+	int ctl_cli = -1;
+	char linebuf[1024];
+
+	/* Main thread: dedicated JSON control & full-duplex RX capture loop on :7702 */
+	while (!g_stop) {
+		struct pollfd pfds[2] = {
+			{ .fd = tcp_ctl, .events = POLLIN },
+			{ .fd = ctl_cli, .events = POLLIN },
+		};
+		int r = poll(pfds, 2, 200);
+		if (r <= 0) continue;
+
+		if (pfds[0].revents & POLLIN) {
 			int c = accept(tcp_ctl, NULL, NULL);
 			if (c >= 0) {
 				if (ctl_cli >= 0) close(ctl_cli);
 				ctl_cli = c;
+				int one = 1;
+				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 			}
 		}
-		if (iq_cli >= 0 && (pfds[3].revents & (POLLIN | POLLHUP | POLLERR))) {
-			ssize_t n = recv(iq_cli, rxbuf, sizeof(rxbuf), 0);
-			if (n <= 0) {
-				close(iq_cli); iq_cli = -1;
-				srv_disarm(&st);
-			} else {
-				srv_push_iq_bytes(&st, rxbuf, (size_t)n);
-			}
-		}
-		if (ctl_cli >= 0 && (pfds[4].revents & (POLLIN | POLLHUP | POLLERR))) {
+		if (ctl_cli >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
 			ssize_t n = recv(ctl_cli, linebuf, sizeof(linebuf) - 1, 0);
 			if (n <= 0) {
-				close(ctl_cli); ctl_cli = -1;
+				close(ctl_cli);
+				ctl_cli = -1;
 			} else {
 				linebuf[n] = '\0';
-				char resp[512];
-				srv_handle_ctl(&st, linebuf, resp, sizeof(resp));
-				(void)send(ctl_cli, resp, strlen(resp), MSG_NOSIGNAL);
+				/* Support multiple newline-delimited JSON commands in a single recv() */
+				char *p = linebuf;
+				while (p && *p) {
+					char *nl = strchr(p, '\n');
+					if (nl) *nl = '\0';
+					if (*p && strchr(p, '{')) {
+						char resp[512];
+						pthread_mutex_lock(&st.lock);
+						srv_handle_ctl(&st, p, resp, sizeof(resp));
+						pthread_mutex_unlock(&st.lock);
+						(void)send(ctl_cli, resp, strlen(resp), MSG_NOSIGNAL);
+					}
+					p = nl ? (nl + 1) : NULL;
+				}
 			}
 		}
 	}
 
+	st.iq_stop = 1;
+	if (have_iq_tid) pthread_join(iq_tid, NULL);
+	pthread_mutex_lock(&st.lock);
 	srv_disarm(&st);
 	srv_write_status(status_path, &st, "stopped");
-	if (iq_cli >= 0) close(iq_cli);
+	pthread_mutex_unlock(&st.lock);
+	pthread_mutex_destroy(&st.lock);
 	if (ctl_cli >= 0) close(ctl_cli);
 	close(tcp_iq); close(udp_iq); close(tcp_ctl);
 	return 0;

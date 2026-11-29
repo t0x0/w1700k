@@ -85,8 +85,8 @@ static void usage(void)
 		"  w1700k-txd vna [-b 0|1|2] [--f0 kHz] [--f1 kHz] [--steps N]\n"
 		"  w1700k-txd radar [-b 0|1|2] [--bw kHz] [--len N]\n"
 		"  w1700k-txd relay [--band-a 0] [--band-b 2] [--text MSG]\n"
-		"  w1700k-txd serve [--port 7701] [--ctl-port 7702] [-b 0|1|2] [-m loopback|digital] [--status PATH]\n"
-		"  w1700k-txd tx [-b 0|1|2] [-f MHz] [-r Msps] [-g dB] [-a 0..1023] [-m loopback|digital]\n"
+		"  w1700k-txd serve [--port 7701] [--ctl-port 7702] [-b 0|1|2] [-m loopback|digital|antenna] [--status PATH]\n"
+		"  w1700k-txd tx [-b 0|1|2] [-f MHz] [-r Msps] [-g dB] [-a 0..1023] [-m loopback|digital|antenna]\n"
 		"                [--i-trim N] [--q-trim N] [--iq-gain Q14] [--iq-phase Q14]\n"
 		"                (--tone kHz | --twotone f1,f2 | --chirp f0,f1[,N]\n"
 		"                 | --mod-nco kHz | --mod-gfsk TEXT [--bitrate k] [--dev k] [--if k]\n"
@@ -120,7 +120,7 @@ int main(int argc, char **argv)
 			if (!r32(&io, dtcm, &magic) && magic == DSP_TX_MAGIC)
 				w32(&io, dtcm + 0x08u, DSP_CMD_IDLE);
 			tx_dfe_disarm(&io, b);
-			adie_loopback_disable(&io, b);
+			adie_tx_antenna_disable(&io, b);
 		}
 		printf("all 3 bands disarmed and silent\n");
 	} else if (!strcmp(sub, "bench")) {
@@ -161,19 +161,19 @@ int main(int argc, char **argv)
 		}
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_relay(&d, &io, ba, bb, msg);
 	} else if (!strcmp(sub, "serve")) {
-		int port = 7701, cport = 7702, lb = 1; uint32_t band = 0; const char *st_path = NULL;
+		int port = 7701, cport = 7702, mode = TX_MODE_LOOPBACK; uint32_t band = 0; const char *st_path = NULL;
 		for (int i = 2; i + 1 < argc; i++) {
 			if (!strcmp(argv[i], "--port")) port = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--ctl-port")) cport = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) lb = strcmp(argv[++i], "digital") != 0;
+			else if (!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) mode = tx_mode_parse(argv[++i]);
 			else if (!strcmp(argv[i], "--status")) st_path = argv[++i];
 		}
-		rc = cmd_serve(&d, &io, port, cport, band, lb, st_path);
+		rc = cmd_serve(&d, &io, port, cport, band, mode, st_path);
 	} else if (!strcmp(sub, "tx")) {
 		uint32_t band = 0, rx_band = 99, rx_slices = 32;
 		double freq_mhz = 0.0, rate_msps = 16.0, gain_db = 0.0, duration = 0.5;
-		int amp = 650, i_trim = 0, q_trim = 0, iq_gain = 16384, iq_phase = 0, oneshot = 0, loopback = 1;
+		int amp = 650, i_trim = 0, q_trim = 0, iq_gain = 16384, iq_phase = 0, oneshot = 0, mode = TX_MODE_LOOPBACK;
 		const char *rx_out = NULL, *cf32_path = NULL, *ci16_path = NULL, *cs8_path = NULL;
 		const char *mod_gfsk = NULL;
 		int has_tone = 0, has_twotone = 0, has_chirp = 0, has_nco = 0, has_lora = 0, has_fmcw = 0;
@@ -195,7 +195,7 @@ int main(int argc, char **argv)
 			else if (!strcmp(argv[i], "--iq-gain") && i + 1 < argc) iq_gain = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--iq-phase") && i + 1 < argc) iq_phase = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--once")) oneshot = 1;
-			else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) loopback = strcmp(argv[++i], "digital") != 0;
+			else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) mode = tx_mode_parse(argv[++i]);
 			else if (!strcmp(argv[i], "--tone") && i + 1 < argc) { has_tone = 1; tone1_khz = strtod(argv[++i], NULL); }
 			else if (!strcmp(argv[i], "--twotone") && i + 1 < argc) { has_twotone = 1; sscanf(argv[++i], "%lf,%lf", &tone1_khz, &tone2_khz); }
 			else if (!strcmp(argv[i], "--chirp") && i + 1 < argc) { has_chirp = 1; sscanf(argv[++i], "%lf,%lf,%u", &chirp_f0, &chirp_f1, &wf_n); }
@@ -227,7 +227,8 @@ int main(int argc, char **argv)
 
 		uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 		uint32_t idle_word = pack_sample(0, 0, i_trim, q_trim);
-		if (loopback) adie_loopback_enable(&io, band);
+		if (mode == TX_MODE_ANTENNA) adie_tx_antenna_enable(&io, band);
+		else if (mode == TX_MODE_LOOPBACK) adie_loopback_enable(&io, band);
 		tx_dfe_arm(&io, band, 0x1u, idle_word, (int)llround(gain_db * 8.0));
 
 		w32(&io, dtcm + 0x0cu, 0x8308fc08u);
@@ -246,7 +247,7 @@ int main(int argc, char **argv)
 			if (has_nco) {
 				w32(&io, dtcm + 0x44u, (uint32_t)llround((tone1_khz * 1e3 / fs_mod) * 4294967296.0));
 				w32(&io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
-				printf("DSP%u LIVE_NCO: %.1f kHz @ 5.0 Msps (mode=%s)\n", band, tone1_khz, loopback ? "loopback" : "digital");
+				printf("DSP%u LIVE_NCO: %.1f kHz @ 5.0 Msps (mode=%s)\n", band, tone1_khz, tx_mode_name(mode));
 			} else if (mod_gfsk) {
 				size_t blen = strlen(mod_gfsk);
 				uint32_t words[256] = { 0 };
@@ -366,7 +367,8 @@ int main(int argc, char **argv)
 
 		w32(&io, dtcm + 0x08u, DSP_CMD_IDLE);
 		tx_dfe_disarm(&io, band);
-		if (loopback) adie_loopback_disable(&io, band);
+		if (mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(&io, band);
+		else if (mode == TX_MODE_LOOPBACK) adie_loopback_disable(&io, band);
 	} else {
 		usage();
 		rc = 2;

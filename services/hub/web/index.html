@@ -96,6 +96,8 @@ let busyAction = false;
 let polling = false;
 const sdrForm = {band: '1', rate: '160', lo_mhz: '', packing: 'auto', dst_ip: '10.77.0.10'};
 let sdrFormTouched = false;
+const txForm = {mode: 'loopback', band: '0'};
+let txFormTouched = false;
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -111,7 +113,7 @@ function showToast(msg, ok) {
 }
 
 function pillClass(state) {
-  if (state === 'sniffing' || state === 'running' || state === 'streaming') return 'pill ok';
+  if (state === 'sniffing' || state === 'running' || state === 'streaming' || state === 'ready' || state === 'active') return 'pill ok';
   if (state === 'loading' || state === 'starting' || state === 'waiting') return 'pill warn';
   if (state === 'error') return 'pill bad';
   return 'pill dim';
@@ -246,6 +248,21 @@ function serviceMetrics(s, radio) {
       ['Packets', st.packets ?? 0],
     ];
   }
+  if (s.id === 'tx') {
+    const bnames = ['2.4 GHz (B0)', '5 GHz (B1)', '6 GHz (B2)'];
+    const bstr = st.band != null ? (bnames[st.band] || ('Band ' + st.band)) : '2.4 GHz (B0)';
+    const fstr = st.freq_mhz ? Number(st.freq_mhz).toFixed(1) + ' MHz' : '2442.0 MHz';
+    const rstr = st.rate_msps ? Number(st.rate_msps).toFixed(3) + ' Msps' : '0.250 Msps';
+    const mstr = st.mode === 'antenna' ? 'antenna (FEM/ePA ON)'
+               : st.mode === 'digital' ? 'digital (A-die OFF)'
+               : 'loopback (ePA OFF)';
+    return [
+      ['Band / LO', bstr + ' @ ' + fstr],
+      ['TX Rate', rstr],
+      ['TX Mode', mstr],
+      ['DMA TX / Armed', (st.dma_tx ? 'WFDMA17' : 'CTL+DMA') + ' · ' + (st.armed ? 'armed' : 'idle')],
+    ];
+  }
   return [['State', s.state]];
 }
 
@@ -264,12 +281,20 @@ async function doAction(service, action, extra) {
     let d = null;
     try { d = JSON.parse(raw); } catch (_) {}
     if (d && d.ok) {
-      let verb = action === 'start' ? 'Launched ' : action === 'stop' ? 'Stopped ' : ('GPS ' + action + ' ');
-      let hint = '';
-      if (service === 'gps' && action === 'on' && extra && extra.needReboot) {
-        hint = ' — reboot unit to enable /dev/ttyS2 for Wi-Fi GPS tagging';
+      if (service === 'tx' && action === 'config') {
+        txFormTouched = false;
+        const m = d.mode || txForm.mode;
+        const b = d.band != null ? d.band : txForm.band;
+        showToast('TX set to ' + m + ' · Band ' + b + (d.live ? ' (live, no reboot)' : ' (saved for Launch)'), true);
+      } else {
+        if (service === 'tx' && action === 'start') txFormTouched = false;
+        let verb = action === 'start' ? 'Launched ' : action === 'stop' ? 'Stopped ' : ('GPS ' + action + ' ');
+        let hint = '';
+        if (service === 'gps' && action === 'on' && extra && extra.needReboot) {
+          hint = ' — reboot unit to enable /dev/ttyS2 for Wi-Fi GPS tagging';
+        }
+        showToast(verb + (service === 'gps' ? '' : service) + (d.output ? ': ' + d.output : '') + hint, true);
       }
-      showToast(verb + (service === 'gps' ? '' : service) + (d.output ? ': ' + d.output : '') + hint, true);
     } else if (d) {
       showToast('Failed ' + action + ' ' + service + ': ' + (d.error || d.output || ('exit ' + d.exit_code)), false);
     } else {
@@ -332,10 +357,17 @@ function collectSdrPayload() {
   return out;
 }
 
+function collectTxPayload() {
+  return {
+    mode: txForm.mode || 'loopback',
+    band: parseInt(txForm.band, 10) || 0,
+  };
+}
+
 function render(data) {
-  // Avoid clobbering an active form field while the operator is typing in SDR controls.
+  // Avoid clobbering an active form field while the operator is editing SDR or TX controls.
   const activeEl = document.activeElement;
-  const editingSdr = activeEl && activeEl.dataset && activeEl.dataset.sdrField;
+  const editingForm = activeEl && activeEl.dataset && (activeEl.dataset.sdrField || activeEl.dataset.txField);
 
   const host = unitHost();
   $('banner-host').textContent = 'Host: ' + host + (data.listen ? ' (hub ' + data.listen + ')' : '');
@@ -384,6 +416,13 @@ function render(data) {
       if (s.status.packing) sdrForm.packing = String(s.status.packing);
       if (s.status.dst_ip) sdrForm.dst_ip = s.status.dst_ip;
     }
+    if (s.id === 'tx' && !txFormTouched) {
+      const src = s.status || s.tx_cfg;
+      if (src) {
+        if (src.mode) txForm.mode = String(src.mode);
+        if (src.band != null) txForm.band = String(src.band);
+      }
+    }
   }
   if (!foundGps && data.gps_hw && data.gps_hw.available) {
     const g = data.gps_hw;
@@ -429,7 +468,7 @@ function render(data) {
     cpuCores.innerHTML = '';
   }
 
-  if (editingSdr) {
+  if (editingForm) {
     $('last-upd').textContent = 'Last update: ' + new Date().toLocaleTimeString();
     return;
   }
@@ -495,6 +534,42 @@ function render(data) {
           <div class="pcap-box"><code>2) ${esc(specCmd)}  # http://127.0.0.1:8073/</code><button type="button" data-copy="${esc(specCmd)}">Copy</button></div>
           <div class="pcap-box"><code>3) ${esc(recvCmd)}</code><button type="button" data-copy="${esc(recvCmd)}">Copy</button></div>
         </div>`;
+    } else if (s.id === 'tx') {
+      const modeStr = (s.status && s.status.mode) || (s.tx_cfg && s.tx_cfg.mode) || txForm.mode || 'loopback';
+      const iqPort = s.pcap_port || 7701;
+      const ctlPort = s.spa_port || 7702;
+      const soapyArg = `driver=w1700k,tx_host=${ncHost()},tx_port=${iqPort},tx_ctl_port=${ctlPort},tx_mode=${modeStr}`;
+      const lockCls = modeStr === 'antenna' ? 'bad' : 'ok';
+      const lockTxt = modeStr === 'antenna'
+        ? 'FULL RF TX: ANTENNA · FEM/ePA ON (50Ω load required!)'
+        : modeStr === 'digital'
+          ? 'INTERLOCK: DIGITAL ONLY · A-DIE & ePA OFF (0 mW)'
+          : 'INTERLOCK: LOOPBACK · ePA OFF (0 mW external)';
+      extraHtml = `
+        <div class="gps-bar">
+          <span class="pill ${lockCls}">${esc(lockTxt)}</span>
+          <span class="pill dim">IQ :${esc(iqPort)} · JSON :${esc(ctlPort)}</span>
+        </div>
+        <div class="sdr-opts" style="grid-template-columns:1fr">
+          <label>TX Mode (live, no reboot)
+            <select data-tx-field="mode" ${busyAction ? 'disabled' : ''}>
+              <option value="loopback" ${txForm.mode === 'loopback' ? 'selected' : ''}>Loopback (Internal A-die · ePA OFF · 0 mW external)</option>
+              <option value="digital" ${txForm.mode === 'digital' ? 'selected' : ''}>Digital Only (DFE FIFO · A-die OFF · 0 mW)</option>
+              <option value="antenna" ${txForm.mode === 'antenna' ? 'selected' : ''}>Antenna TX (Full RF · FEM/ePA ON — 50Ω load required)</option>
+            </select>
+          </label>
+          <label>TX Band
+            <select data-tx-field="band" ${busyAction ? 'disabled' : ''}>
+              <option value="0" ${txForm.band === '0' ? 'selected' : ''}>Band 0 · 2.4 GHz (2442 MHz)</option>
+              <option value="1" ${txForm.band === '1' ? 'selected' : ''}>Band 1 · 5 GHz (5180 MHz)</option>
+              <option value="2" ${txForm.band === '2' ? 'selected' : ''}>Band 2 · 6 GHz (6105 MHz)</option>
+            </select>
+          </label>
+        </div>
+        <div class="pcap-box">
+          <code>${esc(soapyArg)}</code>
+          <button type="button" data-copy="${esc(soapyArg)}">Copy</button>
+        </div>`;
     } else if (s.pcap_port) {
       const pcapCmd = `nc ${ncHost()} ${s.pcap_port} | wireshark -k -i -`;
       let gpsHtml = '';
@@ -548,6 +623,8 @@ function render(data) {
     let rightAction = '';
     if (isSdr) {
       rightAction = `<a class="btn ${s.running ? 'primary' : ''}" href="http://127.0.0.1:8073/" target="_blank" rel="noopener">Host Spectrum :8073 &#8599;</a>`;
+    } else if (s.id === 'tx') {
+      rightAction = `<button type="button" class="${s.running ? 'primary' : ''}" data-act="config" data-svc="tx" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${s.running ? 'Apply Mode Live' : 'Save Mode'}</button>`;
     } else if (s.spa_port > 0) {
       const spaReady = s.running;
       rightAction = `<a class="btn ${spaReady ? 'primary' : 'disabled'}" href="${esc(spaUrl(s.spa_port))}" target="_blank" rel="noopener">Open SPA :${s.spa_port} &#8599;</a>`;
@@ -587,9 +664,17 @@ function render(data) {
     el.addEventListener('change', sync);
     el.addEventListener('input', sync);
   });
+  cards.querySelectorAll('[data-tx-field]').forEach(el => {
+    el.addEventListener('change', () => {
+      txFormTouched = true;
+      txForm[el.dataset.txField] = el.value;
+    });
+  });
   cards.querySelectorAll('button[data-act]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const extra = (btn.dataset.svc === 'sdr' && btn.dataset.act === 'start') ? collectSdrPayload() : null;
+      let extra = null;
+      if (btn.dataset.svc === 'sdr' && btn.dataset.act === 'start') extra = collectSdrPayload();
+      else if (btn.dataset.svc === 'tx' && (btn.dataset.act === 'start' || btn.dataset.act === 'config')) extra = collectTxPayload();
       doAction(btn.dataset.svc, btn.dataset.act, extra);
     });
   });

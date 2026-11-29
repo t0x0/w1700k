@@ -275,21 +275,31 @@ with socket.create_connection(("10.77.0.1", 7701), timeout=5) as iq:
     iq.sendall(cs8.tobytes())
 ```
 
-### 7.3 Planned `SoapyW1700K` TX Integration (`host/soapy/src/w1700k_soapy.cpp`)
-To expose full-duplex TX natively to **GNU Radio (`Soapy Custom Sink`)**, **SDRangel**, and **SoapyRemote**:
-1. Return `3` (or `1` selected band) from `getNumChannels(SOAPY_SDR_TX)`, antennas `{"2.4G", "5G", "6G"}`, formats `{"CF32", "CS16", "CS8"}`, sample rates up to `17.78e6`, and digital gain range `[-16.0, +15.875]` dB.
-2. Map `setFrequency(SOAPY_SDR_TX, ch, ...)` / `setSampleRate` / `setGain` to `:7702` JSON `config` RPCs (with an explicit opt-in device argument `tx_mode=loopback|digital|antenna` defaulting strictly to `loopback` for safety).
-3. Map `setupStream(SOAPY_SDR_TX, ...)` / `writeStream(...)` to a dedicated feeder socket on `:7701` (and once `W1700K_SDR_STREAM_TX` lands in `w1700k_sdr.ko`, stream full **17.78 Msps** continuously with zero underruns — splitting the server's IQ feeder thread from its control/RX thread!).
+### 7.3 Full-Duplex SoapySDR Integration (`host/soapy/src/w1700k_soapy.cpp`)
+
+`driver=w1700k` now implements full-duplex `SOAPY_SDR_TX` stream and RF control methods backed by `w1700k-txd` (`:7701` TCP IQ / `:7702` JSON control) when `tx_host=<ip>` or `tx=true` is passed in device arguments (omitting `tx_host`/`tx` keeps the module strictly RX-only for backward compatibility):
+
+1. **Capabilities (`SOAPY_SDR_TX`, channel 0):** `getFullDuplex() == true` (when RX stream service is also connected; `controller=none,service=none` enables TX-only mode), antennas `{"2.4G", "5G", "6G"}`, formats `{"CS8", "CS16", "CF32"}` (native `CS16`, full-scale `32767`), sample rates `0.05..17.78 Msps`, and digital gain `TX_DIGITAL` `[-16.0, +15.875]` dB (`0.125 dB` steps).
+2. **Safety Interlock:** `tx_mode=loopback|digital` defaults strictly to `loopback` (internal A-die loopback, ePA/FEM OFF, 0 mW external). `setFrequency`/`setSampleRate`/`setGain`/`setAntenna`/`writeSetting("tx_mode", ...)` translate to `:7702` JSON `config` RPCs.
+3. **Streaming:** `setupStream`/`activateStream`/`writeStream`/`deactivateStream`/`closeStream` stream raw `CS8`/`CS16`/`CF32` samples directly to `w1700k-txd`'s dedicated TX IQ thread on `:7701` (with `W1700K_SDR_STREAM_TX` + WM `MEM_DMA` ring bridge when running `--with-tx` firmware, or automatic fallback to `CTL`+`MEM_DMA`).
+
+```sh
+# Full-duplex RX + TX (loopback default, ePA OFF):
+SoapySDRUtil --probe="driver=w1700k,tx_host=10.77.0.1,tx_port=7701,tx_ctl_port=7702,tx_mode=loopback"
+
+# Pure TX without running w1700k-stream on host:
+SoapySDRUtil --probe="driver=w1700k,tx_host=10.77.0.1,controller=none,service=none"
+```
 
 ---
 
 ## 8. Building, Flashing & On-Unit CLI (`--with-tx`)
 
-The TX SDR service is an **opt-in build path** (`--with-tx` or `W1700K_TX=1`) built from [`services/tx/`](../services/tx/) (embedding both the 7.1 KiB RV32 DSP kernel and 980 B WM MEM_DMA helper into `/usr/sbin/w1700k-txd`), controlled by `/usr/sbin/w1700k-tx` and `/etc/w1700k/tx.conf` (`TX_ENABLE=0`, `TX_MODE=loopback` by default — **completely silent on boot**). Default builds (`uv run build.py` / `--without-tx`) omit all TX binaries, configs, and the `inittab` entry completely.
+The TX SDR stack is an **opt-in build path** (`--with-tx` or `W1700K_TX=1`) gating both the firmware (`firmware/build.py --with-tx`: co-resident DSP TX engine + WM DMA TX bridge + guarded loopback ops) and the unit rootfs (`services/tx/`: `/usr/sbin/w1700k-txd`, `/usr/sbin/w1700k-tx`, `/etc/w1700k/tx.conf`, and dynamic Hub tile in `w1700k-hubd`). Even when installed, `TX_ENABLE=0` and `TX_MODE=loopback` keep the unit **completely silent on boot**. Default builds (`uv run build.py` / `--without-tx`) omit all TX firmware code, binaries, configs, Hub tile, and `inittab` entries completely.
 
 ```sh
-# Build the --with-tx persistent rootfs & update archive (vs default RX-only `uv run build.py`):
-uv run build.py sdr rootfs images --with-tx
+# Build the --with-tx firmware + persistent rootfs & update archive (vs default RX-only `uv run build.py`):
+uv run build.py firmware sdr rootfs images --with-tx
 
 # Flash over SSH (add --no-rollback on W25N04LV 256 KiB-block NAND units):
 uv run init/flash.py --rootfs --ssh --device-ip 10.77.0.1
@@ -320,28 +330,31 @@ w1700k-tx relay --band-a 0 --band-b 2 --text "2.4G-TO-6G-LIVE-OK!"
 w1700k-tx tx -b 0 --mod-lora 7,500,8,0x12 --rx /tmp/lora_rx.bin --slices 64
 
 # 7. GNU Radio / SoapySDR-compatible TX network server (loopback ePA OFF)
-w1700k-tx start            # starts managed daemon on TCP/UDP :7701 (IQ) & TCP :7702 (JSON)
+w1700k-tx start            # starts managed 2-thread daemon on TCP/UDP :7701 (IQ) & TCP :7702 (JSON)
 w1700k-tx status
 w1700k-tx stop             # stops daemon and disarms all 3 bands cleanly
 ```
 
 ---
 
-## 9. Roadmap & Checklist for Future Firmware/Kernel Enhancements
+## 9. Completed Integration & Bench Safety Precautions
 
-Persistent `services/tx/` rootfs integration is now implemented behind `--with-tx`. Remaining enhancements to push continuous streaming to full 17.78 Msps and unify firmware/SoapySDR:
+All four TX integration milestones are now implemented and verified (strictly gated on `--with-tx` so the default build remains receive-only):
 
-1. **Kernel Driver (`kernel/w1700k_sdr/`):**
-   - Add `W1700K_SDR_STREAM_TX` (ABI v6) exposing existing `SDR_DMA_WM_TX` (WFDMA0 TX17) to userspace for 1.4 GB/s host→MT7996 TX DMA.
-   - Cache `L2_REMAP` across words in `sdr_ctl_apply_held()` for 4–8× faster `CTL` operations.
-2. **Firmware (`firmware/dsp/` & `firmware/wm/`):**
-   - Integrate `dsp_tx.c` alongside `occ.c` (total <15 KiB of 64 KiB ITCM!) so all 3 DSP cores boot ready for both occupancy and arbitrary-IQ TX without hot-reloading ITCM.
-   - Add a `MCU_DMA0 RX0` → `MEM_DMA` → DSP0/1/2 DTCM ring bridge in `wm.c` (zero WM CPU payload copy, >850 MB/s verified).
-   - Add guarded TX control ops in `firmware/stream/guard.h` (keeping eFuse/hazard protections intact while allowing loopback TX without full `WM_UNLOCK`).
-3. **On-Unit Service (`services/tx/`):**
-   - Split `w1700k-txd` into dedicated TX IQ feeder thread + JSON control/RX thread + Web UI tile in `services/hub/` (with prominent loopback-by-default interlock).
-4. **Host SoapySDR (`host/soapy/src/w1700k_soapy.cpp`):**
-   - Implement `SOAPY_SDR_TX` stream methods backed by `w1700k-txd` (`:7701` / `:7702`).
-5. **External Antenna TX Precautions (Future Bench Testing Only):**
-   - Never enable external TX into an open u.FL connector — always terminate with a 50 Ω dummy load or ≥30 dB attenuator into a spectrum analyzer.
-   - Transition A-die `0x010` from `ADIE_CHAIN_EN_LOOP` (`0x40fbfbcf`) to `ADIE_CHAIN_EN_TX` and enable FEM/ePA (`MT7976 TOP 0x744` WF field `= 3`, `MT7977 TOP 0x4a8` WF bit) starting at **minimum digital gain (`-16 dB`, `0x8308fd34 = 0x80808000`)** and minimum PA index, monitoring die temperature continuously.
+- [x] **Kernel Driver (`kernel/w1700k_sdr/` & `include/uapi/w1700k_sdr.h`):**
+  - Added `W1700K_SDR_STREAM_TX` (`_IOWR('Q', 0x22, struct w1700k_sdr_stream_tx)`) capability-gated via `W1700K_SDR_CAP_STREAM_TX` (ABI v5 backward-compatible), exposing `SDR_DMA_WM_TX` (WFDMA0 TX17) to userspace for host→MT7996 TX DMA.
+  - Added `struct sdr_mmio_cache` (`L2_REMAP` / `L1_REMAP` caching) across words in `sdr_ctl_apply_held()` (~4× fewer PCIe MMIO transactions per `W1700K_SDR_CTL` batch).
+- [x] **Firmware (`firmware/dsp/`, `firmware/wm/`, `firmware/stream/guard.h`):**
+  - Integrated co-resident DSP TX engine (`dsp_tx.h`, `DSP_WITH_TX=1`) alongside `occ.c` (`7,504 B` of `65,536 B` ITCM, disjoint DTCM mailbox `0x0080..0x00ff`, `'TX01'` capability tag at `+0x14`).
+  - Added WM `MCU_DMA0 RX0` → `MEM_DMA` → DSP0/1/2 DTCM ring bridge (`tx_bridge.h`, `WM_WITH_TX=1`, mailbox `MT7996_PROBE_TXBR_*` at `0x0090ff00..0x0090ff5f`).
+  - Added guarded loopback control mode (`MT7996_PROBE_OWN_WM_LOOPBACK_MAGIC = 0x4b42504c`, `'LPBK'`) in `firmware/stream/guard.h` permitting exact `AW` of `ADIE_CHAIN_EN_LOOP` (`0x40fbfbcf`) while keeping external TX, FEM/ePA pins, eFuses, CONN semaphores, MAC `ARB_SCR`, and `HAZARD` ops strictly denied.
+- [x] **On-Unit Services (`services/tx/` & `services/hub/`):**
+  - Split `w1700k-txd serve` into a dedicated TX IQ feeder thread (`:7701` TCP/UDP) and dedicated JSON control/RX thread (`:7702`), automatically using `W1700K_SDR_STREAM_TX` + WM TX bridge when present and falling back to `CTL`+`MEM_DMA` otherwise.
+  - Added dynamic TX tile in `w1700k-hubd` / Hub SPA (shown **only** when `/usr/sbin/w1700k-tx` is installed, with prominent `INTERLOCK: LOOPBACK · ePA OFF (0 mW external)` badge and copyable SoapySDR arg string).
+- [x] **Host SoapySDR (`host/soapy/src/w1700k_soapy.cpp`):**
+  - Implemented full-duplex `SOAPY_SDR_TX` stream & RF control methods backed by `w1700k-txd` (`:7701` / `:7702`), defaulting strictly to `tx_mode=loopback`.
+
+### External Antenna TX Precautions (Future Bench Testing Only)
+
+- Never enable external TX into an open u.FL connector — always terminate with a 50 Ω dummy load or ≥30 dB attenuator into a spectrum analyzer.
+- Transition A-die `0x010` from `ADIE_CHAIN_EN_LOOP` (`0x40fbfbcf`) to `ADIE_CHAIN_EN_TX` and enable FEM/ePA (`MT7976 TOP 0x744` WF field `= 3`, `MT7977 TOP 0x4a8` WF bit) starting at **minimum digital gain (`-16 dB`, `0x8308fd34 = 0x80808000`)** and minimum PA index, monitoring die temperature continuously.

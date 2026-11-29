@@ -20,6 +20,7 @@ ESB_VIDEO=${W1700K_ESB_VIDEO:-/usr/sbin/w1700k-esb-video}
 DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 HOLD=$RUN/hold
+OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-txd
 
 say() { echo "w1700k-tx: $*" >&2; }
@@ -27,6 +28,7 @@ die() { say "$*"; exit 1; }
 
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
+	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
 }
 
 arguments() {
@@ -91,6 +93,20 @@ start() {
 			"$svc" stop || die "could not stop $svc"
 		fi
 	done
+	# If already running, restart cleanly so any runtime override.conf takes effect without reboot.
+	if running; then
+		n=0
+		while pids=$(pidof "$DAEMON"); do
+			if [ "$n" -eq 0 ] || [ "$n" -eq 30 ]; then
+				kill -TERM $pids 2>/dev/null || true
+			elif [ "$n" -ge 80 ]; then
+				kill -KILL $pids 2>/dev/null || true
+			fi
+			[ "$n" -lt 120 ] || die "$DAEMON does not end"
+			sleep 0.1
+			n=$((n + 1))
+		done
+	fi
 	mkdir -p "$RUN"
 	: > "$RUN/wanted"
 	rm -f "$HOLD"

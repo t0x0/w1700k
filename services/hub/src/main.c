@@ -56,7 +56,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 7
+#define NUM_SERVICES 8
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -65,7 +65,8 @@ enum svc_idx {
 	SVC_ESB = 3,
 	SVC_ESB_VIDEO = 4,
 	SVC_DRONEID = 5,
-	SVC_SDR = 6
+	SVC_SDR = 6,
+	SVC_TX = 7
 };
 
 struct service_cfg {
@@ -1137,8 +1138,13 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		  h->cfg.listen, h->bound_port, h->job.active ? "true" : "false",
 		  host_stream ? "true" : "false", have_radio ? radio_json : "null");
 
+	int emitted = 0;
+
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
+		/* Optional --with-tx service is omitted from RX-only images where w1700k-tx is absent. */
+		if (i == SVC_TX && (!sc->script || access(sc->script, X_OK) != 0))
+			continue;
 		char status_path[PATH_MAX];
 		int running = (i == SVC_SDR) ? (sdrd_proc || stream_proc) : prun[i];
 		int held = file_exists(sc->run_dir, "hold");
@@ -1165,7 +1171,7 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 			snprintf(state, sizeof(state), "not running");
 		}
 
-		if (i > 0)
+		if (emitted++ > 0)
 			sb_puts(&sb, ",");
 		sb_puts(&sb, "{\"id\":");
 		sb_put_json_str(&sb, sc->id);
@@ -1178,10 +1184,46 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_puts(&sb, ",\"state\":");
 		sb_put_json_str(&sb, state);
 		sb_printf(&sb, ",\"running\":%s,\"held\":%s,\"wanted\":%s,"
-			  "\"spa_port\":%d,\"pcap_port\":%d,\"status\":%s}",
+			  "\"spa_port\":%d,\"pcap_port\":%d,\"status\":%s",
 			  running ? "true" : "false", held ? "true" : "false",
 			  wanted ? "true" : "false", sc->spa_port, sc->pcap_port,
 			  has_status ? svc_json : "null");
+		if (i == SVC_TX) {
+			char ov_mode[16] = "loopback";
+			int ov_band = 0;
+			char ov_path[PATH_MAX];
+
+			snprintf(ov_path, sizeof(ov_path), "%s/override.conf", sc->run_dir);
+			FILE *ovf = fopen(ov_path, "r");
+
+			if (ovf) {
+				char line[128];
+
+				while (fgets(line, sizeof(line), ovf)) {
+					if (strncmp(line, "TX_MODE=", 8) == 0) {
+						char *v = line + 8;
+						size_t n = strcspn(v, "\r\n \t");
+
+						if (n == 8 && strncmp(v, "loopback", 8) == 0)
+							snprintf(ov_mode, sizeof(ov_mode), "loopback");
+						else if (n == 7 && strncmp(v, "digital", 7) == 0)
+							snprintf(ov_mode, sizeof(ov_mode), "digital");
+						else if (n == 7 && strncmp(v, "antenna", 7) == 0)
+							snprintf(ov_mode, sizeof(ov_mode), "antenna");
+					} else if (strncmp(line, "TX_BAND=", 8) == 0) {
+						int b = atoi(line + 8);
+
+						if (b >= 0 && b <= 2)
+							ov_band = b;
+					}
+				}
+				fclose(ovf);
+			}
+			sb_puts(&sb, ",\"tx_cfg\":{\"mode\":");
+			sb_put_json_str(&sb, ov_mode);
+			sb_printf(&sb, ",\"band\":%d}", ov_band);
+		}
+		sb_puts(&sb, "}");
 	}
 
 	sb_puts(&sb, "],\"active\":");
@@ -1331,6 +1373,178 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 	return 0;
 }
 
+/* Validate and write TX runtime override.conf (in /run/w1700k-tx/ tmpfs — zero reboot,
+ * automatically reverts to safe loopback default on reboot). */
+static int write_tx_override(const char *run_dir, const char *body, char *err, size_t err_cap,
+			     char *out_mode, size_t mode_cap, int *out_have_mode,
+			     int *out_band, int *out_have_band)
+{
+	char mode[32] = "";
+	int64_t band = 0;
+	int have_mode = json_get_str(body, "mode", mode, sizeof(mode));
+	int have_band = json_get_i64(body, "band", &band);
+	char path[PATH_MAX];
+
+	*out_have_mode = have_mode;
+	*out_have_band = have_band;
+	if (snprintf(path, sizeof(path), "%s/override.conf", run_dir) >= (int)sizeof(path))
+		return -1;
+	if (!have_mode && !have_band)
+		return 0;
+
+	if (have_mode && strcmp(mode, "loopback") != 0 && strcmp(mode, "digital") != 0 &&
+	    strcmp(mode, "antenna") != 0) {
+		snprintf(err, err_cap, "mode must be loopback, digital, or antenna");
+		return -1;
+	}
+	if (have_band && (band < 0 || band > 2)) {
+		snprintf(err, err_cap, "band must be 0, 1, or 2");
+		return -1;
+	}
+
+	/* Preserve any existing unspecified field in override.conf */
+	char cur_mode[16] = "loopback";
+	int cur_band = 0;
+	FILE *rf = fopen(path, "r");
+
+	if (rf) {
+		char line[128];
+
+		while (fgets(line, sizeof(line), rf)) {
+			if (strncmp(line, "TX_MODE=", 8) == 0) {
+				char *v = line + 8;
+				size_t n = strcspn(v, "\r\n \t");
+
+				if (n == 8 && strncmp(v, "loopback", 8) == 0)
+					snprintf(cur_mode, sizeof(cur_mode), "loopback");
+				else if (n == 7 && strncmp(v, "digital", 7) == 0)
+					snprintf(cur_mode, sizeof(cur_mode), "digital");
+				else if (n == 7 && strncmp(v, "antenna", 7) == 0)
+					snprintf(cur_mode, sizeof(cur_mode), "antenna");
+			} else if (strncmp(line, "TX_BAND=", 8) == 0) {
+				int b = atoi(line + 8);
+
+				if (b >= 0 && b <= 2)
+					cur_band = b;
+			}
+		}
+		fclose(rf);
+	}
+	if (have_mode)
+		snprintf(cur_mode, sizeof(cur_mode), "%s", mode);
+	if (have_band)
+		cur_band = (int)band;
+
+	mkdir(run_dir, 0755);
+	char buf[256];
+	struct sb sb;
+
+	sb_init(&sb, buf, sizeof(buf));
+	sb_puts(&sb, "# Generated by w1700k-hubd from validated TX options (tmpfs, no reboot)\n");
+	sb_printf(&sb, "TX_MODE=%s\nTX_BAND=%d\n", cur_mode, cur_band);
+	if (write_file_atomic(path, sb.buf) != 0) {
+		snprintf(err, err_cap, "cannot write override.conf");
+		return -1;
+	}
+	if (out_mode && mode_cap > 0)
+		snprintf(out_mode, mode_cap, "%s", cur_mode);
+	if (out_band)
+		*out_band = cur_band;
+	return 0;
+}
+
+/* Push live JSON {"cmd":"config",...} to a running w1700k-txd on 127.0.0.1:<ctl_port>.
+ * Returns 0 on {"ok":true}, -1 if unreachable or rejected. */
+static int tx_ctl_send_live(int ctl_port, const char *mode, int band, char *resp, size_t rcap)
+{
+	if (ctl_port <= 0 || ctl_port > 65535)
+		return -1;
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0)
+		return -1;
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)ctl_port);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int r = connect(fd, (const struct sockaddr *)&sa, sizeof(sa));
+
+	if (r < 0 && errno == EINPROGRESS) {
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+
+		r = poll(&pfd, 1, 1000);
+		if (r > 0) {
+			int so_err = 0;
+			socklen_t slen = sizeof(so_err);
+
+			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0)
+				r = -1;
+			else
+				r = 0;
+		} else {
+			r = -1;
+		}
+	}
+	if (r != 0) {
+		close(fd);
+		return -1;
+	}
+
+	char msg[160];
+	int mlen = snprintf(msg, sizeof(msg), "{\"cmd\":\"config\",\"mode\":\"%s\",\"band\":%d}\n", mode, band);
+
+	if (mlen <= 0 || (size_t)mlen >= sizeof(msg)) {
+		close(fd);
+		return -1;
+	}
+	size_t sent = 0;
+
+	while (sent < (size_t)mlen) {
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+
+		if (poll(&pfd, 1, 1000) <= 0) {
+			close(fd);
+			return -1;
+		}
+		ssize_t n = send(fd, msg + sent, (size_t)mlen - sent, MSG_NOSIGNAL);
+
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		sent += (size_t)n;
+	}
+
+	size_t got = 0;
+
+	if (resp && rcap > 0)
+		resp[0] = '\0';
+	while (got + 1 < rcap) {
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+		if (poll(&pfd, 1, 1500) <= 0)
+			break;
+		ssize_t n = recv(fd, resp + got, rcap - 1 - got, 0);
+
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		got += (size_t)n;
+		resp[got] = '\0';
+		if (strchr(resp, '\n'))
+			break;
+	}
+	close(fd);
+	return (resp && strstr(resp, "\"ok\":true")) ? 0 : -1;
+}
+
 /* ---- HTTP/1.1 server ------------------------------------------------------------------------- */
 
 static void listen_on(struct hub_server *h)
@@ -1452,8 +1666,9 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 
 	int is_start = (strcmp(action, "start") == 0);
 	int is_stop = (strcmp(action, "stop") == 0);
+	int is_config = (strcmp(action, "config") == 0);
 
-	if (!is_start && !is_stop) {
+	if (!is_start && !is_stop && !(is_config && strcmp(svc, "tx") == 0)) {
 		const char *err = "{\"ok\":false,\"error\":\"action must be start or stop\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
@@ -1490,7 +1705,13 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, elrs, esb, esb-video, droneid, sdr, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, elrs, esb, esb-video, droneid, sdr, tx, or all)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (idx == SVC_TX && (!h->cfg.svcs[SVC_TX].script || access(h->cfg.svcs[SVC_TX].script, X_OK) != 0)) {
+		const char *err = "{\"ok\":false,\"error\":\"tx service is not installed (build with --with-tx)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -1508,6 +1729,46 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 			sb_put_json_str(&sb, oerr[0] ? oerr : "invalid SDR options");
 			sb_puts(&sb, "}\n");
 			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return;
+		}
+	}
+
+	if (idx == SVC_TX && (is_start || is_config)) {
+		char oerr[128] = "", tx_mode[16] = "loopback";
+		int tx_band = 0, have_mode = 0, have_band = 0;
+
+		if (write_tx_override(h->cfg.svcs[SVC_TX].run_dir, body, oerr, sizeof(oerr),
+				      tx_mode, sizeof(tx_mode), &have_mode, &tx_band, &have_band) != 0) {
+			char resp[256];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&sb, oerr[0] ? oerr : "invalid TX options");
+			sb_puts(&sb, "}\n");
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return;
+		}
+		if (is_config) {
+			if (!have_mode && !have_band) {
+				const char *err = "{\"ok\":false,\"error\":\"tx config requires mode and/or band\"}\n";
+
+				set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+				return;
+			}
+			char ctl_resp[256] = "";
+			int live = (tx_ctl_send_live(h->cfg.svcs[SVC_TX].spa_port, tx_mode, tx_band,
+						     ctl_resp, sizeof(ctl_resp)) == 0);
+			char resp[320];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":true,\"service\":\"tx\",\"action\":\"config\",\"live\":");
+			sb_puts(&sb, live ? "true" : "false");
+			sb_puts(&sb, ",\"mode\":");
+			sb_put_json_str(&sb, tx_mode);
+			sb_printf(&sb, ",\"band\":%d}\n", tx_band);
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
 			return;
 		}
 	}
@@ -1719,7 +1980,8 @@ static int usage(void)
 		"       [--esb-script PATH] [--esb-run DIR] [--esb-pcap-port N] [--esb-http-port N]\n"
 		"       [--esb-video-script PATH] [--esb-video-run DIR] [--esb-video-port N]\n"
 		"       [--droneid-script PATH] [--droneid-run DIR] [--droneid-port N]\n"
-		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n");
+		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
+		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n");
 	return 2;
 }
 
@@ -1800,6 +2062,16 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_SDR].run_dir = v;
 		} else if (!strcmp(a, "--sdr-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_SDR].pcap_port))
+				return -1;
+		} else if (!strcmp(a, "--tx-script")) {
+			c->svcs[SVC_TX].script = v;
+		} else if (!strcmp(a, "--tx-run")) {
+			c->svcs[SVC_TX].run_dir = v;
+		} else if (!strcmp(a, "--tx-iq-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_TX].pcap_port))
+				return -1;
+		} else if (!strcmp(a, "--tx-ctl-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_TX].spa_port))
 				return -1;
 		} else {
 			say("unknown option: %s", a);
@@ -1893,6 +2165,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-sdr",
 				.spa_port = 0,
 				.pcap_port = 7700,
+			},
+			[SVC_TX] = {
+				.id = "tx",
+				.name = "Full-Duplex 3-Band TX SDR",
+				.daemon = "w1700k-txd",
+				.description = "Arbitrary-IQ 2.4 / 5 / 6 GHz TX server (TCP/UDP :7701 IQ, TCP :7702 JSON) for GNU Radio & SoapySDR; defaults strictly to on-die loopback (ePA OFF)",
+				.script = "/usr/sbin/w1700k-tx",
+				.run_dir = "/run/w1700k-tx",
+				.spa_port = 7702,
+				.pcap_port = 7701,
 			},
 		},
 	};

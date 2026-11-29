@@ -415,6 +415,153 @@ class HubServerTest(unittest.TestCase):
         code, _ = self.request('OPTIONS', '/api/action')
         self.assertEqual(code, 204)
 
+    def test_dynamic_tx_tile_present_only_when_installed(self):
+        # Default hub instance has no --tx-script (or non-existent /usr/sbin/w1700k-tx): tx is hidden
+        code, body = self.request('GET', '/api/services')
+        self.assertEqual(code, 200)
+        ids = [s['id'] for s in json.loads(body)['services']]
+        self.assertNotIn('tx', ids)
+        code, _ = self.request('POST', '/api/action',
+                               json.dumps({'service': 'tx', 'action': 'start'}).encode(),
+                               {'Content-Type': 'application/json'})
+        self.assertEqual(code, 400)
+
+        # Spawn a second hubd instance with an executable --tx-script
+        tx_run = self.tmp / 'run-tx'
+        tx_run.mkdir()
+        (tx_run / 'hold').write_text('')
+        tx_sc = self.tmp / 'ctl-tx'
+        tx_sc.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            f'  start) rm -f "{tx_run}/hold"; : > "{tx_run}/wanted"; '
+            f'printf \'{{"band":0,"freq_mhz":2442,"mode":"loopback","dma_tx":true,"tx_bytes":4096}}\' > "{tx_run}/status.json" ;;\n'
+            f'  stop)  rm -f "{tx_run}/wanted" "{tx_run}/status.json"; : > "{tx_run}/hold" ;;\n'
+            '  *) exit 2 ;;\n'
+            'esac\n'
+        )
+        tx_sc.chmod(0o755)
+        pf = self.tmp / 'tx-hub-port'
+        ctl_cmds = []
+        ctl_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ctl_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ctl_srv.bind(('127.0.0.1', 0))
+        ctl_port = ctl_srv.getsockname()[1]
+        ctl_srv.listen(4)
+        ctl_srv.settimeout(0.1)
+        stop_ctl = threading.Event()
+
+        def serve_ctl():
+            while not stop_ctl.is_set():
+                try:
+                    c, _ = ctl_srv.accept()
+                except socket.timeout:
+                    continue
+                with c:
+                    line = c.recv(1024).decode('utf-8', 'replace').strip()
+                    if line:
+                        ctl_cmds.append(json.loads(line))
+                        c.sendall(b'{"ok":true}\n')
+
+        ctl_thread = threading.Thread(target=serve_ctl, daemon=True)
+        ctl_thread.start()
+        p = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--state', str(self.tmp / 'tx-state.json'),
+                '--status', str(self.tmp / 'tx-hub-status.json'),
+                '--port-file', str(pf),
+                '--tx-script', str(tx_sc), '--tx-run', str(tx_run),
+                '--tx-iq-port', '7701', '--tx-ctl-port', str(ctl_port),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            port = 0
+            while time.monotonic() < deadline:
+                if pf.is_file() and pf.read_text().strip().isdigit():
+                    port = int(pf.read_text().strip())
+                    if port > 0:
+                        break
+                time.sleep(0.02)
+            self.assertGreater(port, 0)
+
+            def req(method, path, payload=None):
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    hdrs = {'Content-Type': 'application/json'} if payload is not None else {}
+                    c.request(method, path, body=payload, headers=hdrs)
+                    r = c.getresponse()
+                    return r.status, r.read()
+                finally:
+                    c.close()
+
+            code, body = req('GET', '/api/services')
+            self.assertEqual(code, 200)
+            svcs = {s['id']: s for s in json.loads(body)['services']}
+            self.assertIn('tx', svcs)
+            self.assertEqual(svcs['tx']['pcap_port'], 7701)
+            self.assertEqual(svcs['tx']['spa_port'], ctl_port)
+            self.assertEqual(svcs['tx']['tx_cfg'], {'mode': 'loopback', 'band': 0})
+
+            # Live mode & band change without reboot or restart
+            code, raw = req('POST', '/api/action',
+                            json.dumps({'service': 'tx', 'action': 'config', 'mode': 'digital', 'band': 2}).encode())
+            self.assertEqual(code, 200, raw)
+            resp = json.loads(raw)
+            self.assertEqual((resp['ok'], resp['live'], resp['mode'], resp['band']), (True, True, 'digital', 2))
+            self.assertEqual(ctl_cmds[-1], {'cmd': 'config', 'mode': 'digital', 'band': 2})
+            _, body = req('GET', '/api/services')
+            tx = {s['id']: s for s in json.loads(body)['services']}['tx']
+            self.assertEqual(tx['tx_cfg'], {'mode': 'digital', 'band': 2})
+
+            # Live antenna (full RF) mode switch also accepted cleanly
+            code, raw = req('POST', '/api/action',
+                            json.dumps({'service': 'tx', 'action': 'config', 'mode': 'antenna', 'band': 1}).encode())
+            self.assertEqual(code, 200, raw)
+            resp = json.loads(raw)
+            self.assertEqual((resp['ok'], resp['live'], resp['mode'], resp['band']), (True, True, 'antenna', 1))
+
+            # Invalid mode or band rejected with 400
+            for bad in ({'service': 'tx', 'action': 'config', 'mode': 'invalid'},
+                        {'service': 'tx', 'action': 'config', 'band': 3}):
+                code, _ = req('POST', '/api/action', json.dumps(bad).encode())
+                self.assertEqual(code, 400, bad)
+
+            code, raw = req('POST', '/api/action',
+                            json.dumps({'service': 'tx', 'action': 'start', 'mode': 'loopback', 'band': 1}).encode())
+            self.assertEqual(code, 200, raw)
+            self.assertTrue(json.loads(raw)['ok'])
+            _, body = req('GET', '/api/services')
+            tx = {s['id']: s for s in json.loads(body)['services']}['tx']
+            self.assertTrue(tx['wanted'])
+            self.assertFalse(tx['held'])
+            self.assertEqual(tx['state'], 'starting')
+            self.assertEqual(tx['tx_cfg'], {'mode': 'loopback', 'band': 1})
+
+            code, html = req('GET', '/')
+            self.assertEqual(code, 200)
+            self.assertIn(b'INTERLOCK:', html)
+            self.assertIn(b'data-tx-field="mode"', html)
+            self.assertIn(b'driver=w1700k,tx_host=', html)
+
+            code, raw = req('POST', '/api/action', json.dumps({'service': 'tx', 'action': 'stop'}).encode())
+            self.assertEqual(code, 200, raw)
+            self.assertTrue(json.loads(raw)['ok'])
+            _, body = req('GET', '/api/services')
+            tx = {s['id']: s for s in json.loads(body)['services']}['tx']
+            self.assertFalse(tx['wanted'])
+            self.assertTrue(tx['held'])
+        finally:
+            stop_ctl.set()
+            ctl_thread.join(timeout=2)
+            ctl_srv.close()
+            p.terminate()
+            p.wait(timeout=5)
+            p.stdout.close()
+            p.stderr.close()
+
 
 class HubUnitAndSourceTest(unittest.TestCase):
     def setUp(self):

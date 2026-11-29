@@ -132,7 +132,8 @@ GPL-2.0-only driver (`w1700k_sdr.ko`, ABI in `include/uapi/w1700k_sdr.h`) bindin
 | `RESET_MT` | Pulse WiFi subsystem reset (`0x70028600` bit 0), release rings, unpin module |
 | `READ_MEM` | Safe diagnostic reads restricted to host CSR (`0x000e0000`), ROM (`0x00800000`), and patch SRAM (`0x00900000`) |
 | `STREAM_RX` | Run polled DMA stream pump on calling thread; supports zero-copy UDP export (`W1700K_SDR_EXPORT_SHORT` for split streams) |
-| `CTL` | Atomic word writes/reads (up to 64 each) in mailbox `0x0090b000..0x0090fffc`, serviced between sweeps during streaming |
+| `STREAM_TX` | Send a userspace payload buffer (up to 64 KiB) to WM over `SDR_DMA_WM_TX` (WFDMA0 TX17) for high-speed DMA TX (`W1700K_SDR_CAP_STREAM_TX`) |
+| `CTL` | Atomic word writes/reads (up to 64 each) in mailbox `0x0090b000..0x0090fffc`, serviced between sweeps during streaming with cached `L2_REMAP`/`L1_REMAP` across words |
 | `LED` | Drive the 4 front-LED emitters (R, G, B, W, `0..255`) via hardware 250 Hz PWM generators |
 
 ### Static Unit Clients & Streaming Modes
@@ -160,13 +161,13 @@ Built from scratch with Clang ≥ 17 (`rv32ima_zicsr` / `rv32imaf`), `ld.lld`, `
 | Image | Role | Key Implementation Details |
 | --- | --- | --- |
 | `w1700k_rom_patch.bin` | ROM hooks (`rom_patch/`) | Only 3 instruction redirects: bypass `halWfdmaPdaCheckCRC`, repartition SYSRAM pool to 1 MiB ICAP (`0xe0400000..0xe04fffff`), and mark DSP started. Writes **no eFuses**. Verified against the pinned first-64 KiB ROM SHA-256 before download (`"unknown_rom": true` overrides for research). |
-| `w1700k_wm.bin` | WM MCU (`wm/`, `radio/`, `stream/`) | 720 MHz Andes RISC-V. Runs `BRINGUP`, `SETUP`, `RATE`, `DCOC`, `CAPTURE`, `SELECT`, `STREAM` commands (receive-only: no TX cal, MAC TX disabled), resumable mid-stream RF control interpreter (`0x0090f400`), stream producer (`0x00930000`), and 28-bit/`reduce14` packers. |
+| `w1700k_wm.bin` | WM MCU (`wm/`, `radio/`, `stream/`) | 720 MHz Andes RISC-V. Runs `BRINGUP`, `SETUP`, `RATE`, `DCOC`, `CAPTURE`, `SELECT`, `STREAM` commands (receive-only by default: no TX cal, MAC TX disabled), resumable mid-stream RF control interpreter (`0x0090f400`), stream producer (`0x00930000`), and 28-bit/`reduce14` packers. With `firmware/build.py --with-tx` (`WM_WITH_TX=1`), also includes `tx_bridge.h` (`MCU_DMA0 RX0` → `MEM_DMA` → DSP DTCM ring bridge at `0x0090ff00`). |
 | `w1700k_wa.bin` | WA MCU (`wa/`, `stream/`) | Co-packer (`pack.S`, `reduce14.S`) woken via soft-interrupt from WM; started lazily on first packed stream. |
-| `w1700k_dsp.bin` | DSP cores (`dsp/`) | 640 MHz RV32IMAF occupancy analyzer on core 0 (32×64-pt Hann FFT averaged per 8 KiB chunk copied via MEM_DMA). |
+| `w1700k_dsp.bin` | DSP cores (`dsp/`) | 640 MHz RV32IMAF occupancy analyzer on core 0 (32×64-pt Hann FFT averaged per 8 KiB chunk copied via MEM_DMA). With `firmware/build.py --with-tx` (`DSP_WITH_TX=1`), also compiles co-resident `dsp_tx.h` (`7.5 KiB` total ITCM, disjoint DTCM mailbox `0x0080..0x00ff`, `'TX01'` tag at `+0x14`). |
 
 ### WM Safety Guard & Hazards
 
-- **Raw-op Guard (`stream/guard.h`):** WM boots locked and denies raw host ops targeting MAC TX/RX disables, TX blocks/FEM pins, eFuse controller, CONN semaphores, capture route grants, or wedging A-die registers (status `9`). `"raw_access": true` in host config unlocks for development.
+- **Raw-op Guard (`stream/guard.h`):** WM boots locked and denies raw host ops targeting MAC TX/RX disables, TX blocks/FEM pins, eFuse controller, CONN semaphores, capture route grants, or wedging A-die registers (status `9`). On `--with-tx` firmware (`WM_WITH_TX=1`), writing `MT7996_PROBE_OWN_WM_LOOPBACK_MAGIC` (`'LPBK'`) enables a guarded loopback mode permitting exact `AW` of `ADIE_CHAIN_EN_LOOP` (`0x40fbfbcf`) while keeping external TX, FEM/ePA pins, eFuses, CONN semaphores, MAC `ARB_SCR`, and `HAZARD` ops strictly denied. `"raw_access": true` in host config unlocks for development.
 - **CRAM Buffer Hazard:** ROM download packets write below `0xe0040000`; radio code loads strictly at `0xe0040000+`.
 - **DSP Reset Hazard:** Touching DSP TCM while the DSP core is held in reset hangs the radio bus until power cycle.
 
