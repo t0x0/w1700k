@@ -830,9 +830,9 @@ static long sdr_do_stream_rx(struct sdr_device *sdr, void __user *user)
 		ret = sdr_pump_run(&sdr_pump_ops, &pump, &req);
 	}
 	req.end_ns = ktime_get_ns();
-	sdr_export_finish(&x, req.first_seq + req.buffers, &req, &sdr->removing);
 	sdr_ctl_pumping(sdr, false);
 	sdr_ctl_service(sdr);
+	sdr_export_finish(&x, req.first_seq + req.buffers, &req, &sdr->removing);
 end:
 	sdr_fwdl_stream_end(sdr->loader);
 unlock:

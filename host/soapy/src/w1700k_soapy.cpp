@@ -136,7 +136,10 @@ public:
         if (pid_ == 0) {
             setpgid(0, 0);
             const int null = open("/dev/null", O_RDONLY);
-            if (null >= 0) dup2(null, STDIN_FILENO);
+            if (null >= 0) {
+                dup2(null, STDIN_FILENO);
+                if (null > 2) close(null);
+            }
             dup2(STDERR_FILENO, STDOUT_FILENO);  // the application's stdout is its own
             execvp(argv[0], argv.data());
             _exit(127);
@@ -154,7 +157,8 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         kill(-pid_, SIGKILL);
-        waitpid(pid_, &status, 0);
+        while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+        }
     }
     bool exited()
     {

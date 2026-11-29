@@ -7,13 +7,17 @@ The receiver works end to end with only our firmware on the MT7996: up to
 one 10 GbE link, received completely by the host, shown live in the browser.
 Mid-stream controls tune the LO, set AGC or manual gain, set the analog filter
 and switch bands. A load brings a power-cycled radio up in about 2 s; streams
-start and stop without a reload. No MediaTek code is loaded, and nothing
-transmits.
+start and stop without a reload. No MediaTek code is loaded, and the default
+build (`uv run build.py`) is strictly receive-only. An opt-in `--with-tx` build
+path adds the 3-band arbitrary-IQ TX service (`services/tx/`, disabled on boot
+and defaulting to non-radiating on-die loopback; see [tx-sdr.md](tx-sdr.md)).
 
 Around that: a stream fits the link the unit's port negotiates (160 Msps
 lossless and 320 Msps at 14 bits per I/Q pair on 5 Gbit/s, fewer bits below
 that); the front LED says what the unit is doing; an installed unit is
-updated over ssh, root and loader, with every update undone unless confirmed;
+updated over ssh, root and loader, with every update undone unless confirmed
+(or with `--no-rollback` on W25N04LV 256 KiB-block NAND units whose 28 MiB
+`durable` UBIFS holds ~11.6 MiB free);
 its login key is set, switched off and erased with the reset button, so a unit
 can be handed over with no key on it; and a SoapySDR module gives the stream
 to other programs. The serial console is still needed for a first
@@ -93,7 +97,7 @@ installation, the first loader and the kernel image.
 Decided: the EFR32MG21 (Bluetooth LE, Zigbee, Thread) is held in reset by the
 loader at every boot unless its owner's switch says on, and its serial port is
 there only then; `w1700k-efr32 link` hands that port to a host over ssh
-(`platform/README.md`, `host/w1700k/README.md`). Nothing on the unit speaks to
+(`platform-and-firmware.md`, `host-tools.md`). Nothing on the unit speaks to
 it. To take up later:
 
 - **A stack on the unit.** With the factory firmware (a Bluetooth co-processor
@@ -115,14 +119,19 @@ Decided: the receiver is off by default, switched off by the loader at every
 boot unless its owner's switch says on, and its serial port is there only
 then; `w1700k-gps link` hands that port to a host over ssh, where
 `w1700k gps pty` makes it a device for gpsd, pygpsclient or any program that
-reads a serial GPS (`platform/README.md`, `host/w1700k/README.md`). Nothing
-on the unit reads it. To take up later:
+reads a serial GPS ([platform-and-firmware.md](platform-and-firmware.md), [host-tools.md](host-tools.md)). On-unit sniffers read it where enabled, serving every frame with where and when it was received and setting the unit's clock ([services.md](services.md)); the port is then the sniffer's
+and not the host's. To take up later:
 
-- **A reader on the unit**, for a unit that should know its own place or time
-  without a host attached.
-- **What it is for.** Telling the units of a fleet apart and saying where each
-  is; handing position and time to the host with the samples; time-stamping
-  captures. There is no pulse-per-second line to the SoC that we know of.
+- **The same for the samples.** Position and time handed to the host with the
+  IQ stream, as the sniffer hands them over with its frames.
+- **A finer clock.** The sniffer's is late by the receiver's latency, which
+  nobody has measured, and is stepped a quarter of a second at a time. There
+  is no pulse-per-second line to the SoC that we know of; with one, or with
+  the latency measured on a unit, it could be held to milliseconds.
+- **Both readers at once.** The sniffer could pass the sentences on, so that
+  gpsd on a host has the receiver while the sniffer does.
+- **What it is for besides.** Telling the units of a fleet apart and saying
+  where each is.
 - **What it is never for.** It is not a trust input: nothing a unit accepts
   is judged by GPS time, which anyone nearby can transmit. And where a unit
   is leaves the unit only by its owner's choice.
@@ -146,7 +155,9 @@ on the unit reads it. To take up later:
 - **Lower sample rates.** The stream and the SoapySDR module offer the
   radio's own rates, 40 Msps and up, which many SDR programs cannot take.
   Decimation in the stream service would serve them.
-- **Calibrated levels.** dBFS to dBm per band and gain setting.
+- **Calibrated levels.** dBFS to dBm per band and gain setting. The sniffer
+  says a frame's level by its ratio to the receiver's noise meanwhile, and by
+  a measured figure once there is one ([services.md](services.md#capture-format-gps--levels)).
 - **Frequency coverage.** Measured LO coverage is 2.081–2.748 GHz and
   4.647–7.576 GHz (unit A; above 7.41 GHz by the lock flag only). Below and between needs external conversion, or capture of the
   2.4 GHz monitor receiver (chain 4 of band 0), whose own PLL is known but whose
@@ -161,7 +172,7 @@ on the unit reads it. To take up later:
   DMA path into a core's data memory was found by a contributor
   (`tools/dsp/`), and core 0 now uses it: beside a stream it takes the
   spectrum of a chunk now and then and keeps account of what is in the air
-  (`firmware/README.md`, "Occupancy"; `w1700k occupancy`). Cores 1 and 2
+  ([platform-and-firmware.md](platform-and-firmware.md#5-mt7996-risc-v-firmware-firmware); `w1700k occupancy`). Cores 1 and 2
   run the same program and are asked nothing yet.
 - **The other two radios at once.** A stream captures one band. A second
   capture engine can take a snapshot of another band into the SYSRAM window
@@ -188,14 +199,14 @@ on the unit reads it. To take up later:
 - **Long runs.** A 24-hour stream with the export validated. The longest so
   far is 9 h 23 min at 320 Msps on a 5 Gbit/s link, the samples not checked:
   1 slice in 3.6 million lost, every one of them a datagram the host's adapter
-  missed ([the measurements](../tools/r8152-rtl8159/README.md)).
+  missed ([host-tools.md](host-tools.md#5-gbe-usb-adapter-toolsr8152-rtl8159)).
 - **Links not yet run.** The 2.5 and 1 Gbit/s rows of the link table are
   arithmetic; 10 Gbit/s was run into a second unit as the far end, not into a
   host.
 - **The second loader's failures** have now happened on a unit and recovered
   as the loader's model said: one that hangs, one that never boots the system,
   and a `loader-b` damaged at rest in four ways, each repaired over ssh
-  afterwards (`init/README.md`, "The loader"). Still only in the model: power
+  afterwards ([platform-and-firmware.md](platform-and-firmware.md#transactional-ota-updates-system-update)). Still only in the model: power
   lost while the first loader writes or removes `loader-b`. And a loader that
   hangs for good waits for someone to cut the power; nothing resets the unit.
 
@@ -206,13 +217,32 @@ on the unit reads it. To take up later:
 - [x] Our firmware reaches registers only by their header names.
 - [ ] Every known register named in `include/hw/` (offset names stand in where
       the function is unknown).
-- [x] A clean clone builds (`make`) and passes `make check`; its firmware is
-      byte-identical to the development tree's.
+- [x] A clean clone builds and passes its tests; its firmware is
+      byte-identical to the development tree's (with the Makefiles the build then had).
+- [ ] The same with `uv run build.py`, which replaced them: `firmware`, `host`,
+      `sniffer` and `check` have been run with it (the firmware is byte-identical), here and in
+      a container; the platform targets, `toolchain` to `images`, have not, and neither has
+      the container image's own recipe (`platform/docker/Dockerfile`). The first build in
+      that image, on a user's machine, got as far as the kernel's source and stopped on
+      Debian 12's Python; its clang could not have built the firmware either. The scripts,
+      the tests and the recipe were then held to that release's versions as far as they can
+      be without the image ([platform-and-firmware.md](platform-and-firmware.md)); the image itself is still to be built
+      through to `images`.
+- [ ] The 802.11 sniffer (`services/sniffer/`) run on a unit: it has only met a reference
+      transmitter and a model of the firmware's mailbox.
+- [ ] A clock for the unit. The sniffer sets it by the GPS receiver, and times and places
+      its records by it, where the receiver is kept on
+      ([services.md](services.md#capture-format-gps--levels)): written against a
+      stand-in receiver, not yet run on a unit. A unit whose receiver is off still has none:
+      its records are timed from start-up unless its owner sets the date first.
 - [ ] The same on a fresh machine (only the development machine has built it).
 - [x] Install and return to stock run on a second unit (a W1700K2).
 - [x] Updates run on a second unit (a W1700K2 from the factory: installed,
       every stream mode, then `init/flash --ssh`).
 - [ ] Recovery (`init/flash --recovery`) run on a second unit.
-- [ ] A W25N04LV unit (some W1700K2s) read raw and installed: the part, its
-      spare layout and its vendor bad-block reserve are supported from three
-      community driver tables and the W1700K's stock U-Boot, none read on one.
+- [x] A W25N04LV unit (W1700K2, ID `ef 8b 23`, 256 KiB blocks / 4 KiB pages,
+      163-block vendor pool) installed and OTA-updated on hardware. Because
+      256 KiB LEB UBIFS overhead leaves ~11.6 MiB usable in `durable`, SSH
+      rootfs updates currently require `--no-rollback` (fitting two full rootfs
+      copies with automatic rollback on W25N04LV would require enlarging
+      `durable` or reducing rootfs size below ~5.2 MiB).
