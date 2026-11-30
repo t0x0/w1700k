@@ -12,6 +12,7 @@ CONF=${W1700K_HUB_CONF:-/etc/w1700k/hub.conf}
 NETWORK=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
 SNIFFER_CONF=${W1700K_SNIFFER_CONF:-/etc/w1700k/sniffer.conf}
 SIGWATCH_CONF=${W1700K_SIGWATCH_CONF:-/etc/w1700k/sigwatch.conf}
+GPSVIEW_CONF=${W1700K_GPSVIEW_CONF:-/etc/w1700k/gpsview.conf}
 ELRS_CONF=${W1700K_ELRS_CONF:-/etc/w1700k/elrs.conf}
 ESB_CONF=${W1700K_ESB_CONF:-/etc/w1700k/esb.conf}
 ESB_VIDEO_CONF=${W1700K_ESB_VIDEO_CONF:-/etc/w1700k/esb-video.conf}
@@ -24,6 +25,8 @@ SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
 SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
 SIGWATCH=${W1700K_SIGWATCH:-/usr/sbin/w1700k-sigwatch}
 SIGWATCH_RUN=${W1700K_SIGWATCH_RUN:-/run/w1700k-sigwatch}
+GPSVIEW=${W1700K_GPSVIEW:-/usr/sbin/w1700k-gpsview}
+GPSVIEW_RUN=${W1700K_GPSVIEW_RUN:-/run/w1700k-gpsview}
 ELRS=${W1700K_ELRS:-/usr/sbin/w1700k-elrs}
 ELRS_RUN=${W1700K_ELRS_RUN:-/run/w1700k-elrs}
 ESB=${W1700K_ESB:-/usr/sbin/w1700k-esb}
@@ -69,6 +72,8 @@ settings() {
 	listen=${listen%/*}
 	sniffer_port=$(conf_get "$SNIFFER_CONF" SNIFFER_PORT 57012)
 	sigwatch_port=$(conf_get "$SIGWATCH_CONF" SIGWATCH_PORT 57018)
+	gpsview_port=$(conf_get "$GPSVIEW_CONF" GPSVIEW_PORT 57019)
+	gpsview_raw_port=$(conf_get "$GPSVIEW_CONF" GPSVIEW_RAW_PORT 57020)
 	elrs_port=$(conf_get "$ELRS_CONF" ELRS_PORT 57013)
 	esb_pcap_port=$(conf_get "$ESB_CONF" ESB_PORT 57014)
 	esb_http_port=$(conf_get "$ESB_CONF" ESB_HTTP_PORT 57015)
@@ -85,6 +90,7 @@ arguments() {
 		--state "$STATE" --status "$RUN/status.json" \
 		--sniffer-script "$SNIFFER" --sniffer-run "$SNIFFER_RUN" --sniffer-port "$sniffer_port" \
 		--sigwatch-script "$SIGWATCH" --sigwatch-run "$SIGWATCH_RUN" --sigwatch-port "$sigwatch_port" \
+		--gpsview-script "$GPSVIEW" --gpsview-run "$GPSVIEW_RUN" --gpsview-port "$gpsview_port" --gpsview-raw-port "$gpsview_raw_port" \
 		--elrs-script "$ELRS" --elrs-run "$ELRS_RUN" --elrs-port "$elrs_port" \
 		--esb-script "$ESB" --esb-run "$ESB_RUN" --esb-pcap-port "$esb_pcap_port" --esb-http-port "$esb_http_port" \
 		--esb-video-script "$ESB_VIDEO" --esb-video-run "$ESB_VIDEO_RUN" --esb-video-port "$esb_video_port" \

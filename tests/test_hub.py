@@ -58,7 +58,7 @@ class HubServerTest(unittest.TestCase):
 
         self.run_dirs = {}
         self.scripts = {}
-        for name in ('sniffer', 'sigwatch', 'elrs', 'esb', 'esb-video', 'droneid', 'sdr'):
+        for name in ('sniffer', 'sigwatch', 'gpsview', 'elrs', 'esb', 'esb-video', 'droneid', 'sdr'):
             rdir = self.tmp / f'run-{name}'
             rdir.mkdir()
             (rdir / 'hold').write_text('')
@@ -107,6 +107,10 @@ class HubServerTest(unittest.TestCase):
                 '--sigwatch-script', str(self.scripts['sigwatch']),
                 '--sigwatch-run', str(self.run_dirs['sigwatch']),
                 '--sigwatch-port', '57018',
+                '--gpsview-script', str(self.scripts['gpsview']),
+                '--gpsview-run', str(self.run_dirs['gpsview']),
+                '--gpsview-port', '57019',
+                '--gpsview-raw-port', '57020',
                 '--elrs-script', str(self.scripts['elrs']),
                 '--elrs-run', str(self.run_dirs['elrs']),
                 '--elrs-port', '57013',
@@ -180,11 +184,13 @@ class HubServerTest(unittest.TestCase):
         self.assertFalse(data['host_stream'])
         self.assertIsNone(data['radio'])
         svcs = {s['id']: s for s in data['services']}
-        self.assertEqual(set(svcs.keys()), {'sniffer', 'sigwatch', 'elrs', 'esb', 'esb-video', 'droneid', 'sdr'})
+        self.assertEqual(set(svcs.keys()), {'sniffer', 'sigwatch', 'gpsview', 'elrs', 'esb', 'esb-video', 'droneid', 'sdr'})
         self.assertEqual(svcs['sniffer']['spa_port'], 0)
         self.assertEqual(svcs['sniffer']['pcap_port'], 57012)
         self.assertEqual(svcs['sigwatch']['spa_port'], 57018)
         self.assertEqual(svcs['sigwatch']['pcap_port'], 0)
+        self.assertEqual(svcs['gpsview']['spa_port'], 57019)
+        self.assertEqual(svcs['gpsview']['pcap_port'], 57020)
         self.assertEqual(svcs['elrs']['spa_port'], 57013)
         self.assertEqual(svcs['esb']['spa_port'], 57015)
         self.assertEqual(svcs['esb']['pcap_port'], 57014)
@@ -199,7 +205,7 @@ class HubServerTest(unittest.TestCase):
         # /api/status alias matches
         status2, raw2 = self.request('GET', '/api/status')
         self.assertEqual(status2, 200)
-        self.assertEqual(len(json.loads(raw2)['services']), 7)
+        self.assertEqual(len(json.loads(raw2)['services']), 8)
         self.assertEqual(data['gps_hw'], {'available': True, 'gps': 'off', 'start': 'off', 'port': 'off'})
 
     def test_gps_toggle_and_boot_keep_controls(self):
@@ -235,7 +241,7 @@ class HubServerTest(unittest.TestCase):
         self.assertEqual(json.loads(sraw3)['gps_hw'], {'available': True, 'gps': 'off', 'start': 'off', 'port': 'off'})
 
     def test_launch_stop_all_six_services_and_stale_state_resilience(self):
-        for svc_id in ('sigwatch', 'elrs', 'esb', 'esb-video', 'droneid', 'sniffer', 'sdr'):
+        for svc_id in ('sigwatch', 'gpsview', 'elrs', 'esb', 'esb-video', 'droneid', 'sniffer', 'sdr'):
             with self.subTest(service=svc_id):
                 code, raw = self.request(
                     'POST', '/api/action',
@@ -293,7 +299,7 @@ class HubServerTest(unittest.TestCase):
         self.assertEqual(code_a, 200, raw_a)
         self.assertEqual(
             self.log.read_text().splitlines(),
-            ['sniffer:stop', 'sigwatch:stop', 'elrs:stop', 'esb:stop', 'esb-video:stop', 'droneid:stop', 'sdr:stop'],
+            ['sniffer:stop', 'sigwatch:stop', 'gpsview:stop', 'elrs:stop', 'esb:stop', 'esb-video:stop', 'droneid:stop', 'sdr:stop'],
         )
 
     def test_sdr_launch_override_options_and_validation(self):

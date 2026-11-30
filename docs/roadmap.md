@@ -97,15 +97,15 @@ installation, the first loader and the kernel image.
 Decided: the EFR32MG21 (Bluetooth LE, Zigbee, Thread) is held in reset by the
 loader at every boot unless its owner's switch says on, and its serial port is
 there only then; `w1700k-efr32 link` hands that port to a host over ssh
-(`platform-and-firmware.md`, `host-tools.md`). Nothing on the unit speaks to
-it. To take up later:
+([platform-and-firmware.md](platform-and-firmware.md), [host-tools.md](host-tools.md)).
+On the unit, the optional [Counter-Surveillance (`w1700k-sigwatch`)](services.md#4-counter-surveillance--sigwatch-servicessigwatch)
+service uses the factory BGAPI 6.2.0 co-processor firmware for strictly passive
+BLE advertisement scanning (zero `SCAN_REQ` / zero TX) when enabled. To take up later:
 
-- **A stack on the unit.** With the factory firmware (a Bluetooth co-processor
-  that takes commands over the port) a small client on the unit could scan or
-  advertise without anything else installed. A standard Bluetooth host, a
-  Thread border router or a Zigbee coordinator on the unit needs other firmware
-  in the radio and far more in the root (shared libraries, IPv6, a message
-  bus); on the host they need only the link.
+- **A fuller stack on the unit.** Beyond the lightweight BGAPI passive scanner,
+  a standard Bluetooth host, a Thread border router, or a Zigbee coordinator on
+  the unit needs other firmware in the radio and far more in the root (shared
+  libraries, IPv6, a message bus); on the host they need only the link.
 - **Other firmware in it**, which is what Thread, Zigbee or a standard
   Bluetooth controller would need. The factory image cannot be read back over
   the port, only through the debug header on the board: it is saved first.
@@ -119,17 +119,24 @@ Decided: the receiver is off by default, switched off by the loader at every
 boot unless its owner's switch says on, and its serial port is there only
 then; `w1700k-gps link` hands that port to a host over ssh, where
 `w1700k gps pty` makes it a device for gpsd, pygpsclient or any program that
-reads a serial GPS ([platform-and-firmware.md](platform-and-firmware.md), [host-tools.md](host-tools.md)). On-unit sniffers read it where enabled, serving every frame with where and when it was received and setting the unit's clock ([services.md](services.md)); the port is then the sniffer's
-and not the host's. To take up later:
+reads a serial GPS ([platform-and-firmware.md](platform-and-firmware.md), [host-tools.md](host-tools.md)).
+On the unit, `w1700k-gpsd` ([services.md](services.md#5-gnss--gps-viewer--waas-rtk--rf-jamming-servicesgps),
+[ag3352.md](ag3352.md)) serves the live WAAS/RTK/L1-Jamming SPA (`:57019`), a
+raw NMEA+RTCM3 TCP stream (`:57020`), and a local clean NMEA mirror
+(`127.0.0.1:57021`) that all on-unit sniffers connect to automatically when
+`w1700k-gpsd` holds `/dev/ttyS2` (otherwise sniffers read `/dev/ttyS2` directly).
+To take up later:
 
 - **The same for the samples.** Position and time handed to the host with the
   IQ stream, as the sniffer hands them over with its frames.
-- **A finer clock.** The sniffer's is late by the receiver's latency, which
-  nobody has measured, and is stepped a quarter of a second at a time. There
-  is no pulse-per-second line to the SoC that we know of; with one, or with
-  the latency measured on a unit, it could be held to milliseconds.
-- **Both readers at once.** The sniffer could pass the sentences on, so that
-  gpsd on a host has the receiver while the sniffer does.
+- **A finer clock.** The sniffer's clock is late by UART/NMEA latency and is
+  stepped a quarter of a second at a time. Datasheet and PCB verification
+  ([ag3352.md](ag3352.md#6-1pps-hardware-investigation-boot-pinmux--pcb-test-point-map))
+  confirmed that AG3352Q `GPIO10` (Pin 18) is muxed active as 1PPS (`< 10 ns`
+  1σ) in firmware, but is not routed out of the front RF shield to the AN7581
+  (only 2-wire UART0 crosses to the host). Software calibration of UART NMEA
+  delay—or an internal hardware bodge wire from Pin 18—would be needed to reach
+  sub-10 ms or microsecond host sync.
 - **What it is for besides.** Telling the units of a fleet apart and saying
   where each is.
 - **What it is never for.** It is not a trust input: nothing a unit accepts
@@ -228,13 +235,8 @@ and not the host's. To take up later:
       the tests and the recipe were then held to that release's versions as far as they can
       be without the image ([platform-and-firmware.md](platform-and-firmware.md)); the image itself is still to be built
       through to `images`.
-- [ ] The 802.11 sniffer (`services/sniffer/`) run on a unit: it has only met a reference
-      transmitter and a model of the firmware's mailbox.
-- [ ] A clock for the unit. The sniffer sets it by the GPS receiver, and times and places
-      its records by it, where the receiver is kept on
-      ([services.md](services.md#capture-format-gps--levels)): written against a
-      stand-in receiver, not yet run on a unit. A unit whose receiver is off still has none:
-      its records are timed from start-up unless its owner sets the date first.
+- [x] The 802.11 sniffer (`services/sniffer/`) run live on a unit (tri-band 2.4 GHz wideband IQ + 5/6 GHz HW MAC sweep).
+- [x] A clock for the unit. The sniffers and `w1700k-gpsd` set UTC time and tag captures from the live AG3352Q receiver on hardware where kept on ([services.md](services.md#capture-format-gps--levels), [ag3352.md](ag3352.md)). A unit whose receiver is off still starts at epoch until its owner sets the date.
 - [ ] The same on a fresh machine (only the development machine has built it).
 - [x] Install and return to stock run on a second unit (a W1700K2).
 - [x] Updates run on a second unit (a W1700K2 from the factory: installed,

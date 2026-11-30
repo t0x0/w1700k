@@ -56,17 +56,18 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 8
+#define NUM_SERVICES 9
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
 	SVC_SIGWATCH = 1,
-	SVC_ELRS = 2,
-	SVC_ESB = 3,
-	SVC_ESB_VIDEO = 4,
-	SVC_DRONEID = 5,
-	SVC_SDR = 6,
-	SVC_TX = 7
+	SVC_GPSVIEW = 2,
+	SVC_ELRS = 3,
+	SVC_ESB = 4,
+	SVC_ESB_VIDEO = 5,
+	SVC_DRONEID = 6,
+	SVC_SDR = 7,
+	SVC_TX = 8
 };
 
 struct service_cfg {
@@ -1159,13 +1160,13 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		if (running) {
 			if (!has_status || !json_get_str(svc_json, "state", state, sizeof(state)))
 				snprintf(state, sizeof(state), i == SVC_SDR ? "streaming" : "running");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH)
+			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW)
 				active_id = sc->id;
 		} else if (held) {
 			snprintf(state, sizeof(state), "stopped");
 		} else if (wanted) {
 			snprintf(state, sizeof(state), "starting");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH)
+			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW)
 				active_id = sc->id;
 		} else {
 			snprintf(state, sizeof(state), "not running");
@@ -1976,6 +1977,7 @@ static int usage(void)
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--status FILE] [--port-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
+		"       [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
 		"       [--elrs-script PATH] [--elrs-run DIR] [--elrs-port N]\n"
 		"       [--esb-script PATH] [--esb-run DIR] [--esb-pcap-port N] [--esb-http-port N]\n"
 		"       [--esb-video-script PATH] [--esb-video-run DIR] [--esb-video-port N]\n"
@@ -2024,6 +2026,16 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_SIGWATCH].run_dir = v;
 		} else if (!strcmp(a, "--sigwatch-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_SIGWATCH].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--gpsview-script")) {
+			c->svcs[SVC_GPSVIEW].script = v;
+		} else if (!strcmp(a, "--gpsview-run")) {
+			c->svcs[SVC_GPSVIEW].run_dir = v;
+		} else if (!strcmp(a, "--gpsview-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_GPSVIEW].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--gpsview-raw-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_GPSVIEW].pcap_port))
 				return -1;
 		} else if (!strcmp(a, "--elrs-script")) {
 			c->svcs[SVC_ELRS].script = v;
@@ -2115,6 +2127,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-sigwatch",
 				.spa_port = 57018,
 				.pcap_port = 0,
+			},
+			[SVC_GPSVIEW] = {
+				.id = "gpsview",
+				.name = "GNSS / GPS Viewer (WAAS & RTK)",
+				.daemon = "w1700k-gpsd",
+				.description = "Live AG3352 GNSS telemetry SPA (polar skyplot, C/N0, DOP/GST 1σ, weighted static survey, NMEA console). Defaults to WAAS/SBAS ON; live RTK RTCM3 MSM4/MSM7/Base stream on :57020 while running (auto-resets on stop) + clean NMEA mirror on 127.0.0.1:57021",
+				.script = "/usr/sbin/w1700k-gpsview",
+				.run_dir = "/run/w1700k-gpsview",
+				.spa_port = 57019,
+				.pcap_port = 57020,
 			},
 			[SVC_ELRS] = {
 				.id = "elrs",

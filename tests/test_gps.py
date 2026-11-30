@@ -117,7 +117,8 @@ class Gps(unittest.TestCase):
         (which asks the command whether the port is there: tests/test_sniffer_unit.py)."""
         overlay = ROOT / 'platform/rootfs/overlay'
         for name in ('etc/init.d/rcS', 'etc/inittab'):
-            self.assertNotIn('gps', (overlay / name).read_text())
+            text = (overlay / name).read_text()
+            self.assertNotRegex(text, r'\bw1700k-gps(?:-line)?(?:\s|$)')
         tree = (ROOT / 'platform/linux/dts/an7581-w1700k-sdr.dts').read_text()
         block = re.search(r'^&hsuart3 \{(.*?)^\};', tree, re.S | re.M).group(1)
         self.assertNotIn('status', block, 'as built the port keeps the status the SoC include gives it: disabled')
@@ -125,7 +126,7 @@ class Gps(unittest.TestCase):
         self.assertIn("'hsuart3'", re.search(r'^DISABLED = \((.*)\)', (ROOT / 'platform/linux/board_check.py').read_text(),
                                              re.M).group(1))
         named = sorted(path.name for path in overlay.rglob('*') if path.is_file() and b'ttyS2' in path.read_bytes())
-        self.assertEqual(named, ['w1700k-droneid', 'w1700k-elrs', 'w1700k-esb', 'w1700k-gps', 'w1700k-sniffer'])
+        self.assertEqual(named, ['gpsview.conf', 'w1700k-droneid', 'w1700k-elrs', 'w1700k-esb', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-sniffer'])
         self.assertIn('PORT=${W1700K_GPS_PORT:-/dev/ttyS2}', COMMAND.read_text())
         self.assertIn('GPS_PORT=${W1700K_GPS_PORT:-/dev/ttyS2}', (overlay / 'usr/sbin/w1700k-sniffer').read_text())
 

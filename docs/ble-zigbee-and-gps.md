@@ -10,10 +10,10 @@ barely used, each on a serial port of the SoC:
 
 What this project gives you is each one's serial port on your host, carried over ssh, where
 it looks like a serial device: point a Bluetooth host stack or a flasher at the radio, gpsd
-or pygpsclient at the receiver. Nothing on the unit uses the radio. The receiver has one use
-there: [the on-unit sniffers](services.md#1-shared-foundation-servicescommon) read it, unless told to
-leave it alone, for where and when each frame was received and to set the unit's clock; while
-they do, the receiver's port is not the host's to have ([below](#the-sniffer-and-the-receiver)).
+or pygpsclient at the receiver. On the unit itself:
+
+- **EFR32MG21 (`/dev/ttyS1`):** By default nothing opens it, unless you start [Counter-Surveillance (`w1700k-sigwatch`)](services.md#4-counter-surveillance--sigwatch-servicessigwatch), which speaks Silicon Labs BGAPI to run a strictly passive BLE advertisement scanner (zero `SCAN_REQ` / zero transmit).
+- **AG3352Q (`/dev/ttyS2`):** [The on-unit sniffers](services.md#1-shared-foundation-servicescommon) read it (unless `SNIFFER_GPS=0`) for where and when each frame was received and to set the unit's clock, and the optional [GNSS / GPS Viewer (`w1700k-gpsview`)](services.md#5-gnss--gps-viewer--waas-rtk--rf-jamming-servicesgps) provides a live WAAS/RTK/L1-Jamming Web SPA (`:57019`), a raw NMEA+RTCM3 TCP feed (`:57020`), and a local clean NMEA mirror (`127.0.0.1:57021`) so on-unit sniffers and live viewing run side by side ([below](#the-sniffer-and-the-receiver)). For the full AG3352Q datasheet pinout, 1PPS hardware findings, `$PAIR` command set, RTK RTCM3 streaming, and RF AGC / L1 Jamming scanner, see [ag3352.md](ag3352.md).
 
 Both are the W1700K's (and the W1700K2's). The XR1710G has neither, and the commands say so
 there.
@@ -225,9 +225,14 @@ w1700k gps check: w1700k-port-link: /dev/ttyS2 is being read by another program 
 
 To have the receiver on the host instead (gpsd, pygpsclient, `check`), set `SNIFFER_GPS=0`
 in the unit's `sniffer.conf` and restart the sniffer (`w1700k-sniffer stop; w1700k-sniffer
-start` on the unit), or stop the sniffer for the while. What the receiver is doing can be
-seen without the port: `w1700k-sniffer status` on the unit has it under `gps` (whether there
-is a fix, from how many satellites, how often the clock was set; never the position).
+start` on the unit), or stop the sniffer for the while. Alternatively, start
+**GNSS / GPS Viewer** (`w1700k-gpsview start` or via the Control Hub): `w1700k-gpsd` holds
+`/dev/ttyS2`, serves the live SPA on `http://10.77.0.1:57019/` and a raw NMEA+RTCM3 TCP stream
+on `10.77.0.1:57020`, and mirrors clean NMEA on `127.0.0.1:57021` so `w1700k-sniffd` (and
+every other on-unit sniffer using `services/common/src/gps.c`) automatically receives live
+fixes and UTC time simultaneously without serial lock contention. What the receiver is doing
+can also be seen without the port via `w1700k-sniffer status` under `gps` (whether there is a
+fix, from how many satellites, how often the clock was set; never the position).
 
 ## Privacy and trust
 
@@ -244,15 +249,15 @@ is a fix, from how many satellites, how often the clock was set; never the posit
 
 ## What has not been done
 
-- gpsd has not been run against the pseudo-terminal. PyGPSClient has, with the name given
+- `gpsd` has not been run against the pseudo-terminal. PyGPSClient has, with the name given
   to `--name` as its user-defined port at 921600: it showed a 3D fix and every kind of
   sentence above. A program reading it through pyserial got every line as a sentence whose
-  checksum holds.
-- No Bluetooth host stack has been run through the radio's port; only `identify`.
+  checksum holds. Live on-unit reception (WAAS/SBAS, RTCM3 MSM4/MSM7/Base, 1 Hz `$PAIRAGC`,
+  and 10-sweep `$PAIRJAM` L1 spectrum scanning) has been verified directly on hardware via
+  `w1700k-gpsd` and `services/common/src/gps.c` ([ag3352.md](ag3352.md)).
+- On-unit strictly passive BLE advertisement scanning over BGAPI (`w1700k-sigwatchd`) has been
+  verified against the factory EFR32MG21 BGAPI 6.2.0 firmware; no full active Bluetooth host,
+  Zigbee, or Thread stack runs on the unit itself ([the roadmap](roadmap.md)).
 - 230400 and 460800 on the radio's port were measured by timing, not against a device that
   talks at them: the factory firmware talks only 115200.
-- All of this was measured on one unit (hardware 2.1).
-- The sniffer's reading of the receiver was written and tested against a stand-in receiver
-  on a pseudo-terminal, and has not met the real one on its port
-  ([services.md](services.md#3-80211-wi-fi-sniffer-servicessniffer)).
-- No Bluetooth, Zigbee or Thread stack runs on the unit itself ([the roadmap](roadmap.md)).
+- Serial port baud accuracy was measured on one unit (hardware 2.1).

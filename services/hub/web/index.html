@@ -113,8 +113,8 @@ function showToast(msg, ok) {
 }
 
 function pillClass(state) {
-  if (state === 'sniffing' || state === 'running' || state === 'streaming' || state === 'ready' || state === 'active') return 'pill ok';
-  if (state === 'loading' || state === 'starting' || state === 'waiting') return 'pill warn';
+  if (state === 'sniffing' || state === 'running' || state === 'streaming' || state === 'ready' || state === 'active' || state === 'fix') return 'pill ok';
+  if (state === 'loading' || state === 'starting' || state === 'waiting' || state === 'searching' || state === 'busy') return 'pill warn';
   if (state === 'error') return 'pill bad';
   return 'pill dim';
 }
@@ -180,6 +180,14 @@ function serviceMetrics(s, radio) {
         ['SPA', ':' + (s.spa_port || 57018)],
       ];
     }
+    if (s.id === 'gpsview') {
+      return [
+        ['State', s.state],
+        ['Default Mode', 'WAAS / SBAS (L1)'],
+        ['RTK Raw', 'MSM4 / MSM7 / Base'],
+        ['SPA / TCP', ':' + (s.spa_port || 57019) + ' / :' + (s.pcap_port || 57020)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -214,6 +222,19 @@ function serviceMetrics(s, radio) {
       ['Sensors', wf + ' + ' + bl],
       ['Matched / Seen', (st.matched_sightings ?? 0) + ' / ' + (st.active_sightings ?? 0)],
       ['Alerts / RID', (st.alerts ?? 0) + ' / ' + (st.rid_decoded ?? 0)],
+    ];
+  }
+  if (s.id === 'gpsview') {
+    const fixStr = st.differential ? 'WAAS/Diff' : (st.fix_dims >= 2 ? st.fix_dims + 'D Fix' : 'Searching');
+    const sbasStr = st.hw_sbas === 1 ? 'SBAS ON' : (st.hw_sbas === 0 ? 'SBAS OFF' : 'SBAS ?');
+    const rtcmStr = st.hw_rtcm_mode >= 0
+      ? ((st.hw_rtcm_mode === 1 ? 'MSM7' : 'MSM4') + ' (' + (st.rtcm_frames ?? 0) + ')')
+      : 'RTCM3 OFF';
+    return [
+      ['Mode / Fix', (st.mode || 'waas').toUpperCase() + ' · ' + fixStr],
+      ['Sats / SNR', (st.sats_used ?? 0) + '/' + (st.sats_in_view ?? 0) + (st.max_snr ? ' · ' + st.max_snr + ' dB' : '')],
+      ['WAAS / RTCM3', sbasStr + ' · ' + rtcmStr],
+      ['TCP Clients', 'Raw:' + (st.raw_clients ?? 0) + ' · NMEA:' + (st.nmea_clients ?? 0)],
     ];
   }
   if (s.id === 'elrs') {
@@ -392,6 +413,25 @@ function render(data) {
   let gpsCls = 'pill dim';
   let foundGps = false;
   for (const s of data.services) {
+    if (!foundGps && s.id === 'gpsview' && s.running && s.status) {
+      const g = s.status;
+      if (g.state === 'fix') {
+        const tag = g.differential ? 'WAAS ' : '';
+        const dim = g.fix_dims ? g.fix_dims + 'D ' : '';
+        const snr = g.max_snr ? ' · ' + g.max_snr + ' dB' : '';
+        gpsTxt = 'GPS: ' + tag + dim + 'fix (' + (g.sats_used || 0) + ' sats' + snr + ')';
+        gpsCls = 'pill ok';
+      } else if (g.state === 'searching') {
+        const view = g.sats_in_view ?? 0;
+        const snr = g.max_snr ? ' · ' + g.max_snr + ' dB' : '';
+        gpsTxt = 'GPS: searching (' + view + ' in view' + snr + ')';
+        gpsCls = 'pill warn';
+      } else {
+        gpsTxt = 'GPS: ' + (g.state || 'busy');
+        gpsCls = 'pill warn';
+      }
+      foundGps = true;
+    }
     if (!foundGps && s.status && s.status.gps && s.status.gps.receiver && s.status.gps.receiver !== 'off') {
       const g = s.status.gps;
       if (g.receiver === 'fix') {
@@ -569,6 +609,13 @@ function render(data) {
         <div class="pcap-box">
           <code>${esc(soapyArg)}</code>
           <button type="button" data-copy="${esc(soapyArg)}">Copy</button>
+        </div>`;
+    } else if (s.id === 'gpsview') {
+      const rtkCmd = `tcpcli://${ncHost()}:${s.pcap_port || 57020}`;
+      extraHtml = `
+        <div class="pcap-box">
+          <code>RTKLIB: ${esc(rtkCmd)}</code>
+          <button type="button" data-copy="${esc(rtkCmd)}">Copy</button>
         </div>`;
     } else if (s.pcap_port) {
       const pcapCmd = `nc ${ncHost()} ${s.pcap_port} | wireshark -k -i -`;

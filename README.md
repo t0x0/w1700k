@@ -1,6 +1,6 @@
 # W1700K SDR
 
-Turns a Gemtek W1700K / W1700K2 (or XR1710G) Wi-Fi 7 router into a wideband software-defined receiver and standalone multi-protocol RF sensor. Its MediaTek MT7996 radio captures raw 14-bit IQ at up to **320 Msps**, its Airoha AN7581 quad-core Cortex-A53 SoC either streams IQ over **10 GbE** to a host or demodulates protocols directly on-unit, and the MT7996 runs **only our own open-source RISC-V firmware** (zero MediaTek code; receive-only by default, with an opt-in `--with-tx` full-duplex build path).
+Turns a Gemtek W1700K / W1700K2 (or XR1710G) Wi-Fi 7 router into a tri-band wideband SDR and standalone RF/GNSS sensor. Its MediaTek MT7996 radio (2.4, 5, and 6 GHz) runs our own open-source RISC-V firmware (no MediaTek firmware blobs loaded) to capture raw 14-bit IQ at up to **320 Msps**, while the Airoha AN7581 quad-core Cortex-A53 SoC either streams IQ over **1–10 GbE** to a host or runs on-unit protocol decoders, counter-surveillance (with the onboard EFR32MG21 BLE radio), and GNSS/RTK/L1-jamming telemetry (AG3352Q). Receive-only by default, with an opt-in `--with-tx` build path for 3-band arbitrary-IQ transmit (disabled at boot, non-radiating loopback default).
 
 ![The 2.4 GHz band live: spectrum and waterfall](docs/images/live-2g4.gif)
 
@@ -14,6 +14,20 @@ This project was built with AI (Gemini Neon) on the [foundation](https://github.
 
 ---
 
+## Features
+
+- **Open-Source MT7996 Tri-Band SDR Firmware:** No MediaTek firmware blobs loaded; receive-only by default, capturing 14-bit complex IQ at **40 / 80 / 160 / 320 Msps** across **2.4 GHz (MT7976)**, **5 GHz**, and **6 GHz (two MT7977s)** (`~2.08–2.75 GHz` and `4.65–7.58 GHz`), plus coherent 2-channel RX (`2 × 160 Msps`) and on-chip RISC-V DSP spectrum occupancy (`w1700k occupancy`).
+- **Always-On Control Hub (`http://10.77.0.1/`):** Single-page dashboard with 5-second aggregate/per-core CPU monitoring, exclusive MT7996 radio handoff, GPS hardware power/boot switches, and one-click service control.
+- **Tri-Band 802.11 Wi-Fi Sniffer (`TCP@10.77.0.1:57012`):** Simultaneous all-13-channel 2.4 GHz wideband IQ demodulation (802.11b/g/n) merged with 5 GHz (25 ch) and 6 GHz (15 PSC) hardware MAC management sweeping into a live GPS-tagged **pcapng** stream (PPI + Kismet GPS options) for Wireshark and Kismet.
+- **Counter-Surveillance — SigWatch (`http://10.77.0.1:57018/`):** Fuses tri-band 802.11 management frames with strictly passive **EFR32MG21 BLE** scanning (`/dev/ttyS1`, zero `SCAN_REQ` TX) to detect ALPR/Flock/Raven sensors, LE/Axon beacons, Ray-Ban Meta smart glasses, AirTag/FindMy/DULT trackers, ASTM F3411 Drone Remote ID, skimmers, RF attacks, and custom watchlists/allowlists with a decaying threat score.
+- **GNSS / GPS Viewer — WAAS, RTK & L1 Jamming (`http://10.77.0.1:57019/`):** Live **Airoha AG3352Q** telemetry SPA (polar skyplot, C/N0 bars, DOP/GST 1σ, static position-averaging survey), default volatile WAAS/SBAS, live **RTK RTCM3** MSM4/MSM7/Base streaming (`TCP :57020`) & browser `.rtcm3` capture download, simultaneous local clean NMEA mirror (`127.0.0.1:57021`) for all sniffers, **1 Hz L1 RF AGC** telemetry, **12-tone AIC** toggle, and an on-demand **10-sweep L1 Jamming Spectrum Scanner**.
+- **ExpressLRS 2.4 GHz Passive Tracker (`http://10.77.0.1:57013/`):** Monitors all 80 ISM channels simultaneously (LoRa `L50–L500` & FLRC `F500/F1000/D250/D500`) without a binding phrase, automatically locking FHSS seeds and decoding CRSF/MAVLink telemetry.
+- **nRF24 / ESB / XN297 Sniffer & Live Video Monitor (`:57014`, `:57015`, `:57017`):** 126-channel 2.4 GHz GFSK (250k/1M/2M) sniffer with Wireshark dissector (`esb.lua`) plus an optional Go + Angular **ESB Video Monitor** reconstructing live 4:2:0 JPEG video walls and FHSS telemetry over `unix:///tmp/esb.sock`.
+- **DJI OcuSync DroneID Tracker (`http://10.77.0.1:57016/`):** Passive 2.4 GHz / 5.8 GHz auto-hopping OFDM + 3GPP LTE Turbo RemoteID decoder with live radar map and aircraft/pilot/home telemetry.
+- **Host Wideband SDR Suite & Optional Full-Duplex TX (`--with-tx`):** Adaptive 1 / 2.5 / 5 / 10 GbE IQ streaming (`w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, SoapySDR `driver=w1700k`), transactional SSH OTA updates with rollback & paperclip SSH key management, plus an opt-in `--with-tx` 3-band arbitrary-IQ TX service (boot-disabled, non-radiating loopback default).
+
+---
+
 ## Documentation
 
 All project documentation is centralized under [`docs/`](docs/):
@@ -22,7 +36,8 @@ All project documentation is centralized under [`docs/`](docs/):
 | --- | --- |
 | [**Quickstart**](docs/quickstart.md) | End-to-end build, first-time install (Linux/macOS/Windows), SSH OTA updates, Control Hub, and Wideband IQ capture |
 | [**Architecture**](docs/architecture.md) | Hardware (AN7581 + MT7996 + MT7976/7977), bring-up, 1 GiB DMA ring, 10 GbE data path, control mailbox, and service coexistence |
-| [**On-Unit Services**](docs/services.md) | Complete reference for all on-unit daemons (`hub`, `sniffer`, `elrs`, `esb`, `esb-video`, `droneid`, optional `tx`) and `services/common/` |
+| [**On-Unit Services**](docs/services.md) | Complete reference for all on-unit daemons (`hub`, `sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, optional `tx`) and `services/common/` |
+| [**AG3352 GNSS, RTK & RF Jamming**](docs/ag3352.md) | Airoha AG3352Q datasheet pinout, 1PPS hardware audit, `$PAIR` command set, WAAS/RTK/PPK RTCM3 streaming, 1 Hz AGC, AIC, and L1 Jamming scanner |
 | [**Full-Duplex 3-Band TX SDR**](docs/tx-sdr.md) | Opt-in `--with-tx` arbitrary-IQ TX architecture across 2.4 / 5 / 6 GHz (up to 17.81 Msps on the 3 DSP cores), loopback autocal, VNA, FMCW radar, relay, and `:7701`/`:7702` streaming API |
 | [**Wi-Fi Silicon Offload & Optimization**](docs/wifi-silicon-offload.md) | All-channel wardriving NEON/DSP optimizations, Hybrid HW-MAC + Wideband ICAP (Approach #1), zero-PLL subband switching (Approach #2), and DSP/NPU roadmap |
 | [**Host Tools & Utilities**](docs/host-tools.md) | `host/bin/w1700k`, `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, SoapySDR (`driver=w1700k`), RTL8159 5 GbE USB adapter, and DSP tools |
@@ -44,9 +59,9 @@ All project documentation is centralized under [`docs/`](docs/):
 | **Front End & DSP** | AGC or manual LNA/LPF gain; 20–320 MHz analog filter; on-chip MT7996 DSP core 0 spectrum occupancy (`w1700k occupancy`) beside a live stream |
 | **Adaptive Link Packing** | Automatic packing to fit 10, 5, 2.5, or 1 Gbit/s Ethernet (and optional 1500-byte MTU fragmentation) |
 | **Host Suite** | `w1700k-stream` (shared memory + zero-phase roll-off flattening), `w1700k-spectrum` (browser FFT/waterfall + live controls), `sdr-recv`, SoapySDR (`driver=w1700k`) |
-| **On-Unit Services & Hub** | Always-on Control Hub (`http://10.77.0.1/` with 5 s CPU meter) managing 802.11 Wi-Fi, ExpressLRS 2.4 GHz, nRF24/ESB/XN297, optional ESB 4:2:0 JPEG Video Monitor, DJI OcuSync DroneID, and Wideband SDR streaming |
+| **On-Unit Services & Hub** | Always-on Control Hub (`http://10.77.0.1/` with 5 s CPU meter) managing Tri-Band 802.11 Wi-Fi, Counter-Surveillance (`SigWatch`), GNSS/GPS Viewer (WAAS/RTK/L1 Jamming), ExpressLRS 2.4 GHz, nRF24/ESB/XN297, ESB 4:2:0 JPEG Video Monitor, DJI OcuSync DroneID, and Wideband SDR streaming |
 | **Full-Duplex TX (`--with-tx`)** | Opt-in build path (`uv run build.py --with-tx`): arbitrary-IQ TX on 2.4 / 5 / 6 GHz via the 3 × 640 MHz DSP cores (up to 17.81 Msps), disabled at boot (`TX_ENABLE=0`) and defaulting to non-radiating on-die loopback (`TX_MODE=loopback`, ePA OFF) |
-| **Onboard Peripherals** | AG3352 GNSS receiver (feeds UTC time & GPS coordinates to all sniffers or host `pty`) and EFR32MG21 BLE/Zigbee/Thread radio — both hardware-off at boot until explicitly enabled |
+| **Onboard Peripherals** | AG3352Q GNSS receiver (feeds UTC time, GPS coordinates, WAAS/RTK RTCM3 & L1 RF AGC/Jamming via `w1700k-gpsview`, sniffers, or host `pty`) and EFR32MG21 BLE/Zigbee/Thread radio (passive BLE scanning in `SigWatch` or host `pty`) — both hardware-off at boot until explicitly enabled |
 
 ### Adaptive Link Packing
 
@@ -67,8 +82,10 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 
 | Service | Endpoint / Port | Unit CLI | Description |
 | --- | --- | --- | --- |
-| **Control Hub** | `http://10.77.0.1/` | `w1700k-hub` | Service launcher, live status, 5 s CPU meter, and radio release (`Stop All`) |
-| **802.11 Wi-Fi Sniffer** | `TCP@10.77.0.1:57012` | `w1700k-sniffer` | Active at boot; wideband 2.4 GHz DSSS/CCK/OFDM/HT pcapng stream (PPI/radiotap + GPS) |
+| **Control Hub** | `http://10.77.0.1/` | `w1700k-hub` | Service launcher, live status, 5 s CPU meter, GPS power/boot controls, and radio release (`Stop All`) |
+| **802.11 Wi-Fi Sniffer** | `TCP@10.77.0.1:57012` | `w1700k-sniffer` | Active at boot; simultaneous 2.4 GHz wideband IQ (Ch 1–13) + 5/6 GHz HW MAC sweep pcapng stream (PPI/radiotap + GPS) |
+| **Counter-Surveillance (SigWatch)** | `http://10.77.0.1:57018/` | `w1700k-sigwatch` | Companion to `sniffer` + passive EFR32MG21 BLE: ALPR/Flock, LE/Axon, smart glasses, AirTag/DULT, Drone Remote ID, skimmers & custom rules |
+| **GNSS / GPS Viewer** | `http://10.77.0.1:57019/`, `TCP :57020`, `127.0.0.1:57021` | `w1700k-gpsview` | Independent of MT7996: AG3352Q skyplot, survey, WAAS/SBAS, RTK RTCM3 streaming/download, NMEA mirror, 1 Hz AGC, AIC & L1 Jamming scanner |
 | **ExpressLRS 2.4 GHz** | `http://10.77.0.1:57013/` | `w1700k-elrs` | Passive 80-ch LoRa & FLRC FHSS tracker, CRSF/MAVLink telemetry, Web SPA + SSE |
 | **nRF24 / ESB / XN297** | `TCP@10.77.0.1:57014`, `http://10.77.0.1:57015/` | `w1700k-esb` | 126-ch 2.4 GHz GFSK (250k/1M/2M) ESB, Legacy, 257-bit video & XN297 sniffer, PCAP + `unix:///tmp/esb.sock` + SPA |
 | **ESB Video Monitor** | `http://10.77.0.1:57017/` | `w1700k-esb-video` | Optional companion to `esb`: live 4:2:0 JPEG video wall & FHSS telemetry over `unix:///tmp/esb.sock` |
@@ -77,6 +94,40 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 | **Full-Duplex TX SDR** *(opt-in `--with-tx`)* | `TCP/UDP :7701`, `TCP :7702` | `w1700k-tx` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; 3-band arbitrary-IQ TX, `autocal`, `vna`, `radar`, `relay`, `serve` |
 
 Full DSP, API, configuration, and replay details are in [docs/services.md](docs/services.md).
+
+---
+
+## Web UI Screenshots
+
+All embedded web interfaces run directly on the unit with zero external CDN dependencies (screenshots below use synthetic demonstration data):
+
+### Control Hub (`http://10.77.0.1/`)
+
+![W1700K Control Hub](docs/images/ui-hub.png)
+
+### GNSS / GPS Viewer — WAAS, RTK & RF Jamming (`http://10.77.0.1:57019/`)
+
+![GNSS / GPS Viewer SPA](docs/images/ui-gps.png)
+
+### Counter-Surveillance — SigWatch (`http://10.77.0.1:57018/`)
+
+![Counter-Surveillance SigWatch SPA](docs/images/ui-sigwatch.png)
+
+### ExpressLRS 2.4 GHz Passive Tracker (`http://10.77.0.1:57013/`)
+
+![ExpressLRS 2.4 GHz Tracker SPA](docs/images/ui-elrs.png)
+
+### nRF24 / ESB / XN297 126-Channel Sniffer (`http://10.77.0.1:57015/`)
+
+![nRF24 / ESB / XN297 Sniffer SPA](docs/images/ui-esb.png)
+
+### ESB 2.4 GHz Video Transmitter Monitor (`http://10.77.0.1:57017/`)
+
+![ESB Video Transmitter Monitor SPA](docs/images/ui-esb-video.png)
+
+### DJI OcuSync DroneID Tracker (`http://10.77.0.1:57016/`)
+
+![DJI OcuSync DroneID Tracker SPA](docs/images/ui-droneid.png)
 
 ---
 
@@ -106,7 +157,9 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── services/                    # On-unit user-space daemons (cross-compiled to aarch64 musl / Go)
 │   ├── common/                  #   Shared radio, GPS, socket server, Viterbi, kissfft & minmea
 │   ├── hub/                     #   w1700k-hubd (Control Hub + CPU meter) & w1700k-sdrd
-│   ├── sniffer/                 #   w1700k-sniffd (802.11 Wi-Fi wideband sniffer)
+│   ├── sniffer/                 #   w1700k-sniffd (Tri-band 802.11 Wi-Fi sniffer)
+│   ├── sigwatch/                #   w1700k-sigwatchd (Wi-Fi + passive EFR32 BLE counter-surveillance)
+│   ├── gps/                     #   w1700k-gpsd (AG3352Q GNSS, WAAS/RTK RTCM3 & L1 RF Jamming SPA)
 │   ├── elrs/                    #   w1700k-elrsd (ExpressLRS 2.4 GHz LoRa/FLRC sniffer)
 │   ├── esb/                     #   w1700k-esbd (126-ch nRF24/ESB/XN297 sniffer + tools/esb.lua)
 │   ├── esb-video/               #   w1700k-esb-videod (Go + Angular ESB JPEG video monitor)

@@ -135,8 +135,10 @@ Once the unit boots, the **Control Hub** (`w1700k-hubd`) is always listening on 
 
 | Service | URL / Command | Notes |
 | --- | --- | --- |
-| **Control Hub (Launcher)** | `http://10.77.0.1/` | Launch/stop any service or Wideband SDR stream, monitor live status & 5 s CPU usage, jump to each SPA, or free the radio |
-| **802.11 Wi-Fi Sniffer** | `nc 10.77.0.1 57012 \| wireshark -k -i -` | Active at boot by default (`w1700k-sniffer`); PCAP-over-IP (PPI/radiotap + GPS) |
+| **Control Hub (Launcher)** | `http://10.77.0.1/` | Launch/stop any service or Wideband SDR stream, monitor live status & 5 s CPU usage, toggle GPS power/boot, jump to each SPA, or free the radio |
+| **802.11 Wi-Fi Sniffer** | `nc 10.77.0.1 57012 \| wireshark -k -i -` | Active at boot by default (`w1700k-sniffer`); simultaneous tri-band 2.4/5/6 GHz PCAPng (PPI/radiotap + GPS) |
+| **Counter-Surveillance (SigWatch)** | `http://10.77.0.1:57018/` | Companion to `sniffer` + passive EFR32MG21 BLE (`w1700k-sigwatch start`); ALPR, LE, smart glasses, trackers, Drone Remote ID & custom rules |
+| **GNSS / GPS Viewer** | `http://10.77.0.1:57019/` | Independent of MT7996 (`w1700k-gpsview start`); AG3352Q skyplot, WAAS/SBAS, RTK RTCM3 (`TCP :57020`), NMEA mirror (`127.0.0.1:57021`), 1 Hz AGC & L1 Jamming scanner |
 | **ExpressLRS 2.4 GHz SPA** | `http://10.77.0.1:57013/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-elrs start` |
 | **nRF24 / ESB / XN297 SPA** | `http://10.77.0.1:57015/` | Launch from Hub; live controls (`Legacy`, `XN297`, `CRC-8`, `Gain`, `Filter 320/160 MHz`), Wireshark PCAP-over-IP on `10.77.0.1:57014` (`services/esb/tools/esb.lua`); see [services.md](services.md) |
 | **ESB Video Monitor** | `http://10.77.0.1:57017/` | Optional companion to `esb` (off at boot, toggleable from Hub or `w1700k-esb-video start`); live 4:2:0 JPEG video wall over `unix:///tmp/esb.sock` |

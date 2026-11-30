@@ -47,6 +47,7 @@ LICENSE = ROOT / 'kernel/w1700k_sdr/LICENSE.mt76'
 # grant), and the radio firmware they load (docs/services.md).
 SNIFFER = ROOT / 'services/sniffer/build/unit/w1700k-sniffd'
 SIGWATCH = ROOT / 'services/sigwatch/build/unit/w1700k-sigwatchd'
+GPSD = ROOT / 'services/gps/build/unit/w1700k-gpsd'
 ELRS = ROOT / 'services/elrs/build/unit/w1700k-elrsd'
 ESB = ROOT / 'services/esb/build/unit/w1700k-esbd'
 ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'
@@ -199,7 +200,7 @@ def overlay_files(with_sdr, with_tx=False):
             files[name] = (data, overlay_mode(name))
     files['etc/fw_env.config'] = (fw_env_config().encode(), 0o644)
     if with_sdr:
-        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, ELRS, ESB, ESB_VIDEO, DRONEID, HUB, SDRD]
+        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPSD, ELRS, ESB, ESB_VIDEO, DRONEID, HUB, SDRD]
         if with_tx:
             needed.append(TX)
         missing = [path for path in needed if not path.is_file()]
@@ -211,6 +212,7 @@ def overlay_files(with_sdr, with_tx=False):
         files['usr/share/licenses/w1700k_sdr/LICENSE.mt76'] = (LICENSE.read_bytes(), 0o644)
         files[f'usr/sbin/{SNIFFER.name}'] = (SNIFFER.read_bytes(), 0o755)
         files[f'usr/sbin/{SIGWATCH.name}'] = (SIGWATCH.read_bytes(), 0o755)
+        files[f'usr/sbin/{GPSD.name}'] = (GPSD.read_bytes(), 0o755)
         files[f'usr/sbin/{ELRS.name}'] = (ELRS.read_bytes(), 0o755)
         files[f'usr/sbin/{ESB.name}'] = (ESB.read_bytes(), 0o755)
         files[f'usr/sbin/{ESB_VIDEO.name}'] = (ESB_VIDEO.read_bytes(), 0o755)

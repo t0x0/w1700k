@@ -18,13 +18,17 @@
  * receiver that has not heard the date yet counts from a year of its maker's choosing.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -392,6 +396,36 @@ int gps_clock_off(struct gps_clock *c, int64_t off_ns)
 	return 0;
 }
 
+/* Optional fallback: when /dev/ttyS2 is held by w1700k-gpsd, connect to its clean
+ * NMEA-only local TCP mirror on 127.0.0.1:57021 so sniffers & GPS Viewer coexist cleanly. */
+static int gps_open_local_mirror(void)
+{
+	int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	struct sockaddr_in sa;
+
+	if (s < 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(57021);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(s, (const struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		if (errno != EINPROGRESS) {
+			close(s);
+			return -1;
+		}
+		struct pollfd pfd = { .fd = s, .events = POLLOUT };
+		int err = 0;
+		socklen_t elen = sizeof(err);
+
+		if (poll(&pfd, 1, 200) <= 0 || getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+			close(s);
+			return -1;
+		}
+	}
+	return s;
+}
+
 int gps_open(const char *path, long baud)
 {
 	struct termios tio;
@@ -417,6 +451,14 @@ int gps_open(const char *path, long baud)
 		goto fail;
 	}
 	if (flock(fd, LOCK_EX | LOCK_NB)) {
+		if (errno == EWOULDBLOCK && strcmp(path, "/dev/ttyS2") == 0) {
+			int mirror = gps_open_local_mirror();
+
+			if (mirror >= 0) {
+				close(fd);
+				return mirror;
+			}
+		}
 		err = errno == EWOULDBLOCK ? EBUSY : errno;
 		goto fail;
 	}
@@ -450,6 +492,20 @@ int gps_open(const char *path, long baud)
 		goto fail;
 	}
 	tcflush(fd, TCIFLUSH);
+	/* Default WAAS/SBAS on (volatile, zero NVRAM write) on the real AG3352 UART. */
+	if (strcmp(path, "/dev/ttyS2") == 0) {
+		int wfd = open(path, O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+
+		if (wfd >= 0) {
+			static const char waas_init[] =
+				"\r\n$PAIR410,1*22\r\n"
+				"\r\n$PAIR400,2*20\r\n"
+				"\r\n$PAIR410,1*22\r\n";
+			ssize_t ignored = write(wfd, waas_init, sizeof(waas_init) - 1);
+			(void)ignored;
+			close(wfd);
+		}
+	}
 	return fd;
 fail:
 	close(fd);
