@@ -27,6 +27,7 @@ __pycache__/
 .*.cmd
 *.ko
 *.mod
+!go.mod 
 *.mod.c
 *.a
 *.so
