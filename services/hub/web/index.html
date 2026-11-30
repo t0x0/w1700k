@@ -188,6 +188,14 @@ function serviceMetrics(s, radio) {
         ['SPA / TCP', ':' + (s.spa_port || 57019) + ' / :' + (s.pcap_port || 57020)],
       ];
     }
+    if (s.id === 'spectrum') {
+      return [
+        ['State', s.state],
+        ['Bands', '2.4 / 5 / 6 GHz'],
+        ['Capture', 'One-shot ICAP0 (low CPU)'],
+        ['SPA', ':' + (s.spa_port || 57022)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -235,6 +243,20 @@ function serviceMetrics(s, radio) {
       ['Sats / SNR', (st.sats_used ?? 0) + '/' + (st.sats_in_view ?? 0) + (st.max_snr ? ' · ' + st.max_snr + ' dB' : '')],
       ['WAAS / RTCM3', sbasStr + ' · ' + rtcmStr],
       ['TCP Clients', 'Raw:' + (st.raw_clients ?? 0) + ' · NMEA:' + (st.nmea_clients ?? 0)],
+    ];
+  }
+  if (s.id === 'spectrum') {
+    const m = (st.config && st.config.bands_mask) ? st.config.bands_mask : 1;
+    const bl = [];
+    if (m & 1) bl.push('2.4G');
+    if (m & 2) bl.push('5G');
+    if (m & 4) bl.push('6G');
+    const sweepMs = st.stats && st.stats.avg_sweep_ms ? st.stats.avg_sweep_ms.toFixed(1) + ' ms' : '—';
+    return [
+      ['Bands / Rate', (bl.join('+') || '2.4G') + ' @ ' + ((st.config && st.config.rate_hz) || 5) + ' Hz'],
+      ['Gain / Avg', ((st.config && st.config.gain) || 'agc') + ' · ' + ((st.config && st.config.avg_blocks) || 2) + '×'],
+      ['Sweeps / Time', (st.stats ? st.stats.sweeps_total : 0) + ' · ' + sweepMs],
+      ['Viewers', st.viewers ?? 0],
     ];
   }
   if (s.id === 'elrs') {

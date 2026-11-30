@@ -109,6 +109,14 @@ def gps():
     return ROOT / 'services/gps/build/unit/w1700k-gpsd'
 
 
+def spectrum():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/spectrum/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the spectrum analyzer did not build')
+    return ROOT / 'services/spectrum/build/unit/w1700k-specd'
+
+
 def elrs():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -155,7 +163,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 

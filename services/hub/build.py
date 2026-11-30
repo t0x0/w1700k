@@ -27,8 +27,8 @@ import cbuild                                  # noqa: E402
 NAME = 'w1700k-hubd'
 SDR_NAME = 'w1700k-sdrd'
 SOURCES = ('main.c',)
-CFLAGS = ('-std=gnu11', '-O3', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
-          '-fno-math-errno', '-fno-trapping-math')
+CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
+          '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'
 
@@ -56,7 +56,7 @@ def build(kind):
     out = HERE / 'build' / kind
     if kind == 'unit':
         prefix = os.environ.get('CROSS_COMPILE') or str(CROSS_DEFAULT)
-        compiler, extra, ldflags = [prefix + 'gcc'], list(UNIT_CFLAGS), ['-static']
+        compiler, extra, ldflags = [prefix + 'gcc'], list(UNIT_CFLAGS), ['-static', '-Wl,--gc-sections', '-s']
         if not cbuild.have(compiler):
             import importlib.util
             zig = shutil.which('zig')

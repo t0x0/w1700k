@@ -17,6 +17,7 @@ ELRS_CONF=${W1700K_ELRS_CONF:-/etc/w1700k/elrs.conf}
 ESB_CONF=${W1700K_ESB_CONF:-/etc/w1700k/esb.conf}
 ESB_VIDEO_CONF=${W1700K_ESB_VIDEO_CONF:-/etc/w1700k/esb-video.conf}
 DRONEID_CONF=${W1700K_DRONEID_CONF:-/etc/w1700k/droneid.conf}
+SPECTRUM_CONF=${W1700K_SPECTRUM_CONF:-/etc/w1700k/spectrum.conf}
 SDR_CONF=${W1700K_SDR_CONF:-/etc/w1700k/sdr.conf}
 TX_CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
 RUN=${W1700K_HUB_RUN:-/run/w1700k-hub}
@@ -35,6 +36,8 @@ ESB_VIDEO=${W1700K_ESB_VIDEO:-/usr/sbin/w1700k-esb-video}
 ESB_VIDEO_RUN=${W1700K_ESB_VIDEO_RUN:-/run/w1700k-esb-video}
 DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 DRONEID_RUN=${W1700K_DRONEID_RUN:-/run/w1700k-droneid}
+SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
+SPECTRUM_RUN=${W1700K_SPECTRUM_RUN:-/run/w1700k-spectrum}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 SDR_RUN=${W1700K_SDR_RUN:-/run/w1700k-sdr}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
@@ -79,6 +82,7 @@ settings() {
 	esb_http_port=$(conf_get "$ESB_CONF" ESB_HTTP_PORT 57015)
 	esb_video_port=$(conf_get "$ESB_VIDEO_CONF" ESB_VIDEO_PORT 57017)
 	droneid_port=$(conf_get "$DRONEID_CONF" DRONEID_PORT 57016)
+	spectrum_port=$(conf_get "$SPECTRUM_CONF" SPECTRUM_PORT 57022)
 	sdr_port=$(conf_get "$SDR_CONF" SDR_PORT 7700)
 	tx_iq_port=$(conf_get "$TX_CONF" TX_IQ_PORT 7701)
 	tx_ctl_port=$(conf_get "$TX_CONF" TX_CTL_PORT 7702)
@@ -95,6 +99,7 @@ arguments() {
 		--esb-script "$ESB" --esb-run "$ESB_RUN" --esb-pcap-port "$esb_pcap_port" --esb-http-port "$esb_http_port" \
 		--esb-video-script "$ESB_VIDEO" --esb-video-run "$ESB_VIDEO_RUN" --esb-video-port "$esb_video_port" \
 		--droneid-script "$DRONEID" --droneid-run "$DRONEID_RUN" --droneid-port "$droneid_port" \
+		--spectrum-script "$SPECTRUM" --spectrum-run "$SPECTRUM_RUN" --spectrum-port "$spectrum_port" \
 		--sdr-script "$SDR" --sdr-run "$SDR_RUN" --sdr-port "$sdr_port"
 	if [ -x "$TX" ]; then
 		printf '%s\n' --tx-script "$TX" --tx-run "$TX_RUN" \

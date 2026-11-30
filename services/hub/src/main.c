@@ -56,18 +56,19 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 9
+#define NUM_SERVICES 10
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
 	SVC_SIGWATCH = 1,
 	SVC_GPSVIEW = 2,
-	SVC_ELRS = 3,
-	SVC_ESB = 4,
-	SVC_ESB_VIDEO = 5,
-	SVC_DRONEID = 6,
-	SVC_SDR = 7,
-	SVC_TX = 8
+	SVC_SPECTRUM = 3,
+	SVC_ELRS = 4,
+	SVC_ESB = 5,
+	SVC_ESB_VIDEO = 6,
+	SVC_DRONEID = 7,
+	SVC_SDR = 8,
+	SVC_TX = 9
 };
 
 struct service_cfg {
@@ -1706,7 +1707,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, elrs, esb, esb-video, droneid, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, elrs, esb, esb-video, droneid, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2068,6 +2069,13 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 		} else if (!strcmp(a, "--droneid-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_DRONEID].spa_port))
 				return -1;
+		} else if (!strcmp(a, "--spectrum-script")) {
+			c->svcs[SVC_SPECTRUM].script = v;
+		} else if (!strcmp(a, "--spectrum-run")) {
+			c->svcs[SVC_SPECTRUM].run_dir = v;
+		} else if (!strcmp(a, "--spectrum-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_SPECTRUM].spa_port))
+				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
 		} else if (!strcmp(a, "--sdr-run")) {
@@ -2137,6 +2145,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-gpsview",
 				.spa_port = 57019,
 				.pcap_port = 57020,
+			},
+			[SVC_SPECTRUM] = {
+				.id = "spectrum",
+				.name = "Spectrum Analyzer (2.4 / 5 / 6 GHz)",
+				.daemon = "w1700k-specd",
+				.description = "Low-CPU multi-band ICAP0 snapshot spectrum analyzer & scrolling waterfall SPA (selectable 2.4 / 5 / 6 GHz bands, Wi-Fi channel guides, peak hold, occupancy %; ~0% CPU with no viewers)",
+				.script = "/usr/sbin/w1700k-spectrum",
+				.run_dir = "/run/w1700k-spectrum",
+				.spa_port = 57022,
+				.pcap_port = 0,
 			},
 			[SVC_ELRS] = {
 				.id = "elrs",
