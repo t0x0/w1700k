@@ -39,7 +39,8 @@ ENTRY_POINTS = sorted(
      and re.search(r"^if __name__ == '__main__':", p.read_text(), re.M)]
     + [p for p in [ROOT / 'host/bin/w1700k', *(ROOT / 'init').iterdir()] if p.is_file() and p.read_bytes().startswith(b'#!/usr/bin/env python3')])
 # The build's own: these are started through uv.
-BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py',
+BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py',
+                 'services/spectrum/build.py', 'services/elrs/build.py',
                  'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py',
                  'services/hub/build.py', 'services/tx/build.py', 'firmware/build.py', 'platform/linux/sdr.py',
                  'platform/linux/build.py', 'platform/rootfs/build.py', 'platform/loader/build.py', 'platform/dumper/build.py',
@@ -85,7 +86,7 @@ class MetadataTest(unittest.TestCase):
 
     def test_what_is_declared_is_what_is_imported(self):
         # third-party modules by the names their packages have on PyPI
-        packages = {'numpy': 'numpy', 'scipy': 'scipy', 'serial': 'pyserial'}
+        packages = {'numpy': 'numpy', 'scipy': 'scipy', 'serial': 'pyserial', 'paramiko': 'paramiko', 'ziglang': 'ziglang'}
         for path in ENTRY_POINTS:
             text = path.read_text()
             block = script_block(text)
@@ -123,12 +124,12 @@ class TargetsTest(unittest.TestCase):
                 seen.append(name)
             self.assertEqual(len(seen), len(set(seen)))
         self.assertEqual(build.order(['all']), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs', 'loader', 'images',
-                                                'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb',
-                                                'esb-video', 'droneid', 'hub', 'all'])
+                                                'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'spectrum',
+                                                'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'all'])
         self.assertEqual(build.order(['all'], with_tx=True), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs',
                                                               'loader', 'images', 'dumper', 'restorer', 'host',
-                                                              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video',
-                                                              'droneid', 'hub', 'tx', 'all'])
+                                                              'sniffer', 'sigwatch', 'gps', 'spectrum', 'elrs', 'esb',
+                                                              'esb-video', 'droneid', 'hub', 'tx', 'all'])
         self.assertEqual(build.order(['rootfs', 'firmware']), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs'])
 
     def test_every_command_is_a_script_that_exists(self):
@@ -282,7 +283,7 @@ class ContainerTest(unittest.TestCase):
         # builds on Linux only
         handed = {t for t in build.TARGETS if set(build.order([t])) & build.LINUX_ONLY}
         self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'all'})
-        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx', 'check', 'sweep', 'bench', 'clean', 'distclean'})
+        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx', 'check', 'sweep', 'bench', 'clean', 'distclean'})
 
     def test_no_container_program_is_said_plainly(self):
         env = dict(os.environ, PATH=str(self.tmp), W1700K_CONTAINER_ENGINE='')
@@ -330,6 +331,11 @@ class ContainerTest(unittest.TestCase):
         target = Path(tempfile.mkdtemp(dir=self.tmp))
         build.mirror(source, target)
         self.assertEqual(int((target / 'a.c').stat().st_mtime), 1_600_000_000)
+        # same-size edit with the same mtime must still be mirrored
+        (source / 'a.c').write_bytes(b'int b;')
+        os.utime(source / 'a.c', (1_600_000_000, 1_600_000_000))
+        self.assertEqual(build.mirror(source, target), (1, 0))
+        self.assertEqual((target / 'a.c').read_bytes(), b'int b;')
 
     @unittest.skipUnless(os.name == 'posix', 'file modes are a POSIX matter')
     def test_programs_stay_programs(self):

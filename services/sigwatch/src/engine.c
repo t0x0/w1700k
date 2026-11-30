@@ -1246,7 +1246,7 @@ static int parse_rule_obj(const char *obj, struct sw_rule *r)
 	} else {
 		if (!val[0])
 			return 0;
-		snprintf(r->text, sizeof(r->text), "%s", val);
+		snprintf(r->text, sizeof(r->text), "%.*s", (int)sizeof(r->text) - 1, val);
 	}
 	return 1;
 }

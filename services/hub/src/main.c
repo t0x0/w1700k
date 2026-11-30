@@ -1405,7 +1405,7 @@ static int write_tx_override(const char *run_dir, const char *body, char *err, s
 	}
 
 	/* Preserve any existing unspecified field in override.conf */
-	char cur_mode[16] = "loopback";
+	const char *cur_mode = "loopback";
 	int cur_band = 0;
 	FILE *rf = fopen(path, "r");
 
@@ -1418,11 +1418,11 @@ static int write_tx_override(const char *run_dir, const char *body, char *err, s
 				size_t n = strcspn(v, "\r\n \t");
 
 				if (n == 8 && strncmp(v, "loopback", 8) == 0)
-					snprintf(cur_mode, sizeof(cur_mode), "loopback");
+					cur_mode = "loopback";
 				else if (n == 7 && strncmp(v, "digital", 7) == 0)
-					snprintf(cur_mode, sizeof(cur_mode), "digital");
+					cur_mode = "digital";
 				else if (n == 7 && strncmp(v, "antenna", 7) == 0)
-					snprintf(cur_mode, sizeof(cur_mode), "antenna");
+					cur_mode = "antenna";
 			} else if (strncmp(line, "TX_BAND=", 8) == 0) {
 				int b = atoi(line + 8);
 
@@ -1432,8 +1432,14 @@ static int write_tx_override(const char *run_dir, const char *body, char *err, s
 		}
 		fclose(rf);
 	}
-	if (have_mode)
-		snprintf(cur_mode, sizeof(cur_mode), "%s", mode);
+	if (have_mode) {
+		if (strcmp(mode, "digital") == 0)
+			cur_mode = "digital";
+		else if (strcmp(mode, "antenna") == 0)
+			cur_mode = "antenna";
+		else
+			cur_mode = "loopback";
+	}
 	if (have_band)
 		cur_band = (int)band;
 
@@ -1736,7 +1742,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	}
 
 	if (idx == SVC_TX && (is_start || is_config)) {
-		char oerr[128] = "", tx_mode[16] = "loopback";
+		char oerr[128] = "", tx_mode[32] = "loopback";
 		int tx_band = 0, have_mode = 0, have_band = 0;
 
 		if (write_tx_override(h->cfg.svcs[SVC_TX].run_dir, body, oerr, sizeof(oerr),

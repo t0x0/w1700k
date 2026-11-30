@@ -243,13 +243,13 @@ static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const ch
 			goto bad_val;
 	} else if (!strcmp(kind_s, "ssid_prefix")) {
 		r.kind = SW_MATCH_SSID_PREFIX;
-		snprintf(r.text, sizeof(r.text), "%s", val);
+		snprintf(r.text, sizeof(r.text), "%.*s", (int)sizeof(r.text) - 1, val);
 	} else if (!strcmp(kind_s, "ssid_sub")) {
 		r.kind = SW_MATCH_SSID_SUB;
-		snprintf(r.text, sizeof(r.text), "%s", val);
+		snprintf(r.text, sizeof(r.text), "%.*s", (int)sizeof(r.text) - 1, val);
 	} else if (!strcmp(kind_s, "ble_name")) {
 		r.kind = SW_MATCH_BLE_NAME_SUB;
-		snprintf(r.text, sizeof(r.text), "%s", val);
+		snprintf(r.text, sizeof(r.text), "%.*s", (int)sizeof(r.text) - 1, val);
 	} else if (!strcmp(kind_s, "ble_uuid16")) {
 		r.kind = SW_MATCH_BLE_UUID16;
 		unsigned long v = strtoul(val, NULL, 16);

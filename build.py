@@ -55,6 +55,7 @@ built there, and what was built is copied back to where a Linux build leaves it.
 --docker runs every target in the container, also on Linux; --native never uses one.
 """
 import argparse
+import filecmp
 import hashlib
 import os
 from pathlib import Path
@@ -122,6 +123,9 @@ ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/
              ('host/stream/build', ('w1700k-stream',)), ('host/spectrum/build', ('w1700k-spectrum',)),
              ('host/recv/build', ('sdr-recv',)), ('host/soapy/build', ('libw1700kSupport.so',)),
              ('services/sniffer/build/host', ('w1700k-sniffd',)), ('services/sniffer/build/unit', ('w1700k-sniffd',)),
+             ('services/sigwatch/build/host', ('w1700k-sigwatchd',)), ('services/sigwatch/build/unit', ('w1700k-sigwatchd',)),
+             ('services/gps/build/host', ('w1700k-gpsd',)), ('services/gps/build/unit', ('w1700k-gpsd',)),
+             ('services/spectrum/build/host', ('w1700k-specd',)), ('services/spectrum/build/unit', ('w1700k-specd',)),
              ('services/elrs/build/host', ('w1700k-elrsd',)), ('services/elrs/build/unit', ('w1700k-elrsd',)),
              ('services/esb/build/host', ('w1700k-esbd',)), ('services/esb/build/unit', ('w1700k-esbd',)),
              ('services/esb-video/build/host', ('w1700k-esb-videod',)), ('services/esb-video/build/unit', ('w1700k-esb-videod',)),
@@ -202,8 +206,12 @@ def mirror(source, target, skip=OUTPUT_DIRS):
                     copied += 1
                 continue
             before, after = here.stat(), there.stat() if there.is_file() and not there.is_symlink() else None
-            # times to two seconds: what a FAT or a network share keeps
-            if after is None or before.st_size != after.st_size or abs(before.st_mtime - after.st_mtime) > 2:
+            # times to two seconds: what a FAT or a network share keeps; when size and
+            # mtime both match, fall back to content comparison so same-size edits (e.g.
+            # changing "16" to "32") cannot be missed in a persistent container volume.
+            if (after is None or before.st_size != after.st_size or
+                    abs(before.st_mtime - after.st_mtime) > 2 or
+                    not filecmp.cmp(here, there, shallow=False)):
                 shutil.copyfile(here, there)
                 os.utime(there, (before.st_atime, before.st_mtime))
                 copied += 1

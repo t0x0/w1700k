@@ -27,7 +27,7 @@ __pycache__/
 .*.cmd
 *.ko
 *.mod
-!go.mod 
+!go.mod
 *.mod.c
 *.a
 *.so
@@ -71,6 +71,3 @@ eeprom.bin
 /.ssh/
 id_ed25519
 id_ed25519*
-# pi sandbox runtime state (managed by pisb.ps1)
-/.pi/sessions/
-/.pi/blackhole/
