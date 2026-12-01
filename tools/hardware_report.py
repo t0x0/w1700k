@@ -13,11 +13,11 @@ and produces a sanitized Markdown or JSON hardware report suitable for diagnosti
 upstream hardware-support issues.
 
 Usage:
-    uv run hardware_report.py                                 # defaults to root@10.77.0.1
-    uv run hardware_report.py --host 192.168.1.1              # query over lan3
-    uv run hardware_report.py --key ~/.ssh/id_ed25519         # explicit SSH private key
-    uv run hardware_report.py --out hw-report.md              # save Markdown report to file
-    uv run hardware_report.py --json                          # output structured JSON
+    uv run tools/hardware_report.py                           # defaults to root@10.77.0.1
+    uv run tools/hardware_report.py --host 192.168.1.1        # query over lan3
+    uv run tools/hardware_report.py --key ~/.ssh/id_ed25519   # explicit SSH private key
+    uv run tools/hardware_report.py --out hw-report.md        # save Markdown report to file
+    uv run tools/hardware_report.py --json                    # output structured JSON
 """
 import argparse
 import json
@@ -29,7 +29,7 @@ import sys
 import tempfile
 import paramiko
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 # Patterns redacted by default so reports are safe to paste into public GitHub issues.
 SERIAL_RE = re.compile(r'\b(W1700K|W1701K|XR1710G)[A-Z0-9]{6,}\b', re.I)
