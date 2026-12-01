@@ -15,6 +15,7 @@
 
 #include "../stream/stream.h"
 #include "../stream/ctl.h"
+#include "../radio/rdd_mon.h"
 #include "../radio/hal.h"
 #include "../radio/radio.h"
 #include "../radio/radio_cmd.h"
@@ -204,6 +205,7 @@ void wm_main(void)
 	asm volatile("csrw mie, zero" ::: "memory");
 	ctl_init(&c);
 	c.chunk = 0;
+	rdd_mon_init();
 #ifdef WM_WITH_TX
 	tx_bridge_init();
 #endif
@@ -212,6 +214,7 @@ void wm_main(void)
 	ST(WM_MAGIC_AT) = WM_MAGIC;
 	for (;;) {
 		ctl_step(&c);
+		rdd_mon_step(c.active);
 #ifdef WM_WITH_TX
 		if (!c.active)
 			tx_bridge_step();
@@ -224,6 +227,7 @@ void wm_main(void)
 			ST(WM_WA_START) = WM_WA_STARTED;
 		}
 		if (!c.active && ST(WM_RADIO_REQ) != ST(WM_RADIO_ACK)) {
+			rdd_mon_settle();
 			radio_serve();
 			/* A stream's producer served the mailbox meanwhile. */
 			ctl_init(&c);
