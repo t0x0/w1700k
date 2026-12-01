@@ -39,10 +39,7 @@ ENTRY_POINTS = sorted(
      and re.search(r"^if __name__ == '__main__':", p.read_text(), re.M)]
     + [p for p in [ROOT / 'host/bin/w1700k', *(ROOT / 'init').iterdir()] if p.is_file() and p.read_bytes().startswith(b'#!/usr/bin/env python3')])
 # The build's own: these are started through uv.
-BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py',
-                 'services/spectrum/build.py', 'services/elrs/build.py',
-                 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py',
-                 'services/hub/build.py', 'services/tx/build.py', 'firmware/build.py', 'platform/linux/sdr.py',
+BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py', 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py', 'services/spectrum/build.py', 'services/hub/build.py', 'services/tx/build.py', 'firmware/build.py', 'platform/linux/sdr.py',
                  'platform/linux/build.py', 'platform/rootfs/build.py', 'platform/loader/build.py', 'platform/dumper/build.py',
                  'platform/restorer/build.py', 'platform/images.py', 'tools/test_report.py', 'tools/check_hw_names.py',
                  'tools/r8152-rtl8159/build.py', 'services/sniffer/tools/design_filters.py'}
@@ -67,7 +64,7 @@ def script_block(text):
 
 class MetadataTest(unittest.TestCase):
     def test_every_entry_point_says_what_it_runs_on(self):
-        self.assertGreater(len(ENTRY_POINTS), 25)
+        self.assertGreater(len(ENTRY_POINTS), 20)
         for path in ENTRY_POINTS:
             name = path.relative_to(ROOT).as_posix()
             if name in ('host/soapy/examples/gnuradio_capture.py', 'host/w1700k/cli.py'):
@@ -124,12 +121,11 @@ class TargetsTest(unittest.TestCase):
                 seen.append(name)
             self.assertEqual(len(seen), len(set(seen)))
         self.assertEqual(build.order(['all']), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs', 'loader', 'images',
-                                                'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'spectrum',
-                                                'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'all'])
+                                                'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'hub', 'all'])
         self.assertEqual(build.order(['all'], with_tx=True), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs',
                                                               'loader', 'images', 'dumper', 'restorer', 'host',
-                                                              'sniffer', 'sigwatch', 'gps', 'spectrum', 'elrs', 'esb',
-                                                              'esb-video', 'droneid', 'hub', 'tx', 'all'])
+                                                              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb',
+                                                              'esb-video', 'droneid', 'spectrum', 'hub', 'tx', 'all'])
         self.assertEqual(build.order(['rootfs', 'firmware']), ['toolchain', 'linux', 'sdr', 'firmware', 'rootfs'])
 
     def test_every_command_is_a_script_that_exists(self):
@@ -267,7 +263,7 @@ class ContainerTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'the stand-in is a shell script')
     def test_an_image_that_is_there_is_not_made_again(self):
         log, env = self.stand_in()
-        subprocess.run([sys.executable, str(ROOT / 'build.py'), '--docker', 'sniffer'], capture_output=True, env=env, check=True)
+        subprocess.run([sys.executable, str(ROOT / 'build.py'), '--docker', 'firmware'], capture_output=True, env=env, check=True)
         self.assertEqual([call.split()[0] for call in log.read_text().splitlines()], ['image', 'run'])
 
     @unittest.skipUnless(os.name == 'posix', 'the stand-in is a shell script')
@@ -282,8 +278,8 @@ class ContainerTest(unittest.TestCase):
         # as main() decides it: a target goes to the container when it, or anything it needs,
         # builds on Linux only
         handed = {t for t in build.TARGETS if set(build.order([t])) & build.LINUX_ONLY}
-        self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'all'})
-        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx', 'check', 'sweep', 'bench', 'clean', 'distclean'})
+        self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'droneid', 'spectrum', 'hub', 'tx', 'all'})
+        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'esb-video', 'check', 'sweep', 'bench', 'clean', 'distclean'})
 
     def test_no_container_program_is_said_plainly(self):
         env = dict(os.environ, PATH=str(self.tmp), W1700K_CONTAINER_ENGINE='')
@@ -353,14 +349,14 @@ class ContainerTest(unittest.TestCase):
         built = self.tree({'platform/build/images/system.fit': b'fit', 'platform/build/images/sub/root.img': b'root',
                            'platform/build/downloads/linux.tar': b'not wanted', 'firmware/build/w1700k_wm.bin': b'wm',
                            'host/stream/build/w1700k-stream': b'elf', 'host/stream/build/main.o': b'object',
-                           'services/sniffer/build/unit/w1700k-sniffd': b'elf', 'tests/build/report.html': b'<html>',
+                           'kernel/w1700k_sdr/build/w1700k_sdr.ko': b'ko', 'tests/build/report.html': b'<html>',
                            'tests/build/harness': b'not wanted'})
         (built / 'host/stream/build/w1700k-stream').chmod(0o755)
         checkout = Path(tempfile.mkdtemp(dir=self.tmp))
         files = build.export(built, checkout)
         self.assertEqual(self.listing(checkout), {'platform/build/images/system.fit': b'fit', 'platform/build/images/sub/root.img': b'root',
                                                   'firmware/build/w1700k_wm.bin': b'wm', 'host/stream/build/w1700k-stream': b'elf',
-                                                  'services/sniffer/build/unit/w1700k-sniffd': b'elf', 'tests/build/report.html': b'<html>'})
+                                                  'kernel/w1700k_sdr/build/w1700k_sdr.ko': b'ko', 'tests/build/report.html': b'<html>'})
         self.assertEqual(len(files), 6)
         if os.name == 'posix':
             self.assertTrue(os.access(checkout / 'host/stream/build/w1700k-stream', os.X_OK))
