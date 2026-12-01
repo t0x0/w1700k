@@ -88,6 +88,8 @@ sudo sysctl -w net.core.rmem_max=67108864
 # Linux, macOS, or Windows (uv resolves pyserial automatically via PEP 723):
 uv run init/install.py --list-ports       # see detected COMx / /dev/cu.* / /dev/ttyUSB* ports
 uv run init/install.py                    # power the unit on when prompted (~5 minutes)
+# Optional opt-in: enable EFR32 BLE (/dev/ttyS1) and/or AG3352 GPS (/dev/ttyS2) during install:
+uv run init/install.py --enable-ble --enable-gps
 ```
 
 - **Windows & macOS:**
@@ -135,7 +137,7 @@ Once the unit boots, the **Control Hub** (`w1700k-hubd`) is always listening on 
 
 | Service | URL / Command | Notes |
 | --- | --- | --- |
-| **Control Hub (Launcher)** | `http://10.77.0.1/` | Launch/stop any service or Wideband SDR stream, monitor live status & 5 s CPU usage, toggle GPS power/boot, jump to each SPA, or free the radio |
+| **Control Hub (Launcher)** | `http://10.77.0.1/` | Launch/stop any service or Wideband SDR stream, monitor live status & 5 s CPU usage, toggle GPS and EFR32 BLE power/boot (`--keep`), jump to each SPA, or free the radio |
 | **802.11 Wi-Fi Sniffer** | `nc 10.77.0.1 57012 \| wireshark -k -i -` | Active at boot by default (`w1700k-sniffer`); simultaneous tri-band 2.4/5/6 GHz PCAPng (PPI/radiotap + GPS) |
 | **Counter-Surveillance (SigWatch)** | `http://10.77.0.1:57018/` | Companion to `sniffer` + passive EFR32MG21 BLE (`w1700k-sigwatch start`); ALPR, LE, smart glasses, trackers, Drone Remote ID & custom rules |
 | **GNSS / GPS Viewer** | `http://10.77.0.1:57019/` | Independent of MT7996 (`w1700k-gpsview start`); AG3352Q skyplot, WAAS/SBAS, RTK RTCM3 (`TCP :57020`), NMEA mirror (`127.0.0.1:57021`), 1 Hz AGC & L1 Jamming scanner |
@@ -143,12 +145,13 @@ Once the unit boots, the **Control Hub** (`w1700k-hubd`) is always listening on 
 | **nRF24 / ESB / XN297 SPA** | `http://10.77.0.1:57015/` | Launch from Hub; live controls (`Legacy`, `XN297`, `CRC-8`, `Gain`, `Filter 320/160 MHz`), Wireshark PCAP-over-IP on `10.77.0.1:57014` (`services/esb/tools/esb.lua`); see [services.md](services.md) |
 | **ESB Video Monitor** | `http://10.77.0.1:57017/` | Optional companion to `esb` (off at boot, toggleable from Hub or `w1700k-esb-video start`); live 4:2:0 JPEG video wall over `unix:///tmp/esb.sock` |
 | **DJI OcuSync DroneID SPA** | `http://10.77.0.1:57016/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-droneid start` |
+| **RF Spectrum Analyzer SPA** | `http://10.77.0.1:57022/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-spectrum start` (viewer-gated, ~0% idle CPU) |
 | **Wideband SDR IQ Stream** | Launch from Hub (`http://10.77.0.1/`) or `w1700k-sdr start` | Exports 40–320 Msps IQ on 2.4 / 5 / 6 GHz to `10.77.0.10:7700` (see Section 6 below) |
 | **Full-Duplex TX SDR** *(`--with-tx` only)* | `ssh root@10.77.0.1 w1700k-tx ...` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; TCP/UDP `:7701` (IQ) & TCP `:7702` (JSON); see [tx-sdr.md](tx-sdr.md) |
 
 ### Unit Configuration & SSH CLI
 
-Default unit configs live in `platform/rootfs/overlay/etc/w1700k/` before building (`hub.conf`, `sdr.conf`, `sniffer.conf`, `elrs.conf`, `esb.conf`, `esb-video.conf`, `droneid.conf`, `network.conf`, and `tx.conf` on `--with-tx` builds). By default `droneid.conf` uses `DRONEID_BAND=auto` (auto-hopping 2.4 and 5.8 GHz); set `DRONEID_BAND=0` or `1` to pin a single band.
+Default unit configs live in `platform/rootfs/overlay/etc/w1700k/` before building (`hub.conf`, `sdr.conf`, `sniffer.conf`, `sigwatch.conf`, `gpsview.conf`, `elrs.conf`, `esb.conf`, `esb-video.conf`, `droneid.conf`, `spectrum.conf`, `network.conf`, and `tx.conf` on `--with-tx` builds). By default `droneid.conf` uses `DRONEID_BAND=auto` (auto-hopping 2.4 and 5.8 GHz); set `DRONEID_BAND=0` or `1` to pin a single band.
 
 ```sh
 # CLI control on the unit over SSH (mirrors the Control Hub buttons):
@@ -156,6 +159,7 @@ ssh root@10.77.0.1 w1700k-elrs start
 ssh root@10.77.0.1 w1700k-esb start
 ssh root@10.77.0.1 w1700k-esb-video start
 ssh root@10.77.0.1 w1700k-droneid start
+ssh root@10.77.0.1 w1700k-spectrum start
 ssh root@10.77.0.1 w1700k-sniffer start
 ssh root@10.77.0.1 w1700k-sdr start
 ssh root@10.77.0.1 w1700k-tx start         # --with-tx builds only (loopback, ePA OFF)

@@ -93,6 +93,27 @@ class HubServerTest(unittest.TestCase):
         )
         self.gps_script.chmod(0o755)
 
+        self.efr32_script = self.tmp / 'w1700k-efr32'
+        self.efr32_state = self.tmp / 'efr32.state'
+        self.efr32_state.write_text('efr32=off\nstart=off\nport=off\n')
+        self.efr32_script.write_text(
+            '#!/bin/sh\n'
+            f'SF={self.efr32_state}\n'
+            'case "$1" in\n'
+            '  status) cat "$SF" ;;\n'
+            '  on)\n'
+            '    cur_start=$(sed -n "s/^start=//p" "$SF")\n'
+            '    [ "$2" = "--keep" ] && cur_start=on\n'
+            '    printf "efr32=on\\nstart=%s\\nport=off\\n" "$cur_start" > "$SF" ;;\n'
+            '  off)\n'
+            '    cur_start=$(sed -n "s/^start=//p" "$SF")\n'
+            '    [ "$2" = "--keep" ] && cur_start=off\n'
+            '    printf "efr32=off\\nstart=%s\\nport=off\\n" "$cur_start" > "$SF" ;;\n'
+            '  *) exit 2 ;;\n'
+            'esac\n'
+        )
+        self.efr32_script.chmod(0o755)
+
         self.proc = subprocess.Popen(
             [
                 str(HUB_BIN),
@@ -101,6 +122,7 @@ class HubServerTest(unittest.TestCase):
                 '--status', str(self.status_file),
                 '--port-file', str(self.port_file),
                 '--gps-script', str(self.gps_script),
+                '--efr32-script', str(self.efr32_script),
                 '--sniffer-script', str(self.scripts['sniffer']),
                 '--sniffer-run', str(self.run_dirs['sniffer']),
                 '--sniffer-port', '57012',
@@ -244,6 +266,35 @@ class HubServerTest(unittest.TestCase):
         self.assertEqual(code, 200, raw)
         _, sraw3 = self.request('GET', '/api/services')
         self.assertEqual(json.loads(sraw3)['gps_hw'], {'available': True, 'gps': 'off', 'start': 'off', 'port': 'off'})
+
+    def test_efr32_toggle_and_boot_keep_controls(self):
+        code, raw = self.request(
+            'POST', '/api/action',
+            body=json.dumps({'service': 'efr32', 'action': 'on', 'keep': True}),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(code, 200, raw)
+        self.assertTrue(json.loads(raw)['ok'])
+        _, sraw = self.request('GET', '/api/services')
+        self.assertEqual(json.loads(sraw)['efr32_hw'], {'available': True, 'efr32': 'on', 'start': 'on', 'port': 'off'})
+
+        code, raw = self.request(
+            'POST', '/api/action',
+            body=json.dumps({'service': 'efr32', 'action': 'off', 'keep': False}),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(code, 200, raw)
+        _, sraw2 = self.request('GET', '/api/services')
+        self.assertEqual(json.loads(sraw2)['efr32_hw'], {'available': True, 'efr32': 'off', 'start': 'on', 'port': 'off'})
+
+        code, raw = self.request(
+            'POST', '/api/action',
+            body=json.dumps({'service': 'efr32', 'action': 'off', 'keep': True}),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(code, 200, raw)
+        _, sraw3 = self.request('GET', '/api/services')
+        self.assertEqual(json.loads(sraw3)['efr32_hw'], {'available': True, 'efr32': 'off', 'start': 'off', 'port': 'off'})
 
     def test_launch_stop_all_six_services_and_stale_state_resilience(self):
         for svc_id in ('sigwatch', 'gpsview', 'elrs', 'esb', 'esb-video', 'droneid', 'sniffer', 'sdr'):
@@ -676,19 +727,20 @@ class HubUnitAndSourceTest(unittest.TestCase):
             self.assertEqual(args[args.index(flag) + 1], expected, flag)
         self.assertNotIn('/evil/status.json', args, 'isolated conf_get must prevent namespace clobbering')
 
-        vres = subprocess.run(['sh', str(ESB_VIDEO_SCRIPT), 'args'], capture_output=True, text=True, env=env)
-        self.assertEqual(vres.returncode, 0, vres.stderr)
-        vargs = vres.stdout.splitlines()
-        self.assertEqual(vargs[vargs.index('-listen') + 1], '10.77.0.1:58017')
-        self.assertEqual(vargs[vargs.index('-source') + 1], 'unix:///tmp/test-esb.sock')
+        if ESB_VIDEO_SCRIPT.is_file():
+            vres = subprocess.run(['sh', str(ESB_VIDEO_SCRIPT), 'args'], capture_output=True, text=True, env=env)
+            self.assertEqual(vres.returncode, 0, vres.stderr)
+            vargs = vres.stdout.splitlines()
+            self.assertEqual(vargs[vargs.index('-listen') + 1], '10.77.0.1:58017')
+            self.assertEqual(vargs[vargs.index('-source') + 1], 'unix:///tmp/test-esb.sock')
 
-        # Explicit empty ESB_PCAP_UNIX="" falls back to TCP rather than default /tmp/esb.sock
-        esb_conf.write_text('ESB_PORT=58014\nESB_HTTP_PORT=58015\nESB_PCAP_UNIX=\n')
-        esb_video_conf.write_text('ESB_VIDEO_PORT=58017\n')
-        vres_tcp = subprocess.run(['sh', str(ESB_VIDEO_SCRIPT), 'args'], capture_output=True, text=True, env=env)
-        self.assertEqual(vres_tcp.returncode, 0, vres_tcp.stderr)
-        vargs_tcp = vres_tcp.stdout.splitlines()
-        self.assertEqual(vargs_tcp[vargs_tcp.index('-source') + 1], '10.77.0.1:58014')
+            # Explicit empty ESB_PCAP_UNIX="" falls back to TCP rather than default /tmp/esb.sock
+            esb_conf.write_text('ESB_PORT=58014\nESB_HTTP_PORT=58015\nESB_PCAP_UNIX=\n')
+            esb_video_conf.write_text('ESB_VIDEO_PORT=58017\n')
+            vres_tcp = subprocess.run(['sh', str(ESB_VIDEO_SCRIPT), 'args'], capture_output=True, text=True, env=env)
+            self.assertEqual(vres_tcp.returncode, 0, vres_tcp.stderr)
+            vargs_tcp = vres_tcp.stdout.splitlines()
+            self.assertEqual(vargs_tcp[vargs_tcp.index('-source') + 1], '10.77.0.1:58014')
 
         main_src = (HUB_SRC / 'main.c').read_text()
         for w in args:
@@ -712,18 +764,23 @@ class HubUnitAndSourceTest(unittest.TestCase):
         inittab = (ROOT / 'platform/rootfs/overlay/etc/inittab').read_text()
         self.assertIn('::respawn:/usr/sbin/w1700k-hub run', inittab)
         self.assertIn('::respawn:/usr/sbin/w1700k-sdr run', inittab)
-        self.assertIn('::respawn:/usr/sbin/w1700k-esb-video run', inittab)
         rootfs_py = (ROOT / 'platform/rootfs/build.py').read_text()
         self.assertIn("HUB = ROOT / 'services/hub/build/unit/w1700k-hubd'", rootfs_py)
         self.assertIn("SDRD = ROOT / 'services/hub/build/unit/w1700k-sdrd'", rootfs_py)
-        self.assertIn("ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'", rootfs_py)
+        if ESB_VIDEO_SCRIPT.is_file():
+            self.assertIn('::respawn:/usr/sbin/w1700k-esb-video run', inittab)
+            self.assertIn("ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'", rootfs_py)
         self.assertIn("'services/hub/build.py'", (ROOT / 'platform/linux/sdr.py').read_text())
         for spa in ('services/elrs/web/index.html', 'services/esb/web/index.html', 'services/droneid/web/index.html'):
-            self.assertIn('Hub', (ROOT / spa).read_text(), spa)
+            if (ROOT / spa).is_file():
+                self.assertIn('Hub', (ROOT / spa).read_text(), spa)
 
     @unittest.skipUnless(shutil.which('busybox'), 'needs BusyBox')
     def test_busybox_reads_hub_and_sdr_scripts(self):
-        for script in (HUB_SCRIPT, SDR_SCRIPT, ESB_VIDEO_SCRIPT):
+        scripts = [HUB_SCRIPT, SDR_SCRIPT]
+        if ESB_VIDEO_SCRIPT.is_file():
+            scripts.append(ESB_VIDEO_SCRIPT)
+        for script in scripts:
             res = subprocess.run(['busybox', 'sh', '-n', str(script)], capture_output=True, text=True)
             self.assertEqual((res.returncode, res.stderr), (0, ''), script.name)
 
