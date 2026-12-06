@@ -274,11 +274,31 @@ class FpvDaemonIntegrationTest(unittest.TestCase):
 
         # Control rejections & HTTP hardening
         self.assertEqual(raw_http(port, 'POST', '/api/control', b'{"channel":"BAD"}')[0], 400)
+        # Control chars in channel name must still return strictly valid escaped JSON
+        c_ctrl, _, b_ctrl = raw_http(port, 'POST', '/api/control', b'{"channel":"BAD\x01\x02"}')
+        self.assertEqual(c_ctrl, 400)
+        parsed_err = json.loads(b_ctrl.decode('utf-8'))
+        self.assertFalse(parsed_err['ok'])
+        self.assertIn('unknown channel', parsed_err['error'])
         self.assertEqual(raw_http(port, 'POST', '/api/control', b'{"freq_mhz":9999}')[0], 400)
         self.assertEqual(raw_http(port, 'POST', '/api/control', b'{}', 'Transfer-Encoding: chunked\r\n')[0], 501)
         self.assertEqual(raw_http(port, 'POST', '/api/control', b'{}', 'Content-Length: -5\r\n')[0], 400)
         self.assertEqual(raw_http(port, 'POST', '/api/control', b'{}', 'Content-Length: 2\r\nContent-Length: 2\r\n')[0], 400)
         self.assertEqual(raw_http(port, 'POST', '/api/control', b'x' * 3000)[0], 413)
+        # Large headers + valid Content-Length exceeding req buffer -> clean 413 (not silent disconnect)
+        big_hdr = 'X-Pad: ' + ('A' * 2500) + '\r\n'
+        self.assertEqual(raw_http(port, 'POST', '/api/control', b'y' * 1800, big_hdr)[0], 413)
+        # Half-closed client (SHUT_WR immediately after request) must still receive full 200 OK
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as hs:
+            hs.sendall(f'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'.encode())
+            hs.shutdown(socket.SHUT_WR)
+            hbuf = bytearray()
+            while True:
+                d = hs.recv(4096)
+                if not d:
+                    break
+                hbuf.extend(d)
+        self.assertTrue(hbuf.startswith(b'HTTP/1.1 200 OK\r\n'), hbuf[:80])
         self.assertEqual(raw_http(port, 'DELETE', '/api/status')[0], 405)
         self.assertEqual(raw_http(port, 'GET', '/nope')[0], 404)
 

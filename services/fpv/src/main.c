@@ -272,6 +272,15 @@ static void *pump_main(void *arg)
 	return NULL;
 }
 
+static void stop_pump(struct fpv_device *d)
+{
+	while (!atomic_load(&d->done)) {
+		pthread_kill(d->pump, SIGUSR1);
+		usleep(10000);
+	}
+	pthread_join(d->pump, NULL);
+}
+
 /* Safe fork+execvp loader (direct argv execution, no shell). */
 static int run_load_cmd(const char *cmd)
 {
@@ -592,14 +601,24 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	}
 	free(eeprom);
 
-	/* Also set up Band 1 (5.8 GHz) so switching 5.8G <-> 2.4G is instant mid-stream */
+	/* Also set up Band 1 (5.8 GHz) with gain/AGC & lock check so 5.8G <-> 2.4G switch is instant */
 	uint64_t b1_lo = (app->band == 1) ? ((uint64_t)app->freq_mhz * 1000000ull) : 5769000000ull;
+	uint32_t lock_outs[MT7996_PROBE_CTL_RF_OUT_MAX];
 
-	if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1u, 20u, 0, NULL, &rerr) < 0 ||
+	memset(lock_outs, 0, sizeof(lock_outs));
+	int b1_gain_rc = app->gain_auto
+		? radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, &rerr)
+		: radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, (uint32_t)app->lna, (uint32_t)app->lpf, NULL, &rerr);
+
+	if (b1_gain_rc < 0 ||
+	    radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1u, 20u, 0, NULL, &rerr) < 0 ||
 	    radio_cmd(&io, "setup-b1", RADIO_OP_SETUP, 1u, (uint32_t)b1_lo, (uint32_t)(b1_lo >> 32), bw, 60000, &rerr) ||
 	    radio_cmd(&io, "capture-b1", RADIO_OP_CAPTURE, 1u, bw, 0, 0, 60000, &rerr) ||
+	    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, 1u, 0, 0, lock_outs, &rerr) < 0 ||
+	    (lock_outs[0] & 3u) != 0 ||
 	    radio_cmd(&io, "select", RADIO_OP_SELECT, (uint32_t)app->band, 0, 0, 0, 60000, &rerr)) {
-		snprintf(app->error_str, sizeof(app->error_str), "%.159s", rerr.text[0] ? rerr.text : "band1 setup failed");
+		snprintf(app->error_str, sizeof(app->error_str), "%.159s",
+			 rerr.text[0] ? rerr.text : "band1 setup/lock failed");
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		write_status_file(app);
 		close(dev.fd);
@@ -648,6 +667,17 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		close(dev.fd);
 		return 1;
 	}
+	/* Verify WM did not immediately reject or trap on RADIO_OP_STREAM */
+	usleep(50000);
+	if (radio_acked(&io, req, &ack_res, &rerr) != 0) {
+		snprintf(app->error_str, sizeof(app->error_str), "%.159s",
+			 rerr.text[0] ? rerr.text : "RADIO_OP_STREAM refused by WM");
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		write_status_file(app);
+		munmap(dev.map, dev.map_len);
+		close(dev.fd);
+		return 1;
+	}
 	dev.rx = (struct w1700k_sdr_stream_rx){
 		.timeout_ms = W1700K_SDR_STREAM_TIMEOUT_MAX, .idle_ms = 300,
 		.go_address = MT7996_PROBE_WM_GO, .go_value = MT7996_PROBE_GO_MAGIC,
@@ -659,10 +689,25 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		close(dev.fd);
 		return 1;
 	}
+	int stream_started = 0;
+
 	for (int w = 0; w < 80 && !atomic_load(&app->stopping) && !atomic_load(&dev.done); w++) {
 		usleep(50000);
-		if (!dev_ctl(&dev, NULL, NULL, 0, MT7996_PROBE_WM_GO, &word, 1) && word == 0)
+		if (!dev_ctl(&dev, NULL, NULL, 0, MT7996_PROBE_WM_GO, &word, 1) && word == 0) {
+			stream_started = 1;
 			break;
+		}
+	}
+	if (!stream_started || atomic_load(&dev.done)) {
+		snprintf(app->error_str, sizeof(app->error_str), "stream start timed out or pump exited");
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		write_status_file(app);
+		stop_pump(&dev);
+		for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
+			usleep(100000);
+		munmap(dev.map, dev.map_len);
+		close(dev.fd);
+		return 1;
 	}
 
 	int16_t *ch0 = malloc(FPV_SLICE_SAMPLES * 2 * sizeof(int16_t));
@@ -671,8 +716,9 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	if (!ch0 || !ch1) {
 		free(ch0);
 		free(ch1);
-		pthread_kill(dev.pump, SIGUSR1);
-		pthread_join(dev.pump, NULL);
+		stop_pump(&dev);
+		for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
+			usleep(100000);
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
 		return 1;
@@ -782,14 +828,15 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		}
 	}
 
-	pthread_kill(dev.pump, SIGUSR1);
-	pthread_join(dev.pump, NULL);
+	stop_pump(&dev);
 	for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
 		usleep(100000);
 	free(ch0);
 	free(ch1);
 	munmap(dev.map, dev.map_len);
 	close(dev.fd);
+	if (app->state_file[0])
+		unlink(app->state_file);
 	return 0;
 }
 

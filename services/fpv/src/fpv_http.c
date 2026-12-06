@@ -470,8 +470,19 @@ struct http_client {
 
 static void close_client(struct http_client *c)
 {
-	if (c->fd >= 0)
+	if (c->fd >= 0) {
+		if (c->kind == CLI_RESP && c->tx_sent >= c->tx_len) {
+			/* Drain immediately queued unread request body so close() sends FIN, not RST */
+			char sink[512];
+
+			(void)shutdown(c->fd, SHUT_WR);
+			for (int i = 0; i < 8; i++) {
+				if (recv(c->fd, sink, sizeof(sink), MSG_DONTWAIT) <= 0)
+					break;
+			}
+		}
 		close(c->fd);
+	}
 	free(c->tx_heap);
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
@@ -693,11 +704,15 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 		char err[160] = "";
 
 		if (fpv_http_apply_control_json(app, body, err, sizeof(err)) != 0) {
-			char resp[256];
-			int n = snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%.140s\"}\n", err);
+			char resp[384];
+			struct sb esb;
 
+			sb_init(&esb, resp, sizeof(resp));
+			sb_puts(&esb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&esb, err);
+			sb_puts(&esb, "}\n");
 			set_resp(c, 400, "Bad Request", "application/json",
-				 (const uint8_t *)resp, (size_t)(n > 0 ? n : 0), NULL);
+				 (const uint8_t *)esb.buf, esb.len, NULL);
 			return;
 		}
 		char *jbuf = malloc(4096);
@@ -786,6 +801,8 @@ void *fpv_http_thread_main(void *arg)
 	if (inet_pton(AF_INET, app->listen_addr, &sa.sin_addr) != 1)
 		sa.sin_addr.s_addr = htonl(INADDR_ANY);
 	if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 16) != 0) {
+		fprintf(stderr, "w1700k-fpvd: http bind/listen %s:%d failed: %s\n",
+			app->listen_addr, app->http_port, strerror(errno));
 		close(lfd);
 		return NULL;
 	}
@@ -898,7 +915,8 @@ void *fpv_http_thread_main(void *arg)
 
 			if (c->fd < 0)
 				continue;
-			if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			if ((pfds[k].revents & (POLLERR | POLLNVAL)) ||
+			    ((pfds[k].revents & POLLHUP) && !(pfds[k].revents & POLLIN))) {
 				close_client(c);
 				continue;
 			}
@@ -934,6 +952,13 @@ void *fpv_http_thread_main(void *arg)
 					const char *e = "{\"error\":\"invalid request headers\"}\n";
 
 					set_resp(c, err_code, reason, "application/json",
+						 (const uint8_t *)e, strlen(e), NULL);
+					continue;
+				}
+				if (hlen + clen >= sizeof(c->req)) {
+					const char *e = "{\"error\":\"request too large\"}\n";
+
+					set_resp(c, 413, "Payload Too Large", "application/json",
 						 (const uint8_t *)e, strlen(e), NULL);
 					continue;
 				}
