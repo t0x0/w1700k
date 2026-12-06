@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Iterable
 
+from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
+from textual.timer import Timer
 from textual.widgets import (
     Button,
     Footer,
@@ -25,14 +29,13 @@ from textual.widgets import (
 )
 from textual.widgets.selection_list import Selection
 
-from .catalog import BudgetReport, CatalogAdapter, ROOT, SelectionResult, format_bytes
+from .catalog import BudgetReport, CatalogAdapter, PackageInfo, ROOT, SelectionResult, format_bytes
 from .commands import (
     CommandSpec,
     DEFAULT_DEVICE_IP,
     DEFAULT_HOST_IP,
     DEFAULT_OTA_HOST,
     DEFAULT_SCRATCH,
-    FULL_BUILD_PRESETS,
     build_command,
     default_ssh_key_path,
     discover_serial_ports,
@@ -46,6 +49,7 @@ from .runner import AsyncCommandRunner, RunnerOverride, RunResult
 from .widgets import (
     BudgetBar,
     ConfirmCommandModal,
+    HelpModal,
     PackageSelectionList,
     SafetyGateList,
     StatusBanner,
@@ -60,6 +64,27 @@ TAB_IDS = {
     'serial': 'tab-serial',
 }
 
+BUILD_TARGET_OPTIONS = (
+    ('all — All images & services', 'all'),
+    ('sdr rootfs images — Unit + Rootfs', 'sdr rootfs images'),
+    ('images — FIT + Rootfs + Loader', 'images'),
+    ('rootfs — Rootfs SquashFS only', 'rootfs'),
+    ('firmware — MT7996 firmware', 'firmware'),
+    ('linux — Kernel & Device Tree', 'linux'),
+    ('loader — U-Boot bootloader', 'loader'),
+    ('check — Full test suite', 'check'),
+    ('clean — Clean build outputs', 'clean'),
+    ('distclean — Clean all + downloads', 'distclean'),
+)
+
+OTA_BUTTON_ACTION_MAP = {
+    'btn-ota-pack': 'pack',
+    'btn-ota-push': 'push',
+    'btn-ota-all': 'all',
+    'btn-ota-verify': 'verify',
+    'btn-ota-confirm': 'confirm',
+}
+
 
 class W1700KTuiApp(App[None]):
     """Interactive Textual TUI for W1700K package selection, builds, OTA deploys & serial flashing."""
@@ -68,76 +93,53 @@ class W1700KTuiApp(App[None]):
     SUB_TITLE = 'Packages • Build • OTA Deploy • Serial Flash'
 
     BINDINGS = [
-        ('1', 'switch_tab("tab-packages")', 'Packages'),
+        ('1', 'switch_tab("tab-packages")', 'Pkg'),
         ('2', 'switch_tab("tab-build")', 'Build'),
         ('3', 'switch_tab("tab-ota")', 'OTA'),
         ('4', 'switch_tab("tab-serial")', 'Serial'),
-        ('r', 'refresh_state', 'Refresh'),
+        ('r', 'refresh_state', 'Sync'),
+        ('?', 'show_help', 'Help'),
         ('q', 'quit', 'Quit'),
+        Binding('/', 'focus_pkg_filter', 'Filter', show=False),
+        Binding('escape', 'handle_escape', 'Back', show=False),
         Binding('space', 'select_list_option', 'Select', show=False, priority=True),
     ]
 
     DEFAULT_CSS = """
     Screen {
         background: $background;
+        overflow-y: hidden;
+        overflow-x: hidden;
     }
     TabbedContent {
         height: 1fr;
     }
+    TabbedContent > ContentSwitcher {
+        height: 1fr;
+    }
     TabPane {
-        padding: 1 2;
-    }
-    .section-row {
-        height: auto;
-        align: left middle;
-        margin-bottom: 1;
-    }
-    .field-label {
-        width: auto;
-        padding: 1 1 0 0;
-        color: $text-muted;
-    }
-    .field-input {
-        width: 24;
-        margin-right: 1;
-    }
-    .field-input-wide {
-        width: 36;
-        margin-right: 1;
-    }
-    .field-select {
-        width: 34;
-        margin-right: 1;
-    }
-    .switch-pair {
-        width: auto;
-        height: auto;
-        align: left middle;
-        margin-right: 2;
-    }
-    .switch-pair Label {
-        padding: 1 1 0 0;
-    }
-    .cmd-preview {
-        height: auto;
-        border: solid $accent;
-        background: $boost;
+        height: 1fr;
         padding: 0 1;
-        margin-bottom: 1;
+        overflow-y: hidden;
+        overflow-x: hidden;
     }
-    .feedback-box {
-        height: auto;
-        border: round $panel;
-        background: $surface;
-        padding: 0 1;
-        margin-bottom: 1;
+    .pkg-toolbar {
+        height: 1;
+        width: 100%;
+        align: left middle;
+        margin-bottom: 0;
     }
-    .action-bar {
-        height: auto;
-        margin-bottom: 1;
+    .pkg-toolbar Button {
+        min-width: 0;
+        width: auto;
+        margin-left: 1;
     }
-    .action-bar Button {
-        margin-right: 1;
+    .pkg-filter-row {
+        height: 1;
+        width: 100%;
+        align: left middle;
+        margin: 0;
+        display: none;
     }
     .pkg-list-header {
         height: 1;
@@ -146,14 +148,189 @@ class W1700KTuiApp(App[None]):
         text-style: bold;
         background: $boost;
     }
+    #pkg-detail {
+        height: 3;
+        padding: 0 1;
+        background: $boost;
+        color: $text;
+        margin: 0;
+    }
+    .pkg-feedback-bar {
+        height: 1;
+        padding: 0 1;
+        color: $text-muted;
+        background: $surface;
+        margin: 0;
+    }
+    .tab-controls {
+        height: auto;
+        max-height: 62%;
+        width: 100%;
+        overflow-x: hidden;
+        margin-bottom: 0;
+    }
+    .tab-output {
+        height: 1fr;
+        min-height: 5;
+        width: 100%;
+    }
+    .form-grid-2 {
+        layout: grid;
+        grid-size: 2;
+        grid-rows: auto;
+        grid-gutter: 0 1;
+        height: auto;
+        width: 100%;
+        margin-bottom: 0;
+    }
+    .form-grid-3 {
+        layout: grid;
+        grid-size: 3;
+        grid-rows: auto;
+        grid-gutter: 0 1;
+        height: auto;
+        width: 100%;
+        margin-bottom: 0;
+    }
+    Screen.compact .form-grid-3 {
+        grid-size: 1;
+    }
+    Screen.narrow .form-grid-2 {
+        grid-size: 1;
+    }
+    .field-pair {
+        height: 1;
+        width: 1fr;
+        align: left middle;
+    }
+    .field-label {
+        width: auto;
+        height: 1;
+        padding: 0 1 0 0;
+        color: $text-muted;
+    }
+    .field-input {
+        width: 1fr;
+        height: 1;
+    }
+    .field-select {
+        width: 1fr;
+        height: 1;
+    }
+    .field-required-missing {
+        background: $warning 25%;
+        border-left: thick $warning;
+        text-style: bold;
+    }
+    .field-inline-btn {
+        min-width: 0;
+        width: auto;
+        margin-left: 1;
+    }
+    .switch-grid {
+        layout: grid;
+        grid-size: 3;
+        grid-rows: auto;
+        grid-gutter: 0 1;
+        height: auto;
+        width: 100%;
+        margin-top: 0;
+        margin-bottom: 0;
+    }
+    Screen.compact .switch-grid {
+        grid-size: 2;
+    }
+    .switch-pair {
+        width: 1fr;
+        height: 1;
+        align: left middle;
+    }
+    .switch-pair Switch {
+        height: 1;
+        width: 6;
+        border: none;
+        padding: 0 1;
+        margin-right: 1;
+    }
+    .switch-pair Label {
+        width: 1fr;
+        height: 1;
+        padding: 0;
+    }
+    .inline-hint {
+        height: auto;
+        width: 100%;
+        padding: 0 1;
+        color: $text-muted;
+    }
+    .prune-warn {
+        height: auto;
+        width: 100%;
+        padding: 0 1;
+        color: $warning;
+        background: $warning 15%;
+        text-style: bold;
+        display: none;
+    }
+    .cmd-preview {
+        height: auto;
+        width: 100%;
+        border-left: thick $accent;
+        background: $boost;
+        padding: 0 1;
+        margin: 0;
+    }
+    .feedback-inline {
+        height: 1;
+        width: 100%;
+        padding: 0 1;
+        color: $text-muted;
+        background: $surface;
+        margin: 0;
+    }
+    .action-bar {
+        height: 1;
+        width: 100%;
+        align: left middle;
+        margin: 0;
+    }
+    .action-bar Button {
+        min-width: 0;
+        width: auto;
+        margin-right: 1;
+    }
+    StatusBanner {
+        border: none;
+        border-left: thick $panel;
+        padding: 0 1;
+        margin: 0;
+        height: auto;
+    }
+    StatusBanner.status-idle {
+        border: none;
+        border-left: thick $panel;
+    }
+    StatusBanner.status-running {
+        border: none;
+        border-left: thick $accent;
+    }
+    StatusBanner.status-ok {
+        border: none;
+        border-left: thick $success;
+    }
+    StatusBanner.status-warn {
+        border: none;
+        border-left: thick $warning;
+    }
+    StatusBanner.status-fail {
+        border: none;
+        border-left: thick $error;
+    }
     RichLog {
         height: 1fr;
-        min-height: 8;
+        min-height: 3;
         border: solid $primary;
         background: $surface;
-    }
-    .tab-scroll {
-        height: 1fr;
     }
     """
 
@@ -200,17 +377,33 @@ class W1700KTuiApp(App[None]):
         self.selection_result: SelectionResult = self.catalog.resolve_selection(seed)
         self.selected_ids: set[str] = set(self.selection_result.resolved_ids)
         self.budget_report: BudgetReport = self.catalog.estimate_squashfs_budget(self.selection_result.resolved_ids)
-        self._feedback_message: str = f'Catalog loaded from {self.catalog.source} ({len(self.catalog.list_packages())} packages).'
+        self._feedback_message: str = (
+            f'Catalog: {self.catalog.source} ({len(self.catalog.list_packages())} pkgs) · '
+            'Space: toggle · /: filter · ?: help'
+        )
         self._build_runner = AsyncCommandRunner(runner_override=runner_override)
         self._ota_runner = AsyncCommandRunner(runner_override=runner_override)
         self._serial_runner = AsyncCommandRunner(runner_override=runner_override)
         self._discovered_ports: list[tuple[str, str, bool]] = []
+        self._pkg_filter: str = ''
+        self._pkg_row_width: int = 120
+        self._visible_pkg_ids: list[str] = []
+        self._prune_user_overridden: bool = False
+        self._ota_preview_action: str = 'pack'
+        self._channel_timers: dict[str, Timer] = {}
 
     @property
     def supports_pkg_flags(self) -> bool:
         if self._supports_pkg_flags_override is not None:
             return self._supports_pkg_flags_override
         return self.catalog.has_pkg_manager
+
+    def _unselected_optional_rx(self) -> list[str]:
+        return [
+            p.id
+            for p in self.catalog.list_packages()
+            if not p.required and not p.is_tx and p.id not in self.selected_ids
+        ]
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -221,121 +414,172 @@ class W1700KTuiApp(App[None]):
             self.active_profile if any(v == self.active_profile for _, v in profile_options) else 'custom'
         )
         initial_tx = self.catalog.selection_includes_tx(self.selected_ids)
+        initial_prune = bool(self._unselected_optional_rx())
 
         with TabbedContent(initial=self.initial_tab, id='main-tabs'):
             # 1. PACKAGES TAB
             with TabPane('1. Packages', id='tab-packages'):
-                with Horizontal(classes='section-row'):
-                    yield Label('Profile Preset:', classes='field-label')
+                with Horizontal(classes='pkg-toolbar'):
+                    yield Label('Profile:', classes='field-label')
                     yield Select(
                         profile_options,
                         value=initial_profile_val,
                         allow_blank=False,
                         type_to_search=False,
+                        compact=True,
                         id='pkg-profile-select',
                         classes='field-select',
                     )
-                    yield Button('Toggle Selected', variant='primary', id='btn-pkg-toggle')
-                    yield Button('Reset Default', variant='default', id='btn-pkg-reset')
+                    yield Button('Toggle', variant='primary', compact=True, id='btn-pkg-toggle')
+                    yield Button('Reset', variant='default', compact=True, id='btn-pkg-reset')
+                    yield Button('Next: Build →', variant='success', compact=True, id='btn-pkg-next-build')
+                with Horizontal(id='pkg-filter-row', classes='pkg-filter-row'):
+                    yield Label('Filter (/):', classes='field-label')
+                    yield Input(
+                        value='',
+                        placeholder='Filter by ID, name, or category (Esc clears)…',
+                        compact=True,
+                        id='pkg-filter',
+                        classes='field-input',
+                    )
                 yield BudgetBar(id='pkg-budget-bar')
-                yield Static(self._feedback_message, id='pkg-feedback', classes='feedback-box')
-                yield Static(format_package_header(), id='pkg-list-header', classes='pkg-list-header')
+                yield Static(format_package_header(self._pkg_row_width), id='pkg-list-header', classes='pkg-list-header')
                 yield PackageSelectionList(id='pkg-list')
+                yield Static('', id='pkg-detail')
+                yield Static(self._feedback_message, id='pkg-feedback', classes='pkg-feedback-bar')
 
             # 2. BUILD TAB
             with TabPane('2. Build', id='tab-build'):
-                with VerticalScroll(classes='tab-scroll'):
-                    with Horizontal(classes='section-row'):
-                        yield Label('Build Mode:', classes='field-label')
-                        yield Select(
-                            [
-                                ('Unit Cross-Build (tools/sandbox_deploy.py build)', 'unit'),
-                                ('Host Tools & Decoders (build.py host)', 'host'),
-                                ('Full Image / Buildroot / Kernel (build.py)', 'full'),
-                            ],
-                            value=self.initial_build_mode,
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='build-mode-select',
-                            classes='field-select',
-                        )
-                        yield Label('Full Target:', classes='field-label')
-                        yield Select(
-                            [(f'{k} — {desc}', k) for k, desc in FULL_BUILD_PRESETS],
-                            value='all',
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='build-target-select',
-                            classes='field-select',
-                        )
-                    with Horizontal(classes='section-row'):
-                        yield Label('Container:', classes='field-label')
-                        yield Select(
-                            [
-                                ('Auto (native Linux / container elsewhere)', 'auto'),
-                                ('--docker (force Docker/Podman)', 'docker'),
-                                ('--native (force local Linux)', 'native'),
-                            ],
-                            value='auto',
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='build-container-select',
-                            classes='field-select',
-                        )
-                        yield Label('--jobs:', classes='field-label')
-                        yield Input(value='', placeholder='auto', id='build-jobs', classes='field-input')
-                    with Horizontal(classes='section-row'):
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--with-tx')
+                with VerticalScroll(id='build-controls', classes='tab-controls'):
+                    with Grid(classes='form-grid-2'):
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Mode:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('Unit Cross-Build (zig cc)', 'unit'),
+                                    ('Host Tools & Decoders', 'host'),
+                                    ('Full Image / Kernel', 'full'),
+                                ],
+                                value=self.initial_build_mode,
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='build-mode-select',
+                                classes='field-select',
+                            )
+                        with Horizontal(id='build-target-field', classes='field-pair'):
+                            yield Label('Target:', classes='field-label')
+                            yield Select(
+                                list(BUILD_TARGET_OPTIONS),
+                                value='all',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='build-target-select',
+                                classes='field-select',
+                            )
+                    yield Static('', id='build-mode-note', classes='inline-hint')
+                    with Grid(id='build-advanced-row', classes='form-grid-2'):
+                        with Horizontal(id='build-container-field', classes='field-pair'):
+                            yield Label('Runtime:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('Auto (native / container)', 'auto'),
+                                    ('Docker / Podman (--docker)', 'docker'),
+                                    ('Native Linux (--native)', 'native'),
+                                ],
+                                value='auto',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='build-container-select',
+                                classes='field-select',
+                            )
+                        with Horizontal(id='build-jobs-field', classes='field-pair'):
+                            yield Label('Jobs (--jobs):', classes='field-label')
+                            yield Input(
+                                value='',
+                                placeholder='auto',
+                                compact=True,
+                                id='build-jobs',
+                                classes='field-input',
+                            )
+                    with Grid(classes='switch-grid'):
+                        with Horizontal(id='build-with-tx-pair', classes='switch-pair'):
                             yield Switch(value=initial_tx, id='build-with-tx')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('Clean first')
+                            yield Label('Include TX (--with-tx)')
+                        with Horizontal(id='build-clean-pair', classes='switch-pair'):
                             yield Switch(value=False, id='build-clean')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('Dry-run')
+                            yield Label('Clean first (clean)')
+                        with Horizontal(id='build-dry-run-pair', classes='switch-pair'):
                             yield Switch(value=False, id='build-dry-run')
-                    yield Static('', id='build-pkg-summary', classes='feedback-box')
+                            yield Label('Preview only (dry-run)')
+                    yield Static('', id='build-pkg-summary', classes='feedback-inline')
                     yield Static('', id='build-cmd-preview', classes='cmd-preview')
                     with Horizontal(classes='action-bar'):
-                        yield Button('Run Build', variant='success', id='btn-build-run')
-                        yield Button('Cancel', variant='error', id='btn-build-cancel', disabled=True)
+                        yield Button('Run Build', variant='success', compact=True, id='btn-build-run')
+                        yield Button('Cancel', variant='error', compact=True, id='btn-build-cancel', disabled=True)
+                        yield Button('Next: OTA Deploy →', variant='primary', compact=True, id='btn-build-next-ota')
+                with Vertical(id='build-output', classes='tab-output'):
                     yield StatusBanner('Ready — configure build options and press Run Build.', id='build-banner')
                     yield RichLog(id='build-log', highlight=True, markup=False, wrap=True)
 
             # 3. OTA DEPLOY TAB
             with TabPane('3. OTA Deploy', id='tab-ota'):
-                with VerticalScroll(classes='tab-scroll'):
+                with VerticalScroll(id='ota-controls', classes='tab-controls'):
                     yield BudgetBar(id='ota-budget-bar')
                     yield SafetyGateList(id='ota-gates')
-                    with Horizontal(classes='section-row'):
-                        yield Label('Target Host:', classes='field-label')
-                        yield Input(value=self.initial_ota_host, id='ota-host', classes='field-input')
-                        yield Label('SSH Key:', classes='field-label')
-                        yield Input(value=str(self.initial_ssh_key), id='ota-key', classes='field-input-wide')
-                        yield Label('Scratch:', classes='field-label')
-                        yield Input(value=str(self.initial_scratch), id='ota-scratch', classes='field-input-wide')
-                    with Horizontal(classes='section-row'):
+                    with Grid(classes='form-grid-3'):
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Host:', classes='field-label')
+                            yield Input(
+                                value=self.initial_ota_host,
+                                compact=True,
+                                id='ota-host',
+                                classes='field-input',
+                            )
+                        with Horizontal(classes='field-pair'):
+                            yield Label('SSH Key:', classes='field-label')
+                            yield Input(
+                                value=str(self.initial_ssh_key),
+                                compact=True,
+                                id='ota-key',
+                                classes='field-input',
+                            )
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Scratch:', classes='field-label')
+                            yield Input(
+                                value=str(self.initial_scratch),
+                                compact=True,
+                                id='ota-scratch',
+                                classes='field-input',
+                            )
+                    yield Static('', id='ota-preflight-hint', classes='inline-hint')
+                    with Grid(classes='switch-grid'):
                         with Horizontal(classes='switch-pair'):
-                            yield Label('Prune unselected')
-                            yield Switch(value=False, id='ota-prune')
+                            yield Switch(value=initial_prune, id='ota-prune')
+                            yield Label('Prune (--prune-unselected)')
                         with Horizontal(classes='switch-pair'):
-                            yield Label('--no-reboot (safe stage)')
                             yield Switch(value=True, id='ota-no-reboot')
+                            yield Label('Safe stage (--no-reboot)')
                         with Horizontal(classes='switch-pair'):
-                            yield Label('--with-tx')
                             yield Switch(value=initial_tx, id='ota-with-tx')
+                            yield Label('Include TX (--with-tx)')
                         with Horizontal(classes='switch-pair'):
-                            yield Label('Dry-run')
                             yield Switch(value=False, id='ota-dry-run')
+                            yield Label('Preview only (dry-run)')
+                    yield Static('', id='ota-prune-warn', classes='prune-warn')
                     yield Static('', id='ota-cmd-preview', classes='cmd-preview')
                     with Horizontal(classes='action-bar'):
-                        yield Button('Pack SquashFS', variant='primary', id='btn-ota-pack')
-                        yield Button('Push OTA', variant='warning', id='btn-ota-push')
-                        yield Button('Build + Pack + Push', variant='warning', id='btn-ota-all')
-                        yield Button('Verify OTA Status', variant='default', id='btn-ota-verify')
-                        yield Button('Confirm Running OTA', variant='success', id='btn-ota-confirm')
-                        yield Button('Refresh Gates', variant='default', id='btn-ota-refresh')
-                        yield Button('Cancel', variant='error', id='btn-ota-cancel', disabled=True)
+                        yield Button('Pack SquashFS', variant='primary', compact=True, id='btn-ota-pack')
+                        yield Button('Push OTA', variant='warning', compact=True, id='btn-ota-push')
+                        yield Button('Build+Pack+Push', variant='warning', compact=True, id='btn-ota-all')
+                        yield Button('Cancel', variant='error', compact=True, id='btn-ota-cancel', disabled=True)
+                    with Horizontal(classes='action-bar'):
+                        yield Button('Verify Status', variant='default', compact=True, id='btn-ota-verify')
+                        yield Button('Confirm OTA', variant='success', compact=True, id='btn-ota-confirm')
+                        yield Button('Refresh Gates', variant='default', compact=True, id='btn-ota-refresh')
+                with Vertical(id='ota-output', classes='tab-output'):
                     yield StatusBanner(
                         'Ready — strictly delegates to `uv run tools/sandbox_deploy.py`.',
                         id='ota-banner',
@@ -344,150 +588,303 @@ class W1700KTuiApp(App[None]):
 
             # 4. SERIAL FLASH TAB
             with TabPane('4. Serial Flash', id='tab-serial'):
-                with VerticalScroll(classes='tab-scroll'):
-                    with Horizontal(classes='section-row'):
-                        yield Label('Workflow:', classes='field-label')
-                        yield Select(
-                            [
-                                ('init/flash.py — Flash / Update / Recovery', 'flash'),
-                                ('init/install.py — First-Time Backup & Install', 'install'),
-                                ('init/provision — Provision Per-Unit Rootfs', 'provision'),
-                            ],
-                            value='flash',
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='serial-tool-select',
-                            classes='field-select',
-                        )
-                        yield Label('Flash Target:', classes='field-label')
-                        yield Select(
-                            [
-                                ('--system (Kernel FIT + Rootfs)', 'system'),
-                                ('--rootfs (Rootfs only)', 'rootfs'),
-                                ('--fit (Kernel FIT only)', 'fit'),
-                                ('--loader (U-Boot loader)', 'loader'),
-                                ('--recovery (RAM recovery, write-free)', 'recovery'),
-                                ('--detect-only (Probe console state)', 'detect-only'),
-                                ('--bundle (w1700k-update.tar over SSH)', 'bundle'),
-                                ('--durable (Erase durable storage)', 'durable'),
-                            ],
-                            value='system',
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='serial-flash-action',
-                            classes='field-select',
-                        )
-                    with Horizontal(classes='section-row'):
-                        yield Label('Serial Port (115200 8N1):', classes='field-label')
-                        yield Select(
-                            [('auto — Auto-detect USB UART', 'auto')],
-                            value='auto',
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='serial-port-select',
-                            classes='field-select',
-                        )
-                        yield Button('Refresh Ports', variant='default', id='btn-serial-refresh')
-                        yield Label('Manual Override:', classes='field-label')
+                with VerticalScroll(id='serial-controls', classes='tab-controls'):
+                    with Grid(classes='form-grid-2'):
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Workflow:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('Flash / Update (flash.py)', 'flash'),
+                                    ('First-Time Install (install.py)', 'install'),
+                                    ('Provision Rootfs (provision)', 'provision'),
+                                ],
+                                value='flash',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='serial-tool-select',
+                                classes='field-select',
+                            )
+                        with Horizontal(id='serial-flash-action-field', classes='field-pair'):
+                            yield Label('Target:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('System (FIT + Rootfs)', 'system'),
+                                    ('Rootfs only (--rootfs)', 'rootfs'),
+                                    ('Kernel FIT (--fit)', 'fit'),
+                                    ('U-Boot loader (--loader)', 'loader'),
+                                    ('RAM recovery (read-only)', 'recovery'),
+                                    ('Detect only (probe)', 'detect-only'),
+                                    ('Update bundle (SSH)', 'bundle'),
+                                    ('Erase durable (--durable)', 'durable'),
+                                ],
+                                value='system',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='serial-flash-action',
+                                classes='field-select',
+                            )
+                    with Grid(id='serial-port-row', classes='form-grid-2'):
+                        with Horizontal(classes='field-pair'):
+                            yield Label('UART:', classes='field-label')
+                            yield Select(
+                                [('auto — Auto USB UART', 'auto')],
+                                value='auto',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='serial-port-select',
+                                classes='field-select',
+                            )
+                            yield Button('Scan', variant='default', compact=True, id='btn-serial-refresh', classes='field-inline-btn')
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Manual:', classes='field-label')
+                            yield Input(
+                                value='' if self.initial_uart == 'auto' else self.initial_uart,
+                                placeholder='/dev/ttyUSB0',
+                                compact=True,
+                                id='serial-port-manual',
+                                classes='field-input',
+                            )
+                    yield Static('', id='serial-port-hint', classes='inline-hint')
+                    with Grid(id='serial-net-row', classes='form-grid-3'):
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Host IP:', classes='field-label')
+                            yield Input(value=DEFAULT_HOST_IP, compact=True, id='serial-host-ip', classes='field-input')
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Device IP:', classes='field-label')
+                            yield Input(value=DEFAULT_DEVICE_IP, compact=True, id='serial-device-ip', classes='field-input')
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Xfer:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('tftp (UDP 69/7071)', 'tftp'),
+                                    ('serial (Kermit)', 'serial'),
+                                ],
+                                value='tftp',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='serial-transport',
+                                classes='field-select',
+                            )
+                    with Grid(classes='form-grid-2'):
+                        with Horizontal(id='serial-unit-field', classes='field-pair'):
+                            yield Label('Unit Serial:', classes='field-label')
+                            yield Input(
+                                value='',
+                                placeholder='optional (required for provision)',
+                                compact=True,
+                                id='serial-unit',
+                                classes='field-input',
+                            )
+                        with Horizontal(id='serial-auth-field', classes='field-pair'):
+                            yield Label('Auth Key:', classes='field-label')
+                            yield Input(
+                                value='',
+                                placeholder='default ~/.ssh/id_ed25519.pub',
+                                compact=True,
+                                id='serial-auth-key',
+                                classes='field-input',
+                            )
+                    with Horizontal(id='serial-bundle-field', classes='field-pair'):
+                        yield Label('Bundle/Image:', classes='field-label')
                         yield Input(
-                            value='' if self.initial_uart == 'auto' else self.initial_uart,
-                            placeholder='/dev/ttyUSB0',
-                            id='serial-port-manual',
+                            value='',
+                            placeholder='platform/build/images/w1700k-update.tar',
+                            compact=True,
+                            id='serial-bundle',
                             classes='field-input',
                         )
-                    with Horizontal(classes='section-row'):
-                        yield Label('Host IP:', classes='field-label')
-                        yield Input(value=DEFAULT_HOST_IP, id='serial-host-ip', classes='field-input')
-                        yield Label('Device IP:', classes='field-label')
-                        yield Input(value=DEFAULT_DEVICE_IP, id='serial-device-ip', classes='field-input')
-                        yield Label('Transport:', classes='field-label')
-                        yield Select(
-                            [
-                                ('tftp (UDP 69/7071)', 'tftp'),
-                                ('serial (Kermit loadb, no root)', 'serial'),
-                            ],
-                            value='tftp',
-                            allow_blank=False,
-                            type_to_search=False,
-                            id='serial-transport',
-                            classes='field-select',
-                        )
-                    with Horizontal(classes='section-row'):
-                        yield Label('Unit Serial:', classes='field-label')
-                        yield Input(value='', placeholder='optional (required for provision)', id='serial-unit', classes='field-input')
-                        yield Label('Bundle/Image:', classes='field-label')
-                        yield Input(value='', placeholder='platform/build/images/w1700k-update.tar', id='serial-bundle', classes='field-input-wide')
-                        yield Label('Auth Key:', classes='field-label')
-                        yield Input(value='', placeholder='default ~/.ssh/id_ed25519.pub', id='serial-auth-key', classes='field-input-wide')
-                    with Horizontal(classes='section-row'):
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--ssh')
+                    with Grid(classes='switch-grid'):
+                        with Horizontal(id='serial-ssh-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-ssh')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--no-boot')
+                            yield Label('Flash via SSH (--ssh)')
+                        with Horizontal(id='serial-no-boot-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-no-boot')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--no-rollback')
+                            yield Label('Skip boot (--no-boot)')
+                        with Horizontal(id='serial-no-rollback-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-no-rollback')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--backup-only')
+                            yield Label('No rollback (--no-rollback)')
+                        with Horizontal(id='serial-backup-only-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-backup-only')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--enable-ble')
+                            yield Label('Backup only (--backup-only)')
+                        with Horizontal(id='serial-enable-ble-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-enable-ble')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--enable-gps')
+                            yield Label('Enable BLE (--enable-ble)')
+                        with Horizontal(id='serial-enable-gps-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-enable-gps')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('--no-login-key')
+                            yield Label('Enable GPS (--enable-gps)')
+                        with Horizontal(id='serial-no-login-key-pair', classes='switch-pair'):
                             yield Switch(value=False, id='serial-no-login-key')
-                        with Horizontal(classes='switch-pair'):
-                            yield Label('Dry-run')
+                            yield Label('No login key (--no-login-key)')
+                        with Horizontal(id='serial-dry-run-pair', classes='switch-pair'):
                             yield Switch(value=True, id='serial-dry-run')
+                            yield Label('Preview only (dry-run)')
                     yield Static('', id='serial-cmd-preview', classes='cmd-preview')
                     with Horizontal(classes='action-bar'):
-                        yield Button('Run Serial Operation', variant='warning', id='btn-serial-run')
-                        yield Button('Cancel', variant='error', id='btn-serial-cancel', disabled=True)
+                        yield Button('Run Serial Op', variant='warning', compact=True, id='btn-serial-run')
+                        yield Button('Cancel', variant='error', compact=True, id='btn-serial-cancel', disabled=True)
+                with Vertical(id='serial-output', classes='tab-output'):
                     yield StatusBanner(
                         'Ready — Dry-run is enabled by default; live runs require confirmation.',
                         id='serial-banner',
                     )
                     yield RichLog(id='serial-log', highlight=True, markup=False, wrap=True)
 
-        yield Footer()
+        yield Footer(compact=True)
 
     def on_mount(self) -> None:
+        self._apply_responsive_classes(self.size.width)
+        self._pkg_row_width = self._compute_pkg_row_width()
         self._populate_package_list()
         self._refresh_serial_ports()
+        self._update_build_disclosure()
+        self._update_serial_disclosure()
         self._sync_all_views()
-        if self.initial_tab == 'tab-packages':
-            self.query_one('#pkg-list', PackageSelectionList).focus()
+        self.screen.scroll_y = 0
+        self._focus_active_tab_primary(self.initial_tab)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if not self.screen_stack:
+            return
+        self._apply_responsive_classes(event.size.width)
+        new_w = self._compute_pkg_row_width(event.size.width)
+        if new_w != self._pkg_row_width:
+            self._pkg_row_width = new_w
+            self._populate_package_list()
+        self.screen.scroll_y = 0
+
+    def _apply_responsive_classes(self, width: int) -> None:
+        if not self.screen_stack:
+            return
+        self.screen.set_class(width < 110, 'compact')
+        self.screen.set_class(width < 78, 'narrow')
+
+    def _compute_pkg_row_width(self, screen_width: int | None = None) -> int:
+        sw = screen_width if screen_width is not None else self.size.width
+        try:
+            pkg_list = self.query_one('#pkg-list', PackageSelectionList)
+            if pkg_list.content_size.width > 0:
+                # Reserve 2 cols for vertical scrollbar so rows never clip right
+                return max(56, pkg_list.content_size.width - 2)
+        except Exception:
+            pass
+        # TabPane padding(2) + list border(2) + list padding(2) + scrollbar(2) = 8
+        return max(56, (sw or 80) - 8)
 
     # ---- Navigation & global actions --------------------------------------------------------
+
+    def _focus_active_tab_primary(self, tab_id: str) -> None:
+        if not self.screen_stack or not self.is_running:
+            return
+        try:
+            tabs = self.query_one('#main-tabs', TabbedContent)
+            if tabs.active != tab_id:
+                return
+            pane = self.query_one(f'#{tab_id}', TabPane)
+            if self.focused is not None and pane in self.focused.ancestors_with_self:
+                return
+            self.screen.scroll_y = 0
+            if tab_id == 'tab-packages':
+                self.query_one('#pkg-list', PackageSelectionList).focus()
+            elif tab_id == 'tab-build':
+                self.query_one('#build-mode-select', Select).focus()
+            elif tab_id == 'tab-ota':
+                pack_btn = self.query_one('#btn-ota-pack', Button)
+                if not pack_btn.disabled:
+                    pack_btn.focus()
+                else:
+                    self.query_one('#ota-host', Input).focus()
+            elif tab_id == 'tab-serial':
+                self.query_one('#serial-tool-select', Select).focus()
+        except Exception:
+            pass
 
     def action_switch_tab(self, tab_id: str) -> None:
         tabs = self.query_one('#main-tabs', TabbedContent)
         tabs.active = tab_id
+        if self.screen_stack:
+            self.screen.scroll_y = 0
+        self._focus_active_tab_primary(tab_id)
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if not self.screen_stack or not self.is_running:
+            return
+        pane_id = event.pane.id if event.pane is not None else None
+        if pane_id and event.tabbed_content.active == pane_id:
+            self.screen.scroll_y = 0
+            self.call_after_refresh(self._focus_active_tab_primary, pane_id)
 
     def action_refresh_state(self) -> None:
         self._refresh_serial_ports()
         self._sync_all_views()
 
+    def action_show_help(self) -> None:
+        if isinstance(self.screen, HelpModal):
+            return
+        self.push_screen(HelpModal())
+
+    def action_focus_pkg_filter(self) -> None:
+        tabs = self.query_one('#main-tabs', TabbedContent)
+        if tabs.active != 'tab-packages':
+            return
+        row = self.query_one('#pkg-filter-row', Horizontal)
+        row.display = True
+        self.query_one('#pkg-filter', Input).focus()
+
+    def action_handle_escape(self) -> None:
+        tabs = self.query_one('#main-tabs', TabbedContent)
+        if tabs.active == 'tab-packages':
+            row = self.query_one('#pkg-filter-row', Horizontal)
+            filt = self.query_one('#pkg-filter', Input)
+            if row.display or self._pkg_filter:
+                self._pkg_filter = ''
+                with filt.prevent(Input.Changed):
+                    filt.value = ''
+                row.display = False
+                self._populate_package_list()
+                self.query_one('#pkg-list', PackageSelectionList).focus()
+                return
+
     async def on_unmount(self) -> None:
+        for timer in list(self._channel_timers.values()):
+            timer.stop()
+        self._channel_timers.clear()
         await self._build_runner.cancel()
         await self._ota_runner.cancel()
         await self._serial_runner.cancel()
 
     # ---- Package selection state ------------------------------------------------------------
 
+    def _filtered_packages(self) -> list[PackageInfo]:
+        pkgs = self.catalog.list_packages()
+        q = self._pkg_filter.strip().lower()
+        if not q:
+            return pkgs
+        return [
+            p for p in pkgs
+            if q in p.id.lower()
+            or q in p.name.lower()
+            or q in p.category.lower()
+            or q in p.description.lower()
+        ]
+
     def _populate_package_list(self) -> None:
         pkg_list = self.query_one('#pkg-list', PackageSelectionList)
-        pkgs = self.catalog.list_packages()
-        full_budget = self.catalog.estimate_squashfs_budget([p.id for p in pkgs])
+        all_pkgs = self.catalog.list_packages()
+        visible_pkgs = self._filtered_packages()
+        full_budget = self.catalog.estimate_squashfs_budget([p.id for p in all_pkgs])
         per_pkg = full_budget.per_package_bytes
-        required_ids = {pkg.id for pkg in pkgs if pkg.required}
+        required_ids = {pkg.id for pkg in all_pkgs if pkg.required}
+        row_w = self._pkg_row_width
+
+        self.query_one('#pkg-list-header', Static).update(format_package_header(row_w))
+
+        prev_pkg_id = pkg_list.highlighted_package_id
         selections: list[Selection[str]] = []
-        for pkg in pkgs:
+        for pkg in visible_pkgs:
             selected = pkg.id in self.selected_ids or pkg.required
             size_val = (
                 full_budget.base_bytes if pkg.id == 'base'
@@ -495,37 +892,112 @@ class W1700KTuiApp(App[None]):
             )
             selections.append(
                 Selection(
-                    format_package_row(pkg, size_val),
+                    format_package_row(pkg, size_val, width=row_w),
                     pkg.id,
                     initial_state=selected,
                     id=f'pkg-opt-{pkg.id}',
                     disabled=False,
                 )
             )
-        prev_highlighted = pkg_list.highlighted
+        self._visible_pkg_ids = [pkg.id for pkg in visible_pkgs]
         pkg_list.set_required_ids(required_ids)
         with pkg_list.prevent(SelectionList.SelectedChanged, SelectionList.SelectionToggled):
             pkg_list.clear_options()
             pkg_list.add_options(selections)
-        if prev_highlighted is not None and 0 <= prev_highlighted < len(selections):
-            pkg_list.highlighted = prev_highlighted
-        else:
-            first_optional = next((idx for idx, pkg in enumerate(pkgs) if not pkg.required), 0 if pkgs else None)
-            if first_optional is not None:
+
+        if selections:
+            if prev_pkg_id and prev_pkg_id in self._visible_pkg_ids:
+                pkg_list.highlighted = self._visible_pkg_ids.index(prev_pkg_id)
+            else:
+                first_optional = next(
+                    (idx for idx, pkg in enumerate(visible_pkgs) if not pkg.required),
+                    0,
+                )
                 pkg_list.highlighted = first_optional
+            self._update_package_detail(pkg_list.highlighted_package_id)
+        else:
+            self.query_one('#pkg-detail', Static).update(
+                Text(f'No packages match filter "{self._pkg_filter}". Press Esc to clear.', style='bold yellow')
+            )
 
     def _sync_package_list(self) -> None:
         pkg_list = self.query_one('#pkg-list', PackageSelectionList)
-        pkgs = self.catalog.list_packages()
-        if pkg_list.option_count != len(pkgs):
+        visible_pkgs = self._filtered_packages()
+        if pkg_list.option_count != len(visible_pkgs):
             self._populate_package_list()
             return
         with pkg_list.prevent(SelectionList.SelectedChanged, SelectionList.SelectionToggled):
-            for pkg in pkgs:
+            for pkg in visible_pkgs:
                 if pkg.id in self.selected_ids or pkg.required:
                     pkg_list.select(pkg.id)
                 else:
                     pkg_list.deselect(pkg.id)
+
+    def _update_package_detail(self, pkg_id: str | None) -> None:
+        detail_widget = self.query_one('#pkg-detail', Static)
+        if not pkg_id:
+            detail_widget.update('')
+            return
+        pkg = self.catalog.get_package(pkg_id)
+        if pkg is None:
+            detail_widget.update('')
+            return
+        avail_w = max(60, self.size.width - 6)
+        head_main = f'{pkg.name} ({pkg.id})'
+        meta_parts = [f'Ports: {pkg.ports_display}', f'Depends: {pkg.depends_display}']
+        if pkg.recommends:
+            meta_parts.append(f'Rec: {", ".join(pkg.recommends)}')
+        meta_str = ' · ' + ' · '.join(meta_parts)
+        if len(head_main) + len(meta_str) > avail_w:
+            meta_str = meta_str[: max(0, avail_w - len(head_main) - 1)] + '…' if len(head_main) < avail_w - 2 else ''
+            if len(head_main) > avail_w:
+                head_main = head_main[: avail_w - 1] + '…'
+        out = Text()
+        out.append(head_main, style='bold')
+        if meta_str:
+            out.append(meta_str, style='dim')
+        desc = pkg.description or 'No description provided.'
+        out.append('\n' + (desc if len(desc) <= avail_w else desc[: avail_w - 1] + '…'))
+        if pkg.required:
+            note = 'Locked required core package — cannot be unchecked.'
+            note_style = 'bold yellow'
+        elif pkg.radio_owner:
+            note = 'Single runtime /dev/w1700k-sdr owner — stop conflicting RF services first.'
+            note_style = 'cyan'
+        elif pkg.opt_in:
+            note = 'Opt-in TX service (--with-tx); boot-disabled and loopback-only by default.'
+            note_style = 'magenta'
+        else:
+            note = f'Category: {pkg.category} · Optional service (Space/Enter to toggle).'
+            note_style = 'dim'
+        out.append('\n')
+        out.append(note if len(note) <= avail_w else note[: avail_w - 1] + '…', style=note_style)
+        detail_widget.update(out)
+
+    def _update_profile_detail(self) -> None:
+        prof = self.catalog.get_profile(self.active_profile)
+        if prof is None:
+            return
+        detail_widget = self.query_one('#pkg-detail', Static)
+        out = Text()
+        out.append(f'Profile: {prof.name} ({prof.id})', style='bold')
+        out.append(f' · {len(prof.packages)} packages\n', style='dim')
+        out.append(prof.description or 'Custom package selection.')
+        out.append('\nPress Space/Enter to pick a profile preset, or Tab/Down into the package list.', style='dim')
+        detail_widget.update(out)
+
+    def _auto_sync_prune_switch(self, notes: list[str]) -> None:
+        if self._prune_user_overridden:
+            return
+        prune_sw = self.query_one('#ota-prune', Switch)
+        has_unselected = bool(self._unselected_optional_rx())
+        if has_unselected and not prune_sw.value:
+            with prune_sw.prevent(Switch.Changed):
+                prune_sw.value = True
+            notes.append('Enabled --prune-unselected so excluded packages are omitted from SquashFS.')
+        elif not has_unselected and prune_sw.value:
+            with prune_sw.prevent(Switch.Changed):
+                prune_sw.value = False
 
     def apply_profile(self, profile_id: str) -> None:
         prof = self.catalog.get_profile(profile_id)
@@ -542,6 +1014,7 @@ class W1700KTuiApp(App[None]):
             notes.append(f'Auto-added dependencies: {", ".join(self.selection_result.auto_added)}.')
         if self.selection_result.warnings:
             notes.extend(self.selection_result.warnings)
+        self._auto_sync_prune_switch(notes)
         self._feedback_message = ' '.join(notes)
         self._sync_tx_switches(self.catalog.selection_includes_tx(self.selected_ids))
         self._sync_all_views()
@@ -552,7 +1025,8 @@ class W1700KTuiApp(App[None]):
             return
         if pkg.required:
             self._feedback_message = f'Required package cannot be deselected: {pkg.id} ({pkg.name}).'
-            self.query_one('#pkg-feedback', Static).update(self._feedback_message)
+            self.query_one('#pkg-feedback', Static).update(Text(self._feedback_message))
+            self._update_package_detail(pkg_id)
             return
 
         notes: list[str] = []
@@ -599,6 +1073,7 @@ class W1700KTuiApp(App[None]):
         with prof_select.prevent(Select.Changed):
             prof_select.value = matched_profile
 
+        self._auto_sync_prune_switch(notes)
         self._feedback_message = ' '.join(notes)
         self._sync_tx_switches(self.catalog.selection_includes_tx(self.selected_ids))
         self._sync_all_views()
@@ -611,12 +1086,134 @@ class W1700KTuiApp(App[None]):
         with ota_tx.prevent(Switch.Changed):
             ota_tx.value = enabled
 
+    # ---- Progressive disclosure -------------------------------------------------------------
+
+    def _update_build_disclosure(self) -> None:
+        mode = str(self.query_one('#build-mode-select', Select).value)
+        is_unit = mode == 'unit'
+        is_full = mode == 'full'
+
+        self.query_one('#build-target-field').display = is_full
+        self.query_one('#build-target-select', Select).display = is_full
+
+        self.query_one('#build-advanced-row').display = not is_unit
+        self.query_one('#build-container-field').display = not is_unit
+        self.query_one('#build-container-select', Select).display = not is_unit
+        self.query_one('#build-jobs-field').display = not is_unit
+        self.query_one('#build-jobs', Input).display = not is_unit
+
+        self.query_one('#build-clean-pair').display = not is_unit
+        self.query_one('#build-clean', Switch).display = not is_unit
+
+        notes = {
+            'unit': 'Cross-compiling AArch64 unit binaries via zig cc (uses selected packages from Tab 1).',
+            'host': 'Compiling native host IQ tools & protocol decoders via build.py host.',
+            'full': 'Running full Buildroot / Linux kernel / SquashFS / image pipeline via build.py.',
+        }
+        self.query_one('#build-mode-note', Static).update(Text(notes.get(mode, '')))
+
+    def _update_serial_disclosure(self) -> None:
+        tool = str(self.query_one('#serial-tool-select', Select).value)
+        flash_action = str(self.query_one('#serial-flash-action', Select).value)
+        flash_ssh = self.query_one('#serial-ssh', Switch).value
+
+        is_flash = tool == 'flash'
+        is_install = tool == 'install'
+        is_provision = tool == 'provision'
+
+        self.query_one('#serial-flash-action-field').display = is_flash
+        self.query_one('#serial-flash-action', Select).display = is_flash
+
+        show_port_net = not is_provision
+        self.query_one('#serial-port-row').display = show_port_net
+        self.query_one('#serial-port-select', Select).display = show_port_net
+        self.query_one('#btn-serial-refresh', Button).display = show_port_net
+        self.query_one('#serial-port-manual', Input).display = show_port_net
+        self.query_one('#serial-port-hint', Static).display = show_port_net
+
+        self.query_one('#serial-net-row').display = show_port_net
+        self.query_one('#serial-host-ip', Input).display = show_port_net
+        self.query_one('#serial-device-ip', Input).display = show_port_net
+        self.query_one('#serial-transport', Select).display = show_port_net
+
+        show_bundle = is_flash and flash_action == 'bundle'
+        self.query_one('#serial-bundle-field').display = show_bundle
+        self.query_one('#serial-bundle', Input).display = show_bundle
+
+        unit_in = self.query_one('#serial-unit', Input)
+        if is_provision:
+            unit_in.placeholder = 'REQUIRED for provision (e.g. SN0001)'
+        elif is_install:
+            unit_in.placeholder = 'optional (--expect-serial)'
+        else:
+            unit_in.placeholder = 'optional (--unit)'
+
+        show_ssh = is_flash and flash_action in ('rootfs', 'loader')
+        show_no_boot = is_flash and not flash_ssh and flash_action not in ('bundle', 'detect-only')
+        show_no_rb = is_flash and (flash_action == 'bundle' or (flash_ssh and flash_action == 'rootfs'))
+
+        for pair_id, sw_id, visible in (
+            ('#serial-ssh-pair', '#serial-ssh', show_ssh),
+            ('#serial-no-boot-pair', '#serial-no-boot', show_no_boot),
+            ('#serial-no-rollback-pair', '#serial-no-rollback', show_no_rb),
+            ('#serial-backup-only-pair', '#serial-backup-only', is_install),
+            ('#serial-enable-ble-pair', '#serial-enable-ble', is_install),
+            ('#serial-enable-gps-pair', '#serial-enable-gps', is_install),
+            ('#serial-no-login-key-pair', '#serial-no-login-key', True),
+            ('#serial-dry-run-pair', '#serial-dry-run', True),
+        ):
+            self.query_one(pair_id).display = visible
+            self.query_one(sw_id, Switch).display = visible
+
+    # ---- View synchronization ---------------------------------------------------------------
+
+    def _refresh_ota_preflight_hints(self) -> None:
+        key_raw = self.query_one('#ota-key', Input).value.strip()
+        scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
+        scratch_path = Path(scratch_raw).expanduser() if scratch_raw else self.initial_scratch
+        key_ok = bool(key_raw) and Path(key_raw).expanduser().is_file()
+        unit_ok = (scratch_path / 'rootfs_new_unit').is_dir()
+
+        hint = Text()
+        if key_ok:
+            hint.append('✓ SSH key found', style='green')
+        else:
+            hint.append('⚠ SSH key missing — check --key path', style='bold yellow')
+        hint.append('  |  ', style='dim')
+        if unit_ok:
+            hint.append('✓ scratch/rootfs_new_unit ready', style='green')
+        else:
+            hint.append(
+                '⚠ rootfs_new_unit missing — run sandbox bootstrap or set --scratch',
+                style='bold yellow',
+            )
+        self.query_one('#ota-preflight-hint', Static).update(hint)
+
+        unselected = self._unselected_optional_rx()
+        prune_on = self.query_one('#ota-prune', Switch).value
+        warn_widget = self.query_one('#ota-prune-warn', Static)
+        if unselected and not prune_on:
+            sample = ', '.join(unselected[:4]) + ('…' if len(unselected) > 4 else '')
+            warn_widget.update(
+                Text(
+                    f'⚠ Prune OFF: {len(unselected)} unselected package(s) ({sample}) '
+                    'may remain in scratch unless --prune-unselected is enabled.',
+                    style='bold yellow',
+                )
+            )
+            warn_widget.display = True
+        else:
+            warn_widget.display = False
+
     def _sync_all_views(self) -> None:
         self.budget_report = self.catalog.estimate_squashfs_budget(self.selection_result.resolved_ids)
         self._sync_package_list()
         self.query_one('#pkg-budget-bar', BudgetBar).update_budget(self.budget_report)
         self.query_one('#ota-budget-bar', BudgetBar).update_budget(self.budget_report)
-        self.query_one('#pkg-feedback', Static).update(self._feedback_message)
+        self.query_one('#pkg-feedback', Static).update(Text(self._feedback_message))
+
+        pkg_list = self.query_one('#pkg-list', PackageSelectionList)
+        self._update_package_detail(pkg_list.highlighted_package_id)
 
         # Enforce hard 7,618,560 B NAND UBI cap: disable Pack/OTA buttons when over cap!
         over_cap = self.budget_report.exceeds_cap or bool(self.selection_result.conflicts)
@@ -628,12 +1225,14 @@ class W1700KTuiApp(App[None]):
         # Update build package summary
         targets = self.catalog.build_targets_for(self.selection_result.resolved_ids)
         self.query_one('#build-pkg-summary', Static).update(
-            f'Selected profile: {self.active_profile} | '
-            f'Packages ({len(self.selection_result.resolved_ids)}): {", ".join(self.selection_result.resolved_ids)} | '
-            f'Targets: {", ".join(targets) or "none"}'
+            Text(
+                f'Profile: {self.active_profile} · '
+                f'Packages ({len(self.selection_result.resolved_ids)}): {", ".join(self.selection_result.resolved_ids)} · '
+                f'Targets: {", ".join(targets) or "none"}'
+            )
         )
 
-        # Refresh OTA safety gates
+        # Refresh OTA safety gates & pre-flight prerequisite hints
         scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
         scratch_path = Path(scratch_raw) if scratch_raw else self.initial_scratch
         gates = inspect_ota_safety_gates(
@@ -643,6 +1242,7 @@ class W1700KTuiApp(App[None]):
             rollback_threshold=self.budget_report.rollback_threshold,
         )
         self.query_one('#ota-gates', SafetyGateList).update_gates(gates)
+        self._refresh_ota_preflight_hints()
 
         # Update all three live command previews
         self._refresh_build_preview()
@@ -726,29 +1326,61 @@ class W1700KTuiApp(App[None]):
         preview = self.query_one('#build-cmd-preview', Static)
         try:
             spec = self.current_build_spec()
-            preview.update(f'Command preview: {spec.display}')
+            preview.update(Text(f'Command: {spec.display}'))
         except ValueError as exc:
-            preview.update(f'[bold red]Invalid build option:[/] {exc}')
+            preview.update(Text.assemble(('Invalid build option: ', 'bold red'), (str(exc), '')))
 
     def _refresh_ota_preview(self) -> None:
         preview = self.query_one('#ota-cmd-preview', Static)
+        action = self._ota_preview_action
         try:
-            pack_spec = self.current_ota_spec('pack')
-            push_spec = self.current_ota_spec('push')
-            preview.update(
-                f'Pack preview: {pack_spec.display}\n'
-                f'Push preview: {push_spec.display}'
-            )
+            if action in ('verify', 'confirm'):
+                spec = ota_verify_command(
+                    target_ip=self.query_one('#ota-host', Input).value,
+                    key_path=self.query_one('#ota-key', Input).value,
+                    confirm=(action == 'confirm'),
+                    root=self.root,
+                )
+            else:
+                spec = self.current_ota_spec(action)
+            label_map = {
+                'pack': 'Pack',
+                'push': 'Push',
+                'all': 'Build+Pack+Push',
+                'verify': 'Verify',
+                'confirm': 'Confirm',
+            }
+            preview.update(Text(f'{label_map.get(action, "OTA")} preview: {spec.display}'))
         except ValueError as exc:
-            preview.update(f'[bold red]Invalid OTA option:[/] {exc}')
+            preview.update(Text.assemble(('Invalid OTA option: ', 'bold red'), (str(exc), '')))
 
     def _refresh_serial_preview(self) -> None:
         preview = self.query_one('#serial-cmd-preview', Static)
+        unit_in = self.query_one('#serial-unit', Input)
+        bundle_in = self.query_one('#serial-bundle', Input)
+        unit_in.remove_class('field-required-missing')
+        bundle_in.remove_class('field-required-missing')
+
+        tool = str(self.query_one('#serial-tool-select', Select).value)
+        flash_action = str(self.query_one('#serial-flash-action', Select).value)
+        if tool == 'provision' and not unit_in.value.strip():
+            unit_in.add_class('field-required-missing')
+            preview.update(
+                Text('Enter Unit Serial above to enable provision (e.g. SN0001).', style='bold yellow')
+            )
+            return
+        if tool == 'flash' and flash_action == 'bundle' and not bundle_in.value.strip():
+            bundle_in.add_class('field-required-missing')
+            preview.update(
+                Text('Enter Bundle/Image path above to enable bundle flash.', style='bold yellow')
+            )
+            return
+
         try:
             spec = self.current_serial_spec()
-            preview.update(f'Command preview: {spec.display}')
+            preview.update(Text(f'Command: {spec.display}'))
         except ValueError as exc:
-            preview.update(f'[bold red]Invalid serial option:[/] {exc}')
+            preview.update(Text.assemble(('Invalid serial option: ', 'bold red'), (str(exc), '')))
 
     def _refresh_serial_ports(self) -> None:
         ports = (
@@ -757,10 +1389,11 @@ class W1700KTuiApp(App[None]):
             else discover_serial_ports(self.root)
         )
         self._discovered_ports = ports
-        options: list[tuple[str, str]] = [('auto — Auto-detect USB UART', 'auto')]
+        options: list[tuple[str, str]] = [('auto — Auto USB UART', 'auto')]
         for dev, desc, is_usb in ports:
             tag = ' [USB]' if is_usb else ''
-            label = f'{dev} — {desc}{tag}' if desc else f'{dev}{tag}'
+            short_desc = (desc[:18] + '…') if desc and len(desc) > 19 else desc
+            label = f'{dev} — {short_desc}{tag}' if short_desc else f'{dev}{tag}'
             options.append((label, dev))
         sel = self.query_one('#serial-port-select', Select)
         current = sel.value
@@ -773,6 +1406,19 @@ class W1700KTuiApp(App[None]):
                 sel.value = self.initial_uart
             else:
                 sel.value = 'auto'
+
+        port_hint = self.query_one('#serial-port-hint', Static)
+        if not ports:
+            port_hint.update(
+                Text(
+                    '⚠ 0 USB UARTs found — plug in adapter or enter Manual override (115200 8N1).',
+                    style='bold yellow',
+                )
+            )
+        else:
+            port_hint.update(
+                Text(f'✓ {len(ports)} USB UART port(s) detected ({ports[0][0]} · 115200 8N1).', style='green')
+            )
 
     # ---- Textual Event Handlers -------------------------------------------------------------
 
@@ -791,6 +1437,34 @@ class W1700KTuiApp(App[None]):
         if isinstance(focused, OptionList) and not isinstance(focused, SelectionList):
             focused.action_select()
 
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        if not self.is_running or not self.screen_stack:
+            return
+        widget = event.widget
+        wid = widget.id or ''
+        try:
+            if wid in OTA_BUTTON_ACTION_MAP:
+                self._ota_preview_action = OTA_BUTTON_ACTION_MAP[wid]
+                self._refresh_ota_preview()
+            elif wid == 'pkg-profile-select':
+                self._update_profile_detail()
+            elif wid == 'pkg-list':
+                self._update_package_detail(self.query_one('#pkg-list', PackageSelectionList).highlighted_package_id)
+        except Exception:
+            pass
+
+    def on_selection_list_selection_highlighted(
+        self, event: SelectionList.SelectionHighlighted[str]
+    ) -> None:
+        if event.selection_list.id == 'pkg-list' and event.selection.value is not None:
+            self._update_package_detail(str(event.selection.value))
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == 'pkg-list' and event.option is not None:
+            val = getattr(event.option, 'value', None)
+            if val is not None:
+                self._update_package_detail(str(val))
+
     def on_selection_list_selection_toggled(self, event: SelectionList.SelectionToggled[str]) -> None:
         if event.selection_list.id == 'pkg-list' and event.selection.value is not None:
             self.toggle_package(str(event.selection.value))
@@ -803,30 +1477,64 @@ class W1700KTuiApp(App[None]):
             val = str(event.value)
             if val != 'custom':
                 self.apply_profile(val)
-        elif sid in ('build-mode-select', 'build-target-select', 'build-container-select'):
+                self._update_profile_detail()
+        elif sid == 'build-mode-select':
+            self._update_build_disclosure()
             self._refresh_build_preview()
-        elif sid in ('serial-tool-select', 'serial-flash-action', 'serial-port-select', 'serial-transport'):
+        elif sid in ('build-target-select', 'build-container-select'):
+            self._refresh_build_preview()
+        elif sid in ('serial-tool-select', 'serial-flash-action'):
+            self._update_serial_disclosure()
+            self._refresh_serial_preview()
+        elif sid in ('serial-port-select', 'serial-transport'):
             self._refresh_serial_preview()
 
     def on_switch_changed(self, event: Switch.Changed) -> None:
         sw_id = event.switch.id or ''
+        if sw_id in ('build-with-tx', 'ota-with-tx'):
+            want_tx = bool(event.value)
+            has_tx = self.catalog.selection_includes_tx(self.selected_ids)
+            if want_tx != has_tx:
+                self.toggle_package('tx')
+            else:
+                self._sync_tx_switches(want_tx)
+                self._refresh_build_preview()
+                self._refresh_ota_preview()
+            return
+        if sw_id == 'ota-prune':
+            self._prune_user_overridden = True
+            self._refresh_ota_preflight_hints()
+            self._refresh_ota_preview()
+            return
         if sw_id.startswith('build-'):
             self._refresh_build_preview()
         elif sw_id.startswith('ota-'):
             self._refresh_ota_preview()
+        elif sw_id == 'serial-ssh':
+            self._update_serial_disclosure()
+            self._refresh_serial_preview()
         elif sw_id.startswith('serial-'):
             self._refresh_serial_preview()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         in_id = event.input.id or ''
+        if in_id == 'pkg-filter':
+            self._pkg_filter = event.value
+            self._populate_package_list()
+            return
         if in_id.startswith('build-'):
             self._refresh_build_preview()
         elif in_id.startswith('ota-'):
+            self._refresh_ota_preflight_hints()
             self._refresh_ota_preview()
             if in_id == 'ota-scratch':
                 self._sync_all_views()
         elif in_id.startswith('serial-'):
             self._refresh_serial_preview()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == 'pkg-filter':
+            self.query_one('#pkg-list', PackageSelectionList).focus()
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ''
@@ -839,7 +1547,11 @@ class W1700KTuiApp(App[None]):
                 self.toggle_package(pkg_id)
             return
         if bid == 'btn-pkg-reset':
+            self._prune_user_overridden = False
             self.apply_profile('default')
+            return
+        if bid == 'btn-pkg-next-build':
+            self.action_switch_tab('tab-build')
             return
 
         # Build tab
@@ -849,8 +1561,14 @@ class W1700KTuiApp(App[None]):
         if bid == 'btn-build-cancel':
             await self._build_runner.cancel()
             return
+        if bid == 'btn-build-next-ota':
+            self.action_switch_tab('tab-ota')
+            return
 
         # OTA tab
+        if bid in OTA_BUTTON_ACTION_MAP:
+            self._ota_preview_action = OTA_BUTTON_ACTION_MAP[bid]
+            self._refresh_ota_preview()
         if bid == 'btn-ota-refresh':
             self._sync_all_views()
             return
@@ -987,6 +1705,11 @@ class W1700KTuiApp(App[None]):
             exclusive=True,
         )
 
+    def _stop_channel_timer(self, channel: str) -> None:
+        timer = self._channel_timers.pop(channel, None)
+        if timer is not None:
+            timer.stop()
+
     async def _run_channel_command(self, channel: str, spec: CommandSpec, *, dry_run: bool) -> RunResult:
         runner_map = {
             'build': self._build_runner,
@@ -1000,22 +1723,35 @@ class W1700KTuiApp(App[None]):
 
         log.clear()
         log.write(f'>>> {spec.display}')
-        banner.set_state('running', f'Running: {spec.label} ...')
+        start_t = time.monotonic()
+        banner.set_state('running', f'Running: {spec.label} (0s)… — Cancel to stop')
+        banner.scroll_visible(animate=False)
+        log.scroll_visible(animate=False)
         cancel_btn.disabled = False
         self._set_channel_buttons_busy(channel, True)
+
+        self._stop_channel_timer(channel)
+
+        def _tick_elapsed() -> None:
+            elapsed = int(time.monotonic() - start_t)
+            banner.set_state('running', f'Running: {spec.label} ({elapsed}s)… — Cancel to stop')
+
+        self._channel_timers[channel] = self.set_interval(1.0, _tick_elapsed)
 
         try:
             result = await runner.run(spec, log.write, dry_run=dry_run)
         finally:
+            self._stop_channel_timer(channel)
             cancel_btn.disabled = True
             self._set_channel_buttons_busy(channel, False)
 
+        elapsed_total = int(time.monotonic() - start_t)
         if result.dry_run:
             banner.set_state('warn', f'DRY-RUN COMPLETE (exit 0): {spec.label}')
         elif result.cancelled:
-            banner.set_state('warn', f'CANCELLED (exit {result.returncode}): {spec.label}')
+            banner.set_state('warn', f'CANCELLED after {elapsed_total}s (exit {result.returncode}): {spec.label}')
         elif result.returncode == 0:
-            banner.set_state('ok', f'SUCCESS (exit 0): {spec.label}')
+            banner.set_state('ok', f'SUCCESS in {elapsed_total}s (exit 0): {spec.label}')
         else:
             extra = f' — {result.error}' if result.error else ''
             banner.set_state('fail', f'FAILED (exit {result.returncode}): {spec.label}{extra}')

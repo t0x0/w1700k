@@ -18,7 +18,7 @@ import sys
 import tempfile
 from typing import Iterable
 
-from .catalog import ROLLBACK_SAFE_THRESHOLD, ROOT, ROOTFS_HARD_CAP
+from .catalog import ROLLBACK_SAFE_THRESHOLD, ROOT, ROOTFS_HARD_CAP, format_bytes
 
 HOST_RE = re.compile(r'^[A-Za-z0-9._:-]+$')
 SERIAL_RE = re.compile(r'^[A-Za-z0-9._:/\\-]+$')
@@ -187,16 +187,16 @@ def inspect_ota_safety_gates(
     if unit_dir.is_dir():
         gates.append(SafetyGateStatus(
             id='ownership',
-            label='1. Ownership (-all-root & 100% root/root)',
+            label='1. Ownership',
             status='pass',
-            detail=f'Staging tree present; sandbox_deploy.py enforces -all-root & unsquashfs -ll',
+            detail='Staging tree ready (-all-root & root/root verified on pack)',
         ))
     else:
         gates.append(SafetyGateStatus(
             id='ownership',
-            label='1. Ownership (-all-root & 100% root/root)',
+            label='1. Ownership',
             status='pending',
-            detail=f'Staging dir not found ({unit_dir}); enforced on pack/push',
+            detail='No rootfs_new_unit — run sandbox bootstrap or point --scratch to initialized tree',
         ))
 
     # Gate 2: Provisioned authorized_keys & network.conf byte-for-byte match
@@ -211,9 +211,9 @@ def inspect_ota_safety_gates(
             if auth_ok and net_ok:
                 gates.append(SafetyGateStatus(
                     id='provisioned',
-                    label='2. Provisioned authorized_keys & network.conf',
+                    label='2. Provisioned',
                     status='pass',
-                    detail='Staging matches provisioned backups byte-for-byte',
+                    detail='authorized_keys & network.conf match backups byte-for-byte',
                 ))
             else:
                 bad = []
@@ -223,52 +223,55 @@ def inspect_ota_safety_gates(
                     bad.append('network.conf')
                 gates.append(SafetyGateStatus(
                     id='provisioned',
-                    label='2. Provisioned authorized_keys & network.conf',
+                    label='2. Provisioned',
                     status='fail',
-                    detail=f'Mismatch in {", ".join(bad)} vs {prov}',
+                    detail=f'Mismatch in {", ".join(bad)} vs {prov.name}/',
                 ))
         else:
             gates.append(SafetyGateStatus(
                 id='provisioned',
-                label='2. Provisioned authorized_keys & network.conf',
+                label='2. Provisioned',
                 status='warn',
-                detail='Backups exist; staging rootfs tree missing provisioned files',
+                detail='Backups found; staging rootfs missing provisioned files',
             ))
     else:
         gates.append(SafetyGateStatus(
             id='provisioned',
-            label='2. Provisioned authorized_keys & network.conf',
+            label='2. Provisioned',
             status='pending',
-            detail=f'No provisioned backups in {prov} yet (checked on pack/push)',
+            detail='No provisioned backups yet (verified byte-for-byte on pack/push)',
         ))
 
-    # Gate 3: Size <= 7,618,560 B (plus rollback threshold <= 5.5 MiB)
+    # Gate 3: Size <= 7,618,560 B (plus rollback threshold <= 5.25 MiB / 5.50 MB)
     disk_size = img.stat().st_size if img.is_file() else None
     effective = max(projected_bytes, disk_size) if disk_size is not None else projected_bytes
+    cap_str = format_bytes(hard_limit)
+    rb_str = format_bytes(rollback_threshold)
+    rb_mb = f'{rollback_threshold / 1_000_000:.2f} MB'
     if effective > hard_limit:
         gates.append(SafetyGateStatus(
             id='size',
-            label=f'3. SquashFS Size <= {hard_limit:,} B',
+            label=f'3. Size <= {cap_str}',
             status='fail',
-            detail=f'{effective:,} B exceeds NAND UBI cap by {effective - hard_limit:,} B (Pack/OTA disabled)',
+            detail=f'{format_bytes(effective)} OVER cap by {format_bytes(effective - hard_limit)} (Pack/OTA blocked)',
         ))
     elif effective > rollback_threshold:
         gates.append(SafetyGateStatus(
             id='size',
-            label=f'3. SquashFS Size <= {hard_limit:,} B',
+            label=f'3. Size <= {cap_str}',
             status='warn',
             detail=(
-                f'{effective:,} B fits UBI cap, but exceeds ~5.5 MiB W25N04LV rollback margin '
-                f'(headroom {hard_limit - effective:,} B)'
+                f'{format_bytes(effective)} fits cap, above {rb_str} ({rb_mb}) rollback margin '
+                f'(+{format_bytes(hard_limit - effective)} UBI)'
             ),
         ))
     else:
-        detail = f'Projected {projected_bytes:,} B <= {hard_limit:,} B (rollback-safe)'
+        detail = f'Projected {format_bytes(projected_bytes)} <= {cap_str} (rollback-safe)'
         if disk_size is not None:
-            detail = f'Packed {disk_size:,} B / Projected {projected_bytes:,} B (rollback-safe)'
+            detail = f'Packed {format_bytes(disk_size)} / Projected {format_bytes(projected_bytes)} (rollback-safe)'
         gates.append(SafetyGateStatus(
             id='size',
-            label=f'3. SquashFS Size <= {hard_limit:,} B',
+            label=f'3. Size <= {cap_str}',
             status='pass',
             detail=detail,
         ))
@@ -278,16 +281,16 @@ def inspect_ota_safety_gates(
         digest = hashlib.sha256(img.read_bytes()).hexdigest()
         gates.append(SafetyGateStatus(
             id='sha256',
-            label='4. SHA-256 Verification (pre-stage)',
+            label='4. SHA-256',
             status='pass',
             detail=f'Packed image ready: {digest[:16]}... (verified on remote upload)',
         ))
     else:
         gates.append(SafetyGateStatus(
             id='sha256',
-            label='4. SHA-256 Verification (pre-stage)',
+            label='4. SHA-256',
             status='pending',
-            detail='Run Pack SquashFS first; push verifies remote SHA-256 before staging',
+            detail='Run Pack SquashFS first (push verifies remote SHA-256 pre-stage)',
         ))
 
     return gates
