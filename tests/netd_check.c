@@ -641,6 +641,196 @@ static void test_mdns_llmnr_netbios(void)
 	printf("  [PASS] mDNS, DNS-SD, LLMNR, NetBIOS-NS & floating leader\n");
 }
 
+static void test_t2_17_port_roles_bridge_and_mdns_silence(void)
+{
+	struct netd_config cfg;
+
+	/* 1. EXPORT2_ROLE=mgmt forces MTU 1500 even when template has EXPORT2_MTU=9216,
+	 *    gives higher management route priority (metric 50 < 100), and leaves eth1 untouched. */
+	const char *mgmt_conf =
+		"EXPORT_IF=eth1\nEXPORT_ADDRESS=10.77.0.1/24\nEXPORT_MTU=9216\n"
+		"EXPORT2_IF=eth2\nEXPORT2_ADDRESS=10.77.1.1/24\nEXPORT2_MTU=9216\n"
+		"EXPORT2_ROLE=mgmt\n"
+		"LAN4_ROLE=off\n";
+	CHECK(netd_config_load_str(&cfg, mgmt_conf) == 0);
+	CHECK(strcmp(cfg.ifaces[0].role, "export") == 0);
+	CHECK(strcmp(cfg.ifaces[0].config_mode, "auto") == 0);
+	CHECK(cfg.ifaces[0].fallback_mtu == 9216 && cfg.ifaces[0].metric == 100);
+	CHECK(strcmp(cfg.ifaces[1].role, "mgmt") == 0);
+	CHECK(strcmp(cfg.ifaces[1].config_mode, "mgmt") == 0);
+	CHECK(cfg.ifaces[1].mode == NET_MODE_AUTO);
+	CHECK(cfg.ifaces[1].fallback_mtu == 1500);
+	CHECK(cfg.ifaces[1].metric == 50);
+	CHECK(cfg.ifaces[1].static_ip == ip4(10, 77, 1, 1));
+	CHECK(strcmp(cfg.ifaces[3].role, "off") == 0);
+	CHECK(strcmp(cfg.ifaces[3].config_mode, "off") == 0);
+	CHECK(cfg.ifaces[3].mode == NET_MODE_OFF && cfg.ifaces[3].dhcp_server_enable == 0);
+
+	/* 2. EXPORT2_ROLE=export + LAN4_ROLE=tap_passive */
+	const char *exp_tap =
+		"EXPORT2_ROLE=export\n"
+		"LAN4_ROLE=tap_passive\n";
+	CHECK(netd_config_load_str(&cfg, exp_tap) == 0);
+	CHECK(strcmp(cfg.ifaces[1].role, "export") == 0);
+	CHECK(strcmp(cfg.ifaces[1].config_mode, "export") == 0);
+	CHECK(cfg.ifaces[1].fallback_mtu == 9216 && cfg.ifaces[1].metric == 110);
+	CHECK(strcmp(cfg.ifaces[3].role, "tap_passive") == 0);
+	CHECK(strcmp(cfg.ifaces[3].config_mode, "tap_passive") == 0);
+	CHECK(cfg.ifaces[3].mode == NET_MODE_TAP_PASSIVE && cfg.ifaces[3].dhcp_server_enable == 0);
+
+	/* Verify FSM stays completely silent on off and tap_passive */
+	struct netd_iface tap_ic, off_ic;
+	uint8_t mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+
+	netd_iface_init(&tap_ic, &cfg.ifaces[3], mac, 1);
+	CHECK(tap_ic.state == NET_TAP_PASSIVE);
+	CHECK(netd_fsm_step(&tap_ic, &cfg, &(struct netd_event){ .type = EV_CARRIER_UP, .now_ms = 100 }) == ACT_NONE);
+	CHECK(netd_fsm_step(&tap_ic, &cfg, &(struct netd_event){ .type = EV_TICK, .now_ms = 20000 }) == ACT_NONE);
+	CHECK(tap_ic.ip == 0 && tap_ic.state == NET_TAP_PASSIVE);
+
+	/* 3. Bridge fallback when kernel lacks CONFIG_BRIDGE (bridge_supported=0) */
+	const char *br_conf =
+		"LAN4_ROLE=bridge\n"
+		"EXPORT2_MODE=bridge\n";
+	CHECK(netd_config_load_str(&cfg, br_conf) == 0);
+	netd_apply_bridge_support(&cfg, 0);
+	CHECK(cfg.bridge_supported == 0 && cfg.bridge_warning == 1);
+	CHECK(cfg.iface_count == 4);
+	/* lan4 degraded cleanly to aux with warning; config_mode stays "bridge" */
+	CHECK(strcmp(cfg.ifaces[3].role, "aux") == 0);
+	CHECK(strcmp(cfg.ifaces[3].config_mode, "bridge") == 0);
+	CHECK(cfg.ifaces[3].bridge_unsupported == 1 && cfg.ifaces[3].mode == NET_MODE_AUTO);
+	CHECK(cfg.ifaces[3].fallback_mtu == 1500);
+	/* eth2 degraded cleanly to export2 with warning */
+	CHECK(strcmp(cfg.ifaces[1].role, "export2") == 0);
+	CHECK(strcmp(cfg.ifaces[1].config_mode, "bridge") == 0);
+	CHECK(cfg.ifaces[1].bridge_unsupported == 1 && cfg.ifaces[1].mode == NET_MODE_AUTO);
+	/* Anti-brick invariant: eth1 & lan3 are 100% untouched */
+	CHECK(strcmp(cfg.ifaces[0].role, "export") == 0 && cfg.ifaces[0].static_ip == ip4(10, 77, 0, 1));
+	CHECK(cfg.ifaces[0].mode == NET_MODE_AUTO && cfg.ifaces[0].fallback_mtu == 9216);
+	CHECK(strcmp(cfg.ifaces[2].role, "mgmt") == 0 && cfg.ifaces[2].static_ip == ip4(192, 168, 1, 1));
+	CHECK(cfg.ifaces[2].mode == NET_MODE_AUTO && cfg.ifaces[2].fallback_mtu == 1500);
+
+	/* 4. Bridge enabled when kernel has CONFIG_BRIDGE (bridge_supported=1) */
+	CHECK(netd_config_load_str(&cfg, "LAN4_ROLE=bridge\nEXPORT_ROLE=bridge\n") == 0);
+	netd_apply_bridge_support(&cfg, 1);
+	CHECK(cfg.bridge_supported == 1 && cfg.bridge_warning == 1); /* EXPORT_ROLE=bridge rejected */
+	/* Anti-brick: eth1 is NEVER enslaved even if EXPORT_ROLE=bridge was written */
+	CHECK(strcmp(cfg.ifaces[0].role, "export") == 0 && cfg.ifaces[0].mode == NET_MODE_AUTO);
+	CHECK(cfg.ifaces[0].bridge_unsupported == 1);
+	/* lan3 & lan4 enslaved, br-lan synthesized with lan3's 192.168.1.1/24 */
+	CHECK(cfg.iface_count == 5);
+	CHECK(cfg.ifaces[2].mode == NET_MODE_BRIDGE && cfg.ifaces[2].dhcp_server_enable == 0);
+	CHECK(cfg.ifaces[3].mode == NET_MODE_BRIDGE && cfg.ifaces[3].dhcp_server_enable == 0);
+	CHECK(strcmp(cfg.ifaces[4].name, "br-lan") == 0);
+	CHECK(strcmp(cfg.ifaces[4].role, "bridge") == 0 && cfg.ifaces[4].is_bridge_master == 1);
+	CHECK(cfg.ifaces[4].mode == NET_MODE_AUTO && cfg.ifaces[4].static_ip == ip4(192, 168, 1, 1));
+
+	/* 5. Strict mDNS / LLMNR / NetBIOS silence on off, tap_passive, and bridge slave in mdns.c */
+	struct netd_mdns_ctx mctx;
+	uint8_t q[256], r[1500];
+
+	netd_mdns_init(&mctx, "w1700k", mac, 1);
+	CHECK(netd_config_load_str(&cfg, "EXPORT2_ROLE=off\nLAN4_ROLE=tap_passive\n") == 0);
+	netd_iface_init(&off_ic, &cfg.ifaces[1], mac, 1);
+	netd_iface_init(&tap_ic, &cfg.ifaces[3], mac, 1);
+	/* Forcefully populate carrier/ifindex/ip to prove mdns.c strictly blocks off & tap_passive */
+	off_ic.exists = 1; off_ic.carrier = 1; off_ic.ifindex = 2; off_ic.ip = ip4(10, 77, 1, 1);
+	tap_ic.exists = 1; tap_ic.carrier = 1; tap_ic.ifindex = 4; tap_ic.ip = ip4(192, 168, 77, 1);
+	CHECK(netd_mdns_iface_allowed(&off_ic) == 0);
+	CHECK(netd_mdns_iface_allowed(&tap_ic) == 0);
+
+	size_t mqlen = build_dns_query(q, 0, "w1700k.local", 1);
+	size_t lqlen = build_dns_query(q, 0x1234, "w1700k", 1);
+
+	CHECK(netd_mdns_handle_iface_query(&mctx, &off_ic, q, mqlen, 0, r, sizeof(r)) == 0);
+	CHECK(netd_mdns_handle_iface_query(&mctx, &tap_ic, q, mqlen, 0, r, sizeof(r)) == 0);
+	CHECK(netd_mdns_handle_iface_query(&mctx, &off_ic, q, lqlen, 1, r, sizeof(r)) == 0);
+	CHECK(netd_mdns_handle_iface_query(&mctx, &tap_ic, q, lqlen, 1, r, sizeof(r)) == 0);
+	CHECK(netd_mdns_build_iface_announce(&mctx, &off_ic, 0, 0, r, sizeof(r)) == 0);
+	CHECK(netd_mdns_build_iface_announce(&mctx, &tap_ic, 0, 0, r, sizeof(r)) == 0);
+	CHECK(netd_mdns_build_iface_announce(&mctx, &tap_ic, 0, 1, r, sizeof(r)) == 0);
+
+	/* Contrast: EXPORT2_ROLE=mgmt in FALLBACK_SERVER DOES answer mDNS & LLMNR with eth2's IP */
+	CHECK(netd_config_load_str(&cfg, "EXPORT2_ROLE=mgmt\n") == 0);
+	struct netd_iface mgmt_ic;
+
+	netd_iface_init(&mgmt_ic, &cfg.ifaces[1], mac, 1);
+	mgmt_ic.exists = 1; mgmt_ic.carrier = 1; mgmt_ic.ifindex = 2;
+	mgmt_ic.state = NET_FALLBACK_SERVER;
+	mgmt_ic.ip = ip4(10, 77, 1, 1);
+	CHECK(netd_mdns_iface_allowed(&mgmt_ic) == 1);
+	mqlen = build_dns_query(q, 0, "w1700k.local", 1);
+	size_t rlen = netd_mdns_handle_iface_query(&mctx, &mgmt_ic, q, mqlen, 0, r, sizeof(r));
+
+	CHECK(rlen > 12 && get_be32(r + rlen - 4) == ip4(10, 77, 1, 1));
+	lqlen = build_dns_query(q, 0x55aa, "w1700k", 1);
+	rlen = netd_mdns_handle_iface_query(&mctx, &mgmt_ic, q, lqlen, 1, r, sizeof(r));
+	CHECK(rlen > 12 && get_be32(r + rlen - 4) == ip4(10, 77, 1, 1));
+
+	/* 6. Verify state.json and <iface>.env include role, config_mode, bridge_supported & warnings */
+	char run_tmpl[] = "/tmp/w1700k-netd-chk-XXXXXX";
+	char *run_dir = mkdtemp(run_tmpl);
+
+	CHECK(run_dir != NULL);
+	CHECK(netd_config_load_str(&cfg, "EXPORT2_ROLE=mgmt\nLAN4_ROLE=bridge\n") == 0);
+	netd_apply_bridge_support(&cfg, 0);
+	struct netd_iface all_if[4];
+
+	for (int i = 0; i < 4; i++) {
+		netd_iface_init(&all_if[i], &cfg.ifaces[i], mac, 1);
+		all_if[i].exists = 1;
+		all_if[i].ifindex = i + 1;
+	}
+	all_if[0].state = NET_FALLBACK_SERVER; all_if[0].carrier = 1; all_if[0].ip = ip4(10, 77, 0, 1); all_if[0].prefix = 24; all_if[0].mtu = 9216;
+	all_if[1].state = NET_DHCP_LEASED;     all_if[1].carrier = 1; all_if[1].ip = ip4(10, 77, 1, 50); all_if[1].prefix = 24; all_if[1].mtu = 1500;
+	CHECK(netd_sys_write_iface_env(&all_if[1], run_dir) == 0);
+	CHECK(netd_sys_write_iface_env(&all_if[3], run_dir) == 0);
+	CHECK(netd_sys_write_state_json(all_if, 4, &mctx, &cfg, run_dir) == 0);
+
+	char fpath[256], fbuf[4096];
+	FILE *f;
+	size_t nread;
+
+	snprintf(fpath, sizeof(fpath), "%s/eth2.env", run_dir);
+	f = fopen(fpath, "rb");
+	CHECK(f != NULL);
+	nread = fread(fbuf, 1, sizeof(fbuf) - 1, f);
+	fclose(f);
+	fbuf[nread] = '\0';
+	CHECK(strstr(fbuf, "ROLE=mgmt\n") != NULL);
+	CHECK(strstr(fbuf, "CONFIG_MODE=mgmt\n") != NULL);
+	CHECK(strstr(fbuf, "IP=10.77.1.50\n") != NULL);
+	remove(fpath);
+
+	snprintf(fpath, sizeof(fpath), "%s/lan4.env", run_dir);
+	f = fopen(fpath, "rb");
+	CHECK(f != NULL);
+	nread = fread(fbuf, 1, sizeof(fbuf) - 1, f);
+	fclose(f);
+	fbuf[nread] = '\0';
+	CHECK(strstr(fbuf, "ROLE=aux\n") != NULL);
+	CHECK(strstr(fbuf, "CONFIG_MODE=bridge\n") != NULL);
+	CHECK(strstr(fbuf, "WARNING=bridge_unsupported\n") != NULL);
+	remove(fpath);
+
+	snprintf(fpath, sizeof(fpath), "%s/state.json", run_dir);
+	f = fopen(fpath, "rb");
+	CHECK(f != NULL);
+	nread = fread(fbuf, 1, sizeof(fbuf) - 1, f);
+	fclose(f);
+	fbuf[nread] = '\0';
+	CHECK(strstr(fbuf, "\"bridge_supported\":false") != NULL);
+	CHECK(strstr(fbuf, "\"warnings\":[\"bridge_unsupported\"]") != NULL);
+	CHECK(strstr(fbuf, "\"name\":\"eth2\",\"role\":\"mgmt\",\"mode\":\"auto\",\"config_mode\":\"mgmt\"") != NULL);
+	CHECK(strstr(fbuf, "\"name\":\"lan4\",\"role\":\"aux\",\"mode\":\"auto\",\"config_mode\":\"bridge\"") != NULL);
+	CHECK(strstr(fbuf, "\"warning\":\"bridge_unsupported\"") != NULL);
+	remove(fpath);
+	remove(run_dir);
+
+	printf("  [PASS] T2-17 port roles, bridge fallback & strict off/tap_passive mDNS silence\n");
+}
+
 int main(void)
 {
 	test_config_parsing();
@@ -649,6 +839,7 @@ int main(void)
 	test_fsm_arp_conflict_static_and_overlap();
 	test_dhcp_and_arp_wire();
 	test_mdns_llmnr_netbios();
+	test_t2_17_port_roles_bridge_and_mdns_silence();
 	printf("ALL netd_check C tests passed!\n");
 	return 0;
 }

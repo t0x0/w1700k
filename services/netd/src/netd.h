@@ -41,8 +41,9 @@ enum netd_mode {
 	NET_MODE_AUTO = 0,	/* DHCP-client-first with ARP-guarded static + udhcpd fallback */
 	NET_MODE_STATIC = 1,	/* Legacy static IP + optional udhcpd */
 	NET_MODE_DHCP = 2,	/* DHCP client only (never runs udhcpd) */
-	NET_MODE_OFF = 3,	/* Do not manage interface */
-	NET_MODE_TAP_PASSIVE = 4 /* Passive L2 tap (T2-21): no IP, no DHCP, no mDNS */
+	NET_MODE_OFF = 3,	/* Do not manage interface (admin-down, zero IP/DHCP/mDNS) */
+	NET_MODE_TAP_PASSIVE = 4, /* Passive L2 tap (T2-21): admin-UP, no IP/DHCP/mDNS/ARP */
+	NET_MODE_BRIDGE = 5	/* L2 bridge slave port (e.g. lan3+lan4 -> br-lan) */
 };
 
 enum netd_state {
@@ -53,7 +54,10 @@ enum netd_state {
 	NET_ARP_GUARD,
 	NET_FALLBACK_SERVER,
 	NET_CONFLICT_STATIC,
-	NET_STATIC_ONLY
+	NET_STATIC_ONLY,
+	NET_OFF,
+	NET_TAP_PASSIVE,
+	NET_BRIDGE_SLAVE
 };
 
 enum netd_event_type {
@@ -94,9 +98,16 @@ enum netd_action_flags {
 /* All IPv4 addresses are stored in host byte order unless named *_be. */
 struct netd_iface_cfg {
 	char name[NETD_IFNAME_MAX];
-	char role[16];		/* "export", "export2", "mgmt", "aux", "usb" */
+	char role[16];		/* active role: "export", "export2", "mgmt", "aux", "off", "tap_passive", "bridge" */
+	char config_mode[16];	/* configured mode/role from network.conf */
 	enum netd_mode mode;
 	int mode_explicit;	/* 1 if *_MODE was explicitly set in network.conf */
+	int role_explicit;	/* 1 if *_ROLE (or role keyword in *_MODE) was explicitly set */
+	int mtu_explicit;	/* 1 if *_MTU was explicitly set in network.conf */
+	int metric_explicit;	/* 1 if *_METRIC was explicitly set in network.conf */
+	int bridge_requested;	/* 1 if bridge role/mode was requested */
+	int bridge_unsupported; /* 1 if bridge was requested but kernel lacks CONFIG_BRIDGE */
+	int is_bridge_master;	/* 1 for synthesized bridge device (br-lan) */
 	uint32_t static_ip;
 	uint8_t static_prefix;
 	uint32_t fallback_mtu;	/* e.g. 9216 for eth1/eth2, 1500 for lan3/lan4 */
@@ -116,6 +127,8 @@ struct netd_config {
 	int mdns_enable;		/* MDNS_ENABLE=1 */
 	int llmnr_enable;		/* LLMNR_ENABLE=1 */
 	int netbios_enable;		/* NETBIOS_ENABLE=0 (opt-in) */
+	int bridge_supported;		/* 1 if kernel CONFIG_BRIDGE is available */
+	int bridge_warning;		/* 1 if bridge was requested on kernel without CONFIG_BRIDGE */
 	char hostname[NETD_HOST_MAX];	/* floating base name, default "w1700k" */
 	char leader_file[256];		/* default "/run/w1700k-mesh/leader.state" */
 	int iface_count;
@@ -246,6 +259,7 @@ uint32_t netd_prefix_to_mask(uint8_t prefix);
 uint8_t netd_mask_to_prefix(uint32_t mask);
 int netd_config_load(struct netd_config *cfg, const char *path);
 int netd_config_load_str(struct netd_config *cfg, const char *text);
+void netd_apply_bridge_support(struct netd_config *cfg, int bridge_supported);
 const char *netd_mode_name(enum netd_mode m);
 const char *netd_state_name(enum netd_state s);
 int netd_subnets_overlap(uint32_t ip1, uint8_t p1, uint32_t ip2, uint8_t p2);
@@ -301,6 +315,20 @@ int netd_mdns_load_leader_file(struct netd_mdns_ctx *ctx, const char *path,
 			       uint64_t now_ms);
 int netd_mdns_apply_leader(struct netd_mdns_ctx *ctx,
 			   const struct netd_leader_state *next, uint64_t now_ms);
+int netd_mdns_iface_allowed(const struct netd_iface *ic);
+size_t netd_mdns_handle_iface_query(struct netd_mdns_ctx *ctx,
+				    const struct netd_iface *ic,
+				    const uint8_t *pkt, size_t len,
+				    int is_llmnr,
+				    uint8_t *resp, size_t resp_cap);
+size_t netd_mdns_build_iface_announce(const struct netd_mdns_ctx *ctx,
+				      const struct netd_iface *ic,
+				      int floating_only, int goodbye,
+				      uint8_t *resp, size_t resp_cap);
+size_t netd_netbios_handle_iface_query(struct netd_mdns_ctx *ctx,
+				       const struct netd_iface *ic,
+				       const uint8_t *pkt, size_t len,
+				       uint8_t *resp, size_t resp_cap);
 size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
 			      const uint8_t *pkt, size_t len,
 			      uint32_t iface_ip, int is_llmnr,
@@ -318,6 +346,10 @@ int netd_netbios_decode_name(const uint8_t *wire, size_t len, char *out, size_t 
 /* ---- netlink.c ---- */
 int netd_sys_init_kernel(void);
 int netd_sys_link_up(const char *ifname, uint32_t mtu);
+int netd_sys_link_down(const char *ifname);
+int netd_sys_prepare_tap_passive(const char *ifname, uint32_t mtu);
+int netd_sys_bridge_supported(void);
+int netd_sys_bridge_setup(const char *brname, const char *const *slaves, int nslaves);
 int netd_sys_set_mtu(const char *ifname, uint32_t mtu);
 int netd_sys_flush_ip(const char *ifname);
 int netd_sys_apply_ip(const char *ifname, uint32_t ip, uint8_t prefix,

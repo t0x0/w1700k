@@ -159,6 +159,102 @@ int netd_sys_link_up(const char *ifname, uint32_t mtu)
 	return run_ip_cmd(argv);
 }
 
+int netd_sys_link_down(const char *ifname)
+{
+	if (!ifname || !*ifname)
+		return -1;
+	char *argv[] = { "ip", "link", "set", "dev", (char *)ifname, "down", NULL };
+
+	return run_ip_cmd(argv);
+}
+
+/*
+ * Prepare an interface for 100% L2-silent passive tap (T2-21 prep):
+ * disable IPv6 RS/DAD, flush IPv4 addresses/routes, set IFF_NOARP, then bring link admin-UP.
+ */
+int netd_sys_prepare_tap_passive(const char *ifname, uint32_t mtu)
+{
+	if (!ifname || !*ifname)
+		return -1;
+	char v6path[96];
+
+	snprintf(v6path, sizeof(v6path), "/proc/sys/net/ipv6/conf/%.15s/disable_ipv6", ifname);
+	write_sysfs(v6path, "1\n");
+	netd_sys_flush_ip(ifname);
+
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+	if (fd >= 0) {
+		struct ifreq ifr;
+
+		memset(&ifr, 0, sizeof(ifr));
+		snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%.15s", ifname);
+		if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
+			ifr.ifr_flags |= IFF_NOARP;
+			(void)ioctl(fd, SIOCSIFFLAGS, &ifr);
+		}
+		close(fd);
+	}
+	return netd_sys_link_up(ifname, mtu);
+}
+
+int netd_sys_bridge_supported(void)
+{
+	const char *ov = getenv("W1700K_NETD_BRIDGE_SUPPORTED");
+
+	if (ov && ov[0] == '0' && ov[1] == '\0')
+		return 0;
+	if (ov && ov[0] == '1' && ov[1] == '\0')
+		return 1;
+	return (access("/sys/module/bridge", F_OK) == 0 ||
+		access("/proc/sys/net/bridge", F_OK) == 0) ? 1 : 0;
+}
+
+int netd_sys_bridge_setup(const char *brname, const char *const *slaves, int nslaves)
+{
+	if (!brname || !*brname || !slaves || nslaves <= 0 || nslaves > NETD_MAX_IFACES)
+		return -1;
+	for (int i = 0; i < nslaves; i++) {
+		if (!slaves[i] || !slaves[i][0] || if_nametoindex(slaves[i]) == 0)
+			return -1;
+	}
+
+	int created = 0;
+
+	if (if_nametoindex(brname) == 0) {
+		char *add_argv[] = { "ip", "link", "add", "name", (char *)brname, "type", "bridge", NULL };
+
+		if (run_ip_cmd(add_argv) != 0)
+			return -1;
+		created = 1;
+	}
+
+	int enslaved = 0;
+
+	for (int i = 0; i < nslaves; i++) {
+		netd_sys_flush_ip(slaves[i]);
+		char *m_argv[] = { "ip", "link", "set", "dev", (char *)slaves[i], "master", (char *)brname, NULL };
+
+		if (run_ip_cmd(m_argv) != 0) {
+			/* Roll back cleanly so no existing interface is left half-configured. */
+			for (int j = enslaved - 1; j >= 0; j--) {
+				char *nm_argv[] = { "ip", "link", "set", "dev", (char *)slaves[j], "nomaster", NULL };
+
+				run_ip_cmd(nm_argv);
+			}
+			if (created) {
+				char *del_argv[] = { "ip", "link", "del", "dev", (char *)brname, NULL };
+
+				run_ip_cmd(del_argv);
+			}
+			return -1;
+		}
+		netd_sys_link_up(slaves[i], NETD_DEFAULT_MTU);
+		enslaved++;
+	}
+	return netd_sys_link_up(brname, NETD_DEFAULT_MTU);
+}
+
 int netd_sys_flush_ip(const char *ifname)
 {
 	char *rargv[] = { "ip", "route", "flush", "dev", (char *)ifname, NULL };
@@ -561,21 +657,25 @@ int netd_sys_write_iface_env(const struct netd_iface *iface, const char *run_dir
 		 "IFACE=%s\n"
 		 "ROLE=%s\n"
 		 "MODE=%s\n"
+		 "CONFIG_MODE=%s\n"
 		 "STATE=%s\n"
 		 "IP=%s\n"
 		 "PREFIX=%u\n"
 		 "GATEWAY=%s\n"
 		 "MTU=%u\n"
-		 "SPEED_MBPS=%d\n",
+		 "SPEED_MBPS=%d\n"
+		 "%s",
 		 iface->cfg.name,
 		 iface->cfg.role,
 		 netd_mode_name(iface->cfg.mode),
+		 iface->cfg.config_mode[0] ? iface->cfg.config_mode : netd_mode_name(iface->cfg.mode),
 		 netd_state_name(iface->state),
 		 ipbuf,
 		 (unsigned)iface->prefix,
 		 gwbuf,
 		 iface->mtu,
-		 iface->speed_mbps);
+		 iface->speed_mbps,
+		 iface->cfg.bridge_unsupported ? "WARNING=bridge_unsupported\n" : "");
 	return netd_sys_write_file_atomic(path, buf);
 }
 
@@ -604,14 +704,17 @@ int netd_sys_write_state_json(const struct netd_iface *ifaces, int count,
 	int w = snprintf(buf + pos, sizeof(buf) - pos,
 			 "{\"mode\":\"%s\",\"mdns\":%s,\"llmnr\":%s,\"netbios\":%s,"
 			 "\"hostname\":\"%s.local\",\"perm_hostname\":\"%s.local\","
-			 "\"leader\":%s,\"mesh_active\":%s,\"interfaces\":[",
+			 "\"leader\":%s,\"mesh_active\":%s,"
+			 "\"bridge_supported\":%s,\"warnings\":[%s],\"interfaces\":[",
 			 netd_mode_name(cfg->global_mode),
 			 cfg->mdns_enable ? "true" : "false",
 			 cfg->llmnr_enable ? "true" : "false",
 			 cfg->netbios_enable ? "true" : "false",
 			 flabel, mdns->perm_host,
 			 mdns->leader.is_leader ? "true" : "false",
-			 mdns->leader.mesh_active ? "true" : "false");
+			 mdns->leader.mesh_active ? "true" : "false",
+			 cfg->bridge_supported ? "true" : "false",
+			 cfg->bridge_warning ? "\"bridge_unsupported\"" : "");
 
 	if (w < 0 || (size_t)w >= sizeof(buf) - pos)
 		return -1;
@@ -627,14 +730,16 @@ int netd_sys_write_state_json(const struct netd_iface *ifaces, int count,
 			netd_format_ipv4(ic->gateway, gwbuf, sizeof(gwbuf));
 		int leases = (ic->state == NET_FALLBACK_SERVER || ic->state == NET_STATIC_ONLY)
 			     ? netd_sys_count_udhcpd_leases(run_dir, ic->cfg.name) : 0;
+		const char *cmode = ic->cfg.config_mode[0] ? ic->cfg.config_mode : netd_mode_name(ic->cfg.mode);
 
 		w = snprintf(buf + pos, sizeof(buf) - pos,
 			     "%s{\"name\":\"%s\",\"role\":\"%s\",\"mode\":\"%s\","
-			     "\"state\":\"%s\",\"carrier\":%s,\"ip\":%s%s%s,"
+			     "\"config_mode\":\"%s\",\"state\":\"%s\",\"carrier\":%s,\"ip\":%s%s%s,"
 			     "\"prefix\":%u,\"gateway\":%s%s%s,\"mtu\":%u,"
-			     "\"speed_mbps\":%d,\"dhcp_server\":%s,\"leases\":%d,\"metric\":%u}",
+			     "\"speed_mbps\":%d,\"dhcp_server\":%s,\"leases\":%d,\"metric\":%u%s}",
 			     i > 0 ? "," : "",
 			     ic->cfg.name, ic->cfg.role, netd_mode_name(ic->cfg.mode),
+			     cmode,
 			     netd_state_name(ic->state),
 			     ic->carrier ? "true" : "false",
 			     ipbuf[0] ? "\"" : "", ipbuf[0] ? ipbuf : "null", ipbuf[0] ? "\"" : "",
@@ -642,7 +747,8 @@ int netd_sys_write_state_json(const struct netd_iface *ifaces, int count,
 			     gwbuf[0] ? "\"" : "", gwbuf[0] ? gwbuf : "null", gwbuf[0] ? "\"" : "",
 			     ic->mtu, ic->speed_mbps,
 			     ic->udhcpd_pid > 0 ? "true" : "false",
-			     leases, ic->cfg.metric);
+			     leases, ic->cfg.metric,
+			     ic->cfg.bridge_unsupported ? ",\"warning\":\"bridge_unsupported\"" : "");
 		if (w < 0 || (size_t)w >= sizeof(buf) - pos)
 			return -1;
 		pos += (size_t)w;

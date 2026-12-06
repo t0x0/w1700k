@@ -42,6 +42,7 @@ class NetdCoreCTests(unittest.TestCase):
                 NETD_SRC / 'fsm.c',
                 NETD_SRC / 'dhcp_wire.c',
                 NETD_SRC / 'mdns.c',
+                NETD_SRC / 'netlink.c',
             ]
             cmd = [
                 CC, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
@@ -99,6 +100,92 @@ class NetdCliAndDryRunTest(unittest.TestCase):
                                 capture_output=True, text=True, check=True)
             d3 = json.loads(r3.stdout)
             self.assertEqual(d3['interfaces'][0]['static_cidr'], '10.77.0.1/24')
+            self.assertEqual(d3['interfaces'][0]['config_mode'], 'auto')
+            self.assertIn('bridge_supported', d3)
+
+    @unittest.skipUnless(CC, 'no C compiler')
+    def test_dry_run_t2_17_flexible_port_roles_and_bridge_fallback(self):
+        with tempfile.TemporaryDirectory(prefix='w1700k-netd-roles-') as td:
+            td = Path(td)
+            conf = td / 'roles.conf'
+
+            # EXPORT2_ROLE=off, mgmt, export, tap_passive and LAN4_ROLE=off, aux, mgmt, tap_passive
+            cases = [
+                ('EXPORT2_ROLE=off\nLAN4_ROLE=off\n',
+                 ('off', 'off', 'off', False), ('off', 'off', 'off', False)),
+                ('EXPORT2_MTU=9216\nEXPORT2_ROLE=mgmt\nLAN4_ROLE=aux\n',
+                 ('mgmt', 'auto', 'mgmt', True), ('aux', 'auto', 'aux', True)),
+                ('EXPORT2_ROLE=export\nLAN4_ROLE=mgmt\n',
+                 ('export', 'auto', 'export', True), ('mgmt', 'auto', 'mgmt', True)),
+                ('EXPORT2_ROLE=tap_passive\nLAN4_ROLE=tap_passive\n',
+                 ('tap_passive', 'tap_passive', 'tap_passive', False),
+                 ('tap_passive', 'tap_passive', 'tap_passive', False)),
+            ]
+            for text, exp_e2, exp_l4 in cases:
+                conf.write_text(text, encoding='utf-8')
+                r = subprocess.run([str(NETD_BIN), '--conf', str(conf), '--dry-run'],
+                                   capture_output=True, text=True, check=True)
+                d = json.loads(r.stdout)
+                by_name = {i['name']: i for i in d['interfaces']}
+                # Anti-brick: eth1 always stays 10.77.0.1/24 export MTU 9216
+                self.assertEqual(by_name['eth1']['static_cidr'], '10.77.0.1/24')
+                self.assertEqual(by_name['eth1']['fallback_mtu'], 9216)
+                self.assertEqual(by_name['eth1']['role'], 'export')
+                self.assertEqual(
+                    (by_name['eth2']['role'], by_name['eth2']['mode'],
+                     by_name['eth2']['config_mode'], by_name['eth2']['dhcp_server']),
+                    exp_e2, text,
+                )
+                self.assertEqual(
+                    (by_name['lan4']['role'], by_name['lan4']['mode'],
+                     by_name['lan4']['config_mode'], by_name['lan4']['dhcp_server']),
+                    exp_l4, text,
+                )
+                if exp_e2[0] == 'mgmt':
+                    self.assertEqual(by_name['eth2']['fallback_mtu'], 1500)
+                    self.assertLess(by_name['eth2']['metric'], by_name['eth1']['metric'])
+                if exp_e2[0] == 'export':
+                    self.assertEqual(by_name['eth2']['fallback_mtu'], 9216)
+
+            # Graceful bridge fallback when kernel lacks CONFIG_BRIDGE (W1700K_NETD_BRIDGE_SUPPORTED=0)
+            conf.write_text('LAN4_ROLE=bridge\nEXPORT2_MODE=bridge\n', encoding='utf-8')
+            r_nobr = subprocess.run(
+                [str(NETD_BIN), '--conf', str(conf), '--dry-run'],
+                capture_output=True, text=True, check=True,
+                env=dict(os.environ, W1700K_NETD_BRIDGE_SUPPORTED='0'),
+            )
+            d_nobr = json.loads(r_nobr.stdout)
+            self.assertFalse(d_nobr['bridge_supported'])
+            self.assertIn('bridge_unsupported', d_nobr['warnings'])
+            by_nobr = {i['name']: i for i in d_nobr['interfaces']}
+            self.assertEqual(by_nobr['lan4']['role'], 'aux')
+            self.assertEqual(by_nobr['lan4']['config_mode'], 'bridge')
+            self.assertEqual(by_nobr['lan4']['warning'], 'bridge_unsupported')
+            self.assertEqual(by_nobr['eth2']['role'], 'export2')
+            self.assertEqual(by_nobr['eth2']['config_mode'], 'bridge')
+            self.assertEqual(by_nobr['eth2']['warning'], 'bridge_unsupported')
+            # eth1 and lan3 must NEVER be broken when bridge is unsupported
+            self.assertEqual(by_nobr['eth1']['static_cidr'], '10.77.0.1/24')
+            self.assertEqual(by_nobr['lan3']['static_cidr'], '192.168.1.1/24')
+            self.assertEqual(by_nobr['lan3']['role'], 'mgmt')
+
+            # Bridge active when kernel has CONFIG_BRIDGE (W1700K_NETD_BRIDGE_SUPPORTED=1)
+            conf.write_text('LAN4_ROLE=bridge\n', encoding='utf-8')
+            r_br = subprocess.run(
+                [str(NETD_BIN), '--conf', str(conf), '--dry-run'],
+                capture_output=True, text=True, check=True,
+                env=dict(os.environ, W1700K_NETD_BRIDGE_SUPPORTED='1'),
+            )
+            d_br = json.loads(r_br.stdout)
+            self.assertTrue(d_br['bridge_supported'])
+            self.assertEqual(d_br['warnings'], [])
+            by_br = {i['name']: i for i in d_br['interfaces']}
+            self.assertIn('br-lan', by_br)
+            self.assertEqual(by_br['br-lan']['role'], 'bridge')
+            self.assertEqual(by_br['br-lan']['static_cidr'], '192.168.1.1/24')
+            self.assertEqual(by_br['lan3']['mode'], 'bridge')
+            self.assertEqual(by_br['lan4']['mode'], 'bridge')
+            self.assertEqual(by_br['eth1']['static_cidr'], '10.77.0.1/24')
 
 
 class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
@@ -148,6 +235,25 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
                                   capture_output=True, text=True, env=env)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertIn('ip address replace 10.77.0.1/24 dev eth1', log.read_text(encoding='utf-8').splitlines())
+
+            # In NET_MODE=auto with netd present, w1700k-network leaves off & tap_passive secondary ports to netd
+            log.unlink()
+            fake_netd = td / 'fake-netd'
+            fake_netd.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            fake_netd.chmod(0o755)
+            net_conf.write_text(
+                'NET_MODE=auto\nMGMT_IF=lo\nEXPORT_IF=lo\n'
+                'EXPORT2_IF=lo\nEXPORT2_ROLE=off\n'
+                'AUX_IF=lo\nLAN4_ROLE=tap_passive\n',
+                encoding='utf-8',
+            )
+            env3 = dict(env, W1700K_NETD=str(fake_netd))
+            res3 = subprocess.run(['sh', str(OVERLAY / 'usr/sbin/w1700k-network')],
+                                  capture_output=True, text=True, env=env3)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            calls3 = log.read_text(encoding='utf-8').splitlines()
+            # Only MGMT_IF + EXPORT_IF brought up (2x `ip link set lo up`), NOT EXPORT2_IF (off) or AUX_IF (tap_passive)
+            self.assertEqual(calls3.count('ip link set lo up'), 2, calls3)
 
     def test_service_wrappers_default_to_wildcard_0_0_0_0_and_respect_overrides(self):
         with tempfile.TemporaryDirectory(prefix='w1700k-binds-') as td:
@@ -215,7 +321,7 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             # w1700k-sdr resolves live IPv4 from /run/w1700k-net/<iface>.env
             net_run = td / 'net-run'
             net_run.mkdir()
-            (net_run / 'eth1.env').write_text('IFACE=eth1\nSTATE=dhcp\nIP=192.168.50.42\n', encoding='utf-8')
+            (net_run / 'eth1.env').write_text('IFACE=eth1\nROLE=export\nCONFIG_MODE=auto\nSTATE=dhcp\nIP=192.168.50.42\n', encoding='utf-8')
             sdr_conf = td / 'sdr.conf'
             sdr_conf.write_text('SDR_PORT=7700\n', encoding='utf-8')
             r_sdr = subprocess.run(
@@ -226,6 +332,20 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             )
             sdr_args = r_sdr.stdout.splitlines()
             self.assertEqual(sdr_args[sdr_args.index('--src-ip') + 1], '192.168.50.42')
+
+            # w1700k-sdr with SDR_IFACE=eth2 uses eth2.env or EXPORT2_ADDRESS fallback
+            net.write_text('EXPORT_IF=eth1\nEXPORT_ADDRESS=10.77.0.1/24\n'
+                           'EXPORT2_IF=eth2\nEXPORT2_ADDRESS=10.77.1.1/24\n', encoding='utf-8')
+            sdr_conf.write_text('SDR_IFACE=eth2\nSDR_PORT=7700\n', encoding='utf-8')
+            r_sdr2 = subprocess.run(
+                ['sh', str(OVERLAY / 'usr/sbin/w1700k-sdr'), 'args'],
+                capture_output=True, text=True,
+                env=dict(base_env, W1700K_SDR_CONF=str(sdr_conf), W1700K_NET_RUN=str(net_run),
+                         W1700K_SDR_RUN=str(td / 'sdr-run')),
+            )
+            sdr2_args = r_sdr2.stdout.splitlines()
+            self.assertEqual(sdr2_args[sdr2_args.index('--iface') + 1], 'eth2')
+            self.assertEqual(sdr2_args[sdr2_args.index('--src-ip') + 1], '10.77.1.1')
 
 
 class WiringAndProvisioningSafetyTest(unittest.TestCase):

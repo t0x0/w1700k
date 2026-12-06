@@ -22,7 +22,8 @@ struct net_iface_info {
 	char duplex[16];     /* "full", "half", or "" (JSON null) */
 	int mtu;             /* >0 */
 	char ipv4[32];       /* dotted-quad IPv4 or "" (JSON null) */
-	char role[16];       /* "export", "export2", "mgmt", "aux", "dsa", or "" */
+	char role[16];       /* "export", "export2", "mgmt", "aux", "off", "tap_passive", "bridge", "dsa", or "" */
+	char config_mode[16];/* configured mode/role from w1700k-netd state.json or "" (JSON null) */
 	int internal;        /* 1 for DSA CPU master eth0, 0 for external ports */
 };
 
@@ -36,5 +37,9 @@ struct net_inventory {
 /* Populate inventory from net_dir (NULL or "" defaults to "/sys/class/net").
  * Returns number of interfaces collected (0..NET_INFO_MAX_IFACES). */
 int net_info_collect(const char *net_dir, struct net_inventory *out);
+
+/* Overlay active role and config_mode from w1700k-netd state.json onto inv.
+ * Never overrides internal DSA eth0 role or exposes MAC addresses. */
+void net_info_overlay_netd(struct net_inventory *inv, const char *net_state_json);
 
 #endif

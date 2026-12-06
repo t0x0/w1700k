@@ -17,7 +17,11 @@ EXPORT_IF=${EXPORT_IF:-eth1}
 EXPORT_ADDRESS=${EXPORT_ADDRESS:-10.77.0.1/24}
 EXPORT_MTU=${EXPORT_MTU:-9216}
 EXPORT2_IF=${EXPORT2_IF:-eth2}
+EXPORT2_ROLE=${EXPORT2_ROLE:-auto}
+EXPORT2_MODE=${EXPORT2_MODE:-}
 AUX_IF=${AUX_IF:-lan4}
+LAN4_ROLE=${LAN4_ROLE:-${AUX_ROLE:-auto}}
+LAN4_MODE=${LAN4_MODE:-${AUX_MODE:-}}
 NET_MODE=${NET_MODE:-auto}
 
 # Loose reverse-path filtering so multi-interface SSH/HTTP replies never drop.
@@ -40,11 +44,31 @@ if [ "$NET_MODE" = static ] || [ ! -x "$NETD" ]; then
 	ip address replace "$EXPORT_ADDRESS" dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
 else
 	# Bring managed interfaces admin-UP at safe MTU 1500 so slow PHYs start auto-negotiation.
-	for iface in "$MGMT_IF" "$EXPORT_IF" "$EXPORT2_IF" "$AUX_IF"; do
+	# Leave off and tap_passive secondary ports to w1700k-netd so off stays admin-down and
+	# tap_passive sets IFF_NOARP + disable_ipv6 before link-up (zero L2/L3 leak).
+	for iface in "$MGMT_IF" "$EXPORT_IF"; do
 		[ -n "$iface" ] && [ -d "/sys/class/net/$iface" ] || continue
 		ip link set "$iface" mtu 1500 2>/dev/null || :
 		ip link set "$iface" up || fail "cannot bring up $iface"
 	done
+	case "${EXPORT2_ROLE}:${EXPORT2_MODE}" in
+	off:*|none:*|disabled:*|tap:*|tap_passive:*|*:off|*:none|*:disabled|*:tap|*:tap_passive) ;;
+	*)
+		if [ -n "$EXPORT2_IF" ] && [ -d "/sys/class/net/$EXPORT2_IF" ]; then
+			ip link set "$EXPORT2_IF" mtu 1500 2>/dev/null || :
+			ip link set "$EXPORT2_IF" up || fail "cannot bring up $EXPORT2_IF"
+		fi
+		;;
+	esac
+	case "${LAN4_ROLE}:${LAN4_MODE}" in
+	off:*|none:*|disabled:*|tap:*|tap_passive:*|*:off|*:none|*:disabled|*:tap|*:tap_passive) ;;
+	*)
+		if [ -n "$AUX_IF" ] && [ -d "/sys/class/net/$AUX_IF" ]; then
+			ip link set "$AUX_IF" mtu 1500 2>/dev/null || :
+			ip link set "$AUX_IF" up || fail "cannot bring up $AUX_IF"
+		fi
+		;;
+	esac
 fi
 
 # All airoha_eth QDMA interrupts on CPU0, away from the CPUs the stream reader

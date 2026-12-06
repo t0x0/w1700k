@@ -85,8 +85,9 @@ static int iface_rank(const char *name)
 	if (!strcmp(name, "eth2")) return 1;
 	if (!strcmp(name, "lan3")) return 2;
 	if (!strcmp(name, "lan4")) return 3;
-	if (!strcmp(name, "eth0")) return 5;
-	return 4;
+	if (!strcmp(name, "br-lan")) return 4;
+	if (!strcmp(name, "eth0")) return 6;
+	return 5;
 }
 
 static int cmp_iface(const void *a, const void *b)
@@ -113,6 +114,8 @@ static void assign_role(struct net_iface_info *inf)
 		snprintf(inf->role, sizeof(inf->role), "mgmt");
 	} else if (!strcmp(inf->name, "lan4")) {
 		snprintf(inf->role, sizeof(inf->role), "aux");
+	} else if (!strncmp(inf->name, "br-", 3) || !strcmp(inf->name, "br0")) {
+		snprintf(inf->role, sizeof(inf->role), "bridge");
 	} else if (!strcmp(inf->name, "eth0")) {
 		snprintf(inf->role, sizeof(inf->role), "dsa");
 		inf->internal = 1;
@@ -230,4 +233,155 @@ int net_info_collect(const char *net_dir, struct net_inventory *out)
 		}
 	}
 	return out->count;
+}
+
+static int valid_role_token(const char *s)
+{
+	if (!s || !*s)
+		return 0;
+	size_t n = strlen(s);
+
+	if (n > 15)
+		return 0;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)s[i];
+
+		if (!isalnum(c) && c != '_' && c != '-')
+			return 0;
+	}
+	return 1;
+}
+
+/* Extract a JSON string field value within [obj, end). Returns 1 if found. */
+static int extract_obj_str(const char *obj, const char *end, const char *key,
+			   char *out, size_t cap)
+{
+	if (!obj || !end || obj >= end || !key || !out || cap < 2)
+		return 0;
+	out[0] = '\0';
+	size_t klen = strlen(key);
+	const char *p = obj;
+
+	while (p < end) {
+		if (*p != '"') {
+			p++;
+			continue;
+		}
+		const char *ks = p + 1;
+		const char *ke = ks;
+
+		while (ke < end && *ke != '"') {
+			if (*ke == '\\' && ke + 1 < end)
+				ke += 2;
+			else
+				ke++;
+		}
+		if (ke >= end)
+			break;
+		const char *q = ke + 1;
+
+		while (q < end && isspace((unsigned char)*q))
+			q++;
+		if (q < end && *q == ':') {
+			int match = ((size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0);
+
+			q++;
+			while (q < end && isspace((unsigned char)*q))
+				q++;
+			if (q < end && *q == '"') {
+				const char *vs = q + 1;
+				const char *ve = vs;
+
+				while (ve < end && *ve != '"') {
+					if (*ve == '\\' && ve + 1 < end)
+						ve += 2;
+					else
+						ve++;
+				}
+				if (ve >= end)
+					break;
+				if (match) {
+					size_t vlen = (size_t)(ve - vs);
+
+					if (vlen >= cap)
+						vlen = cap - 1;
+					memcpy(out, vs, vlen);
+					out[vlen] = '\0';
+					return 1;
+				}
+				p = ve + 1;
+				continue;
+			}
+		}
+		p = ke + 1;
+	}
+	return 0;
+}
+
+void net_info_overlay_netd(struct net_inventory *inv, const char *net_state_json)
+{
+	if (!inv || inv->count <= 0 || !net_state_json || !*net_state_json)
+		return;
+	const char *p = strstr(net_state_json, "\"interfaces\"");
+
+	if (!p)
+		return;
+	p += 12;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != ':')
+		return;
+	p++;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '[')
+		return;
+	p++;
+
+	while (*p && *p != ']') {
+		while (*p && *p != '{' && *p != ']')
+			p++;
+		if (*p != '{')
+			break;
+		const char *obj = p + 1;
+		int depth = 1, in_str = 0;
+
+		p++;
+		while (*p && depth > 0) {
+			if (in_str) {
+				if (*p == '\\' && p[1])
+					p++;
+				else if (*p == '"')
+					in_str = 0;
+			} else {
+				if (*p == '"')
+					in_str = 1;
+				else if (*p == '{')
+					depth++;
+				else if (*p == '}')
+					depth--;
+			}
+			p++;
+		}
+		if (depth != 0)
+			break;
+		const char *end = p - 1;
+		char name[32] = "", role[16] = "", cmode[16] = "";
+
+		if (!extract_obj_str(obj, end, "name", name, sizeof(name)) || !name[0])
+			continue;
+		extract_obj_str(obj, end, "role", role, sizeof(role));
+		extract_obj_str(obj, end, "config_mode", cmode, sizeof(cmode));
+		for (int i = 0; i < inv->count; i++) {
+			struct net_iface_info *ni = &inv->ifaces[i];
+
+			if (strcmp(ni->name, name) != 0)
+				continue;
+			if (!ni->internal && valid_role_token(role))
+				snprintf(ni->role, sizeof(ni->role), "%s", role);
+			if (valid_role_token(cmode))
+				snprintf(ni->config_mode, sizeof(ni->config_mode), "%s", cmode);
+			break;
+		}
+	}
 }

@@ -71,7 +71,14 @@ void netd_iface_init(struct netd_iface *iface, const struct netd_iface_cfg *cfg,
 	iface->raw_arp_fd = -1;
 	iface->udhcpd_pid = -1;
 	iface->mtu = NETD_DEFAULT_MTU;
-	iface->state = NET_DOWN_NO_CARRIER;
+	if (cfg->mode == NET_MODE_OFF)
+		iface->state = NET_OFF;
+	else if (cfg->mode == NET_MODE_TAP_PASSIVE)
+		iface->state = NET_TAP_PASSIVE;
+	else if (cfg->mode == NET_MODE_BRIDGE)
+		iface->state = NET_BRIDGE_SLAVE;
+	else
+		iface->state = NET_DOWN_NO_CARRIER;
 	if (have_mac && mac) {
 		memcpy(iface->mac, mac, 6);
 		iface->have_mac = 1;
@@ -266,7 +273,9 @@ uint32_t netd_fsm_step(struct netd_iface *iface, const struct netd_config *cfg,
 {
 	if (!iface || !cfg || !ev)
 		return ACT_NONE;
-	if (iface->cfg.mode == NET_MODE_OFF || iface->cfg.mode == NET_MODE_TAP_PASSIVE)
+	if (iface->cfg.mode == NET_MODE_OFF ||
+	    iface->cfg.mode == NET_MODE_TAP_PASSIVE ||
+	    iface->cfg.mode == NET_MODE_BRIDGE)
 		return ACT_NONE;
 
 	uint64_t now = ev->now_ms;
@@ -492,6 +501,9 @@ uint32_t netd_fsm_step(struct netd_iface *iface, const struct netd_config *cfg,
 		return ACT_NONE;
 
 	case NET_STATIC_ONLY:
+	case NET_OFF:
+	case NET_TAP_PASSIVE:
+	case NET_BRIDGE_SLAVE:
 		return ACT_NONE;
 	}
 	return ACT_NONE;

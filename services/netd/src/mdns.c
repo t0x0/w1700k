@@ -870,3 +870,50 @@ size_t netd_netbios_handle_query(const struct netd_mdns_ctx *ctx,
 	put_be32(resp + 58, iface_ip);
 	return 62;
 }
+
+/* ---- Per-interface L2-silence & mode guard (off / tap_passive / bridge slave) ---------------- */
+
+int netd_mdns_iface_allowed(const struct netd_iface *ic)
+{
+	if (!ic || !ic->exists || !ic->carrier || ic->ip == 0 || ic->ifindex <= 0)
+		return 0;
+	if (ic->cfg.mode == NET_MODE_OFF ||
+	    ic->cfg.mode == NET_MODE_TAP_PASSIVE ||
+	    ic->cfg.mode == NET_MODE_BRIDGE)
+		return 0;
+	if (!strcmp(ic->cfg.role, "off") || !strcmp(ic->cfg.role, "tap_passive"))
+		return 0;
+	return ic->state == NET_DHCP_LEASED || ic->state == NET_FALLBACK_SERVER ||
+	       ic->state == NET_STATIC_ONLY || ic->state == NET_CONFLICT_STATIC;
+}
+
+size_t netd_mdns_handle_iface_query(struct netd_mdns_ctx *ctx,
+				    const struct netd_iface *ic,
+				    const uint8_t *pkt, size_t len,
+				    int is_llmnr,
+				    uint8_t *resp, size_t resp_cap)
+{
+	if (!netd_mdns_iface_allowed(ic))
+		return 0;
+	return netd_mdns_handle_query(ctx, pkt, len, ic->ip, is_llmnr, resp, resp_cap);
+}
+
+size_t netd_mdns_build_iface_announce(const struct netd_mdns_ctx *ctx,
+				      const struct netd_iface *ic,
+				      int floating_only, int goodbye,
+				      uint8_t *resp, size_t resp_cap)
+{
+	if (!netd_mdns_iface_allowed(ic))
+		return 0;
+	return netd_mdns_build_announce(ctx, ic->ip, floating_only, goodbye, resp, resp_cap);
+}
+
+size_t netd_netbios_handle_iface_query(struct netd_mdns_ctx *ctx,
+				       const struct netd_iface *ic,
+				       const uint8_t *pkt, size_t len,
+				       uint8_t *resp, size_t resp_cap)
+{
+	if (!netd_mdns_iface_allowed(ic))
+		return 0;
+	return netd_netbios_handle_query(ctx, pkt, len, ic->ip, resp, resp_cap);
+}

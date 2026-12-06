@@ -919,6 +919,44 @@ class HubUnitAndSourceTest(unittest.TestCase):
             self.assertNotIn('if (s.status.packing) sdrForm.packing', hub_html)
             self.assertNotIn('out.link_mbps = 0', hub_html)
             self.assertIn('/^\\d+$/.test(lmRaw)', hub_html)
+            self.assertIn('nic-tag role-', hub_html)
+            self.assertIn('bridge_unsupported', hub_html)
+
+            # T2-17: Verify hubd overlays active netd roles/config_mode onto system.interfaces[]
+            # without ever overriding eth0 internal DSA role or leaking MACs.
+            net_state = self.tmp / 'missing-net.json'
+            net_state.write_text(json.dumps({
+                'mode': 'auto',
+                'hostname': 'w1700k.local',
+                'bridge_supported': False,
+                'warnings': ['bridge_unsupported'],
+                'interfaces': [
+                    {'name': 'eth1', 'role': 'export', 'mode': 'auto', 'config_mode': 'auto',
+                     'state': 'fallback', 'ip': '10.77.0.1', 'mtu': 9216},
+                    {'name': 'eth2', 'role': 'mgmt', 'mode': 'auto', 'config_mode': 'mgmt',
+                     'state': 'dhcp', 'ip': '10.77.1.50', 'mtu': 1500},
+                    {'name': 'lan3', 'role': 'mgmt', 'mode': 'auto', 'config_mode': 'auto',
+                     'state': 'fallback', 'ip': '192.168.1.1', 'mtu': 1500},
+                    {'name': 'lan4', 'role': 'tap_passive', 'mode': 'tap_passive',
+                     'config_mode': 'tap_passive', 'state': 'tap_passive', 'ip': None, 'mtu': 1500},
+                    {'name': 'eth0', 'role': 'hijack', 'mode': 'off', 'config_mode': 'off'},
+                ],
+            }))
+            c2 = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            c2.request('GET', '/api/services')
+            r2 = c2.getresponse()
+            raw2 = r2.read().decode()
+            c2.close()
+            self.assertEqual(r2.status, 200)
+            self.assertNotIn('aa:bb:cc:dd:ee:ff', raw2.lower())
+            body2 = json.loads(raw2)
+            by2 = {x['name']: x for x in body2['system']['interfaces']}
+            self.assertEqual((by2['eth1']['role'], by2['eth1']['config_mode']), ('export', 'auto'))
+            self.assertEqual((by2['eth2']['role'], by2['eth2']['config_mode']), ('mgmt', 'mgmt'))
+            self.assertEqual((by2['lan4']['role'], by2['lan4']['config_mode']), ('tap_passive', 'tap_passive'))
+            self.assertEqual((by2['eth0']['internal'], by2['eth0']['role']), (True, 'dsa'))
+            self.assertEqual(body2['network']['bridge_supported'], False)
+            self.assertEqual(body2['network']['warnings'], ['bridge_unsupported'])
         finally:
             proc.terminate()
             proc.wait(timeout=5)

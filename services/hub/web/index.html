@@ -102,6 +102,12 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .nic-name{font-weight:700;color:var(--fg)}
 .nic-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:#21262d;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
 .nic-tag.dsa{background:#1f2937;color:#93c5fd}
+.nic-tag.role-export,.nic-tag.role-export2{background:#0f291e;color:#3fb950}
+.nic-tag.role-mgmt{background:#13233a;color:#58a6ff}
+.nic-tag.role-bridge{background:#231b36;color:#d2a8ff}
+.nic-tag.role-tap_passive{background:#2d200d;color:#f0b429}
+.nic-tag.role-off{background:#21262d;color:#8b949e}
+.nic-tag.warn{background:#34220a;color:var(--warn)}
 .nic-spd{font-weight:600;color:var(--ok)}
 .nic-chip.dim .nic-spd,.nic-chip.down .nic-spd{color:var(--dim)}
 .nic-chip.warn .nic-spd{color:var(--warn)}
@@ -786,7 +792,9 @@ function render(data) {
         duplex: si.duplex || null,
         mtu: si.mtu || (nd && nd.mtu) || 0,
         ipv4: si.ipv4 || (nd && nd.ip) || null,
-        role: si.role || (nd && nd.role) || null,
+        role: si.internal ? 'dsa' : ((nd && nd.role) || si.role || null),
+        config_mode: (nd && nd.config_mode) || si.config_mode || null,
+        warning: (nd && nd.warning) || null,
         internal: !!si.internal,
         netd_state: nd ? (nd.state || null) : null,
       });
@@ -802,6 +810,8 @@ function render(data) {
         mtu: nd.mtu || 0,
         ipv4: nd.ip || null,
         role: nd.role || null,
+        config_mode: nd.config_mode || null,
+        warning: nd.warning || null,
         internal: nd.name === 'eth0',
         netd_state: nd.state || null,
       });
@@ -809,13 +819,16 @@ function render(data) {
 
     const hostTag = (data.network && data.network.hostname) ? data.network.hostname : '';
     const netdMode = (data.network && data.network.mode) ? data.network.mode : '';
+    const netWarnings = (data.network && Array.isArray(data.network.warnings)) ? data.network.warnings : [];
     if (nicHost) {
-      nicHost.textContent = [hostTag, netdMode ? ('mode=' + netdMode) : ''].filter(Boolean).join(' · ');
+      const hostParts = [hostTag, netdMode ? ('mode=' + netdMode) : ''];
+      if (netWarnings.length) hostParts.push('warn=' + netWarnings.join(','));
+      nicHost.textContent = hostParts.filter(Boolean).join(' · ');
     }
 
     const extIfs = merged.filter(n => !n.internal);
     const extUp = extIfs.filter(n => fmtLinkSpeed(n.speed_mbps, n.state, n.carrier) !== 'down');
-    const anyConflict = merged.some(n => n.netd_state === 'conflict');
+    const anyConflict = merged.some(n => n.netd_state === 'conflict' || !!n.warning);
 
     if (netEl) {
       if (merged.length > 0) {
@@ -823,7 +836,9 @@ function render(data) {
         netEl.className = anyConflict ? 'pill warn' : (extUp.length > 0 ? 'pill ok' : 'pill warn');
         netEl.title = merged.map(n => {
           const spd = fmtLinkSpeed(n.speed_mbps, n.state, n.carrier);
-          return n.name + (n.internal ? ' [DSA]' : '') + ': ' + spd + (n.ipv4 ? ' ' + n.ipv4 : '') + (n.mtu ? ' MTU ' + n.mtu : '');
+          const rtag = n.internal ? ' [DSA]' : (n.role ? ' [' + n.role + ']' : '');
+          const wtag = n.warning ? ' (' + n.warning + ')' : '';
+          return n.name + rtag + ': ' + spd + (n.ipv4 ? ' ' + n.ipv4 : '') + (n.mtu ? ' MTU ' + n.mtu : '') + wtag;
         }).join('\n');
       } else {
         netEl.textContent = 'NET: ' + (location.hostname || '—');
@@ -836,18 +851,21 @@ function render(data) {
       for (const n of merged) {
         const spdTxt = fmtLinkSpeed(n.speed_mbps, n.state, n.carrier);
         const isDown = spdTxt === 'down';
-        const isConflict = n.netd_state === 'conflict';
-        const chipCls = 'nic-chip ' + (isConflict ? 'warn' : (n.internal ? 'dim' : (isDown ? 'dim down' : 'up')));
+        const isWarn = n.netd_state === 'conflict' || !!n.warning;
+        const isOff = n.role === 'off' || n.netd_state === 'off';
+        const chipCls = 'nic-chip ' + (isWarn ? 'warn' : (n.internal || isOff ? 'dim' : (isDown ? 'dim down' : 'up')));
         const chip = document.createElement('div');
         chip.className = chipCls;
         const tipParts = [
-          n.name + (n.internal ? ' (internal DSA master)' : (n.role ? ' (' + n.role + ')' : '')),
+          n.name + (n.internal ? ' (internal DSA master)' : (n.role ? ' (role=' + n.role + ')' : '')),
+          n.config_mode ? ('cfg=' + n.config_mode) : '',
           'state=' + n.state,
           'speed=' + spdTxt,
           n.duplex ? ('duplex=' + n.duplex) : '',
           n.mtu ? ('MTU=' + n.mtu) : '',
-          n.ipv4 ? ('IPv4=' + n.ipv4) : 'IPv4=none',
+          n.role === 'tap_passive' ? 'L2-silent (no IP/DHCP/mDNS)' : (n.ipv4 ? ('IPv4=' + n.ipv4) : 'IPv4=none'),
           n.netd_state ? ('netd=' + n.netd_state) : '',
+          n.warning ? ('warning=' + n.warning) : '',
         ].filter(Boolean);
         chip.title = tipParts.join(' · ');
 
@@ -863,11 +881,25 @@ function render(data) {
           tag.className = 'nic-tag dsa';
           tag.textContent = 'DSA';
           chip.appendChild(tag);
-        } else if (n.netd_state) {
-          const tag = document.createElement('span');
-          tag.className = 'nic-tag';
-          tag.textContent = n.netd_state;
-          chip.appendChild(tag);
+        } else {
+          if (n.role) {
+            const rtag = document.createElement('span');
+            rtag.className = 'nic-tag role-' + n.role;
+            rtag.textContent = n.role;
+            chip.appendChild(rtag);
+          }
+          if (n.netd_state && n.netd_state !== n.role) {
+            const tag = document.createElement('span');
+            tag.className = 'nic-tag';
+            tag.textContent = n.netd_state;
+            chip.appendChild(tag);
+          }
+          if (n.warning) {
+            const wtag = document.createElement('span');
+            wtag.className = 'nic-tag warn';
+            wtag.textContent = n.warning === 'bridge_unsupported' ? '!bridge' : 'warn';
+            chip.appendChild(wtag);
+          }
         }
 
         const spd = document.createElement('span');

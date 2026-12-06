@@ -17,7 +17,8 @@ const char *netd_mode_name(enum netd_mode m)
 	case NET_MODE_STATIC:      return "static";
 	case NET_MODE_DHCP:        return "dhcp";
 	case NET_MODE_OFF:         return "off";
-	case NET_MODE_TAP_PASSIVE: return "tap";
+	case NET_MODE_TAP_PASSIVE: return "tap_passive";
+	case NET_MODE_BRIDGE:      return "bridge";
 	default:                   return "auto";
 	}
 }
@@ -33,6 +34,9 @@ const char *netd_state_name(enum netd_state s)
 	case NET_FALLBACK_SERVER: return "fallback";
 	case NET_CONFLICT_STATIC: return "conflict";
 	case NET_STATIC_ONLY:     return "static";
+	case NET_OFF:             return "off";
+	case NET_TAP_PASSIVE:     return "tap_passive";
+	case NET_BRIDGE_SLAVE:    return "bridge";
 	default:                  return "down";
 	}
 }
@@ -215,6 +219,7 @@ static void init_default_iface(struct netd_iface_cfg *ic, const char *name, cons
 	memset(ic, 0, sizeof(*ic));
 	snprintf(ic->name, sizeof(ic->name), "%s", name);
 	snprintf(ic->role, sizeof(ic->role), "%s", role);
+	snprintf(ic->config_mode, sizeof(ic->config_mode), "auto");
 	ic->mode = NET_MODE_AUTO;
 	ic->mode_explicit = 0;
 	ic->static_ip = ip;
@@ -280,6 +285,41 @@ static void trim_ws(char *s)
 		s[--n] = '\0';
 }
 
+static void apply_iface_role(struct netd_iface_cfg *ic, const char *val)
+{
+	if (!strcmp(val, "auto")) {
+		/* Keep default role (export/export2/mgmt/aux) and inherit mode */
+		ic->role_explicit = 1;
+		ic->bridge_requested = 0;
+		ic->config_mode[0] = '\0';
+	} else if (!strcmp(val, "off") || !strcmp(val, "none") || !strcmp(val, "disabled")) {
+		snprintf(ic->role, sizeof(ic->role), "off");
+		snprintf(ic->config_mode, sizeof(ic->config_mode), "off");
+		ic->mode = NET_MODE_OFF;
+		ic->mode_explicit = 1;
+		ic->role_explicit = 1;
+		ic->bridge_requested = 0;
+	} else if (!strcmp(val, "tap") || !strcmp(val, "tap_passive")) {
+		snprintf(ic->role, sizeof(ic->role), "tap_passive");
+		snprintf(ic->config_mode, sizeof(ic->config_mode), "tap_passive");
+		ic->mode = NET_MODE_TAP_PASSIVE;
+		ic->mode_explicit = 1;
+		ic->role_explicit = 1;
+		ic->bridge_requested = 0;
+	} else if (!strcmp(val, "bridge")) {
+		snprintf(ic->role, sizeof(ic->role), "bridge");
+		snprintf(ic->config_mode, sizeof(ic->config_mode), "bridge");
+		ic->role_explicit = 1;
+		ic->bridge_requested = 1;
+	} else if (!strcmp(val, "mgmt") || !strcmp(val, "export") ||
+		   !strcmp(val, "export2") || !strcmp(val, "aux")) {
+		snprintf(ic->role, sizeof(ic->role), "%s", val);
+		snprintf(ic->config_mode, sizeof(ic->config_mode), "%s", val);
+		ic->role_explicit = 1;
+		ic->bridge_requested = 0;
+	}
+}
+
 static void apply_iface_key(struct netd_iface_cfg *ic, struct raw_pool_strings *ps,
 			    const char *suffix, const char *val)
 {
@@ -301,8 +341,10 @@ static void apply_iface_key(struct netd_iface_cfg *ic, struct raw_pool_strings *
 	} else if (!strcmp(suffix, "MTU")) {
 		unsigned long m = strtoul(val, NULL, 10);
 
-		if (m >= 576 && m <= 9216)
+		if (m >= 576 && m <= 9216) {
 			ic->fallback_mtu = (uint32_t)m;
+			ic->mtu_explicit = 1;
+		}
 	} else if (!strcmp(suffix, "DHCP")) {
 		ic->dhcp_server_enable = (strcmp(val, "0") != 0);
 	} else if (!strcmp(suffix, "DHCP_START")) {
@@ -316,18 +358,32 @@ static void apply_iface_key(struct netd_iface_cfg *ic, struct raw_pool_strings *
 
 		if (l >= 60 && l <= 86400 * 7)
 			ic->static_lease_s = (uint32_t)l;
+	} else if (!strcmp(suffix, "ROLE")) {
+		apply_iface_role(ic, val);
 	} else if (!strcmp(suffix, "MODE")) {
 		enum netd_mode m;
 
 		if (parse_mode_str(val, &m) == 0) {
 			ic->mode = m;
 			ic->mode_explicit = 1;
+			ic->bridge_requested = 0;
+			if (m == NET_MODE_OFF) {
+				snprintf(ic->role, sizeof(ic->role), "off");
+				snprintf(ic->config_mode, sizeof(ic->config_mode), "off");
+			} else if (m == NET_MODE_TAP_PASSIVE) {
+				snprintf(ic->role, sizeof(ic->role), "tap_passive");
+				snprintf(ic->config_mode, sizeof(ic->config_mode), "tap_passive");
+			}
+		} else {
+			apply_iface_role(ic, val);
 		}
 	} else if (!strcmp(suffix, "METRIC")) {
 		unsigned long m = strtoul(val, NULL, 10);
 
-		if (m >= 1 && m <= 65535)
+		if (m >= 1 && m <= 65535) {
 			ic->metric = (uint32_t)m;
+			ic->metric_explicit = 1;
+		}
 	}
 }
 
@@ -426,12 +482,53 @@ int netd_config_load_str(struct netd_config *cfg, const char *text)
 		}
 	}
 
-	/* Apply inherited global_mode and finalize pool endpoints */
+	/* Apply inherited global_mode, role defaults, and finalize pool endpoints */
 	for (int i = 0; i < cfg->iface_count; i++) {
 		struct netd_iface_cfg *ic = &cfg->ifaces[i];
 
-		if (!ic->mode_explicit)
-			ic->mode = cfg->global_mode;
+		if (!ic->mode_explicit) {
+			if ((cfg->global_mode == NET_MODE_OFF || cfg->global_mode == NET_MODE_TAP_PASSIVE) &&
+			    (ic->role_explicit || ic->bridge_requested))
+				ic->mode = NET_MODE_AUTO;
+			else
+				ic->mode = cfg->global_mode;
+		}
+		if (ic->mode == NET_MODE_OFF) {
+			snprintf(ic->role, sizeof(ic->role), "off");
+			snprintf(ic->config_mode, sizeof(ic->config_mode), "off");
+			ic->dhcp_server_enable = 0;
+			ic->bridge_requested = 0;
+		} else if (ic->mode == NET_MODE_TAP_PASSIVE) {
+			snprintf(ic->role, sizeof(ic->role), "tap_passive");
+			snprintf(ic->config_mode, sizeof(ic->config_mode), "tap_passive");
+			ic->dhcp_server_enable = 0;
+			ic->bridge_requested = 0;
+		} else if (ic->bridge_requested) {
+			snprintf(ic->role, sizeof(ic->role), "bridge");
+			snprintf(ic->config_mode, sizeof(ic->config_mode), "bridge");
+			ic->fallback_mtu = NETD_DEFAULT_MTU;
+		} else {
+			if (i == 1 && !strcmp(ic->role, "mgmt")) {
+				/* EXPORT2_ROLE=mgmt: dedicated 10G/2.5G/1G mgmt (MTU 1500, higher priority) */
+				if (!ic->mtu_explicit || ic->fallback_mtu > NETD_DEFAULT_MTU)
+					ic->fallback_mtu = NETD_DEFAULT_MTU;
+				if (!ic->metric_explicit)
+					ic->metric = 50u;
+			} else if (i == 1 && !strcmp(ic->role, "export")) {
+				if (!ic->mtu_explicit)
+					ic->fallback_mtu = 9216u;
+			} else if (i == 3 && !strcmp(ic->role, "mgmt")) {
+				if (!ic->mtu_explicit || ic->fallback_mtu > NETD_DEFAULT_MTU)
+					ic->fallback_mtu = NETD_DEFAULT_MTU;
+				if (!ic->metric_explicit)
+					ic->metric = 205u;
+			} else if (i == 3 && !strcmp(ic->role, "aux")) {
+				if (!ic->mtu_explicit || ic->fallback_mtu > NETD_DEFAULT_MTU)
+					ic->fallback_mtu = NETD_DEFAULT_MTU;
+			}
+			if (!ic->config_mode[0] || !ic->role_explicit)
+				snprintf(ic->config_mode, sizeof(ic->config_mode), "%s", netd_mode_name(ic->mode));
+		}
 		if (pools[i].has_start) {
 			uint32_t s = 0;
 
@@ -452,6 +549,121 @@ int netd_config_load_str(struct netd_config *cfg, const char *text)
 		}
 	}
 	return 0;
+}
+
+static enum netd_mode safe_l3_fallback_mode(const struct netd_config *cfg)
+{
+	if (cfg->global_mode == NET_MODE_STATIC || cfg->global_mode == NET_MODE_DHCP)
+		return cfg->global_mode;
+	return NET_MODE_AUTO;
+}
+
+/*
+ * Finalize bridge requests against actual kernel CONFIG_BRIDGE availability.
+ * Anti-brick invariant: never bridges eth1 (index 0); if CONFIG_BRIDGE is absent,
+ * degrades bridge-requested ports cleanly back to aux/export2 and records
+ * bridge_unsupported without ever touching eth1 or lan3.
+ */
+void netd_apply_bridge_support(struct netd_config *cfg, int bridge_supported)
+{
+	if (!cfg)
+		return;
+	cfg->bridge_supported = bridge_supported ? 1 : 0;
+	cfg->bridge_warning = 0;
+
+	/* Never allow primary export (eth1, index 0) to be enslaved into a bridge. */
+	if (cfg->iface_count > 0 && cfg->ifaces[0].bridge_requested) {
+		cfg->ifaces[0].bridge_requested = 0;
+		cfg->ifaces[0].bridge_unsupported = 1;
+		cfg->bridge_warning = 1;
+		snprintf(cfg->ifaces[0].role, sizeof(cfg->ifaces[0].role), "export");
+		cfg->ifaces[0].mode = safe_l3_fallback_mode(cfg);
+		if (!cfg->ifaces[0].mtu_explicit)
+			cfg->ifaces[0].fallback_mtu = 9216u;
+	}
+
+	int any_bridge = 0;
+
+	for (int i = 1; i < cfg->iface_count; i++) {
+		if (cfg->ifaces[i].bridge_requested)
+			any_bridge = 1;
+	}
+	if (!any_bridge)
+		return;
+
+	if (!cfg->bridge_supported) {
+		cfg->bridge_warning = 1;
+		for (int i = 1; i < cfg->iface_count; i++) {
+			struct netd_iface_cfg *ic = &cfg->ifaces[i];
+
+			if (!ic->bridge_requested)
+				continue;
+			ic->bridge_unsupported = 1;
+			if (!ic->mode_explicit || ic->mode == NET_MODE_BRIDGE ||
+			    ic->mode == NET_MODE_OFF || ic->mode == NET_MODE_TAP_PASSIVE)
+				ic->mode = safe_l3_fallback_mode(cfg);
+			if (i == 3) {
+				snprintf(ic->role, sizeof(ic->role), "aux");
+				ic->fallback_mtu = NETD_DEFAULT_MTU;
+			} else if (i == 1) {
+				snprintf(ic->role, sizeof(ic->role), "export2");
+				if (!ic->mtu_explicit)
+					ic->fallback_mtu = 9216u;
+			} else if (i == 2) {
+				snprintf(ic->role, sizeof(ic->role), "mgmt");
+				ic->fallback_mtu = NETD_DEFAULT_MTU;
+			}
+			/* Preserve config_mode="bridge" so state.json/Hub show requested vs degraded role */
+		}
+		return;
+	}
+
+	/* Kernel supports CONFIG_BRIDGE: synthesize br-lan inheriting lan3's L3 config,
+	 * and mark lan3 + requested bridge ports as L2 bridge slaves. */
+	int mgmt_idx = cfg->iface_count > 2 ? 2 : -1;
+	int have_br = 0;
+
+	for (int i = 0; i < cfg->iface_count; i++) {
+		if (!strcmp(cfg->ifaces[i].name, "br-lan")) {
+			have_br = 1;
+			break;
+		}
+	}
+	if (!have_br && mgmt_idx >= 0 && cfg->iface_count < NETD_MAX_IFACES) {
+		struct netd_iface_cfg br = cfg->ifaces[mgmt_idx];
+
+		snprintf(br.name, sizeof(br.name), "br-lan");
+		snprintf(br.role, sizeof(br.role), "bridge");
+		snprintf(br.config_mode, sizeof(br.config_mode), "bridge");
+		br.mode = (br.mode == NET_MODE_OFF || br.mode == NET_MODE_TAP_PASSIVE ||
+			   br.mode == NET_MODE_BRIDGE)
+			  ? safe_l3_fallback_mode(cfg) : br.mode;
+		br.fallback_mtu = NETD_DEFAULT_MTU;
+		br.bridge_requested = 0;
+		br.bridge_unsupported = 0;
+		br.is_bridge_master = 1;
+		cfg->ifaces[cfg->iface_count++] = br;
+	}
+
+	/* Mark lan3 and requested ports as bridge slaves (zero L3 IP/DHCP/mDNS on slaves) */
+	if (mgmt_idx >= 0 &&
+	    cfg->ifaces[mgmt_idx].mode != NET_MODE_OFF &&
+	    cfg->ifaces[mgmt_idx].mode != NET_MODE_TAP_PASSIVE) {
+		cfg->ifaces[mgmt_idx].mode = NET_MODE_BRIDGE;
+		snprintf(cfg->ifaces[mgmt_idx].role, sizeof(cfg->ifaces[mgmt_idx].role), "bridge");
+		snprintf(cfg->ifaces[mgmt_idx].config_mode, sizeof(cfg->ifaces[mgmt_idx].config_mode), "bridge");
+		cfg->ifaces[mgmt_idx].dhcp_server_enable = 0;
+	}
+	for (int i = 1; i < cfg->iface_count; i++) {
+		struct netd_iface_cfg *ic = &cfg->ifaces[i];
+
+		if (!ic->bridge_requested || ic->is_bridge_master)
+			continue;
+		ic->mode = NET_MODE_BRIDGE;
+		snprintf(ic->role, sizeof(ic->role), "bridge");
+		snprintf(ic->config_mode, sizeof(ic->config_mode), "bridge");
+		ic->dhcp_server_enable = 0;
+	}
 }
 
 int netd_config_load(struct netd_config *cfg, const char *path)

@@ -79,16 +79,6 @@ struct netd_daemon {
 	int state_dirty;
 };
 
-static int iface_is_active_for_mdns(const struct netd_iface *ic)
-{
-	if (!ic || !ic->exists || !ic->carrier || ic->ip == 0 || ic->ifindex <= 0)
-		return 0;
-	if (ic->cfg.mode == NET_MODE_OFF || ic->cfg.mode == NET_MODE_TAP_PASSIVE)
-		return 0;
-	return ic->state == NET_DHCP_LEASED || ic->state == NET_FALLBACK_SERVER ||
-	       ic->state == NET_STATIC_ONLY || ic->state == NET_CONFLICT_STATIC;
-}
-
 static void broadcast_mdns(struct netd_daemon *d, int floating_only, int goodbye)
 {
 	if (!d->cfg.mdns_enable || d->mdns_fd < 0)
@@ -97,11 +87,8 @@ static void broadcast_mdns(struct netd_daemon *d, int floating_only, int goodbye
 
 	for (int i = 0; i < d->iface_count; i++) {
 		const struct netd_iface *ic = &d->ifaces[i];
-
-		if (!iface_is_active_for_mdns(ic))
-			continue;
-		size_t n = netd_mdns_build_announce(&d->mdns, ic->ip, floating_only,
-						    goodbye, pkt, sizeof(pkt));
+		size_t n = netd_mdns_build_iface_announce(&d->mdns, ic, floating_only,
+							  goodbye, pkt, sizeof(pkt));
 
 		if (n > 0)
 			netd_sys_send_udp_if(d->mdns_fd, ic->ifindex,
@@ -112,7 +99,7 @@ static void broadcast_mdns(struct netd_daemon *d, int floating_only, int goodbye
 static void join_multicast_iface(struct netd_daemon *d, const struct netd_iface *ic)
 {
 	if (!ic || ic->ifindex <= 0 || ic->cfg.mode == NET_MODE_OFF ||
-	    ic->cfg.mode == NET_MODE_TAP_PASSIVE)
+	    ic->cfg.mode == NET_MODE_TAP_PASSIVE || ic->cfg.mode == NET_MODE_BRIDGE)
 		return;
 	if (d->mdns_fd >= 0)
 		netd_sys_join_multicast(d->mdns_fd, MDNS_MCAST_IP, ic->ifindex);
@@ -343,11 +330,8 @@ static void handle_mdns_socket(struct netd_daemon *d, int fd, int is_llmnr)
 		if (n <= 0)
 			break;
 		const struct netd_iface *ic = find_iface_by_index(d, ifindex);
-
-		if (!iface_is_active_for_mdns(ic))
-			continue;
-		size_t rlen = netd_mdns_handle_query(&d->mdns, buf, (size_t)n,
-						     ic->ip, is_llmnr, resp, sizeof(resp));
+		size_t rlen = netd_mdns_handle_iface_query(&d->mdns, ic, buf, (size_t)n,
+							   is_llmnr, resp, sizeof(resp));
 
 		if (rlen == 0)
 			continue;
@@ -378,11 +362,8 @@ static void handle_netbios_socket(struct netd_daemon *d)
 		if (n <= 0)
 			break;
 		const struct netd_iface *ic = find_iface_by_index(d, ifindex);
-
-		if (!iface_is_active_for_mdns(ic))
-			continue;
-		size_t rlen = netd_netbios_handle_query(&d->mdns, buf, (size_t)n,
-							ic->ip, resp, sizeof(resp));
+		size_t rlen = netd_netbios_handle_iface_query(&d->mdns, ic, buf, (size_t)n,
+							      resp, sizeof(resp));
 
 		if (rlen > 0)
 			netd_sys_send_udp_if(d->netbios_fd, ic->ifindex, src_ip, src_port, resp, rlen);
@@ -467,28 +448,33 @@ static int dry_run_dump(const struct netd_config *cfg, const char *resolv_path)
 {
 	printf("{\"mode\":\"%s\",\"dhcp_timeout_ms\":%u,\"fallback_lease_s\":%u,"
 	       "\"export_mtu_force\":%s,\"mdns\":%s,\"llmnr\":%s,\"netbios\":%s,"
-	       "\"hostname\":\"%s\",\"leader_file\":\"%s\",\"resolv_path\":\"%s\",\"interfaces\":[",
+	       "\"hostname\":\"%s\",\"leader_file\":\"%s\",\"resolv_path\":\"%s\","
+	       "\"bridge_supported\":%s,\"warnings\":[%s],\"interfaces\":[",
 	       netd_mode_name(cfg->global_mode), cfg->dhcp_timeout_ms, cfg->fallback_lease_s,
 	       cfg->export_mtu_force ? "true" : "false",
 	       cfg->mdns_enable ? "true" : "false",
 	       cfg->llmnr_enable ? "true" : "false",
 	       cfg->netbios_enable ? "true" : "false",
-	       cfg->hostname, cfg->leader_file, resolv_path);
+	       cfg->hostname, cfg->leader_file, resolv_path,
+	       cfg->bridge_supported ? "true" : "false",
+	       cfg->bridge_warning ? "\"bridge_unsupported\"" : "");
 	for (int i = 0; i < cfg->iface_count; i++) {
 		const struct netd_iface_cfg *ic = &cfg->ifaces[i];
 		char ip[20], ps[20], pe[20];
+		const char *cmode = ic->config_mode[0] ? ic->config_mode : netd_mode_name(ic->mode);
 
 		netd_format_ipv4(ic->static_ip, ip, sizeof(ip));
 		netd_format_ipv4(ic->pool_start, ps, sizeof(ps));
 		netd_format_ipv4(ic->pool_end, pe, sizeof(pe));
 		printf("%s{\"name\":\"%s\",\"role\":\"%s\",\"mode\":\"%s\","
-		       "\"static_cidr\":\"%s/%u\",\"fallback_mtu\":%u,"
+		       "\"config_mode\":\"%s\",\"static_cidr\":\"%s/%u\",\"fallback_mtu\":%u,"
 		       "\"dhcp_server\":%s,\"pool_start\":\"%s\",\"pool_end\":\"%s\","
-		       "\"static_lease_s\":%u,\"metric\":%u}",
+		       "\"static_lease_s\":%u,\"metric\":%u%s}",
 		       i > 0 ? "," : "", ic->name, ic->role, netd_mode_name(ic->mode),
-		       ip, (unsigned)ic->static_prefix, ic->fallback_mtu,
+		       cmode, ip, (unsigned)ic->static_prefix, ic->fallback_mtu,
 		       ic->dhcp_server_enable ? "true" : "false",
-		       ps, pe, ic->static_lease_s, ic->metric);
+		       ps, pe, ic->static_lease_s, ic->metric,
+		       ic->bridge_unsupported ? ",\"warning\":\"bridge_unsupported\"" : "");
 	}
 	printf("]}\n");
 	return 0;
@@ -541,8 +527,12 @@ int main(int argc, char **argv)
 	if (leader_override)
 		snprintf(d.cfg.leader_file, sizeof(d.cfg.leader_file), "%s", leader_override);
 
-	if (dry_run)
+	int br_ok = netd_sys_bridge_supported();
+
+	if (dry_run) {
+		netd_apply_bridge_support(&d.cfg, br_ok);
 		return dry_run_dump(&d.cfg, d.resolv_path);
+	}
 
 	struct sigaction sa = { .sa_handler = on_signal };
 
@@ -552,6 +542,34 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	netd_sys_init_kernel();
+
+	/* Check and optionally configure L2 bridge (br-lan) cleanly before bring-up.
+	 * Anti-brick invariant: never enslave eth1; roll back without touching lan3 on failure. */
+	const char *br_slaves[NETD_MAX_IFACES];
+	int n_br_slaves = 0;
+
+	for (int i = 1; i < d.cfg.iface_count; i++) {
+		if (i == 2)
+			continue; /* lan3 added last so it is untouched if br-lan creation fails */
+		if (d.cfg.ifaces[i].bridge_requested && n_br_slaves < NETD_MAX_IFACES - 1)
+			br_slaves[n_br_slaves++] = d.cfg.ifaces[i].name;
+	}
+	if (n_br_slaves > 0 && br_ok) {
+		if (d.cfg.iface_count > 2 &&
+		    d.cfg.ifaces[2].mode != NET_MODE_OFF &&
+		    d.cfg.ifaces[2].mode != NET_MODE_TAP_PASSIVE)
+			br_slaves[n_br_slaves++] = d.cfg.ifaces[2].name;
+		if (netd_sys_bridge_setup("br-lan", br_slaves, n_br_slaves) != 0) {
+			say("bridge setup (br-lan) failed; degrading cleanly without affecting eth1/lan3");
+			br_ok = 0;
+		}
+	}
+	netd_apply_bridge_support(&d.cfg, br_ok);
+	for (int i = 0; i < d.cfg.iface_count; i++) {
+		if (d.cfg.ifaces[i].bridge_unsupported)
+			say("%s: bridge requested but unavailable (CONFIG_BRIDGE absent); degraded to %s",
+			    d.cfg.ifaces[i].name, d.cfg.ifaces[i].role);
+	}
 
 	d.nl_fd = netd_sys_open_netlink();
 	if (d.cfg.mdns_enable)
@@ -574,9 +592,17 @@ int main(int argc, char **argv)
 		uint32_t init_mtu = (d.cfg.ifaces[i].mode == NET_MODE_STATIC)
 				    ? d.cfg.ifaces[i].fallback_mtu : NETD_DEFAULT_MTU;
 
-		/* Admin-UP at MTU 1500 so slow PHYs negotiate without eating DHCP timeout */
-		if (d.cfg.ifaces[i].mode != NET_MODE_OFF)
+		if (d.cfg.ifaces[i].mode == NET_MODE_OFF) {
+			/* Strictly admin-down, zero IP, zero DHCP, zero mDNS */
+			netd_sys_flush_ip(d.cfg.ifaces[i].name);
+			netd_sys_link_down(d.cfg.ifaces[i].name);
+		} else if (d.cfg.ifaces[i].mode == NET_MODE_TAP_PASSIVE) {
+			/* 100% L2-silent passive tap (T2-21 prep): admin-UP, IFF_NOARP, zero IP/DHCP/mDNS */
+			netd_sys_prepare_tap_passive(d.cfg.ifaces[i].name, NETD_DEFAULT_MTU);
+		} else if (d.cfg.ifaces[i].mode != NET_MODE_BRIDGE) {
+			/* Admin-UP at MTU 1500 so slow PHYs negotiate without eating DHCP timeout */
 			netd_sys_link_up(d.cfg.ifaces[i].name, init_mtu);
+		}
 		int exists = (netd_sys_read_iface_info(d.cfg.ifaces[i].name, &ifindex,
 						       mac, &have_mac, &carrier, &speed) == 0);
 
@@ -584,17 +610,23 @@ int main(int argc, char **argv)
 		ic->mtu = init_mtu;
 		ic->exists = exists;
 		ic->ifindex = ifindex;
+		ic->carrier = (ic->cfg.mode == NET_MODE_OFF) ? 0 : carrier;
 		ic->speed_mbps = speed;
-		if (!have_primary_mac && have_mac) {
+		if (!have_primary_mac && have_mac && ic->cfg.mode != NET_MODE_OFF) {
 			memcpy(primary_mac, mac, 6);
 			have_primary_mac = 1;
 		}
-		if (exists && ic->cfg.mode != NET_MODE_OFF && ic->cfg.mode != NET_MODE_TAP_PASSIVE) {
+		if (exists && ic->cfg.mode != NET_MODE_OFF &&
+		    ic->cfg.mode != NET_MODE_TAP_PASSIVE &&
+		    ic->cfg.mode != NET_MODE_BRIDGE) {
 			ic->raw_dhcp_fd = netd_sys_open_dhcp_raw(ifindex);
 			ic->raw_arp_fd = netd_sys_open_arp_raw(ifindex);
 			join_multicast_iface(&d, ic);
 		}
-		if (exists && carrier) {
+		if (exists && carrier &&
+		    ic->cfg.mode != NET_MODE_OFF &&
+		    ic->cfg.mode != NET_MODE_TAP_PASSIVE &&
+		    ic->cfg.mode != NET_MODE_BRIDGE) {
 			struct netd_event ev = { .type = EV_CARRIER_UP, .now_ms = t0 };
 			uint32_t acts = netd_fsm_step(ic, &d.cfg, &ev);
 
@@ -687,10 +719,20 @@ int main(int argc, char **argv)
 						}
 						if (ic->exists && ic->raw_dhcp_fd < 0 && ic->ifindex > 0 &&
 						    ic->cfg.mode != NET_MODE_OFF &&
-						    ic->cfg.mode != NET_MODE_TAP_PASSIVE) {
+						    ic->cfg.mode != NET_MODE_TAP_PASSIVE &&
+						    ic->cfg.mode != NET_MODE_BRIDGE) {
 							ic->raw_dhcp_fd = netd_sys_open_dhcp_raw(ic->ifindex);
 							ic->raw_arp_fd = netd_sys_open_arp_raw(ic->ifindex);
 							join_multicast_iface(&d, ic);
+						}
+						if (ic->cfg.mode == NET_MODE_TAP_PASSIVE ||
+						    ic->cfg.mode == NET_MODE_BRIDGE ||
+						    ic->cfg.mode == NET_MODE_OFF) {
+							netd_sys_read_iface_info(ic->cfg.name, NULL, NULL, NULL,
+										 NULL, &ic->speed_mbps);
+							netd_sys_write_iface_env(ic, d.run_dir);
+							d.state_dirty = 1;
+							continue;
 						}
 						struct netd_event ev = {
 							.type = ic->carrier ? EV_CARRIER_UP : EV_CARRIER_DOWN,

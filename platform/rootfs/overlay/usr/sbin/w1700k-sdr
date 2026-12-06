@@ -82,7 +82,11 @@ settings() {
 		src_ip=$(live_iface_ip "$iface" || :)
 	fi
 	if [ -z "$src_ip" ]; then
-		src_ip=${EXPORT_ADDRESS:-10.77.0.1/24}
+		if [ "$iface" = "${EXPORT2_IF:-eth2}" ]; then
+			src_ip=${EXPORT2_ADDRESS:-10.77.1.1/24}
+		else
+			src_ip=${EXPORT_ADDRESS:-10.77.0.1/24}
+		fi
 	fi
 	src_ip=${src_ip%/*}
 }

@@ -1339,7 +1339,11 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_put_json_str(&sb, active_id);
 	else
 		sb_puts(&sb, "null");
+	int have_net = read_json_object_file(h->cfg.net_state_file, h->aux_buf, 8192);
+
 	net_info_collect(h->cfg.net_dir, &h->net_inv);
+	if (have_net)
+		net_info_overlay_netd(&h->net_inv, h->aux_buf);
 	sb_puts(&sb, ",\"system\":{");
 	int sys_first = 1;
 
@@ -1401,6 +1405,12 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		} else {
 			sb_puts(&sb, ",\"role\":null");
 		}
+		if (ni->config_mode[0]) {
+			sb_puts(&sb, ",\"config_mode\":");
+			sb_put_json_str(&sb, ni->config_mode);
+		} else {
+			sb_puts(&sb, ",\"config_mode\":null");
+		}
 		sb_printf(&sb, ",\"internal\":%s}", ni->internal ? "true" : "false");
 	}
 	sb_puts(&sb, "]}");
@@ -1428,7 +1438,6 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 	} else {
 		sb_puts(&sb, ",\"efr32_hw\":{\"available\":false}");
 	}
-	int have_net = read_json_object_file(h->cfg.net_state_file, h->aux_buf, 8192);
 	int have_mesh = read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768);
 
 	sb_printf(&sb, ",\"network\":%s,\"mesh\":%s,\"requests\":%llu}\n",
