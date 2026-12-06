@@ -184,8 +184,8 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── platform/                    # Buildroot rootfs overlay, Linux 6.18, U-Boot, BMT engine, Docker, images
 ├── init/                        # First-time install, SSH OTA flash, paperclip key, NAND backup/restore
 ├── include/                     # Hardware register datasheet headers (include/hw/) & UAPI ioctl ABI
-├── tools/                       # Build helpers, pkg_manager.py, hardware_report.py, sandbox_deploy.py, CI/test reporting, RTL8159, DSP & RF benches
-└── tests/                       # Automated unit, DSP, protocol, loader, and integration test suite
+├── tools/                       # Build helpers, pkg_manager.py, w1700k_tui.py (Textual TUI), sandbox_deploy.py, hardware_report.py, CI/test reporting, RTL8159, DSP & RF benches
+└── tests/                       # Automated unit, DSP, protocol, loader, TUI Pilot, and integration test suite
 ```
 
 ---
@@ -204,6 +204,8 @@ uv run build.py --list-packages
 uv run build.py --profile counter-uas sdr rootfs images
 uv run tools/sandbox_deploy.py packages budget --profile counter-uas
 uv run tools/sandbox_deploy.py pack --profile counter-uas --prune-unselected
+# Or launch the interactive Textual TUI (package selection, live SquashFS budget, builds, OTA & serial flash):
+uv run tools/w1700k_tui.py          # also available via `uv run build.py --tui` or `uv run tools/sandbox_deploy.py --tui`
 
 # 2. First-time install from stock (backs up NAND & calibration EEPROM first):
 uv run init/install.py

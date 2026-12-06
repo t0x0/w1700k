@@ -75,7 +75,7 @@ class MetadataTest(unittest.TestCase):
                 text = path.read_text(encoding='utf-8')
                 block = script_block(text)
                 self.assertIsNotNone(block, 'no PEP 723 block')
-                self.assertEqual(block['requires-python'], '>=3.10')
+                self.assertIn(block['requires-python'], ('>=3.10', '>=3.11'))
                 self.assertIsInstance(block['dependencies'], list)
                 first = text.split('\n', 1)[0]
                 self.assertIn(first, ('#!/usr/bin/env -S uv run --script', '#!/usr/bin/env python3'))
@@ -84,7 +84,7 @@ class MetadataTest(unittest.TestCase):
 
     def test_what_is_declared_is_what_is_imported(self):
         # third-party modules by the names their packages have on PyPI
-        packages = {'numpy': 'numpy', 'scipy': 'scipy', 'serial': 'pyserial', 'paramiko': 'paramiko', 'ziglang': 'ziglang'}
+        packages = {'numpy': 'numpy', 'scipy': 'scipy', 'serial': 'pyserial', 'paramiko': 'paramiko', 'ziglang': 'ziglang', 'textual': 'textual'}
         for path in ENTRY_POINTS:
             text = path.read_text(encoding='utf-8')
             block = script_block(text)

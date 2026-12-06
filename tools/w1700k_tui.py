@@ -1,0 +1,184 @@
+#!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "textual>=0.80.0",
+# ]
+# ///
+"""Textual TUI Manager for W1700K SDR builds, package selection, OTA deploys, and serial flashing.
+
+    uv run tools/w1700k_tui.py
+    uv run tools/w1700k_tui.py --tab ota --ip 10.77.0.1
+    uv run tools/w1700k_tui.py --tab build --profile counter-uas
+    uv run build.py --tui
+    uv run tools/sandbox_deploy.py --tui
+
+All existing non-interactive CLI workflows (`build.py`, `tools/sandbox_deploy.py`,
+`init/flash.py`, `init/install.py`, `init/provision`) remain 100% preserved and are
+invoked directly via safe `argv` lists (never `shell=True`).
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.tui.catalog import CatalogAdapter  # noqa: E402
+from tools.tui.commands import (  # noqa: E402
+    DEFAULT_OTA_HOST,
+    DEFAULT_SCRATCH,
+    default_ssh_key_path,
+    validate_host,
+)
+
+
+def _run_ota_verify(ip: str, key_path: Path, confirm: bool) -> int:
+    """Delegate post-boot OTA status/confirm strictly to tools/sandbox_deploy.py's Paramiko helpers."""
+    host = validate_host(ip, 'Target host')
+    sd_path = ROOT / 'tools/sandbox_deploy.py'
+    spec = importlib.util.spec_from_file_location('w1700k_sandbox_deploy', sd_path)
+    if spec is None or spec.loader is None:
+        print(f'ERROR: cannot load {sd_path}', file=sys.stderr)
+        return 1
+    sd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sd)
+    try:
+        client = sd.ssh_connect(host, key_path)
+    except BaseException as exc:
+        print(f'OTA verify failed connecting to {host}: {exc}', file=sys.stderr)
+        return 1
+    try:
+        cmd = 'system-update confirm && system-update status' if confirm else 'system-update status'
+        rc, out, err = sd.ssh_run(client, cmd)
+        if out.strip():
+            print(out.strip())
+        if err.strip():
+            print(err.strip(), file=sys.stderr)
+        return rc
+    finally:
+        client.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        '--tab',
+        choices=('packages', 'build', 'ota', 'serial'),
+        default='packages',
+        help='Initial tab to display (default: packages)',
+    )
+    p.add_argument(
+        '--profile',
+        default=None,
+        help='Preselect a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, full)',
+    )
+    p.add_argument(
+        '--packages',
+        action='append',
+        default=None,
+        help='Preselect comma-separated package IDs',
+    )
+    p.add_argument(
+        '--with-tx',
+        action='store_true',
+        default=False,
+        help='Preselect opt-in --with-tx mode',
+    )
+    p.add_argument(
+        '--mode',
+        choices=('unit', 'host', 'full'),
+        default='unit',
+        help='Initial Build tab mode (default: unit)',
+    )
+    p.add_argument(
+        '--ip',
+        default=DEFAULT_OTA_HOST,
+        help=f'Initial OTA target host/IP (default: {DEFAULT_OTA_HOST})',
+    )
+    p.add_argument(
+        '--scratch',
+        type=Path,
+        default=DEFAULT_SCRATCH,
+        help='Sandbox deploy scratch directory',
+    )
+    p.add_argument(
+        '--key',
+        type=Path,
+        default=default_ssh_key_path(ROOT),
+        help='SSH private key path for OTA operations',
+    )
+    p.add_argument(
+        '--uart',
+        default='auto',
+        help='Initial serial console device (default: auto)',
+    )
+    p.add_argument(
+        '--ota-verify',
+        action='store_true',
+        help='Non-interactive helper: query `system-update status` via tools/sandbox_deploy.py and exit',
+    )
+    p.add_argument(
+        '--ota-confirm',
+        action='store_true',
+        help='With --ota-verify: run `system-update confirm && system-update status`',
+    )
+    return p
+
+
+def _parse_packages(raw_list: list[str] | None) -> list[str] | None:
+    if not raw_list:
+        return None
+    out: list[str] = []
+    for item in raw_list:
+        for tok in item.split(','):
+            t = tok.strip()
+            if t and t not in out:
+                out.append(t)
+    return out or None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.ota_verify:
+        return _run_ota_verify(args.ip, args.key, confirm=args.ota_confirm)
+
+    try:
+        from tools.tui.app import W1700KTuiApp
+    except ImportError as exc:
+        print(
+            f'Textual is required to launch the TUI ({exc}). '
+            'Run via `uv run tools/w1700k_tui.py`.',
+            file=sys.stderr,
+        )
+        return 1
+
+    app = W1700KTuiApp(
+        root=ROOT,
+        catalog=CatalogAdapter(root=ROOT),
+        initial_tab=args.tab,
+        initial_profile=args.profile,
+        initial_packages=_parse_packages(args.packages),
+        initial_with_tx=args.with_tx,
+        initial_build_mode=args.mode,
+        initial_ota_host=args.ip,
+        initial_scratch=args.scratch,
+        initial_ssh_key=args.key,
+        initial_uart=args.uart,
+    )
+    app.run()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

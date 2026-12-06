@@ -482,6 +482,8 @@ def main(argv=None):
                         help='exclude optional service packages from the selected set')
     parser.add_argument('--profile', default=None, metavar='PROFILE',
                         help='select a named package profile from services/manifest.json')
+    parser.add_argument('--tui', action='store_true',
+                        help='launch the interactive Textual TUI manager (tools/w1700k_tui.py)')
     tx_mode = parser.add_mutually_exclusive_group()
     tx_mode.add_argument('--with-tx', action='store_true',
                          help='include the 3-band TX SDR service (services/tx) in sdr, rootfs, images, and all')
@@ -493,6 +495,21 @@ def main(argv=None):
     where.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
+    if args.tui:
+        tui_script = str(ROOT / 'tools/w1700k_tui.py')
+        tui_args = ['--tab', 'build']
+        if with_tx:
+            tui_args.append('--with-tx')
+        if args.profile:
+            tui_args += ['--profile', args.profile]
+        for pkg in (args.packages or ()):
+            tui_args += ['--packages', pkg]
+        if args.targets and 'host' in args.targets:
+            tui_args += ['--mode', 'host']
+        elif args.targets:
+            tui_args += ['--mode', 'full']
+        cmd = ['uv', 'run', tui_script, *tui_args] if shutil.which('uv') else [sys.executable, tui_script, *tui_args]
+        return subprocess.run(cmd, cwd=ROOT).returncode
     if args.list_packages:
         try:
             pm = _load_pkg_manager()

@@ -49,6 +49,20 @@ uv run build.py host                          # rebuild host stream/spectrum/rec
 uv run build.py check                         # run full test suite -> tests/build/report.html
 ```
 
+### Interactive Textual TUI Manager (`tools/w1700k_tui.py`)
+
+For interactive package selection, live SquashFS budget tracking (against the `7,618,560 B` NAND UBI cap and the `~5.5 MiB` W25N04LV automatic OTA rollback threshold), builds, guarded OTA deployment, and serial flashing, launch the PEP 723 Textual TUI:
+
+```sh
+uv run tools/w1700k_tui.py                    # full 4-tab TUI (Packages, Build, OTA Deploy, Serial Flash)
+uv run build.py --tui                         # open directly on the Build tab
+uv run tools/sandbox_deploy.py --tui          # open directly on the OTA Deploy tab
+uv run tools/w1700k_tui.py --profile counter-uas --tab ota
+```
+
+- All existing non-interactive CLI switches in `build.py`, `tools/sandbox_deploy.py`, `init/flash.py`, `init/install.py`, and `init/provision` remain 100% unchanged.
+- OTA operations in the TUI delegate strictly to `uv run tools/sandbox_deploy.py` (enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf`, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
+
 Built images are written to `platform/build/images/`:
 - `w1700k-loader.itb` — U-Boot loader
 - `w1700k-system.itb` — Linux kernel + device tree FIT

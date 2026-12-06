@@ -1,0 +1,807 @@
+# SPDX-License-Identifier: MIT
+"""Unit and headless Textual Pilot tests for tools/w1700k_tui.py and CLI preservation."""
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+import hashlib
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.tui.catalog import (  # noqa: E402
+    CatalogAdapter,
+    ROLLBACK_SAFE_THRESHOLD,
+    ROOTFS_HARD_CAP,
+)
+from tools.tui.commands import (  # noqa: E402
+    CommandSpec,
+    build_command,
+    inspect_ota_safety_gates,
+    ota_command,
+    ota_verify_command,
+    serial_command,
+    validate_host,
+    validate_serial_port,
+    validate_unit_serial,
+)
+from tools.tui.runner import AsyncCommandRunner, RunResult  # noqa: E402
+
+try:
+    import textual  # noqa: F401
+    from textual.widgets import Button, DataTable, Input, Select, Static, Switch, TabbedContent
+    from tools.tui.app import W1700KTuiApp
+    from tools.tui.widgets import BudgetBar, ConfirmCommandModal, StatusBanner
+    HAS_TEXTUAL = True
+except ImportError:
+    HAS_TEXTUAL = False
+
+
+def _load_script(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_fake_pkg_manager():
+    """Build a mock tools/pkg_manager.py matching the exact PKG-01 dataclass contract."""
+    mod = types.ModuleType('fake_pkg_manager')
+    mod.ROOTFS_HARD_CAP_BYTES = 7_618_560
+    mod.ROLLBACK_SAFE_BYTES = 5_500_000
+    mod.DEFAULT_BASE_BYTES = 3_550_000
+
+    @dataclass(frozen=True)
+    class PackageSpec:
+        id: str
+        name: str
+        description: str
+        category: str
+        required: bool
+        default_selected: bool
+        radio_owner: bool
+        ports: tuple[int, ...]
+        binaries: tuple[str, ...]
+        overlay_files: tuple[str, ...]
+        inittab_entries: tuple[str, ...]
+        built_artifacts: tuple[str, ...]
+        build_target: str | None
+        build_script: str | None
+        depends_on: tuple[str, ...]
+        recommends: tuple[str, ...]
+        conflicts_with: tuple[str, ...]
+        est_squashfs_bytes: int
+        opt_in: bool = False
+        status: str = 'implemented'
+        roadmap_id: str | None = None
+
+    @dataclass(frozen=True)
+    class ProfileSpec:
+        id: str
+        name: str
+        description: str
+        packages: tuple[str, ...]
+
+    @dataclass(frozen=True)
+    class PackageManifest:
+        schema_version: int
+        rootfs_hard_cap_bytes: int
+        rollback_safe_bytes: int
+        packages: dict[str, PackageSpec]
+        profiles: dict[str, ProfileSpec]
+
+    @dataclass(frozen=True)
+    class SelectionResult:
+        resolved: tuple[str, ...]
+        requested: tuple[str, ...]
+        auto_added: tuple[str, ...]
+        excluded: tuple[str, ...]
+        conflicts: tuple[str, ...]
+        conflict_pairs: tuple[tuple[str, str], ...]
+        warnings: tuple[str, ...]
+        recommendations: tuple[tuple[str, str], ...]
+        radio_owners: tuple[str, ...]
+        profile: str | None
+        requires_tx: bool
+
+    @dataclass(frozen=True)
+    class PackageBudgetItem:
+        id: str
+        bytes: int
+        measured: bool
+        raw_bytes: int | None
+
+    @dataclass(frozen=True)
+    class BudgetReport:
+        resolved: tuple[str, ...]
+        projected_bytes: int
+        base_bytes: int
+        packages_bytes: int
+        hard_limit_bytes: int
+        rollback_safe_bytes: int
+        remaining_hard_bytes: int
+        remaining_rollback_bytes: int
+        utilization_pct: float
+        status: str
+        items: tuple[PackageBudgetItem, ...]
+        measured_count: int
+
+    pkgs = {
+        'base': PackageSpec(
+            'base', 'Base OS', 'Core system', 'core', True, True, False, (22,),
+            (), (), (), (), 'firmware', None, (), (), (), 0,
+        ),
+        'hub': PackageSpec(
+            'hub', 'Control Hub', 'Launcher', 'core', True, True, False, (80,),
+            ('usr/sbin/w1700k-hubd',), (), (), ('services/hub/build/unit/w1700k-hubd',),
+            'hub', None, ('base',), (), (), 100_000,
+        ),
+        'sniffer': PackageSpec(
+            'sniffer', 'Wi-Fi Sniffer', 'Tri-band', 'wifi', False, True, True, (57012,),
+            ('usr/sbin/w1700k-sniffd',), (), (), ('services/sniffer/build/unit/w1700k-sniffd',),
+            'sniffer', None, ('base',), (), (), 250_000,
+        ),
+        'sigwatch': PackageSpec(
+            'sigwatch', 'SigWatch', 'Counter-surveillance', 'security', False, True, False, (57018,),
+            ('usr/sbin/w1700k-sigwatchd',), (), (), ('services/sigwatch/build/unit/w1700k-sigwatchd',),
+            'sigwatch', None, ('sniffer',), (), (), 150_000,
+        ),
+        'tx': PackageSpec(
+            'tx', 'TX SDR', 'Opt-in TX', 'tx', False, False, True, (7701, 7702),
+            ('usr/sbin/w1700k-txd',), (), (), ('services/tx/build/unit/w1700k-txd',),
+            'tx', None, ('base',), (), (), 160_000, opt_in=True,
+        ),
+        'netd': PackageSpec(
+            'netd', 'Netd', 'Planned', 'net', False, False, False, (),
+            (), (), (), (), None, None, ('base',), (), (), 50_000, status='planned', roadmap_id='T0-09',
+        ),
+    }
+    profiles = {
+        'minimal': ProfileSpec('minimal', 'Minimal', 'Base + Hub', ('base', 'hub')),
+        'default': ProfileSpec('default', 'Default', 'RX', ('base', 'hub', 'sniffer', 'sigwatch')),
+        'full': ProfileSpec('full', 'Full', 'All + TX', ('base', 'hub', 'sniffer', 'sigwatch', 'tx')),
+    }
+    manifest = PackageManifest(1, 7_618_560, 5_500_000, pkgs, profiles)
+
+    mod.load_manifest = lambda path=None: manifest
+    mod.list_packages = lambda m=None, *, include_planned=False, category=None: [
+        p for p in (m or manifest).packages.values()
+        if (include_planned or p.status == 'implemented') and (category is None or p.category == category)
+    ]
+    mod.list_profiles = lambda m=None: list((m or manifest).profiles.values())
+
+    def _resolve(selected_ids=None, profile=None, exclude_ids=None, *, manifest=manifest, with_tx=None):
+        req = list(manifest.profiles[profile].packages) if profile else list(selected_ids or [])
+        working = set(req) | {'base', 'hub'}
+        auto_added = []
+        if 'sigwatch' in working and 'sniffer' not in working:
+            working.add('sniffer')
+            auto_added.append('sniffer')
+        ordered = tuple(k for k in manifest.packages if k in working)
+        return SelectionResult(
+            resolved=ordered,
+            requested=tuple(req),
+            auto_added=tuple(auto_added),
+            excluded=tuple(exclude_ids or ()),
+            conflicts=(),
+            conflict_pairs=(),
+            warnings=(),
+            recommendations=(),
+            radio_owners=tuple(k for k in ordered if manifest.packages[k].radio_owner),
+            profile=profile,
+            requires_tx='tx' in working,
+        )
+
+    def _budget(resolved_ids, base_bytes=None, built_dir=None, *, manifest=manifest):
+        base = 3_550_000 if base_bytes is None else base_bytes
+        items = tuple(
+            PackageBudgetItem(pid, manifest.packages[pid].est_squashfs_bytes, False, None)
+            for pid in resolved_ids if pid in manifest.packages
+        )
+        pkg_total = sum(i.bytes for i in items)
+        proj = base + pkg_total
+        status = 'exceeds_cap' if proj > 7_618_560 else ('rollback_warn' if proj > 5_500_000 else 'ok')
+        return BudgetReport(
+            resolved=tuple(resolved_ids),
+            projected_bytes=proj,
+            base_bytes=base,
+            packages_bytes=pkg_total,
+            hard_limit_bytes=7_618_560,
+            rollback_safe_bytes=5_500_000,
+            remaining_hard_bytes=7_618_560 - proj,
+            remaining_rollback_bytes=5_500_000 - proj,
+            utilization_pct=100.0 * proj / 7_618_560,
+            status=status,
+            items=items,
+            measured_count=0,
+        )
+
+    mod.resolve_selection = _resolve
+    mod.estimate_squashfs_budget = _budget
+    mod.selected_build_targets = lambda ids, manifest=manifest: list(dict.fromkeys(
+        manifest.packages[i].build_target for i in ids if i in manifest.packages and manifest.packages[i].build_target
+    ))
+    return mod
+
+
+class TuiCoreLogicTest(unittest.TestCase):
+    """Pure-Python tests for catalog, budget math, command builders, security, and CLI compatibility."""
+
+    def test_fallback_catalog_profiles_dependencies_and_budget(self):
+        cat = CatalogAdapter(root=ROOT, pkg_manager_module=None, manifest_override=None)
+        profiles = {p.id for p in cat.list_profiles()}
+        self.assertTrue({'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'full'}.issubset(profiles))
+
+        # Auto-dependency resolution: sigwatch pulls in sniffer, esb-video pulls in esb, base+hub always kept
+        res = cat.resolve_selection(['sigwatch', 'esb-video'])
+        self.assertIn('base', res.resolved_ids)
+        self.assertIn('hub', res.resolved_ids)
+        self.assertIn('sniffer', res.resolved_ids)
+        self.assertIn('esb', res.resolved_ids)
+        self.assertIn('sniffer', res.auto_added)
+        self.assertIn('esb', res.auto_added)
+        self.assertFalse(res.requires_tx)
+
+        # Required package cannot be excluded
+        res_req = cat.resolve_selection(['hub', 'sdr'], exclude_ids=['hub'])
+        self.assertIn('hub', res_req.resolved_ids)
+        self.assertTrue(any('hub' in w for w in res_req.warnings))
+
+        # Every built-in profile fits well under hard cap
+        for prof in cat.list_profiles():
+            r = cat.resolve_selection(profile=prof.id)
+            b = cat.estimate_squashfs_budget(r.resolved_ids)
+            self.assertFalse(b.exceeds_cap, f'Profile {prof.id} exceeded cap: {b.projected_bytes}')
+
+        # Threshold checks: ok, rollback_warn, exceeds_cap
+        b_ok = cat.estimate_squashfs_budget(['base', 'hub'], base_bytes=3_550_000)
+        self.assertEqual(b_ok.status, 'ok')
+        self.assertFalse(b_ok.rollback_warn)
+        self.assertFalse(b_ok.exceeds_cap)
+
+        b_warn = cat.estimate_squashfs_budget(['base', 'hub'], base_bytes=ROLLBACK_SAFE_THRESHOLD + 10_000)
+        self.assertEqual(b_warn.status, 'rollback_warn')
+        self.assertTrue(b_warn.rollback_warn)
+        self.assertFalse(b_warn.exceeds_cap)
+
+        b_fail = cat.estimate_squashfs_budget(['base', 'hub'], base_bytes=ROOTFS_HARD_CAP + 1)
+        self.assertEqual(b_fail.status, 'exceeds_cap')
+        self.assertTrue(b_fail.exceeds_cap)
+
+    def test_pkg_manager_contract_integration(self):
+        fake_pm = _make_fake_pkg_manager()
+        cat = CatalogAdapter(root=ROOT, pkg_manager_module=fake_pm)
+        self.assertTrue(cat.has_pkg_manager)
+        self.assertEqual(cat.source, 'pkg_manager')
+        ids = [p.id for p in cat.list_packages()]
+        self.assertEqual(ids, ['base', 'hub', 'sniffer', 'sigwatch', 'tx'])  # planned 'netd' filtered by default
+
+        res = cat.resolve_selection(['sigwatch'])
+        self.assertEqual(res.resolved_ids, ('base', 'hub', 'sniffer', 'sigwatch'))
+        self.assertEqual(res.auto_added, ('sniffer',))
+
+        budget = cat.estimate_squashfs_budget(res.resolved_ids)
+        self.assertEqual(budget.projected_bytes, 3_550_000 + 100_000 + 250_000 + 150_000)
+        self.assertEqual(budget.status, 'ok')
+        self.assertEqual(cat.build_targets_for(res.resolved_ids), ['firmware', 'hub', 'sniffer', 'sigwatch'])
+
+    def test_command_construction_build_ota_serial(self):
+        # Unit cross-build (legacy target list vs pkg_manager flags)
+        c_unit = build_command(
+            'unit',
+            selected_targets=['firmware', 'hub', 'spectrum'],
+            with_tx=False,
+            supports_pkg_flags=False,
+        )
+        self.assertEqual(
+            c_unit.argv,
+            ('uv', 'run', 'tools/sandbox_deploy.py', '--without-tx', 'build', 'firmware', 'hub', 'spectrum'),
+        )
+
+        c_unit_pkg = build_command(
+            'unit',
+            selected_packages=['base', 'hub', 'spectrum'],
+            profile='rf-survey',
+            with_tx=False,
+            supports_pkg_flags=True,
+        )
+        self.assertEqual(
+            c_unit_pkg.argv,
+            ('uv', 'run', 'tools/sandbox_deploy.py', '--without-tx', 'build', '--profile', 'rf-survey'),
+        )
+
+        # Host build with jobs & docker & clean
+        c_host = build_command(
+            'host',
+            selected_targets=['hub', 'spectrum', 'tx'],
+            with_tx=True,
+            jobs=8,
+            container_mode='docker',
+            clean_first=True,
+        )
+        self.assertEqual(
+            c_host.argv,
+            ('uv', 'run', 'build.py', '--jobs', '8', '--with-tx', '--docker', 'clean', 'host', 'hub', 'spectrum', 'tx'),
+        )
+
+        # Full build with custom packages
+        c_full = build_command(
+            'full',
+            selected_packages=['base', 'hub', 'sdr'],
+            profile='custom',
+            full_targets=('sdr rootfs images',),
+            with_tx=False,
+            supports_pkg_flags=True,
+        )
+        self.assertEqual(
+            c_full.argv,
+            ('uv', 'run', 'build.py', '--without-tx', '--packages', 'base,hub,sdr', 'sdr', 'rootfs', 'images'),
+        )
+
+        # OTA pack & push strictly delegate to tools/sandbox_deploy.py
+        c_pack = ota_command(
+            'pack',
+            target_ip='10.77.0.1',
+            key_path='/tmp/test.key',
+            scratch='/tmp/scratch',
+            with_tx=False,
+            prune_unselected=True,
+            profile='counter-uas',
+            supports_pkg_flags=True,
+        )
+        self.assertEqual(c_pack.argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
+        self.assertIn('pack', c_pack.argv)
+        self.assertIn('--profile', c_pack.argv)
+        self.assertIn('--prune-unselected', c_pack.argv)
+        self.assertFalse(c_pack.dangerous)
+
+        c_push = ota_command(
+            'push',
+            target_ip='10.77.0.1',
+            key_path='/tmp/test.key',
+            scratch='/tmp/scratch',
+            no_reboot=True,
+        )
+        self.assertEqual(c_push.argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
+        self.assertIn('push', c_push.argv)
+        self.assertIn('--no-reboot', c_push.argv)
+        self.assertTrue(c_push.dangerous)
+
+        c_verify = ota_verify_command(target_ip='10.77.0.1', key_path='/tmp/test.key', confirm=True)
+        self.assertIn('--ota-verify', c_verify.argv)
+        self.assertIn('--ota-confirm', c_verify.argv)
+        self.assertTrue(c_verify.dangerous)
+
+        # Serial flash / install / provision
+        c_flash = serial_command(
+            'flash',
+            uart='/dev/ttyUSB0',
+            host_ip='192.168.1.10',
+            device_ip='192.168.1.1',
+            stock_transport='serial',
+            flash_action='rootfs',
+            flash_ssh=True,
+            no_rollback=True,
+        )
+        self.assertEqual(c_flash.argv[:3], ('uv', 'run', 'init/flash.py'))
+        self.assertIn('--uart', c_flash.argv)
+        self.assertIn('/dev/ttyUSB0', c_flash.argv)
+        self.assertIn('--rootfs', c_flash.argv)
+        self.assertIn('--ssh', c_flash.argv)
+        self.assertIn('--no-rollback', c_flash.argv)
+        self.assertTrue(c_flash.dangerous)
+
+        c_install = serial_command(
+            'install',
+            uart='auto',
+            backup_only=True,
+            enable_ble=True,
+            enable_gps=True,
+        )
+        self.assertEqual(c_install.argv[:3], ('uv', 'run', 'init/install.py'))
+        self.assertIn('--backup-only', c_install.argv)
+        self.assertIn('--enable-ble', c_install.argv)
+        self.assertIn('--enable-gps', c_install.argv)
+        self.assertFalse(c_install.dangerous)
+
+        c_prov = serial_command('provision', unit='UNIT1234', no_login_key=True)
+        self.assertEqual(c_prov.argv, ('uv', 'run', 'init/provision', '--unit', 'UNIT1234', '--no-login-key'))
+
+    def test_input_validation_and_zero_shell_true(self):
+        for bad in ('10.77.0.1; rm -rf /', '$(whoami)', '-oProxyCommand=bad', 'a b'):
+            with self.assertRaises(ValueError):
+                validate_host(bad)
+        for bad in ('/dev/ttyUSB0; id', '--inject', '/dev/ttyUSB0 | cat'):
+            with self.assertRaises(ValueError):
+                validate_serial_port(bad)
+        for bad in ('SER;id', '../etc', '-flag'):
+            with self.assertRaises(ValueError):
+                validate_unit_serial(bad)
+
+        # Static AST audit: ensure ZERO shell=True or os.system calls across all TUI code
+        tui_files = [ROOT / 'tools/w1700k_tui.py', *sorted((ROOT / 'tools/tui').glob('*.py'))]
+        for path in tui_files:
+            tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == 'shell' and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                            self.fail(f'Forbidden shell=True found in {path}:{node.lineno}')
+                    if isinstance(node.func, ast.Attribute) and node.func.attr in ('system', 'popen', 'create_subprocess_shell'):
+                        self.fail(f'Forbidden shell execution {node.func.attr} in {path}:{node.lineno}')
+
+    def test_ota_safety_gates_inspector(self):
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-tui-gates-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        unit_dir = tmp / 'rootfs_new_unit'
+        prov = tmp / 'provision'
+        (unit_dir / 'root/.ssh').mkdir(parents=True)
+        (unit_dir / 'etc/w1700k').mkdir(parents=True)
+        prov.mkdir(parents=True)
+        (prov / 'authorized_keys').write_bytes(b'ssh-ed25519 AAAA test@example\n')
+        (prov / 'network.conf').write_bytes(b'EXPORT_ADDRESS=10.77.0.1/24\n')
+        (unit_dir / 'root/.ssh/authorized_keys').write_bytes(b'ssh-ed25519 AAAA test@example\n')
+        (unit_dir / 'etc/w1700k/network.conf').write_bytes(b'EXPORT_ADDRESS=10.77.0.1/24\n')
+        img = prov / 'rootfs-10.77.0.1.squashfs'
+        img.write_bytes(b'hsqsTEST')
+
+        gates = {g.id: g for g in inspect_ota_safety_gates(tmp, 4_500_000)}
+        self.assertEqual(gates['ownership'].status, 'pass')
+        self.assertEqual(gates['provisioned'].status, 'pass')
+        self.assertEqual(gates['size'].status, 'pass')
+        self.assertEqual(gates['sha256'].status, 'pass')
+        self.assertIn(hashlib.sha256(b'hsqsTEST').hexdigest()[:16], gates['sha256'].detail)
+
+        # Tamper provisioned network.conf -> gate fails
+        (unit_dir / 'etc/w1700k/network.conf').write_bytes(b'WRONG=1\n')
+        gates_bad = {g.id: g for g in inspect_ota_safety_gates(tmp, ROOTFS_HARD_CAP + 50)}
+        self.assertEqual(gates_bad['provisioned'].status, 'fail')
+        self.assertEqual(gates_bad['size'].status, 'fail')
+
+    def test_existing_cli_switches_and_tui_hooks_intact(self):
+        # build.py --help & --list remain intact
+        res_help = subprocess.run([sys.executable, str(ROOT / 'build.py'), '--help'], capture_output=True, text=True)
+        self.assertEqual(res_help.returncode, 0)
+        for flag in ('--with-tx', '--without-tx', '--jobs', '--list', '--docker', '--native', '--tui'):
+            self.assertIn(flag, res_help.stdout)
+
+        res_list = subprocess.run([sys.executable, str(ROOT / 'build.py'), '--list'], capture_output=True, text=True)
+        self.assertEqual(res_list.returncode, 0)
+        self.assertIn('rootfs', res_list.stdout)
+
+        # build.py --tui dispatches cleanly to tools/w1700k_tui.py
+        build_mod = _load_script('build_cli_test', 'build.py')
+        with mock.patch.object(build_mod.subprocess, 'run', return_value=mock.MagicMock(returncode=0)) as mrun:
+            rc = build_mod.main(['--tui', '--with-tx', 'host'])
+        self.assertEqual(rc, 0)
+        called_argv = mrun.call_args[0][0]
+        self.assertIn(str(ROOT / 'tools/w1700k_tui.py'), called_argv)
+        self.assertIn('--with-tx', called_argv)
+        self.assertIn('--mode', called_argv)
+        self.assertIn('host', called_argv)
+
+        # sandbox_deploy.py --help remains intact and still requires subcommand when --tui omitted
+        sd_help = subprocess.run(
+            [sys.executable, str(ROOT / 'tools/sandbox_deploy.py'), '--help'],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(sd_help.returncode, 0)
+        for flag in ('--scratch', '--ip', '--key', '--with-tx', '--without-tx', '--tui'):
+            self.assertIn(flag, sd_help.stdout)
+
+        sd_nocmd = subprocess.run(
+            [sys.executable, str(ROOT / 'tools/sandbox_deploy.py')],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(sd_nocmd.returncode, 0)
+
+        # sandbox_deploy.py --tui dispatches cleanly without requiring subcommand
+        sd_mod = _load_script('sandbox_cli_test', 'tools/sandbox_deploy.py')
+        with mock.patch.object(sd_mod.subprocess, 'run', return_value=mock.MagicMock(returncode=0)) as mrun:
+            sd_mod.main(['--tui', '--ip', '10.77.0.99', '--with-tx'])
+        called_argv = mrun.call_args[0][0]
+        self.assertIn(str(ROOT / 'tools/w1700k_tui.py'), called_argv)
+        self.assertIn('--tab', called_argv)
+        self.assertIn('ota', called_argv)
+        self.assertIn('10.77.0.99', called_argv)
+        self.assertIn('--with-tx', called_argv)
+
+
+@unittest.skipUnless(HAS_TEXTUAL, 'textual not installed in current interpreter')
+class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
+    """Headless Textual Pilot integration tests (never runs real flashes or touches 10.77.0.1)."""
+
+    async def test_mount_and_tab_switching(self):
+        app = W1700KTuiApp(
+            root=ROOT,
+            serial_ports_override=[('/dev/ttyUSB0', 'FT232R USB UART', True)],
+        )
+        async with app.run_test(size=(140, 45)) as pilot:
+            tabs = app.query_one('#main-tabs', TabbedContent)
+            self.assertEqual(tabs.active, 'tab-packages')
+
+            await pilot.press('2')
+            self.assertEqual(tabs.active, 'tab-build')
+
+            await pilot.press('3')
+            self.assertEqual(tabs.active, 'tab-ota')
+
+            await pilot.press('4')
+            self.assertEqual(tabs.active, 'tab-serial')
+
+            await pilot.press('1')
+            self.assertEqual(tabs.active, 'tab-packages')
+
+    async def test_package_toggle_dependencies_and_profiles(self):
+        app = W1700KTuiApp(
+            root=ROOT,
+            serial_ports_override=[],
+        )
+        async with app.run_test(size=(140, 45)) as pilot:
+            # Default profile has all RX services, no TX
+            self.assertIn('sniffer', app.selected_ids)
+            self.assertIn('sigwatch', app.selected_ids)
+            self.assertNotIn('tx', app.selected_ids)
+
+            # Required package cannot be deselected
+            app.toggle_package('hub')
+            await pilot.pause()
+            self.assertIn('hub', app.selected_ids)
+            self.assertIn('Required package cannot be deselected', app._feedback_message)
+
+            # Deselecting sniffer cascades to dependent sigwatch
+            app.toggle_package('sniffer')
+            await pilot.pause()
+            self.assertNotIn('sniffer', app.selected_ids)
+            self.assertNotIn('sigwatch', app.selected_ids)
+            self.assertIn('sigwatch', app._feedback_message)
+
+            # Re-selecting sigwatch auto-adds sniffer
+            app.toggle_package('sigwatch')
+            await pilot.pause()
+            self.assertIn('sigwatch', app.selected_ids)
+            self.assertIn('sniffer', app.selected_ids)
+            self.assertIn('Auto-added dependency: sniffer', app._feedback_message)
+
+            # Profile switching: minimal -> full (auto-enables --with-tx)
+            app.apply_profile('minimal')
+            await pilot.pause()
+            self.assertEqual(app.selected_ids, {'base', 'hub', 'sdr'})
+            self.assertFalse(app.query_one('#build-with-tx', Switch).value)
+            self.assertFalse(app.query_one('#ota-with-tx', Switch).value)
+
+            app.apply_profile('full')
+            await pilot.pause()
+            self.assertIn('tx', app.selected_ids)
+            self.assertTrue(app.query_one('#build-with-tx', Switch).value)
+            self.assertTrue(app.query_one('#ota-with-tx', Switch).value)
+
+            # DataTable reflects every catalog package
+            table = app.query_one('#pkg-table', DataTable)
+            self.assertEqual(table.row_count, len(app.catalog.list_packages()))
+
+    async def test_squashfs_budget_bar_rollback_warn_and_over_cap_blocking(self):
+        # Custom manifest with a huge optional package to test rollback_warn and >7,618,560 B blocking
+        custom_manifest = {
+            'schema_version': 1,
+            'rootfs_hard_cap_bytes': ROOTFS_HARD_CAP,
+            'rollback_safe_bytes': ROLLBACK_SAFE_THRESHOLD,
+            'base_squashfs_bytes': 4_000_000,
+            'packages': [
+                {
+                    'id': 'base', 'name': 'Base', 'description': 'Base', 'category': 'core',
+                    'required': True, 'default_selected': True, 'est_squashfs_bytes': 0,
+                },
+                {
+                    'id': 'hub', 'name': 'Hub', 'description': 'Hub', 'category': 'core',
+                    'required': True, 'default_selected': True, 'est_squashfs_bytes': 100_000,
+                },
+                {
+                    'id': 'medium', 'name': 'Medium Service', 'description': 'Crosses 5.5 MiB', 'category': 'rf',
+                    'required': False, 'default_selected': False, 'est_squashfs_bytes': 1_800_000,
+                },
+                {
+                    'id': 'giant', 'name': 'Giant Service', 'description': 'Crosses 7.61 MiB cap', 'category': 'rf',
+                    'required': False, 'default_selected': False, 'est_squashfs_bytes': 3_700_000,
+                },
+            ],
+            'profiles': {
+                'default': {'name': 'Default', 'description': 'Base + Hub', 'packages': ['base', 'hub']},
+            },
+        }
+        cat = CatalogAdapter(root=ROOT, manifest_override=custom_manifest)
+        app = W1700KTuiApp(root=ROOT, catalog=cat, serial_ports_override=[])
+        async with app.run_test(size=(140, 45)) as pilot:
+            bar = app.query_one('#pkg-budget-bar', BudgetBar)
+            self.assertTrue(bar.has_class('budget-ok'))
+            self.assertFalse(app.query_one('#btn-ota-pack', Button).disabled)
+            self.assertFalse(app.query_one('#btn-ota-push', Button).disabled)
+            self.assertFalse(app.query_one('#btn-ota-all', Button).disabled)
+
+            # Toggle 'medium' -> 5,900,000 B (amber rollback_warn, Pack/OTA still enabled)
+            app.toggle_package('medium')
+            await pilot.pause()
+            self.assertEqual(app.budget_report.status, 'rollback_warn')
+            self.assertTrue(bar.has_class('budget-warn'))
+            self.assertFalse(app.query_one('#btn-ota-pack', Button).disabled)
+
+            # Toggle 'giant' -> 9,600,000 B (red exceeds_cap, Pack/OTA MUST be disabled!)
+            app.toggle_package('giant')
+            await pilot.pause()
+            self.assertTrue(app.budget_report.exceeds_cap)
+            self.assertTrue(bar.has_class('budget-fail'))
+            self.assertTrue(app.query_one('#btn-ota-pack', Button).disabled)
+            self.assertTrue(app.query_one('#btn-ota-push', Button).disabled)
+            self.assertTrue(app.query_one('#btn-ota-all', Button).disabled)
+
+            # Deselecting 'giant' restores under-cap state and re-enables Pack/OTA
+            app.toggle_package('giant')
+            await pilot.pause()
+            self.assertFalse(app.budget_report.exceeds_cap)
+            self.assertFalse(app.query_one('#btn-ota-pack', Button).disabled)
+            self.assertFalse(app.query_one('#btn-ota-push', Button).disabled)
+
+    async def test_build_ota_serial_mocked_execution_and_confirmation_modals(self):
+        executed: list[CommandSpec] = []
+
+        async def fake_runner(spec: CommandSpec, on_line):
+            executed.append(spec)
+            on_line(f'MOCK OK: {spec.display}')
+            return RunResult(returncode=0, command=spec.argv)
+
+        app = W1700KTuiApp(
+            root=ROOT,
+            runner_override=fake_runner,
+            supports_pkg_flags_override=True,
+            serial_ports_override=[('/dev/ttyUSB0', 'FT232R USB UART', True)],
+        )
+        async with app.run_test(size=(140, 45)) as pilot:
+            # 1. Build tab: Unit build via sandbox_deploy.py
+            await pilot.press('2')
+            await pilot.pause()
+            await app._trigger_build()
+            await app.workers.wait_for_complete()
+            self.assertEqual(len(executed), 1)
+            self.assertEqual(executed[0].argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
+            self.assertIn('build', executed[0].argv)
+            self.assertTrue(app.query_one('#build-banner', StatusBanner).has_class('status-ok'))
+
+            # 2. OTA tab: Push MUST open ConfirmCommandModal first!
+            await pilot.press('3')
+            await pilot.pause()
+            app.query_one('#ota-dry-run', Switch).value = False
+            await app._trigger_ota('push')
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ConfirmCommandModal)
+            self.assertEqual(len(executed), 1)  # NOT executed before confirmation
+
+            # Cancel modal -> still not executed
+            await pilot.click('#btn-modal-cancel')
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, ConfirmCommandModal)
+            self.assertEqual(len(executed), 1)
+            self.assertTrue(app.query_one('#ota-banner', StatusBanner).has_class('status-warn'))
+
+            # Re-open Push modal and Confirm -> executes sandbox_deploy.py push
+            await app._trigger_ota('push')
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ConfirmCommandModal)
+            await pilot.click('#btn-modal-confirm')
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            self.assertEqual(len(executed), 2)
+            self.assertEqual(executed[1].argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
+            self.assertIn('push', executed[1].argv)
+            self.assertIn('--no-reboot', executed[1].argv)
+
+            # 3. Serial tab: Dry-run runs without modal and does NOT invoke runner_override
+            await pilot.press('4')
+            await pilot.pause()
+            port_sel = app.query_one('#serial-port-select', Select)
+            port_sel.value = '/dev/ttyUSB0'
+            await pilot.pause()
+            self.assertTrue(app.query_one('#serial-dry-run', Switch).value)
+            await app._trigger_serial()
+            await app.workers.wait_for_complete()
+            self.assertEqual(len(executed), 2)  # dry-run did not call fake_runner
+            self.assertTrue(app.query_one('#serial-banner', StatusBanner).has_class('status-warn'))
+
+            # Turn off Dry-run -> MUST show ConfirmCommandModal before running init/flash.py
+            app.query_one('#serial-dry-run', Switch).value = False
+            await app._trigger_serial()
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ConfirmCommandModal)
+            await pilot.click('#btn-modal-confirm')
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            self.assertEqual(len(executed), 3)
+            self.assertEqual(executed[2].argv[:3], ('uv', 'run', 'init/flash.py'))
+            self.assertIn('/dev/ttyUSB0', executed[2].argv)
+            self.assertIn('--system', executed[2].argv)
+
+    async def test_build_and_serial_mode_previews_and_error_banner(self):
+        async def failing_runner(spec: CommandSpec, on_line):
+            on_line('simulated failure')
+            return RunResult(returncode=2, command=spec.argv)
+
+        app = W1700KTuiApp(
+            root=ROOT,
+            runner_override=failing_runner,
+            serial_ports_override=[('/dev/ttyACM0', 'USB ACM', True)],
+        )
+        async with app.run_test(size=(140, 45)) as pilot:
+            # Build tab: switch modes and verify command previews + non-zero exit banner
+            await pilot.press('2')
+            app.query_one('#build-mode-select', Select).value = 'full'
+            app.query_one('#build-container-select', Select).value = 'docker'
+            app.query_one('#build-jobs', Input).value = '4'
+            await pilot.pause()
+            spec = app.current_build_spec()
+            self.assertEqual(spec.argv[:5], ('uv', 'run', 'build.py', '--jobs', '4'))
+            self.assertIn('--docker', spec.argv)
+
+            await app._trigger_build()
+            await app.workers.wait_for_complete()
+            self.assertTrue(app.query_one('#build-banner', StatusBanner).has_class('status-fail'))
+
+            # Serial tab: switch between install & provision and check exact command construction
+            await pilot.press('4')
+            app.query_one('#serial-tool-select', Select).value = 'install'
+            app.query_one('#serial-backup-only', Switch).value = True
+            await pilot.pause()
+            inst_spec = app.current_serial_spec()
+            self.assertEqual(inst_spec.argv[:3], ('uv', 'run', 'init/install.py'))
+            self.assertIn('--backup-only', inst_spec.argv)
+
+            app.query_one('#serial-tool-select', Select).value = 'provision'
+            app.query_one('#serial-unit', Input).value = 'SN0001'
+            await pilot.pause()
+            prov_spec = app.current_serial_spec()
+            self.assertEqual(prov_spec.argv[:5], ('uv', 'run', 'init/provision', '--unit', 'SN0001'))
+
+
+class AsyncRunnerCancellationTest(unittest.IsolatedAsyncioTestCase):
+    """Verify real async subprocess streaming and clean cancellation (zero shell=True)."""
+
+    async def test_streaming_and_clean_cancellation(self):
+        import asyncio
+
+        runner = AsyncCommandRunner()
+        lines: list[str] = []
+        ready = asyncio.Event()
+
+        def on_line(line: str) -> None:
+            lines.append(line)
+            if line == 'READY':
+                ready.set()
+
+        spec = CommandSpec(
+            argv=(sys.executable, '-u', '-c', 'import time; print("READY", flush=True); time.sleep(30)'),
+            cwd=ROOT,
+            label='sleep-test',
+        )
+        task = asyncio.create_task(runner.run(spec, on_line))
+        await asyncio.wait_for(ready.wait(), timeout=5.0)
+        self.assertTrue(runner.running)
+        cancelled = await runner.cancel()
+        self.assertTrue(cancelled)
+        result = await asyncio.wait_for(task, timeout=5.0)
+        self.assertTrue(result.cancelled)
+        self.assertFalse(runner.running)
+        self.assertIn('READY', lines)
+
+
+if __name__ == '__main__':
+    unittest.main()

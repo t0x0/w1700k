@@ -685,6 +685,7 @@ def main(argv=None):
     common.add_argument('--exclude-packages', action='append', default=argparse.SUPPRESS)
     common.add_argument('--profile', default=argparse.SUPPRESS)
     common.add_argument('--prune-unselected', action='store_true', default=argparse.SUPPRESS)
+    common.add_argument('--tui', action='store_true', default=argparse.SUPPRESS)
     common_tx = common.add_mutually_exclusive_group()
     common_tx.add_argument('--with-tx', action='store_true', default=argparse.SUPPRESS)
     common_tx.add_argument('--without-tx', action='store_true', default=argparse.SUPPRESS)
@@ -701,12 +702,14 @@ def main(argv=None):
                    help='Select a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, full)')
     p.add_argument('--prune-unselected', action='store_true', default=False,
                    help='Prune unselected optional service binaries/scripts/inittab lines when packing')
+    p.add_argument('--tui', action='store_true', default=False,
+                   help='Launch the interactive Textual TUI manager (tools/w1700k_tui.py)')
     tx_mode = p.add_mutually_exclusive_group()
     tx_mode.add_argument('--with-tx', action='store_true', default=False,
                          help='Include opt-in TX service (w1700k-txd / w1700k-tx); omitted by default')
     tx_mode.add_argument('--without-tx', action='store_true', default=False,
                          help='Build/pack receive-only image without TX (overrides W1700K_TX=1)')
-    sub = p.add_subparsers(dest='cmd', required=True)
+    sub = p.add_subparsers(dest='cmd', required=False)
 
     pb = sub.add_parser('build', parents=[common], help='Cross-compile unit services')
     pb.add_argument('services', nargs='*')
@@ -736,6 +739,23 @@ def main(argv=None):
     if args.with_tx and args.without_tx:
         p.error('--with-tx and --without-tx cannot be used together')
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
+    if args.tui:
+        tui_script = str(ROOT / 'tools/w1700k_tui.py')
+        tab = 'build' if args.cmd == 'build' else 'ota'
+        tui_args = ['--tab', tab, '--ip', args.ip, '--scratch', str(args.scratch), '--key', str(args.key)]
+        if with_tx:
+            tui_args.append('--with-tx')
+        if args.profile:
+            tui_args += ['--profile', args.profile]
+        for pkg in (args.packages or ()):
+            tui_args += ['--packages', pkg]
+        cmd = ['uv', 'run', tui_script, *tui_args] if shutil.which('uv') else [sys.executable, tui_script, *tui_args]
+        rc = subprocess.run(cmd, cwd=ROOT).returncode
+        if rc:
+            raise SystemExit(rc)
+        return
+    if not args.cmd:
+        p.error('the following arguments are required: cmd')
     pkg_kwargs = {
         'packages': args.packages,
         'exclude_packages': args.exclude_packages,
