@@ -31,6 +31,7 @@
 
 #include "audio_demod.h"
 #include "hw/mt7996/probe_page.h"
+#include "micmon.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
 #include "spectrum.h"
@@ -87,6 +88,9 @@ struct app_state {
 	struct audio_params audio_p;
 	uint64_t audio_frames_out;
 	uint64_t audio_last_tick_ms;
+
+	/* 2.4 & 5.8 GHz Wireless Audio / Lavalier RF Coordinator (T2-20) */
+	struct micmon *micmon;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -1001,6 +1005,166 @@ static void pump_audio_frames(struct app_state *app)
 		app->audio_last_tick_ms = now;
 }
 
+/* ---- Wireless Audio / Lavalier RF Coordinator API (/api/micmon) (T2-20) ---------------------- */
+
+static int is_micmon_active(const struct app_state *app)
+{
+	return app && app->micmon && micmon_is_enabled(app->micmon);
+}
+
+static int json_object_balanced(const char *p)
+{
+	if (!p || *p != '{')
+		return 0;
+	int depth = 0, in_str = 0, done = 0;
+	const char *scan = p;
+
+	while (*scan) {
+		if (done) {
+			if (*scan != ' ' && *scan != '\t' && *scan != '\r' && *scan != '\n')
+				return 0;
+			scan++;
+			continue;
+		}
+		if (in_str) {
+			if (*scan == '\\' && scan[1])
+				scan += 2;
+			else if (*scan == '"') {
+				in_str = 0;
+				scan++;
+			} else {
+				scan++;
+			}
+			continue;
+		}
+		if (*scan == '"') {
+			in_str = 1;
+		} else if (*scan == '{') {
+			depth++;
+		} else if (*scan == '}') {
+			depth--;
+			if (depth < 0)
+				return 0;
+			if (depth == 0)
+				done = 1;
+		}
+		scan++;
+	}
+	return !in_str && depth == 0 && done;
+}
+
+static int on_micmon_get(void *ctx, char *buf, size_t cap)
+{
+	struct app_state *app = ctx;
+
+	if (!app || !app->micmon)
+		return -1;
+	return micmon_build_json(app->micmon, buf, cap);
+}
+
+static int on_micmon_post(void *ctx, const char *body, char *resp, size_t resp_cap)
+{
+	struct app_state *app = ctx;
+	const char *p = body ? body : "";
+
+	if (!app || !app->micmon) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"micmon unavailable\"}\n");
+		return -1;
+	}
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != '{') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected JSON object\"}\n");
+		return -1;
+	}
+	if (!json_object_balanced(p)) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+		return -1;
+	}
+
+	struct micmon_config nc;
+
+	micmon_get_config(app->micmon, &nc);
+	int do_reset = 0;
+	const char *v;
+
+	if ((v = json_find_top_val(p, "enabled")) != NULL) {
+		if (json_parse_bool_val(v, &nc.enabled) < 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"enabled must be boolean\"}\n");
+			return -1;
+		}
+	}
+	if ((v = json_find_top_val(p, "band")) != NULL) {
+		char bstr[16];
+		enum micmon_band_mode bm;
+
+		if (json_parse_str_val(v, bstr, sizeof(bstr)) < 0 ||
+		    micmon_band_mode_parse(bstr, &bm) < 0) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"band must be 2g4|5g8|both\"}\n");
+			return -1;
+		}
+		nc.band = bm;
+	}
+	if ((v = json_find_top_val(p, "snr_warn_db")) != NULL) {
+		double d = 0.0;
+
+		if (json_parse_double_val(v, &d) < 0 ||
+		    d < (double)MICMON_MIN_SNR_WARN_DB || d > (double)MICMON_MAX_SNR_WARN_DB) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"snr_warn_db must be 3..50\"}\n");
+			return -1;
+		}
+		nc.snr_warn_db = (float)d;
+	}
+	if ((v = json_find_top_val(p, "fade_warn_db")) != NULL) {
+		double d = 0.0;
+
+		if (json_parse_double_val(v, &d) < 0 ||
+		    d < (double)MICMON_MIN_FADE_WARN_DB || d > (double)MICMON_MAX_FADE_WARN_DB) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"fade_warn_db must be 3..50\"}\n");
+			return -1;
+		}
+		nc.fade_warn_db = (float)d;
+	}
+	if ((v = json_find_top_val(p, "collision_warn_pct")) != NULL) {
+		double d = 0.0;
+
+		if (json_parse_double_val(v, &d) < 0 ||
+		    d < (double)MICMON_MIN_COLL_WARN_PCT || d > (double)MICMON_MAX_COLL_WARN_PCT) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"collision_warn_pct must be 5..95\"}\n");
+			return -1;
+		}
+		nc.collision_warn_pct = (float)d;
+	}
+	if ((v = json_find_top_val(p, "reset")) != NULL) {
+		if (json_parse_bool_val(v, &do_reset) < 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"reset must be boolean\"}\n");
+			return -1;
+		}
+	}
+
+	if (micmon_configure(app->micmon, &nc, do_reset) < 0) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"micmon configure rejected\"}\n");
+		return -1;
+	}
+
+	/* Ensure the focused 2.4 / 5.8 GHz band(s) are swept while Production Mode is active. */
+	if (nc.enabled) {
+		uint32_t req_mask = micmon_required_bands_mask(&nc);
+
+		pthread_mutex_lock(&app->lock);
+		app->cfg.bands_mask |= req_mask;
+		pthread_mutex_unlock(&app->lock);
+	}
+
+	if (micmon_build_config_json(app->micmon, 1, resp, resp_cap) < 0)
+		snprintf(resp, resp_cap, "{\"ok\":true}\n");
+	return 0;
+}
+
 /* ---- Multi-Core Per-Frequency Capture -> DSP / Stitch / SSE Pipeline ------------------------- */
 
 #define PIPE_BAND_SLOTS 4u
@@ -1079,6 +1243,8 @@ static void publish_completed_frame(struct app_state *app, struct spec_frame *fr
 	app->error_str[0] = '\0';
 	pthread_mutex_unlock(&app->lock);
 
+	if (micmon_is_enabled(app->micmon))
+		micmon_ingest_frame(app->micmon, frame);
 	spec_http_broadcast_frame(app->http, frame);
 }
 
@@ -1345,6 +1511,7 @@ static void *sweep_main(void *arg)
 	while (!g_stop) {
 		int viewers = spec_http_client_count(app->http);
 		int audio_on = is_audio_active(app);
+		int micmon_on = is_micmon_active(app);
 
 		pthread_mutex_lock(&app->lock);
 		struct spec_config cfg = app->cfg;
@@ -1363,8 +1530,9 @@ static void *sweep_main(void *arg)
 			}
 		}
 
-		/* Zero-CPU idle sleep when no browser is viewing, no audio listener is active, or paused. */
-		if (cfg.paused || (viewers <= 0 && !audio_on)) {
+		/* Zero-CPU idle sleep when no browser is viewing, no audio listener is active,
+		 * mic coordinator is disabled, or sweeper is paused. */
+		if (cfg.paused || (viewers <= 0 && !audio_on && !micmon_on)) {
 			pipe_drain(app->pipe);
 			pthread_mutex_lock(&app->lock);
 			snprintf(app->state_str, sizeof(app->state_str), cfg.paused ? "paused" : "idle");
@@ -1687,8 +1855,10 @@ int main(int argc, char **argv)
 
 	app.dsp = spec_dsp_new();
 	app.audio = audio_demod_new();
-	if (!app.dsp || !app.audio) {
+	app.micmon = micmon_new();
+	if (!app.dsp || !app.audio || !app.micmon) {
 		say("out of memory allocating DSP");
+		micmon_free(app.micmon);
 		audio_demod_free(app.audio);
 		spec_dsp_free(app.dsp);
 		pthread_mutex_destroy(&app.audio_lock);
@@ -1700,6 +1870,7 @@ int main(int argc, char **argv)
 	app.http = spec_http_new(app.o.listen, app.o.port, build_status_json, on_control, &app);
 	if (!app.http) {
 		say("could not bind %s:%d (%s)", app.o.listen, app.o.port, strerror(errno));
+		micmon_free(app.micmon);
 		audio_demod_free(app.audio);
 		spec_dsp_free(app.dsp);
 		pthread_mutex_destroy(&app.audio_lock);
@@ -1707,12 +1878,14 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	spec_http_set_audio_cbs(app.http, on_audio_get, on_audio_post);
+	spec_http_set_micmon_cbs(app.http, on_micmon_get, on_micmon_post);
 	say("listening on http://%s:%d/ (%s mode)", app.o.listen, spec_http_bound_port(app.http),
 	    app.o.demo ? "demo" : "hardware");
 
 	if (!app.o.demo) {
 		if (dev_open(&app.dev, app.o.device) < 0) {
 			spec_http_free(app.http);
+			micmon_free(app.micmon);
 			audio_demod_free(app.audio);
 			spec_dsp_free(app.dsp);
 			pthread_mutex_destroy(&app.audio_lock);
@@ -1730,6 +1903,7 @@ int main(int argc, char **argv)
 			write_status_and_state(&app);
 			close(app.dev.fd);
 			spec_http_free(app.http);
+			micmon_free(app.micmon);
 			audio_demod_free(app.audio);
 			spec_dsp_free(app.dsp);
 			pthread_mutex_destroy(&app.audio_lock);
@@ -1777,6 +1951,7 @@ int main(int argc, char **argv)
 	if (app.dev.fd >= 0)
 		close(app.dev.fd);
 	spec_http_free(app.http);
+	micmon_free(app.micmon);
 	audio_demod_free(app.audio);
 	spec_dsp_free(app.dsp);
 	pthread_mutex_destroy(&app.audio_lock);

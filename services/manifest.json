@@ -377,7 +377,7 @@
     {
       "id": "spectrum",
       "name": "RF Spectrum Analyzer",
-      "description": "On-unit tri-band (2.4/5/6 GHz) FFT spectrum analyzer and waterfall Web SPA on :57022.",
+      "description": "On-unit tri-band (2.4/5/6 GHz) FFT spectrum analyzer, click-and-listen audio demodulator, and 2.4/5.8 GHz Wireless Audio RF Coordinator SPA on :57022.",
       "category": "spectrum",
       "required": false,
       "default_selected": true,

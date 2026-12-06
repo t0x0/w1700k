@@ -159,6 +159,78 @@ canvas.wf {
   border-bottom: 1px solid #7f1d1d; font-family: var(--mono); font-size: 12px;
 }
 .err-banner.show { display: block; }
+.mic-panel { display: none; }
+.mic-panel.open { display: block; }
+.mic-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+  padding: 8px 12px; background: #0c1424; border-bottom: 1px solid var(--border);
+}
+.mic-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.mic-sec-title {
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
+  color: var(--muted); margin-bottom: 6px; display: flex; align-items: center; gap: 8px;
+}
+.mic-alerts { display: flex; flex-direction: column; gap: 6px; }
+.mic-alert {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 6px 10px; border-radius: 6px; font-family: var(--mono); font-size: 12px;
+  border: 1px solid #92400e; background: #291a07; color: #fde68a;
+}
+.mic-alert.critical { border-color: #991b1b; background: #330d12; color: #fecaca; }
+.ch-grid { display: flex; flex-wrap: wrap; gap: 14px; }
+.ch-group { flex: 1 1 320px; background: #0a101d; border: 1px solid #1b273c; border-radius: 8px; padding: 8px 10px; }
+.ch-bars { display: flex; align-items: flex-end; gap: 4px; height: 78px; padding-top: 8px; }
+.ch-col {
+  flex: 1 1 0; min-width: 24px; display: flex; flex-direction: column; align-items: center;
+  height: 100%; justify-content: flex-end; gap: 3px; cursor: pointer;
+}
+.ch-track {
+  width: 100%; flex: 1 1 auto; display: flex; align-items: flex-end;
+  background: #111b2e; border-radius: 3px; overflow: hidden; border: 1px solid #1d2b44;
+}
+.ch-col.primary .ch-track { border-color: #2b4570; }
+.ch-col.ble .ch-track { border-style: dashed; border-color: #3b4f73; }
+.ch-fill { width: 100%; min-height: 2px; transition: height 0.2s ease; }
+.ch-fill.clean { background: var(--ok); }
+.ch-fill.busy { background: var(--warn); }
+.ch-fill.congested { background: var(--bad); }
+.ch-pct { font-family: var(--mono); font-size: 9px; color: var(--muted); }
+.ch-lbl { font-family: var(--mono); font-size: 10px; color: #cbd5e1; white-space: nowrap; }
+.ch-col.primary .ch-lbl { color: #7dd3fc; font-weight: 700; }
+.zone-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.zone-badge {
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
+  border-radius: 7px; border: 1px solid #1f3d2e; background: #0b1f17;
+  font-family: var(--mono); font-size: 11px; color: #dcfce7; cursor: pointer;
+}
+.zone-badge.med { border-color: #6b4b12; background: #211808; color: #fde68a; }
+.zone-badge.low { border-color: #7f1d1d; background: #290e12; color: #fecaca; }
+.zone-badge:hover { filter: brightness(1.15); }
+.zone-score {
+  font-weight: 700; padding: 1px 5px; border-radius: 4px;
+  background: rgba(34,197,94,0.2); color: #86efac;
+}
+.zone-badge.med .zone-score { background: rgba(245,158,11,0.2); color: #fcd34d; }
+.zone-badge.low .zone-score { background: rgba(239,68,68,0.22); color: #fca5a5; }
+.mic-tbl-wrap { overflow-x: auto; }
+table.mic-tbl { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+table.mic-tbl th {
+  text-align: left; padding: 6px 8px; color: var(--muted); font-size: 11px;
+  border-bottom: 1px solid var(--border); background: #0c1424; white-space: nowrap;
+}
+table.mic-tbl td { padding: 6px 8px; border-bottom: 1px solid #182235; white-space: nowrap; }
+table.mic-tbl tbody tr:hover { background: #142036; cursor: pointer; }
+.hpill {
+  display: inline-block; padding: 2px 7px; border-radius: 999px;
+  font-size: 10px; font-weight: 700; text-transform: uppercase;
+}
+.hpill.good { background: #0d2a1b; color: #86efac; border: 1px solid #166534; }
+.hpill.warn { background: #2c200b; color: #fde68a; border: 1px solid #92400e; }
+.hpill.critical { background: #330d12; color: #fecaca; border: 1px solid #991b1b; }
+input[type="number"].thr-in {
+  width: 52px; background: #141d2e; color: var(--text); border: 1px solid #2b384e;
+  border-radius: 5px; padding: 3px 5px; font-family: var(--mono); font-size: 11px;
+}
 </style>
 </head>
 <body>
@@ -166,7 +238,7 @@ canvas.wf {
   <a id="hubLink" class="back" href="/">← Hub</a>
   <div>
     <h1>Spectrum Analyzer</h1>
-    <div class="sub">Multi-band ICAP0 snapshot sweeper · 2.4 / 5 / 6 GHz · Click-and-Listen Audio Demod &amp; RF Sonifier</div>
+    <div class="sub">Multi-band ICAP0 snapshot sweeper · 2.4 / 5 / 6 GHz · Audio Demod · Wireless Mic RF Coordinator</div>
   </div>
   <div class="spacer"></div>
   <div class="legend-bar">
@@ -243,6 +315,7 @@ canvas.wf {
     <button id="btnResetPeak" class="ctrl">Reset Peak</button>
     <button id="btnCh" class="ctrl on">Wi-Fi Ch</button>
     <button id="btnPause" class="ctrl">Pause</button>
+    <button id="btnMicTab" class="ctrl" title="2.4 &amp; 5.8 GHz Wireless Audio / Lavalier RF Coordinator (Production Mode)">Mic Coordinator</button>
   </div>
 </div>
 
@@ -299,7 +372,70 @@ canvas.wf {
   <span class="audio-hint">Click canvas to tune · Shift+Click to tune &amp; listen</span>
 </div>
 
-<main id="cards"></main>
+<main id="cards">
+  <section id="micPanel" class="card mic-panel">
+    <div class="card-hdr">
+      <span class="card-title">Mic Coordinator (Production Mode)</span>
+      <span class="card-range">2.4 &amp; 5.8 GHz Wireless Audio / Lavalier RF Monitor</span>
+      <span class="metric">Mics <b id="micCntActive">0</b></span>
+      <span class="metric">Warn <b id="micCntWarn">0</b></span>
+      <span class="metric">Crit <b id="micCntCrit">0</b></span>
+      <span class="metric">2.4G Flr <b id="micFlr2">--</b></span>
+      <span class="metric">5.8G Flr <b id="micFlr5">--</b></span>
+      <span id="micStatePill" class="pill" style="margin-left:auto">DISABLED</span>
+    </div>
+    <div class="mic-bar">
+      <div class="grp">
+        <button id="btnMicEnable" class="ctrl" title="Enable or disable live wireless mic RF coordination">Enable Coordinator</button>
+        <label class="lbl" for="selMicBand">Band</label>
+        <select id="selMicBand">
+          <option value="2g4">2.4 GHz</option>
+          <option value="5g8">5.8 GHz</option>
+          <option value="both" selected>Both (2.4 + 5.8)</option>
+        </select>
+        <button id="btnMicReset" class="ctrl">Reset Stats</button>
+      </div>
+      <div class="grp">
+        <label class="lbl" for="inSnrWarn">SNR &lt;</label>
+        <input id="inSnrWarn" class="thr-in" type="number" min="3" max="50" step="1" value="15">
+        <label class="lbl" for="inFadeWarn">Fade &ge;</label>
+        <input id="inFadeWarn" class="thr-in" type="number" min="3" max="50" step="1" value="12">
+        <label class="lbl" for="inCollWarn">Wi-Fi &ge;%</label>
+        <input id="inCollWarn" class="thr-in" type="number" min="5" max="95" step="5" value="25">
+        <button id="btnMicApplyThr" class="ctrl">Apply</button>
+      </div>
+      <div class="grp">
+        <button id="btnMicChime" class="ctrl" title="Opt-in local WebAudio alert chime on pre-dropout warnings (muted by default)">Alert Chime: Muted</button>
+      </div>
+    </div>
+    <div class="mic-body">
+      <div id="micAlerts" class="mic-alerts"></div>
+      <div>
+        <div class="mic-sec-title">Wi-Fi / BLE Collision Heatmap (Green &lt;20% · Amber 20–50% · Red &ge;50%)</div>
+        <div id="micChGrid" class="ch-grid"></div>
+      </div>
+      <div>
+        <div class="mic-sec-title">Clean-Channel Advisor (Click zone to tune audio cursor)</div>
+        <div id="micZones" class="zone-list"></div>
+      </div>
+      <div>
+        <div class="mic-sec-title">Active Mic Clusters &amp; Pre-Dropout Monitor</div>
+        <div class="mic-tbl-wrap">
+          <table class="mic-tbl">
+            <thead>
+              <tr>
+                <th>Band</th><th>Freq (MHz)</th><th>BW</th><th>Peak / Floor</th>
+                <th>SNR</th><th>Fade</th><th>Duty</th><th>Wi-Fi Coll</th>
+                <th>Health</th><th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="micTblBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
 
 <script>
 (() => {
@@ -1361,6 +1497,273 @@ canvas.wf {
     if (gainNode) gainNode.gain.value = audio.volume;
   });
 
+  /* ---- Mic Coordinator (Production Mode) UI & Local WebAudio Alert Chime (T2-20) ---- */
+  let mic = {
+    open: false,
+    enabled: false,
+    band: 'both',
+    chimeEnabled: false,
+    lastChimeMs: 0,
+    lastAlertSig: '',
+    chimeCtx: null,
+    data: null
+  };
+
+  function playMicAlertChime(severity) {
+    if (!mic.chimeEnabled) return;
+    const nowMs = Date.now();
+    if (nowMs - mic.lastChimeMs < 3500) return;
+    mic.lastChimeMs = nowMs;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!mic.chimeCtx) mic.chimeCtx = new AC();
+      const ctx = mic.chimeCtx;
+      if (ctx.state === 'suspended') ctx.resume();
+      const freqs = severity === 'critical' ? [1046.5, 880, 1046.5] : [659.25, 880];
+      let t = ctx.currentTime + 0.01;
+      for (const hz of freqs) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = severity === 'critical' ? 'triangle' : 'sine';
+        osc.frequency.setValueAtTime(hz, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.exponentialRampToValueAtTime(0.14, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+        osc.connect(g);
+        g.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.14);
+        t += 0.16;
+      }
+    } catch {}
+  }
+
+  function tuneCursorToFreq(fMhz) {
+    if (!isFinite(fMhz)) return;
+    audio.freq_mhz = Math.round(fMhz * 1000) / 1000;
+    renderAudioUi();
+    views.forEach(drawSpectrum);
+    sendAudioConfig({ freq_mhz: audio.freq_mhz });
+  }
+
+  function renderMicChGroup(title, list) {
+    const grp = mkEl('div', 'ch-group');
+    grp.appendChild(mkEl('div', 'mic-sec-title', title));
+    const bars = mkEl('div', 'ch-bars');
+    for (const c of list) {
+      const col = mkEl('div', 'ch-col' + (c.primary ? ' primary' : '') + (c.kind === 'ble' ? ' ble' : ''));
+      const pct = Math.max(0, Math.min(100, Math.round(c.collision_pct || 0)));
+      const cls = c.state === 'congested' ? 'congested' : (c.state === 'busy' ? 'busy' : 'clean');
+      col.title = c.label + ' (' + c.freq_mhz.toFixed(1) + ' MHz, ' + c.bw_mhz.toFixed(0) + ' MHz BW)' +
+        '\nDuty: ' + (c.duty_pct || 0).toFixed(1) + '% · Wi-Fi WB: ' + (c.wideband_pct || 0).toFixed(1) + '%' +
+        '\nCollision: ' + pct + '% · Peak: ' + (c.peak_db || -120).toFixed(1) + ' dBFS · Floor: ' + (c.floor_db || -120).toFixed(1) + ' dBFS';
+      col.addEventListener('click', () => tuneCursorToFreq(c.freq_mhz));
+      col.appendChild(mkEl('div', 'ch-pct', pct + '%'));
+      const track = mkEl('div', 'ch-track');
+      const fill = mkEl('div', 'ch-fill ' + cls);
+      fill.style.height = Math.max(3, pct) + '%';
+      track.appendChild(fill);
+      col.appendChild(track);
+      const shortLbl = c.kind === 'ble' ? ('B' + c.ch) : (c.kind === 'ism' ? 'ISM' : String(c.ch));
+      col.appendChild(mkEl('div', 'ch-lbl', shortLbl));
+      bars.appendChild(col);
+    }
+    grp.appendChild(bars);
+    return grp;
+  }
+
+  function renderMicUi(d) {
+    if (!d || typeof d !== 'object') return;
+    mic.data = d;
+    mic.enabled = !!d.enabled;
+    if (typeof d.band === 'string') mic.band = d.band;
+
+    $('btnMicTab').classList.toggle('on', mic.open || mic.enabled);
+    $('micPanel').classList.toggle('open', mic.open);
+
+    const enBtn = $('btnMicEnable');
+    enBtn.textContent = mic.enabled ? 'Disable Coordinator' : 'Enable Coordinator';
+    enBtn.classList.toggle('audio-live', mic.enabled);
+    $('selMicBand').value = mic.band;
+
+    const pill = $('micStatePill');
+    const st = d.stats || {};
+    const critN = st.mics_critical || 0;
+    const warnN = st.mics_warn || 0;
+    pill.textContent = !mic.enabled ? 'DISABLED' : (critN > 0 ? 'CRITICAL' : (warnN > 0 ? 'WARN' : 'MONITORING'));
+    pill.style.borderColor = !mic.enabled ? '' : (critN > 0 ? '#991b1b' : (warnN > 0 ? '#92400e' : '#166534'));
+    pill.style.color = !mic.enabled ? '' : (critN > 0 ? '#fecaca' : (warnN > 0 ? '#fde68a' : '#86efac'));
+
+    $('micCntActive').textContent = String(st.mics_active || 0);
+    $('micCntWarn').textContent = String(warnN);
+    $('micCntCrit').textContent = String(critN);
+    $('micFlr2').textContent = (st.sweeps_2g4 > 0 && isFinite(st.floor_2g4_db)) ? (st.floor_2g4_db.toFixed(1) + ' dB') : '--';
+    $('micFlr5').textContent = (st.sweeps_5g8 > 0 && isFinite(st.floor_5g8_db)) ? (st.floor_5g8_db.toFixed(1) + ' dB') : '--';
+
+    if (d.thresholds && document.activeElement !== $('inSnrWarn') &&
+        document.activeElement !== $('inFadeWarn') && document.activeElement !== $('inCollWarn')) {
+      $('inSnrWarn').value = String(Math.round(d.thresholds.snr_warn_db));
+      $('inFadeWarn').value = String(Math.round(d.thresholds.fade_warn_db));
+      $('inCollWarn').value = String(Math.round(d.thresholds.collision_warn_pct));
+    }
+
+    const chBtn = $('btnMicChime');
+    chBtn.textContent = mic.chimeEnabled ? 'Alert Chime: ON' : 'Alert Chime: Muted';
+    chBtn.classList.toggle('on', mic.chimeEnabled);
+
+    /* Alerts strip + opt-in pre-dropout chime */
+    const alertsEl = $('micAlerts');
+    const alerts = Array.isArray(d.alerts) ? d.alerts : [];
+    const alertNodes = [];
+    for (const a of alerts) {
+      const row = mkEl('div', 'mic-alert' + (a.severity === 'critical' ? ' critical' : ''));
+      row.appendChild(mkEl('span', 'hpill ' + (a.severity === 'critical' ? 'critical' : 'warn'), a.severity));
+      row.appendChild(mkEl('strong', '', (a.band === '5g8' ? '5.8G' : '2.4G') + ' ' + Number(a.freq_mhz).toFixed(2) + ' MHz'));
+      row.appendChild(mkEl('span', '', a.message || a.code || 'Pre-dropout warning'));
+      alertNodes.push(row);
+    }
+    alertsEl.replaceChildren(...alertNodes);
+
+    if (mic.enabled && alerts.length > 0) {
+      const topSev = alerts.some(a => a.severity === 'critical') ? 'critical' : 'warn';
+      const sig = alerts.map(a => a.mic_id + ':' + a.severity + ':' + a.code).join('|');
+      if (sig !== mic.lastAlertSig || topSev === 'critical') {
+        mic.lastAlertSig = sig;
+        playMicAlertChime(topSev);
+      }
+    } else {
+      mic.lastAlertSig = '';
+    }
+
+    /* Wi-Fi / BLE Collision Bargraph */
+    const chGrid = $('micChGrid');
+    const chans = Array.isArray(d.wifi_channels) ? d.wifi_channels : [];
+    const c2 = chans.filter(c => c.band === '2g4');
+    const c5 = chans.filter(c => c.band === '5g8');
+    const grpNodes = [];
+    if (c2.length) grpNodes.push(renderMicChGroup('2.4 GHz Wi-Fi Ch 1–13 (1/6/11 primary) & BLE Adv 37–39', c2));
+    if (c5.length) grpNodes.push(renderMicChGroup('5.8 GHz UNII-3 Ch 149–165 & Upper ISM', c5));
+    if (!grpNodes.length) grpNodes.push(mkEl('span', 'sub', 'Enable Mic Coordinator to inspect channel occupancy.'));
+    chGrid.replaceChildren(...grpNodes);
+
+    /* Clean-Channel Advisor badges */
+    const zonesEl = $('micZones');
+    const zones = Array.isArray(d.clean_zones) ? d.clean_zones : [];
+    const zoneNodes = [];
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      const zCls = z.score >= 80 ? '' : (z.score >= 55 ? ' med' : ' low');
+      const b = mkEl('button', 'zone-badge' + zCls);
+      b.type = 'button';
+      b.title = z.reason || 'Clean RF zone';
+      b.appendChild(mkEl('span', 'zone-score', '#' + (i + 1) + ' · ' + z.score));
+      b.appendChild(mkEl('span', '', (z.band === '5g8' ? '5.8G' : '2.4G') + ' ' + Number(z.freq_mhz).toFixed(1) + ' MHz (' + Number(z.bw_mhz).toFixed(0) + ' MHz)'));
+      b.appendChild(mkEl('span', 'sub', z.reason || ''));
+      b.addEventListener('click', () => tuneCursorToFreq(z.freq_mhz));
+      zoneNodes.push(b);
+    }
+    if (!zoneNodes.length) {
+      zoneNodes.push(mkEl('span', 'sub', mic.enabled ? 'Collecting sweeps for clean-channel ranking…' : 'Disabled — enable Coordinator to rank clean zones.'));
+    }
+    zonesEl.replaceChildren(...zoneNodes);
+
+    /* Active Mic Clusters table */
+    const tbody = $('micTblBody');
+    const mics = Array.isArray(d.mics) ? d.mics : [];
+    const trNodes = [];
+    for (const m of mics) {
+      const tr = document.createElement('tr');
+      tr.title = 'Click to tune audio cursor to ' + Number(m.freq_mhz).toFixed(2) + ' MHz';
+      tr.addEventListener('click', () => tuneCursorToFreq(m.freq_mhz));
+      tr.appendChild(mkEl('td', '', m.band === '5g8' ? '5.8 GHz' : '2.4 GHz'));
+      tr.appendChild(mkEl('td', '', Number(m.freq_mhz).toFixed(2)));
+      tr.appendChild(mkEl('td', '', Number(m.bw_mhz).toFixed(2) + ' MHz'));
+      tr.appendChild(mkEl('td', '', Number(m.peak_db).toFixed(1) + ' / ' + Number(m.floor_db).toFixed(1) + ' dB'));
+      tr.appendChild(mkEl('td', '', Number(m.snr_db).toFixed(1) + ' dB'));
+      tr.appendChild(mkEl('td', '', Number(m.fade_depth_db).toFixed(1) + ' dB'));
+      tr.appendChild(mkEl('td', '', Number(m.duty_pct).toFixed(0) + '%'));
+      tr.appendChild(mkEl('td', '', Number(m.wifi_collision_pct).toFixed(0) + '%'));
+      const tdH = document.createElement('td');
+      const hCls = m.health === 'critical' ? 'critical' : (m.health === 'warn' ? 'warn' : 'good');
+      tdH.appendChild(mkEl('span', 'hpill ' + hCls, m.health || 'good'));
+      tr.appendChild(tdH);
+      tr.appendChild(mkEl('td', '', m.reason || 'ok'));
+      trNodes.push(tr);
+    }
+    if (!trNodes.length) {
+      const tr = document.createElement('tr');
+      const td = mkEl('td', 'sub', mic.enabled ? 'No active narrowband wireless mic clusters detected yet.' : 'Coordinator disabled (0% CPU overhead).');
+      td.colSpan = 10;
+      tr.appendChild(td);
+      trNodes.push(tr);
+    }
+    tbody.replaceChildren(...trNodes);
+  }
+
+  async function pollMicmon(force) {
+    if (!force && !mic.open && !mic.enabled) return;
+    try {
+      const r = await fetch('./api/micmon');
+      if (r.ok) renderMicUi(await r.json());
+    } catch {}
+  }
+
+  async function sendMicmon(patch) {
+    try {
+      const r = await fetch('./api/micmon', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
+      const j = await r.json();
+      if (!r.ok || j.ok === false) {
+        if (j.error) showErr('Mic Coordinator: ' + j.error);
+        return null;
+      }
+      await pollMicmon(true);
+      await pollStatus();
+      return j;
+    } catch (e) {
+      showErr('Mic Coordinator request failed: ' + e.message);
+      return null;
+    }
+  }
+
+  $('btnMicTab').addEventListener('click', () => {
+    mic.open = !mic.open;
+    $('micPanel').classList.toggle('open', mic.open);
+    $('btnMicTab').classList.toggle('on', mic.open || mic.enabled);
+    if (mic.open) pollMicmon(true);
+  });
+  $('btnMicEnable').addEventListener('click', () => {
+    sendMicmon({ enabled: !mic.enabled, band: $('selMicBand').value });
+  });
+  $('selMicBand').addEventListener('change', (e) => {
+    mic.band = e.target.value;
+    sendMicmon({ band: mic.band });
+  });
+  $('btnMicReset').addEventListener('click', () => {
+    sendMicmon({ reset: true });
+  });
+  $('btnMicApplyThr').addEventListener('click', () => {
+    sendMicmon({
+      snr_warn_db: Number($('inSnrWarn').value),
+      fade_warn_db: Number($('inFadeWarn').value),
+      collision_warn_pct: Number($('inCollWarn').value)
+    });
+  });
+  $('btnMicChime').addEventListener('click', () => {
+    mic.chimeEnabled = !mic.chimeEnabled;
+    if (mic.chimeEnabled) {
+      mic.lastChimeMs = 0;
+      playMicAlertChime('warn');
+    }
+    const chBtn = $('btnMicChime');
+    chBtn.textContent = mic.chimeEnabled ? 'Alert Chime: ON' : 'Alert Chime: Muted';
+    chBtn.classList.toggle('on', mic.chimeEnabled);
+  });
+
   window.addEventListener('resize', () => { measureViews(); views.forEach(drawSpectrum); });
   window.addEventListener('beforeunload', () => {
     if (pcmAbort) pcmAbort.abort();
@@ -1371,8 +1774,10 @@ canvas.wf {
   renderAudioUi();
   pollStatus();
   pollAudioStatus();
+  pollMicmon(true);
   setInterval(pollStatus, 2000);
   setInterval(pollAudioStatus, 1000);
+  setInterval(() => pollMicmon(false), 1000);
 
   let es = null;
   function connectSse() {

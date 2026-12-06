@@ -30,7 +30,7 @@ extern const size_t spec_web_index_html_len;
 #define HTTP_AUDIO_RING_CAP    65536
 #define HTTP_FRAME_MSG_CAP     8192
 #define HTTP_FRAME_B64_CAP     4096
-#define HTTP_JSON_BUF_CAP      16384
+#define HTTP_JSON_BUF_CAP      32768
 #define HTTP_PING_MS           15000
 
 struct http_client {
@@ -61,6 +61,8 @@ struct spec_http {
 	spec_control_cb on_control;
 	spec_audio_get_cb on_audio_get;
 	spec_audio_post_cb on_audio_post;
+	spec_micmon_get_cb on_micmon_get;
+	spec_micmon_post_cb on_micmon_post;
 	void *cb_ctx;
 	pthread_mutex_t lock;
 	pthread_mutex_t fmt_lock;
@@ -235,6 +237,18 @@ void spec_http_set_audio_cbs(struct spec_http *s,
 	pthread_mutex_lock(&s->lock);
 	s->on_audio_get = on_audio_get;
 	s->on_audio_post = on_audio_post;
+	pthread_mutex_unlock(&s->lock);
+}
+
+void spec_http_set_micmon_cbs(struct spec_http *s,
+			      spec_micmon_get_cb on_micmon_get,
+			      spec_micmon_post_cb on_micmon_post)
+{
+	if (!s)
+		return;
+	pthread_mutex_lock(&s->lock);
+	s->on_micmon_get = on_micmon_get;
+	s->on_micmon_post = on_micmon_post;
 	pthread_mutex_unlock(&s->lock);
 }
 
@@ -513,6 +527,33 @@ static void handle_request(struct spec_http *s, int idx)
 
 		resp[0] = '\0';
 		int rc = s->on_audio_post ? s->on_audio_post(s->cb_ctx, body, resp, sizeof(resp)) : -1;
+
+		if (rc == 0)
+			queue_static_resp(c, 200, "OK", "application/json", resp, strlen(resp));
+		else
+			queue_static_resp(c, 400, "Bad Request", "application/json",
+					  resp[0] ? resp : "{\"ok\":false}\n",
+					  resp[0] ? strlen(resp) : 13);
+		return;
+	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/micmon")) {
+		int n = s->on_micmon_get ? s->on_micmon_get(s->cb_ctx, s->json_buf, HTTP_JSON_BUF_CAP) : -1;
+
+		if (n > 0)
+			queue_static_resp(c, 200, "OK", "application/json", s->json_buf, (size_t)n);
+		else
+			queue_static_resp(c, 500, "Internal Server Error", "application/json",
+					  "{\"error\":\"micmon status failed\"}\n", 33);
+		return;
+	}
+	if (!strcmp(method, "POST") && !strcmp(path, "/api/micmon")) {
+		const char *body = strstr(c->req, "\r\n\r\n");
+
+		body = body ? body + 4 : "";
+		char resp[1024];
+
+		resp[0] = '\0';
+		int rc = s->on_micmon_post ? s->on_micmon_post(s->cb_ctx, body, resp, sizeof(resp)) : -1;
 
 		if (rc == 0)
 			queue_static_resp(c, 200, "OK", "application/json", resp, strlen(resp));
