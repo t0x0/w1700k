@@ -834,6 +834,10 @@ def apply_rootfs_selection(
     root_resolved = root_path.resolve()
 
     selection = resolve_selection(resolved_ids, manifest=mf)
+    if not selection.ok:
+        raise PackageResolutionError(
+            'Cannot apply conflicting package selection: ' + '; '.join(selection.conflicts)
+        )
     installed_set = set(selection.resolved)
     warnings = list(selection.warnings)
 
@@ -874,7 +878,13 @@ def apply_rootfs_selection(
                     if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
                         warnings.append(f'Refused to prune out-of-tree path "{norm}".')
                         continue
-                except OSError:
+                    resolved_rel = (parent_resolved / target.name).relative_to(root_resolved).as_posix()
+                except (OSError, ValueError):
+                    continue
+                if _is_protected_path(resolved_rel, claimed_files):
+                    warnings.append(
+                        f'Refused to prune protected path "{resolved_rel}" via "{norm}" (listed on "{pkg.id}").'
+                    )
                     continue
                 if target.is_symlink() or target.is_file():
                     target.unlink()
@@ -886,6 +896,11 @@ def apply_rootfs_selection(
 
         inittab_path = root_path / 'etc/inittab'
         if inittab_lines_to_drop and inittab_path.is_file():
+            inittab_resolved = inittab_path.resolve()
+            if inittab_path.is_symlink() or (
+                inittab_resolved != root_resolved and root_resolved not in inittab_resolved.parents
+            ):
+                raise PackageError(f'Refused to modify out-of-tree or symlinked inittab: {inittab_path}')
             orig_lines = inittab_path.read_text(encoding='utf-8').splitlines()
             kept_lines: list[str] = []
             for line in orig_lines:
@@ -915,6 +930,12 @@ def apply_rootfs_selection(
     }
     stamp_path = root_path / PACKAGES_STAMP_PATH
     stamp_path.parent.mkdir(parents=True, exist_ok=True)
+    stamp_parent_resolved = stamp_path.parent.resolve()
+    if (
+        stamp_path.is_symlink()
+        or (stamp_parent_resolved != root_resolved and root_resolved not in stamp_parent_resolved.parents)
+    ):
+        raise PackageError(f'Refused to write out-of-tree or symlinked packages stamp: {stamp_path}')
     stamp_path.write_text(json.dumps(stamp_payload, indent=2) + '\n', encoding='utf-8', newline='\n')
     stamp_path.chmod(0o644)
 
@@ -955,10 +976,11 @@ def format_packages_table(
     manifest: PackageManifest | None = None,
     *,
     include_planned: bool = False,
+    category: str | None = None,
 ) -> str:
     """Format a concise human-readable package and profile table."""
     mf = manifest if manifest is not None else load_manifest()
-    pkgs = list_packages(mf, include_planned=include_planned)
+    pkgs = list_packages(mf, include_planned=include_planned, category=category)
     lines = [
         f'{"ID":<12} {"STATUS":<11} {"REQ":<4} {"RADIO":<5} {"EST (KiB)":>9}  {"DEPENDS":<14} DESCRIPTION',
         '-' * 96,
@@ -1040,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.as_json:
                 print(json.dumps([p.to_dict() for p in pkgs], indent=2))
             else:
-                print(format_packages_table(mf, include_planned=args.include_planned))
+                print(format_packages_table(mf, include_planned=args.include_planned, category=args.category))
             return 0
         if args.cmd == 'profiles':
             profs = list_profiles(mf)

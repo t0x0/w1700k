@@ -525,21 +525,24 @@ def main(argv=None):
             explicit_with_tx=args.with_tx,
             explicit_without_tx=args.without_tx,
         )
+        effective_with_tx = with_tx
         if selection is not None:
+            effective_with_tx = 'tx' in selection.resolved
+            env['W1700K_TX'] = '1' if effective_with_tx else '0'
             env['W1700K_PACKAGES'] = ','.join(selection.resolved)
             if selection.profile:
                 env['W1700K_PROFILE'] = selection.profile
             else:
                 env.pop('W1700K_PROFILE', None)
         if args.inside:
-            inside(targets, args.jobs, with_tx=with_tx,
+            inside(targets, args.jobs, with_tx=effective_with_tx,
                    packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
             return 0
         # Where each target given runs: in the container when asked to, or when this is not
         # Linux and the target or something it needs builds on Linux only.
         elsewhere = not args.native and (args.docker or platform.system() != 'Linux')
         contained = [t for t in targets if elsewhere and (
-            args.docker or set(order([t], with_tx=with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
+            args.docker or set(order([t], with_tx=effective_with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
         )]
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:
@@ -552,14 +555,14 @@ def main(argv=None):
                     if rm.returncode:
                         raise Failed(f'could not remove container volume {VOLUME}: {(rm.stderr or rm.stdout).strip()}')
                 else:
-                    in_container(['clean'], args.jobs, with_tx=with_tx)
+                    in_container(['clean'], args.jobs, with_tx=effective_with_tx)
             contained = [t for t in contained if t not in cleaning]
         if contained:
-            in_container(contained, args.jobs, with_tx=with_tx,
+            in_container(contained, args.jobs, with_tx=effective_with_tx,
                          packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
         here = [t for t in targets if t not in contained]
         if here:
-            build(here, env, with_tx=with_tx, selected_service_targets=selected_service_targets)
+            build(here, env, with_tx=effective_with_tx, selected_service_targets=selected_service_targets)
     except Failed as failure:
         print(f'build.py: {failure}', file=sys.stderr)
         return 1

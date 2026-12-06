@@ -53,6 +53,8 @@ ROOTFS_LIMIT = 7_618_560
 NEVER_OVERWRITE_OVERLAY = frozenset({
     'root/.ssh/authorized_keys',
     'etc/w1700k/network.conf',
+})
+PRESERVE_IF_PRESENT_OVERLAY = frozenset({
     'etc/w1700k/sniffer.conf',
 })
 
@@ -287,6 +289,7 @@ def cmd_build(
         explicit_without_tx=explicit_without_tx,
         require_implemented=True,
     )
+    effective_tx = ('tx' in selection.resolved) if selection is not None else with_tx
     if selection is not None:
         sel_targets = [t for t in pkg_manager.selected_build_targets(selection.resolved, mf) if t in SERVICES]
         if names:
@@ -304,11 +307,11 @@ def cmd_build(
     valid_choices = ['firmware', *SERVICES]
     for name in targets:
         if name == 'firmware':
-            build_firmware(with_tx=with_tx)
+            build_firmware(with_tx=effective_tx)
             continue
         if name not in SERVICES:
             raise SystemExit(f'Unknown target "{name}". Choices: {", ".join(valid_choices)}')
-        if name in TX_SERVICES and not with_tx:
+        if name in TX_SERVICES and not effective_tx:
             raise SystemExit('Service "tx" requires --with-tx (default builds are receive-only).')
         script, bins = SERVICES[name]
         print(f'==> Building {name} (unit)...')
@@ -413,10 +416,12 @@ def cmd_pack(
     # Copy built radio firmware set (if firmware/build/firmware.json exists)
     pack_firmware(unit_dir)
 
+    effective_tx = ('tx' in selection.resolved) if selection is not None else with_tx
+
     ov = ROOT / 'platform/rootfs/overlay'
     if selection is None:
         # Copy all built unit binaries that exist (respecting --with-tx / --without-tx)
-        active = SERVICES if with_tx else RX_SERVICES
+        active = SERVICES if effective_tx else RX_SERVICES
         for _, (_, bins) in active.items():
             for b in bins:
                 src = ROOT / b
@@ -426,8 +431,8 @@ def cmd_pack(
                     dst.chmod(0o755)
 
         # Copy overlay scripts, configs, and inittab (never overwriting unit's network.conf / sniffer.conf / SSH keys)
-        scripts = OVERLAY_SCRIPTS + (TX_OVERLAY_SCRIPTS if with_tx else ())
-        confs = OVERLAY_CONFS + (TX_OVERLAY_CONFS if with_tx else ())
+        scripts = OVERLAY_SCRIPTS + (TX_OVERLAY_SCRIPTS if effective_tx else ())
+        confs = OVERLAY_CONFS + (TX_OVERLAY_CONFS if effective_tx else ())
         for s in scripts:
             src = ov / 'usr/sbin' / s
             if src.is_file():
@@ -454,15 +459,17 @@ def cmd_pack(
             for rel in pkg.overlay_files:
                 if rel in NEVER_OVERWRITE_OVERLAY or rel == 'etc/inittab':
                     continue
+                dst = unit_dir / rel
+                if rel in PRESERVE_IF_PRESENT_OVERLAY and dst.exists():
+                    continue
                 src = ov / rel
                 if src.is_file():
-                    dst = unit_dir / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
                     dst.chmod(0o755 if rel.startswith(('usr/sbin/', 'etc/init.d/')) else 0o644)
 
     inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
-    if not with_tx:
+    if not effective_tx:
         inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]
         for stale in ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
             (unit_dir / stale).unlink(missing_ok=True)
@@ -639,7 +646,7 @@ def cmd_packages(args, explicit_with_tx=False, explicit_without_tx=False):
                 'profiles': [p.to_dict() for p in pkg_manager.list_profiles(mf)],
             }, indent=2))
         else:
-            print(pkg_manager.format_packages_table(mf, include_planned=args.include_planned))
+            print(pkg_manager.format_packages_table(mf, include_planned=args.include_planned, category=args.category))
         return 0
     if args.pkg_cmd == 'budget':
         tx_arg = True if explicit_with_tx else (False if explicit_without_tx else None)

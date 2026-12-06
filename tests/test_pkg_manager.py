@@ -366,8 +366,9 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             self._populate_fake_rootfs(root)
             outside = Path(td) / 'outside_secret.txt'
             outside.write_text('DO NOT DELETE\n', encoding='utf-8')
-            # Create an in-rootfs symlink directory pointing outside
+            # Create an in-rootfs symlink directory pointing outside AND an in-tree symlink to protected root/.ssh
             (root / 'usr/escape').symlink_to(Path(td))
+            (root / 'usr/sbin/alias_ssh').symlink_to(Path('../../root/.ssh'))
 
             evil_mf_path = Path(td) / 'evil.json'
             evil_mf_path.write_text(json.dumps({
@@ -388,6 +389,7 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
                             'usr/sbin/system-update',
                             'bin/busybox',
                             'usr/escape/outside_secret.txt',
+                            'usr/sbin/alias_ssh/authorized_keys',
                         ],
                         'overlay_files': ['etc/inittab', 'etc/init.d/rcS'],
                         'inittab_entries': [
@@ -410,6 +412,48 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             self.assertTrue((root / 'bin/busybox').is_file())
             self.assertTrue((root / 'etc/inittab').is_file())
             self.assertTrue(any('Refused to prune' in w for w in res.warnings))
+            self.assertTrue(any('alias_ssh/authorized_keys' in w for w in res.warnings))
+
+    def test_apply_rootfs_selection_rejects_conflicts_and_symlinked_inittab(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'rootfs'
+            self._populate_fake_rootfs(root)
+
+            # Conflicting packages must raise PackageResolutionError before pruning/stamping
+            conflict_mf_path = Path(td) / 'conflict.json'
+            conflict_mf_path.write_text(json.dumps({
+                'schema_version': 1,
+                'packages': [
+                    {
+                        'id': 'base', 'name': 'Base', 'description': 'Base', 'category': 'core',
+                        'required': True, 'default_selected': True, 'radio_owner': False, 'est_squashfs_bytes': 1000,
+                    },
+                    {
+                        'id': 'alpha', 'name': 'Alpha', 'description': 'A', 'category': 'net',
+                        'required': False, 'default_selected': False, 'radio_owner': False,
+                        'conflicts_with': ['beta'], 'est_squashfs_bytes': 100,
+                    },
+                    {
+                        'id': 'beta', 'name': 'Beta', 'description': 'B', 'category': 'net',
+                        'required': False, 'default_selected': False, 'radio_owner': False,
+                        'est_squashfs_bytes': 100,
+                    },
+                ],
+                'profiles': [],
+            }), encoding='utf-8')
+            conflict_mf = pm.load_manifest(conflict_mf_path)
+            with self.assertRaisesRegex(pm.PackageResolutionError, 'conflicting'):
+                pm.apply_rootfs_selection(root, ['alpha', 'beta'], manifest=conflict_mf, prune_unselected=True)
+            self.assertFalse((root / pm.PACKAGES_STAMP_PATH).exists())
+
+            # Symlinked etc/inittab pointing outside rootfs must raise PackageError
+            outside_inittab = Path(td) / 'host_inittab'
+            outside_inittab.write_text('::respawn:/usr/sbin/w1700k-elrs run\n', encoding='utf-8')
+            (root / 'etc/inittab').unlink()
+            (root / 'etc/inittab').symlink_to(outside_inittab)
+            with self.assertRaisesRegex(pm.PackageError, 'symlinked inittab'):
+                pm.apply_rootfs_selection(root, ['sdr'], prune_unselected=True)
+            self.assertIn('w1700k-elrs', outside_inittab.read_text(encoding='utf-8'))
 
 
 class CLIIntegrationTest(unittest.TestCase):
@@ -426,6 +470,70 @@ class CLIIntegrationTest(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(r.returncode, 0, f'{args}: {r.stderr}')
+        # Verify --category filters non-JSON table output in both CLIs
+        for cmd in (
+            [sys.executable, str(ROOT / 'tools/pkg_manager.py'), 'list', '--category', 'wifi'],
+            [sys.executable, str(ROOT / 'tools/sandbox_deploy.py'), 'packages', 'list', '--category', 'wifi'],
+        ):
+            r_cat = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(r_cat.returncode, 0, r_cat.stderr)
+            pkg_section = r_cat.stdout.split('Profiles:')[0]
+            self.assertIn('sniffer', pkg_section)
+            self.assertNotIn('radar', pkg_section)
+            self.assertNotIn('elrs', pkg_section)
+
+    def test_tx_not_reinjected_when_excluded_or_omitted_from_profile(self):
+        # 1. sdr.py must NOT re-inject tx into explicit W1700K_PACKAGES when with_tx=True
+        with mock.patch.dict(os.environ, {'W1700K_PACKAGES': 'base,hub,sdr'}, clear=False):
+            steps = sdr_mod._selected_default_steps(with_tx=True)
+        self.assertEqual(steps, ['module', 'clients', 'hub'])
+        self.assertNotIn('tx', steps)
+
+        # 2. rootfs/build.py must NOT re-inject tx when selected_packages omits tx even if with_tx=True
+        files = rootfs_mod.overlay_files(with_sdr=False, with_tx=True, selected_packages=['base', 'hub', 'sdr'])
+        self.assertNotIn('usr/sbin/w1700k-tx', files)
+        self.assertNotIn('etc/w1700k/tx.conf', files)
+        self.assertNotIn('w1700k-tx', files['etc/inittab'][0].decode('utf-8'))
+
+        # 3. build.py with W1700K_TX=1 + --profile minimal OR --with-tx --exclude-packages tx must pass --without-tx
+        recorded = []
+
+        def fake_build(targets, env, with_tx=False, selected_service_targets=None):
+            recorded.append((targets, env.get('W1700K_TX'), env.get('W1700K_PACKAGES'), with_tx, selected_service_targets))
+
+        with mock.patch.dict(os.environ, {'W1700K_TX': '1'}, clear=False), \
+                mock.patch.object(build_mod, 'build', side_effect=fake_build):
+            rc1 = build_mod.main(['--native', '--profile', 'minimal', 'firmware'])
+            rc2 = build_mod.main(['--native', '--with-tx', '--exclude-packages', 'tx', 'firmware'])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(recorded[0][1], '0')
+        self.assertFalse(recorded[0][3])
+        self.assertNotIn('tx', recorded[0][2].split(','))
+        self.assertEqual(recorded[1][1], '0')
+        self.assertFalse(recorded[1][3])
+        self.assertNotIn('tx', recorded[1][2].split(','))
+
+        # 4. sandbox_deploy.cmd_build with W1700K_TX=1 / with_tx=True + --profile minimal builds RX firmware (--without-tx)
+        fw_calls = []
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            (fake_root / 'firmware').mkdir(parents=True)
+            (fake_root / 'firmware/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/hub/build/unit').mkdir(parents=True)
+            (fake_root / 'services/hub/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+
+            def fake_call(cmd, **_kwargs):
+                fw_calls.append(cmd)
+                if Path(cmd[1]).parent.name == 'hub':
+                    (fake_root / 'services/hub/build/unit/w1700k-hubd').write_bytes(b'ELF1')
+                    (fake_root / 'services/hub/build/unit/w1700k-sdrd').write_bytes(b'ELF2')
+
+            with mock.patch.object(sd_mod, 'ROOT', fake_root), \
+                    mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_call):
+                sd_mod.cmd_build([], with_tx=True, profile='minimal')
+        self.assertIn('--without-tx', fw_calls[0])
+        self.assertNotIn('--with-tx', fw_calls[0])
 
     def test_build_py_package_flags_and_backwards_compat(self):
         r = subprocess.run(
@@ -552,10 +660,12 @@ class CLIIntegrationTest(unittest.TestCase):
             (prov / 'network.conf').write_bytes(net_bytes)
             (unit_dir / 'root/.ssh/authorized_keys').write_bytes(auth_bytes)
             (unit_dir / 'etc/w1700k/network.conf').write_bytes(net_bytes)
-            # Pre-existing optional binaries/scripts/configs in rootfs_new_unit
+            # Pre-existing optional binaries/scripts/configs (including sniffer.conf & stale TX) in rootfs_new_unit
             for pre in (
                 'usr/sbin/w1700k-elrsd', 'usr/sbin/w1700k-elrs', 'etc/w1700k/elrs.conf',
                 'usr/sbin/w1700k-radard', 'usr/sbin/w1700k-radar', 'etc/w1700k/radar.conf',
+                'usr/sbin/w1700k-sniffd', 'usr/sbin/w1700k-sniffer', 'etc/w1700k/sniffer.conf',
+                'usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf',
                 'usr/sbin/w1700k-hubd', 'usr/sbin/w1700k-hub',
                 'usr/sbin/dropbear', 'usr/sbin/system-update',
             ):
@@ -591,14 +701,19 @@ class CLIIntegrationTest(unittest.TestCase):
             )
             un.chmod(0o755)
 
-            # Pack with --profile minimal --prune-unselected
-            out, sha = sd_mod.cmd_pack(scratch, with_tx=False, profile='minimal', prune_unselected=True)
+            # Pack with with_tx=True (e.g. ambient W1700K_TX=1) + --profile minimal --prune-unselected:
+            # must still strip TX files & TX inittab line because minimal excludes tx!
+            out, sha = sd_mod.cmd_pack(scratch, with_tx=True, profile='minimal', prune_unselected=True)
             self.assertTrue(out.is_file())
             self.assertEqual(sha, hashlib.sha256(b'hsqsPKGOK').hexdigest())
             self.assertIn('-all-root', mk_args.read_text(encoding='utf-8').splitlines())
-            # Unselected optional files pruned
+            # Unselected optional files pruned (including sniffer.conf and stale TX files)
             self.assertFalse((unit_dir / 'usr/sbin/w1700k-elrsd').exists())
             self.assertFalse((unit_dir / 'usr/sbin/w1700k-radard').exists())
+            self.assertFalse((unit_dir / 'etc/w1700k/sniffer.conf').exists())
+            self.assertFalse((unit_dir / 'usr/sbin/w1700k-txd').exists())
+            self.assertFalse((unit_dir / 'usr/sbin/w1700k-tx').exists())
+            self.assertFalse((unit_dir / 'etc/w1700k/tx.conf').exists())
             # Protected/required files intact
             self.assertEqual((unit_dir / 'root/.ssh/authorized_keys').read_bytes(), auth_bytes)
             self.assertEqual((unit_dir / 'etc/w1700k/network.conf').read_bytes(), net_bytes)
@@ -609,9 +724,19 @@ class CLIIntegrationTest(unittest.TestCase):
             stamp = json.loads((unit_dir / 'etc/w1700k/packages.json').read_text(encoding='utf-8'))
             self.assertEqual(stamp['profile'], 'minimal')
             self.assertEqual(stamp['packages'], ['base', 'hub', 'sdr'])
+            self.assertFalse(stamp['with_tx'])
             inittab = (unit_dir / 'etc/inittab').read_text(encoding='utf-8')
             self.assertIn('w1700k-hub', inittab)
             self.assertNotIn('w1700k-elrs', inittab)
+            self.assertNotIn('w1700k-tx', inittab)
+
+            # Prune-then-restore: re-packing with --profile default restores missing etc/w1700k/sniffer.conf
+            sd_mod.cmd_pack(scratch, with_tx=False, profile='default', prune_unselected=False)
+            self.assertTrue((unit_dir / 'etc/w1700k/sniffer.conf').is_file())
+            # And preserves custom sniffer.conf when already present
+            (unit_dir / 'etc/w1700k/sniffer.conf').write_bytes(b'SNIFFER_FRAMES=all\n')
+            sd_mod.cmd_pack(scratch, with_tx=False, profile='default', prune_unselected=False)
+            self.assertEqual((unit_dir / 'etc/w1700k/sniffer.conf').read_bytes(), b'SNIFFER_FRAMES=all\n')
 
 
 if __name__ == '__main__':

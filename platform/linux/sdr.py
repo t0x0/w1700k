@@ -183,7 +183,7 @@ def _selected_default_steps(with_tx=False):
     import pkg_manager
     selection = pkg_manager.resolve_selection(
         selected_ids=pkg_env.split(','),
-        with_tx=True if with_tx else False,
+        with_tx=(None if with_tx else False),
     )
     if not selection.ok:
         raise cbuild.BuildFailed('package selection conflicts: ' + '; '.join(selection.conflicts))

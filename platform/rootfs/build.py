@@ -197,7 +197,7 @@ def _pkg_filter(with_tx=False, selected_packages=None):
     mf = pkg_manager.load_manifest()
     selection = pkg_manager.resolve_selection(
         selected_ids=pkg_list,
-        with_tx=True if with_tx else False,
+        with_tx=(None if with_tx else False),
         manifest=mf,
     )
     require(selection.ok, 'package selection conflicts: ' + '; '.join(selection.conflicts))
