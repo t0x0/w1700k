@@ -41,6 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "captures.h"
 #include "hub_proxy.h"
 
 extern const unsigned char hub_web_index_html[];
@@ -97,6 +98,8 @@ struct hub_cfg {
 	const char *port_file;
 	const char *gps_script;
 	const char *efr32_script;
+	const char *captures_dir;
+	uint64_t captures_limit_bytes;
 	struct service_cfg svcs[NUM_SERVICES];
 };
 
@@ -105,7 +108,8 @@ enum client_mode {
 	CLI_WAIT_ACTION,
 	CLI_RESP,
 	CLI_PROXY_CONNECT,
-	CLI_PROXY_STREAM
+	CLI_PROXY_STREAM,
+	CLI_FILE_STREAM
 };
 
 struct http_client {
@@ -118,8 +122,10 @@ struct http_client {
 	uint8_t *resp_heap;
 	const uint8_t *resp_ptr;
 	size_t resp_len, resp_sent;
-	/* Non-blocking reverse proxy state (allocated lazily while proxying) */
+	/* Non-blocking reverse proxy / streaming file download state */
 	int up_fd;
+	int file_fd;
+	uint64_t file_rem;
 	uint8_t *up_tx;
 	size_t up_tx_len, up_tx_sent;
 	uint8_t *dn_buf;
@@ -185,6 +191,7 @@ struct hub_server {
 	struct cpu_meter cpu;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
+	struct hub_capture_mgr captures;
 	uint64_t requests;
 	char *radio_buf;
 	char *svc_buf;
@@ -751,6 +758,11 @@ static void close_client(struct hub_server *h, int idx)
 		close(c->up_fd);
 		c->up_fd = -1;
 	}
+	if (c->file_fd >= 0) {
+		close(c->file_fd);
+		c->file_fd = -1;
+	}
+	c->file_rem = 0;
 	close(c->fd);
 	c->fd = -1;
 }
@@ -1918,7 +1930,8 @@ static int start_proxy(struct hub_server *h, struct http_client *c,
 		       const char *hdr_end)
 {
 	if (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0 &&
-	    strcmp(method, "HEAD") != 0 && strcmp(method, "OPTIONS") != 0) {
+	    strcmp(method, "DELETE") != 0 && strcmp(method, "HEAD") != 0 &&
+	    strcmp(method, "OPTIONS") != 0) {
 		const char *err = "{\"error\":\"method not allowed\"}\n";
 
 		set_response(c, 405, "Method Not Allowed", "application/json",
@@ -2184,6 +2197,278 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 	return 1;
 }
 
+/* ---- On-unit /work/captures/ RAM burst recorder HTTP handlers -------------------------------- */
+
+static const char *http_status_reason(int code)
+{
+	switch (code) {
+	case 200: return "OK";
+	case 400: return "Bad Request";
+	case 403: return "Forbidden";
+	case 404: return "Not Found";
+	case 405: return "Method Not Allowed";
+	case 409: return "Conflict";
+	case 502: return "Bad Gateway";
+	case 507: return "Insufficient Storage";
+	default:  return "Internal Server Error";
+	}
+}
+
+static void handle_captures_start(struct hub_server *h, struct http_client *c, const char *body)
+{
+	if (json_find_val(body, "host") || json_find_val(body, "url") || json_find_val(body, "port")) {
+		const char *err = "{\"ok\":false,\"error\":\"custom host/url/port is forbidden (strict local source allowlist)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	char source[32] = "";
+	char label[64] = "";
+	int64_t duration_v = -1;
+	int64_t max_mb_v = -1;
+	int want_sigmf = 1;
+
+	if (!json_get_str(body, "source", source, sizeof(source))) {
+		const char *err = "{\"ok\":false,\"error\":\"expected JSON with source (sniffer, esb, or gps_rtcm)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (json_find_val(body, "duration_s") && !json_get_i64(body, "duration_s", &duration_v)) {
+		const char *err = "{\"ok\":false,\"error\":\"duration_s must be an integer (1..300)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (json_find_val(body, "max_mb") && !json_get_i64(body, "max_mb", &max_mb_v)) {
+		const char *err = "{\"ok\":false,\"error\":\"max_mb must be an integer (1..256)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (json_find_val(body, "label") && !json_get_str(body, "label", label, sizeof(label))) {
+		const char *err = "{\"ok\":false,\"error\":\"label must be a string matching [A-Za-z0-9_-]{1,32}\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (json_find_val(body, "sigmf_meta") && !json_get_bool(body, "sigmf_meta", &want_sigmf)) {
+		const char *err = "{\"ok\":false,\"error\":\"sigmf_meta must be a boolean\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (duration_v > 1000000ll)
+		duration_v = 1000000ll;
+	if (max_mb_v > 1000000ll)
+		max_mb_v = 1000000ll;
+
+	char cerr[160] = "";
+	int code = hub_cap_start(&h->captures, source, (int)duration_v, (int)max_mb_v,
+				 label, want_sigmf, now_ms(), cerr, sizeof(cerr));
+	char resp[512];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	if (code == 200) {
+		sb_puts(&sb, "{\"ok\":true,\"active\":true,\"source\":");
+		sb_put_json_str(&sb, h->captures.source);
+		sb_puts(&sb, ",\"filename\":");
+		sb_put_json_str(&sb, h->captures.filename);
+		sb_printf(&sb, ",\"duration_s\":%d,\"max_bytes\":%llu}\n",
+			  h->captures.duration_s, (unsigned long long)h->captures.max_bytes);
+	} else {
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, cerr[0] ? cerr : "capture start failed");
+		sb_puts(&sb, "}\n");
+	}
+	set_response(c, code, http_status_reason(code), "application/json",
+		     (const uint8_t *)sb.buf, sb.len);
+}
+
+static void handle_captures_stop(struct hub_server *h, struct http_client *c)
+{
+	int stopped = hub_cap_stop(&h->captures, "stopped", now_ms());
+	char resp[512];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	sb_printf(&sb, "{\"ok\":true,\"stopped\":%s,\"filename\":", stopped ? "true" : "false");
+	sb_put_json_str(&sb, h->captures.last_filename);
+	sb_printf(&sb, ",\"bytes\":%llu,\"sigmf_meta\":",
+		  (unsigned long long)h->captures.last_bytes);
+	sb_put_json_str(&sb, h->captures.last_meta);
+	sb_puts(&sb, "}\n");
+	set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+}
+
+static void handle_captures_download(struct hub_server *h, struct http_client *c,
+				     const char *filename, int is_head)
+{
+	uint64_t fsize = 0;
+	int fd = hub_cap_open_download(&h->captures, filename, &fsize);
+
+	if (fd < 0) {
+		int code = -fd;
+		const char *msg = (code == 400) ? "{\"error\":\"invalid capture filename\"}\n"
+				: (code == 403) ? "{\"error\":\"forbidden capture file\"}\n"
+						: "{\"error\":\"capture file not found\"}\n";
+
+		set_response(c, code, http_status_reason(code), "application/json",
+			     (const uint8_t *)msg, strlen(msg));
+		return;
+	}
+
+	char hdr[512];
+	int hlen = snprintf(hdr, sizeof(hdr),
+			    "HTTP/1.1 200 OK\r\n"
+			    "Content-Type: %s\r\n"
+			    "Content-Length: %llu\r\n"
+			    "Content-Disposition: attachment; filename=\"%s\"\r\n"
+			    "X-Content-Type-Options: nosniff\r\n"
+			    "Cache-Control: no-cache\r\n"
+			    "Access-Control-Allow-Origin: *\r\n"
+			    "Connection: close\r\n\r\n",
+			    hub_cap_content_type(filename),
+			    (unsigned long long)fsize,
+			    filename);
+
+	if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
+		close(fd);
+		const char *err = "{\"error\":\"header overflow\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return;
+	}
+	uint8_t *hbuf = malloc((size_t)hlen);
+	uint8_t *dbuf = is_head ? NULL : malloc(HUB_PROXY_BUF_SIZE);
+
+	if (!hbuf || (!is_head && !dbuf)) {
+		free(hbuf);
+		free(dbuf);
+		close(fd);
+		const char *err = "{\"error\":\"out of memory\"}\n";
+
+		set_response(c, 503, "Service Unavailable", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return;
+	}
+	memcpy(hbuf, hdr, (size_t)hlen);
+	free(c->resp_heap);
+	free(c->dn_buf);
+	c->resp_heap = hbuf;
+	c->resp_ptr = hbuf;
+	c->resp_len = (size_t)hlen;
+	c->resp_sent = 0;
+	if (is_head) {
+		close(fd);
+		c->file_fd = -1;
+		c->file_rem = 0;
+		c->dn_buf = NULL;
+		c->mode = CLI_RESP;
+		c->mode_start_ms = now_ms();
+		return;
+	}
+	c->dn_buf = dbuf;
+	c->dn_len = 0;
+	c->dn_sent = 0;
+	c->file_fd = fd;
+	c->file_rem = fsize;
+	c->mode = CLI_FILE_STREAM;
+	c->mode_start_ms = now_ms();
+	c->last_io_ms = c->mode_start_ms;
+}
+
+static void handle_captures_delete(struct hub_server *h, struct http_client *c, const char *filename)
+{
+	char cerr[160] = "";
+	int code = hub_cap_delete_file(&h->captures, filename, cerr, sizeof(cerr));
+	char resp[320];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	if (code == 200) {
+		sb_puts(&sb, "{\"ok\":true,\"deleted\":");
+		sb_put_json_str(&sb, filename);
+		sb_puts(&sb, "}\n");
+	} else {
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, cerr[0] ? cerr : "delete failed");
+		sb_puts(&sb, "}\n");
+	}
+	set_response(c, code, http_status_reason(code), "application/json",
+		     (const uint8_t *)sb.buf, sb.len);
+}
+
+static int try_handle_captures(struct hub_server *h, struct http_client *c,
+			       const char *method, const char *path, const char *body)
+{
+	if (strcmp(path, "/api/captures") == 0) {
+		if (strcmp(method, "GET") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		size_t blen = h->resp_buf ? hub_cap_build_list_json(&h->captures, now_ms(),
+								    h->resp_buf, RESP_BUF_MAX) : 0;
+
+		if (blen > 0) {
+			set_response(c, 200, "OK", "application/json",
+				     (const uint8_t *)h->resp_buf, blen);
+		} else {
+			const char *err = "{\"error\":\"captures payload overflow\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)err, strlen(err));
+		}
+		return 1;
+	}
+	if (strcmp(path, "/api/captures/start") == 0) {
+		if (strcmp(method, "POST") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		handle_captures_start(h, c, body);
+		return 1;
+	}
+	if (strcmp(path, "/api/captures/stop") == 0) {
+		if (strcmp(method, "POST") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		handle_captures_stop(h, c);
+		return 1;
+	}
+	if (strncmp(path, "/api/captures/", 14) == 0) {
+		const char *filename = path + 14;
+
+		if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
+			handle_captures_download(h, c, filename, strcmp(method, "HEAD") == 0);
+			return 1;
+		}
+		if (strcmp(method, "DELETE") == 0) {
+			handle_captures_delete(h, c, filename);
+			return 1;
+		}
+		const char *err = "{\"error\":\"method not allowed\"}\n";
+
+		set_response(c, 405, "Method Not Allowed", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+	return 0;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -2207,7 +2492,7 @@ static void handle_request(struct hub_server *h, int cidx)
 		const char *resp =
 			"HTTP/1.1 204 No Content\r\n"
 			"Access-Control-Allow-Origin: *\r\n"
-			"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+			"Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
 			"Access-Control-Allow-Headers: Content-Type\r\n"
 			"Connection: close\r\n\r\n";
 		size_t rlen = strlen(resp);
@@ -2272,6 +2557,9 @@ static void handle_request(struct hub_server *h, int cidx)
 		handle_action(h, cidx, hdr_end + 4);
 		return;
 	}
+
+	if (try_handle_captures(h, c, method, path, hdr_end + 4))
+		return;
 
 	const char *nf = "{\"error\":\"not found\"}\n";
 
@@ -2467,6 +2755,68 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 		return cev;
 	}
 
+	if (c->mode == CLI_FILE_STREAM) {
+		if (now >= c->last_io_ms && now - c->last_io_ms >= 30000u) {
+			close_client(h, cidx);
+			return 0;
+		}
+		/* 1. Flush HTTP headers first */
+		while (c->resp_sent < c->resp_len) {
+			ssize_t n = send(c->fd, c->resp_ptr + c->resp_sent,
+					 c->resp_len - c->resp_sent, MSG_NOSIGNAL);
+
+			if (n > 0) {
+				c->resp_sent += (size_t)n;
+				c->last_io_ms = now;
+			} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+				return POLLOUT;
+			} else {
+				close_client(h, cidx);
+				return 0;
+			}
+		}
+		/* 2. Stream bounded file chunks non-blockingly */
+		for (int iter = 0; iter < 8; iter++) {
+			if (c->dn_sent == c->dn_len && c->file_rem > 0) {
+				size_t want = c->file_rem < HUB_PROXY_BUF_SIZE
+					      ? (size_t)c->file_rem : HUB_PROXY_BUF_SIZE;
+				ssize_t r = read(c->file_fd, c->dn_buf, want);
+
+				if (r > 0) {
+					c->dn_len = (size_t)r;
+					c->dn_sent = 0;
+					c->file_rem -= (uint64_t)r;
+				} else if (r < 0 && errno == EINTR) {
+					continue;
+				} else {
+					c->file_rem = 0;
+					break;
+				}
+			}
+			if (c->dn_sent < c->dn_len) {
+				ssize_t n = send(c->fd, c->dn_buf + c->dn_sent,
+						 c->dn_len - c->dn_sent, MSG_NOSIGNAL);
+
+				if (n > 0) {
+					c->dn_sent += (size_t)n;
+					c->last_io_ms = now;
+				} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+					return POLLOUT;
+				} else {
+					close_client(h, cidx);
+					return 0;
+				}
+			} else {
+				break;
+			}
+		}
+		if (c->file_rem == 0 && c->dn_sent == c->dn_len) {
+			close_client(h, cidx);
+			return 0;
+		}
+		return POLLOUT;
+	}
+
 check_resp:
 	if (c->mode == CLI_RESP) {
 		if (now >= c->mode_start_ms && now - c->mode_start_ms >= RESP_TIMEOUT_MS) {
@@ -2510,6 +2860,7 @@ static void accept_clients(struct hub_server *h)
 		memset(c, 0, sizeof(*c));
 		c->fd = fd;
 		c->up_fd = -1;
+		c->file_fd = -1;
 		c->mode = CLI_REQ;
 		c->mode_start_ms = now_ms();
 	}
@@ -2547,7 +2898,8 @@ static int usage(void)
 		"       [--spectrum-script PATH] [--spectrum-run DIR] [--spectrum-port N]\n"
 		"       [--radar-script PATH] [--radar-run DIR] [--radar-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
-		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n");
+		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
+		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n");
 	return 2;
 }
 
@@ -2680,6 +3032,29 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 		} else if (!strcmp(a, "--tx-ctl-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_TX].spa_port))
 				return -1;
+		} else if (!strcmp(a, "--captures-dir")) {
+			c->captures_dir = v;
+		} else if (!strcmp(a, "--captures-cap-mb")) {
+			char *end = NULL;
+			long mb = strtol(v, &end, 10);
+
+			if (end == v || *end != '\0' || mb < 1 || mb > 512) {
+				say("--captures-cap-mb: expected integer in [1, 512]");
+				return -1;
+			}
+			c->captures_limit_bytes = (uint64_t)mb * 1024ull * 1024ull;
+		} else if (!strcmp(a, "--captures-cap-bytes")) {
+			char *end = NULL;
+			unsigned long long nb = strtoull(v, &end, 10);
+
+			if (end == v || *end != '\0' || nb < HUB_CAP_MIN_LIMIT_BYTES ||
+			    nb > HUB_CAP_HARD_MAX_BYTES) {
+				say("--captures-cap-bytes: expected integer in [%llu, %llu]",
+				    (unsigned long long)HUB_CAP_MIN_LIMIT_BYTES,
+				    (unsigned long long)HUB_CAP_HARD_MAX_BYTES);
+				return -1;
+			}
+			c->captures_limit_bytes = (uint64_t)nb;
 		} else {
 			say("unknown option: %s", a);
 			return -1;
@@ -2708,6 +3083,8 @@ int main(int argc, char **argv)
 		.mesh_port = 57024,
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
+		.captures_dir = HUB_CAP_DEFAULT_DIR,
+		.captures_limit_bytes = HUB_CAP_HARD_MAX_BYTES,
 		.svcs = {
 			[SVC_SNIFFER] = {
 				.id = "sniffer",
@@ -2837,6 +3214,17 @@ int main(int argc, char **argv)
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
 		h->clients[i].fd = -1;
 		h->clients[i].up_fd = -1;
+		h->clients[i].file_fd = -1;
+	}
+	{
+		struct hub_cap_ports cports = {
+			.sniffer_port = h->cfg.svcs[SVC_SNIFFER].pcap_port,
+			.esb_port = h->cfg.svcs[SVC_ESB].pcap_port,
+			.gps_rtcm_port = h->cfg.svcs[SVC_GPSVIEW].pcap_port,
+			.gps_http_port = h->cfg.svcs[SVC_GPSVIEW].spa_port,
+		};
+
+		hub_cap_init(&h->captures, h->cfg.captures_dir, h->cfg.captures_limit_bytes, &cports);
 	}
 	h->radio_buf = malloc(16384);
 	h->svc_buf = malloc(SVC_JSON_MAX);
@@ -2869,9 +3257,10 @@ int main(int argc, char **argv)
 	cpu_meter_sample(&h->cpu, last_bind_ms);
 
 	while (!stopping) {
-		struct pollfd fds[HTTP_CLIENTS_MAX * 2 + 2];
+		struct pollfd fds[HTTP_CLIENTS_MAX * 2 + 4];
 		int n = 0;
 		uint64_t now = now_ms();
+		short cap_ev = 0, cap_gps_ev = 0;
 
 		cpu_meter_tick(&h->cpu, now);
 
@@ -2881,10 +3270,15 @@ int main(int argc, char **argv)
 		}
 		if (h->job.active)
 			job_step(h, now);
+		hub_cap_step(&h->captures, now, &cap_ev, &cap_gps_ev);
 		if (h->listener >= 0)
 			fds[n++] = (struct pollfd){ .fd = h->listener, .events = POLLIN };
 		if (h->job.active && h->job.pipe_fd >= 0)
 			fds[n++] = (struct pollfd){ .fd = h->job.pipe_fd, .events = POLLIN };
+		if (h->captures.stream_fd >= 0 && cap_ev)
+			fds[n++] = (struct pollfd){ .fd = h->captures.stream_fd, .events = cap_ev };
+		if (h->captures.gps_fd >= 0 && cap_gps_ev)
+			fds[n++] = (struct pollfd){ .fd = h->captures.gps_fd, .events = cap_gps_ev };
 		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
 			struct http_client *c = &h->clients[i];
 
@@ -2904,6 +3298,7 @@ int main(int argc, char **argv)
 	}
 
 	job_abort(h);
+	hub_cap_cleanup(&h->captures);
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
 		if (h->clients[i].fd >= 0)
 			close_client(h, i);

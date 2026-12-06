@@ -26,7 +26,7 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-hubd'
 SDR_NAME = 'w1700k-sdrd'
-SOURCES = ('main.c', 'proxy.c')
+SOURCES = ('main.c', 'proxy.c', 'captures.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
           '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
@@ -59,7 +59,7 @@ def build(kind):
     sources = [HERE / 'src' / name for name in SOURCES] + [web_c]
     objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
     hub_target = out / cbuild.exe_name(NAME, kind)
-    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, [], hub_target)
+    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], hub_target)
 
     sdr_flags = [
         *flags,

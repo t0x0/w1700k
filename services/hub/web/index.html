@@ -71,6 +71,17 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .pair-bar input{min-width:260px;flex:1}
 .token-box{display:none;align-items:center;justify-content:space-between;gap:8px;background:#090c10;border:1px solid var(--acc);border-radius:5px;padding:6px 9px;font-size:11px;word-break:break-all}
 .token-box.show{display:flex}
+.cap-bar{display:inline-block;width:96px;height:7px;background:#21262d;border-radius:4px;overflow:hidden;vertical-align:middle}
+.cap-fill{display:block;height:100%;width:0;background:var(--ok);transition:width .3s ease}
+.cap-pill.warn .cap-fill{background:var(--warn)}.cap-pill.bad .cap-fill{background:var(--bad)}
+.cap-form{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:8px 10px}
+.cap-form label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--dim)}
+.cap-form select,.cap-form input{background:#161b22;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 7px;font:inherit;font-size:12px}
+.cap-table{width:100%;border-collapse:collapse;font-size:12px}
+.cap-table th,.cap-table td{padding:6px 8px;border-bottom:1px solid #21262d;text-align:left;vertical-align:middle}
+.cap-table th{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+.cap-table td.num{white-space:nowrap}
+.cap-table td.acts{display:flex;gap:6px;flex-wrap:wrap}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -132,6 +143,46 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       <code id="pair-token-txt"></code>
       <button type="button" id="btn-pair-copy">Copy Token</button>
     </div>
+  </section>
+  <section id="captures-panel" class="fleet-panel">
+    <div class="fleet-head">
+      <div class="fleet-meta">
+        <strong>RAM Captures</strong>
+        <span id="cap-dir-pill" class="pill dim">/work/captures (tmpfs, zero NAND)</span>
+        <span id="cap-budget-pill" class="pill dim cap-pill">
+          <span id="cap-budget-txt">0 / 512 MiB</span>
+          <span class="cap-bar"><span id="cap-budget-fill" class="cap-fill"></span></span>
+        </span>
+        <span id="cap-state-pill" class="pill dim">Idle</span>
+      </div>
+    </div>
+    <div class="cap-form">
+      <label>Source
+        <select id="cap-source">
+          <option value="sniffer">sniffer (Wi-Fi PCAPng :57012)</option>
+          <option value="esb">esb (nRF24/ESB PCAP :57014)</option>
+          <option value="gps_rtcm">gps_rtcm (GNSS RTCM3 :57020)</option>
+        </select>
+      </label>
+      <label>Duration (s)
+        <input type="number" id="cap-dur" min="1" max="300" value="30" style="width:82px">
+      </label>
+      <label>Max Size (MiB)
+        <input type="number" id="cap-maxmb" min="1" max="256" value="64" style="width:88px">
+      </label>
+      <label>Label (optional)
+        <input type="text" id="cap-label" placeholder="field_burst" maxlength="32" autocomplete="off" spellcheck="false" style="width:150px">
+      </label>
+      <button type="button" id="btn-cap-start" class="primary">Start Burst Capture</button>
+      <button type="button" id="btn-cap-stop" class="danger" disabled>Stop Capture</button>
+    </div>
+    <div id="cap-empty" class="dim" style="font-size:12px">No captures stored in RAM yet.</div>
+    <table id="cap-table" class="cap-table" style="display:none">
+      <thead>
+        <tr><th>Filename</th><th>Type</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
+      </thead>
+      <tbody id="cap-tbody"></tbody>
+    </table>
   </section>
   <div id="cards" class="grid"></div>
 </main>
@@ -1209,17 +1260,196 @@ if ($('btn-pair-join')) {
   });
 }
 
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MiB';
+  if (b >= 1024) return (b / 1024).toFixed(1) + ' KiB';
+  return b + ' B';
+}
+
+function renderCaptures(cap) {
+  if (!cap) return;
+  const used = Number(cap.used_bytes) || 0;
+  const limit = Number(cap.limit_bytes) || (512 * 1048576);
+  const pct = limit > 0 ? Math.min(100, (used * 100) / limit) : 0;
+  const dirPill = $('cap-dir-pill');
+  if (dirPill && cap.dir) dirPill.textContent = cap.dir + ' (tmpfs, zero NAND)';
+  const bPill = $('cap-budget-pill');
+  const bTxt = $('cap-budget-txt');
+  const bFill = $('cap-budget-fill');
+  if (bTxt) bTxt.textContent = (used / 1048576).toFixed(1) + ' / ' + Math.round(limit / 1048576) + ' MiB';
+  if (bFill) bFill.style.width = pct.toFixed(1) + '%';
+  if (bPill) bPill.className = 'pill cap-pill ' + (pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : 'ok');
+
+  const act = cap.active || {recording: false, state: 'idle'};
+  const stPill = $('cap-state-pill');
+  const startBtn = $('btn-cap-start');
+  const stopBtn = $('btn-cap-stop');
+  if (act.recording) {
+    if (stPill) {
+      stPill.className = 'pill ok';
+      stPill.textContent = 'Recording ' + (act.source || '') + ' · ' + fmtBytes(act.bytes_written) + ' (' + Number(act.elapsed_s || 0).toFixed(1) + 's/' + (act.duration_s || 0) + 's)' + (act.gps_fix ? ' · GPS' : '');
+    }
+    if (startBtn) startBtn.disabled = true;
+    if (stopBtn) stopBtn.disabled = false;
+  } else {
+    if (stPill) {
+      if (cap.last && cap.last.error) {
+        stPill.className = 'pill bad';
+        stPill.textContent = 'Error: ' + cap.last.error;
+      } else if (cap.last && cap.last.filename) {
+        stPill.className = 'pill dim';
+        stPill.textContent = 'Idle (last: ' + cap.last.reason + ' · ' + fmtBytes(cap.last.bytes) + ')';
+      } else {
+        stPill.className = 'pill dim';
+        stPill.textContent = 'Idle';
+      }
+    }
+    if (startBtn) startBtn.disabled = false;
+    if (stopBtn) stopBtn.disabled = true;
+  }
+
+  const files = Array.isArray(cap.files) ? cap.files : [];
+  const tbl = $('cap-table');
+  const empty = $('cap-empty');
+  const tbody = $('cap-tbody');
+  if (!tbody || !tbl || !empty) return;
+  tbody.textContent = '';
+  if (files.length === 0) {
+    tbl.style.display = 'none';
+    empty.style.display = 'block';
+    return;
+  }
+  tbl.style.display = 'table';
+  empty.style.display = 'none';
+  for (const f of files) {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    const code = document.createElement('code');
+    code.textContent = String(f.name || '');
+    tdName.appendChild(code);
+    if (f.active) {
+      const tag = document.createElement('span');
+      tag.className = 'pill ok';
+      tag.style.marginLeft = '6px';
+      tag.textContent = 'REC';
+      tdName.appendChild(tag);
+    }
+    tr.appendChild(tdName);
+
+    const tdType = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = 'pill dim';
+    badge.textContent = String(f.type || 'bin');
+    tdType.appendChild(badge);
+    tr.appendChild(tdType);
+
+    const tdSize = document.createElement('td');
+    tdSize.className = 'num';
+    tdSize.textContent = fmtBytes(f.size_bytes);
+    tr.appendChild(tdSize);
+
+    const tdTime = document.createElement('td');
+    tdTime.className = 'dim num';
+    tdTime.textContent = f.mtime ? new Date(Number(f.mtime) * 1000).toISOString().replace('T', ' ').slice(0, 19) + 'Z' : '—';
+    tr.appendChild(tdTime);
+
+    const tdAct = document.createElement('td');
+    tdAct.className = 'acts';
+    const dl = document.createElement('a');
+    dl.className = 'btn';
+    dl.href = './api/captures/' + encodeURIComponent(String(f.name || ''));
+    dl.setAttribute('download', String(f.name || ''));
+    dl.textContent = 'Download';
+    tdAct.appendChild(dl);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'danger';
+    del.textContent = 'Delete';
+    del.disabled = !!f.active;
+    del.addEventListener('click', async () => {
+      try {
+        const r = await fetch('./api/captures/' + encodeURIComponent(String(f.name || '')), {method: 'DELETE'});
+        const d = await r.json().catch(() => null);
+        if (r.ok && d && d.ok) {
+          showToast('Deleted ' + f.name, true);
+          poll();
+        } else {
+          showToast('Delete failed: ' + ((d && d.error) || ('HTTP ' + r.status)), false);
+        }
+      } catch (e) {
+        showToast('Delete failed: ' + e, false);
+      }
+    });
+    tdAct.appendChild(del);
+    tr.appendChild(tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+if ($('btn-cap-start')) {
+  $('btn-cap-start').addEventListener('click', async () => {
+    const source = $('cap-source').value;
+    const duration_s = parseInt($('cap-dur').value, 10) || 30;
+    const max_mb = parseInt($('cap-maxmb').value, 10) || 64;
+    const label = ($('cap-label').value || '').trim();
+    const payload = {source, duration_s, max_mb};
+    if (label) payload.label = label;
+    try {
+      const r = await fetch('./api/captures/start', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json().catch(() => null);
+      if (r.ok && d && d.ok) {
+        showToast('Started capture: ' + (d.filename || source), true);
+        poll();
+      } else {
+        showToast('Capture start failed: ' + ((d && d.error) || ('HTTP ' + r.status)), false);
+      }
+    } catch (e) {
+      showToast('Capture start failed: ' + e, false);
+    }
+  });
+}
+
+if ($('btn-cap-stop')) {
+  $('btn-cap-stop').addEventListener('click', async () => {
+    try {
+      const r = await fetch('./api/captures/stop', {method: 'POST'});
+      const d = await r.json().catch(() => null);
+      if (r.ok && d && d.ok) {
+        showToast('Stopped capture' + (d.filename ? ': ' + d.filename + ' (' + fmtBytes(d.bytes) + ')' : ''), true);
+        poll();
+      } else {
+        showToast('Capture stop failed: ' + ((d && d.error) || ('HTTP ' + r.status)), false);
+      }
+    } catch (e) {
+      showToast('Capture stop failed: ' + e, false);
+    }
+  });
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
   try {
-    const r = await fetch('./api/services', {cache: 'no-store'});
+    const [r, cr] = await Promise.all([
+      fetch('./api/services', {cache: 'no-store'}),
+      fetch('./api/captures', {cache: 'no-store'}).catch(() => null),
+    ]);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     failoverSince = 0;
     renderFailoverBanner();
     renderFleet(data.mesh || null);
     render(data);
+    if (cr && cr.ok) {
+      const cap = await cr.json().catch(() => null);
+      if (cap) renderCaptures(cap);
+    }
   } catch (e) {
     if (!failoverSince) failoverSince = Date.now();
     renderFailoverBanner();

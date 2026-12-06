@@ -122,9 +122,9 @@ def recv(install=False):
     compiler = cbuild.tool('CC', 'cc')
     flags = [*cbuild.words('CFLAGS', '-O3'), '-std=c11', '-fno-math-errno', '-fno-trapping-math',
              f'-I{HERE / "stream/include"}', *_warnings()]
-    objects = cbuild.compile_all(compiler, flags, [here / 'sdr-recv.c'], here / 'build')
+    objects = cbuild.compile_all(compiler, flags, [here / 'sdr-recv.c', here / 'sigmf.c'], here / 'build')
     out = here / 'build/sdr-recv'
-    cbuild.link(compiler, cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), '-lrt'], out)
+    cbuild.link(compiler, cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), '-lrt', '-lm'], out)
     if install:
         cbuild.install(out, _prefix() / 'bin/sdr-recv', 0o755)
     return out

@@ -60,7 +60,7 @@ All project documentation is centralized under [`docs/`](docs/):
 | **Coherent Dual-Channel** | Chains 0 and 1 sampled simultaneously up to 2 × 160 Msps (`w1700k start --channels 2`), with phase-preserving retune and automated phase alignment |
 | **Front End & DSP** | AGC or manual LNA/LPF gain; 20–320 MHz analog filter; on-chip MT7996 DSP core 0 spectrum occupancy (`w1700k occupancy`) beside a live stream |
 | **Adaptive Link Packing** | Automatic packing to fit 10, 5, 2.5, or 1 Gbit/s Ethernet (and optional 1500-byte MTU fragmentation) |
-| **Host Suite** | `w1700k-stream` (shared memory + zero-phase roll-off flattening), `w1700k-spectrum` (browser FFT/waterfall + live controls), `sdr-recv`, SoapySDR (`driver=w1700k`) |
+| **Host Suite** | `w1700k-stream` (shared memory + zero-phase roll-off flattening), `w1700k-spectrum` (browser FFT/waterfall + live controls), `sdr-recv` (raw + GPS-tagged SigMF v1.x export), SoapySDR (`driver=w1700k`) |
 | **On-Unit Services & Hub** | Always-on Control Hub (`http://10.77.0.1/` with 5 s CPU meter) managing Tri-Band 802.11 Wi-Fi, Counter-Surveillance (`SigWatch`), GNSS/GPS Viewer (WAAS/RTK/L1 Jamming), ExpressLRS 2.4 GHz, nRF24/ESB/XN297, ESB 4:2:0 JPEG Video Monitor, DJI OcuSync DroneID, On-Unit RF Spectrum Analyzer, Wi-Fi Micro-Doppler Radar, and Wideband SDR streaming |
 | **Full-Duplex TX (`--with-tx`)** | Opt-in build path (`uv run build.py --with-tx`): arbitrary-IQ TX on 2.4 / 5 / 6 GHz via the 3 × 640 MHz DSP cores (up to 17.78 Msps), disabled at boot (`TX_ENABLE=0`) and defaulting to non-radiating on-die loopback (`TX_MODE=loopback`, ePA OFF) |
 | **Onboard Peripherals** | AG3352Q GNSS receiver (feeds UTC time, GPS coordinates, WAAS/RTK RTCM3 & L1 RF AGC/Jamming via `w1700k-gpsview`, sniffers, or host `pty`) and EFR32MG21 BLE/Zigbee/Thread radio (passive BLE scanning in `SigWatch` or host `pty`) — both hardware-off at boot until explicitly enabled |
@@ -84,7 +84,7 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 
 | Service | Endpoint / Port | Unit CLI | Description |
 | --- | --- | --- | --- |
-| **Control Hub** | `http://w1700k.local/` or `http://10.77.0.1/` | `w1700k-hub` | Service launcher, Fleet Mesh panel, single-origin `/svc/<id>/` & `/peer/<id>/` reverse proxy, network pill, 5 s CPU meter, GPS & EFR32 BLE controls, and radio release (`Stop All`) |
+| **Control Hub** | `http://w1700k.local/` or `http://10.77.0.1/` | `w1700k-hub` | Service launcher, Fleet Mesh panel, `/work/captures/` RAM burst recorder (512 MiB cap, zero NAND wear), single-origin `/svc/<id>/` & `/peer/<id>/` reverse proxy, network pill, 5 s CPU meter, GPS & EFR32 BLE controls, and radio release (`Stop All`) |
 | **Network Supervisor** | `mDNS :5353`, `LLMNR :5355`, `/run/w1700k-net/state.json` | `w1700k-netd` | DHCP-client-first + ARP-guarded static/`udhcpd` fallback on `eth1`/`eth2`/`lan3`/`lan4`, Rogue-DHCP Sentinel, and floating `w1700k.local` / `w1700k` discovery |
 | **Multi-Unit Mesh** | `UDP 239.77.0.1:57030`, `127.0.0.1:57024`, `/run/w1700k-mesh/` | `w1700k-mesh` | Zero-config LAN discovery, HMAC-SHA256 pairing & replay protection, deterministic leader election (`leader.state` -> `w1700k.local` failover), and RF role partitioning |
 | **802.11 Wi-Fi Sniffer** | `TCP@10.77.0.1:57012` | `w1700k-sniffer` | Active at boot; simultaneous 2.4 GHz wideband IQ (Ch 1–13) + 5/6 GHz HW MAC sweep pcapng stream (PPI/radiotap + GPS) |

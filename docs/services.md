@@ -56,16 +56,22 @@ Single-threaded `poll()` HTTP/1.1 portal listening on `http://10.77.0.1/` (confi
 - **Non-blocking service orchestration:** Runs `/usr/sbin/w1700k-*` scripts asynchronously in isolated process groups with bounded timeouts (35 s) so `GET /` and `GET /api/services` remain responsive at all times.
 - **5-second System CPU Meter:** Samples `/proc/stat` (aggregate + per-core active ticks) and `/proc/loadavg` every 5 seconds (with an initial 1-second warm-up sample) and exposes `system: {cpu_pct, ncpus, cores, load1, sample_s}` in `/api/services`, rendered as a live bar + per-core chips on the Hub dashboard.
 - **HTTP API:**
-  - `GET /` — Embedded Control Hub SPA.
+  - `GET /` — Embedded Control Hub SPA (service cards, Fleet Mesh panel, and RAM Captures manager).
   - `GET /api/services` (alias `GET /api/status`) — Live JSON status of all managed services (`sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `sdr`, plus opt-in `tx`), active radio owner, GPS & EFR32 BLE hardware/port state, and `system` CPU telemetry.
   - `POST /api/action` — JSON control endpoint supporting service `start` / `stop` (with optional SDR/TX runtime overrides), `{"service":"all","action":"stop"}` (stops every service and releases `/dev/w1700k-sdr`), and `gps` / `efr32` hardware power & `--keep` boot switch toggling.
+  - **On-Unit `/work/captures/` RAM Burst Recorder (`T1-05`):** Zero NAND wear — records bounded live local streams strictly inside tmpfs `/work/captures/` with a hard **512 MiB** total cap (`--captures-dir`, `--captures-cap-mb`), strict loopback-only source allowlist (`sniffer` `:57012` PCAPng, `esb` `:57014` PCAP, `gps_rtcm` `:57020` RTCM3 — zero SSRF), optional GPS-tagged `.sigmf-meta` sidecar when `w1700k-gpsd` (`127.0.0.1:57019`) has a valid fix, and strict filename sanitization + `openat(O_NOFOLLOW)`:
+    - `GET /api/captures` — Lists stored captures (`name`, `size_bytes`, `mtime`, `type`, `active`), active recording telemetry, and `/work/captures` byte budget (`used_bytes`, `limit_bytes`, `free_bytes`).
+    - `POST /api/captures/start` — Starts a non-blocking burst capture (`source`: `sniffer|esb|gps_rtcm`, optional `duration_s` `1..300`, `max_mb` `1..256`, optional `label` matching `[A-Za-z0-9_-]{1,32}`).
+    - `POST /api/captures/stop` — Stops and finalizes the active burst capture.
+    - `GET /api/captures/<filename>` — Non-blocking streaming download (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`).
+    - `DELETE /api/captures/<filename>` — Removes a completed capture file (rejects deleting the active capture file with HTTP `409`).
 
 ### Wideband SDR Launcher (`w1700k-sdrd`)
 
 Unit-side supervisor launched from the Hub's Wideband SDR card or `w1700k-sdr start` (configured via `/etc/w1700k/sdr.conf`):
 
 - Loads MT7996 firmware and calibration EEPROM, brings up all three bands (`0` = 2.4 GHz, `1` = 5 GHz, `2` = 6 GHz), selects optimal packing (`auto`, `raw`, `half`, `full`, `split`, `16`, `14`, `8`, `7`) from the negotiated `eth1` link speed and MTU, starts `mt7996-stream` exporting UDP IQ to `10.77.0.10:7700`, and writes a controller-compatible `/tmp/w1700k-state.json`.
-- Host tools (`w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, `driver=w1700k`, and `host/bin/w1700k tune|band|stop`) attach seamlessly to a Hub-launched stream.
+- Host tools (`w1700k-stream`, `w1700k-spectrum`, `sdr-recv` with optional `--sigmf <prefix>` + `--gps-url` / `--freq-hz` / `--rate-hz` / `--gain` / `--lat` / `--lon` / `--alt` GPS-tagged SigMF v1.x export, `driver=w1700k`, and `host/bin/w1700k tune|band|stop`) attach seamlessly to a Hub-launched stream.
 
 ---
 
