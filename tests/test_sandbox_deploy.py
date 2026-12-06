@@ -200,7 +200,16 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
             self.assertIn('--with-tx', call.call_args[0][0])
 
     @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
-    def test_cmd_push_rechecks_provisioned_and_drains_split_sha_chunks(self):
+    def test_pack_rejects_case_insensitive_macos_apfs(self):
+        good_listing = 'drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n'
+        self._make_fake_sqtools(good_listing, image_bytes=b'hsqsOK')
+        with mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_is_case_sensitive', return_value=False):
+            with self.assertRaisesRegex(SystemExit, 'case-insensitive macOS APFS'):
+                sd.cmd_pack(self.scratch, with_tx=False)
+
+    @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
+    def test_cmd_push_rechecks_provisioned_and_drains_split_sha_and_stderr(self):
         img_bytes = b'hsqsPUSHED'
         sha = hashlib.sha256(img_bytes).hexdigest()
         img = self.prov / 'rootfs-10.77.0.1.squashfs'
@@ -212,12 +221,51 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'inside SquashFS differs'):
             sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
 
-        # Valid standalone push must drain split ch.recv() chunks until EOF and verify exact sha token
+        # Valid standalone push must drain split stdout AND stderr chunks until EOF
         self._make_fake_sqtools(good_listing, image_bytes=img_bytes)
-        recv_chunks = [sha[:20].encode(), sha[20:].encode(), b'  /work/system-update.squashfs\n', b'']
-        fake_ch = mock.MagicMock()
-        fake_ch.recv.side_effect = recv_chunks
-        fake_ch.recv_exit_status.return_value = 0
+
+        class FakeChannel:
+            def __init__(self, out_list, err_list, rc):
+                self._out = list(out_list)
+                self._err = list(err_list)
+                self._rc = rc
+                self.closed = False
+
+            def exec_command(self, _cmd):
+                pass
+
+            def sendall(self, _data):
+                pass
+
+            def shutdown_write(self):
+                pass
+
+            def recv_ready(self):
+                return bool(self._out)
+
+            def recv(self, _n):
+                return self._out.pop(0) if self._out else b''
+
+            def recv_stderr_ready(self):
+                return bool(self._err)
+
+            def recv_stderr(self, _n):
+                return self._err.pop(0) if self._err else b''
+
+            def exit_status_ready(self):
+                return not self._out and not self._err
+
+            def recv_exit_status(self):
+                return self._rc
+
+            def close(self):
+                self.closed = True
+
+        fake_ch = FakeChannel(
+            [sha[:20].encode(), sha[20:].encode(), b'  /work/system-update.squashfs\n'],
+            [b'warning: transient stderr\n'],
+            0,
+        )
         fake_client = mock.MagicMock()
         fake_client.get_transport.return_value.open_session.return_value = fake_ch
         with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
@@ -226,7 +274,17 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
                     (0, 'staged ok\n', ''),
                 ]):
             sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
-        self.assertEqual(fake_ch.recv.call_count, 4)
+        self.assertTrue(fake_ch.closed)
+        self.assertEqual(fake_ch._out, [])
+        self.assertEqual(fake_ch._err, [])
+
+        # Non-zero exit with stderr diagnostic is surfaced in SystemExit
+        err_ch = FakeChannel([], [b'No space left on device\n'], 1)
+        fake_client.get_transport.return_value.open_session.return_value = err_ch
+        with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
+                mock.patch.object(sd, 'ssh_run', return_value=(0, 'running=old\nstaged=\n', '')):
+            with self.assertRaisesRegex(SystemExit, 'No space left on device'):
+                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
 
     def test_ssh_connect_uses_o_binary_and_fdopen(self):
         key_file = self.tmp / 'test_key'

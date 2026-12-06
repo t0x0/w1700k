@@ -136,9 +136,10 @@ def _is_podman(tool):
 
 def _container_user_args(tool=None):
     if hasattr(os, 'getuid') and sys.platform == 'linux':
+        args = ['--user', f'{os.getuid()}:{os.getgid()}']
         if _is_podman(tool) and os.getuid() != 0:
-            return ['--userns=keep-id']
-        return ['--user', f'{os.getuid()}:{os.getgid()}']
+            return ['--userns=keep-id', *args]
+        return args
     return []
 
 

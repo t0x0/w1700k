@@ -357,6 +357,14 @@ class ProvisionCrossPlatformTest(unittest.TestCase):
         self.assertNotIn(b'\r\n', raw)
         self.assertEqual(raw, b'192.168.1.1 ssh-ed25519 AAAA\n10.77.0.1 ssh-ed25519 AAAA\n')
 
+    @unittest.skipUnless(hasattr(os, 'getuid'), 'POSIX uid/gid test')
+    def test_rootless_podman_passes_keep_id_and_user_uid_gid(self):
+        with mock.patch.object(provision.sys, 'platform', 'linux'), \
+                mock.patch.object(provision.os, 'getuid', return_value=1001), \
+                mock.patch.object(provision.os, 'getgid', return_value=1001):
+            self.assertEqual(provision._container_user_args('podman'), ['--userns=keep-id', '--user', '1001:1001'])
+            self.assertEqual(provision._container_user_args('docker'), ['--user', '1001:1001'])
+
 
 class InstallPyCliTest(unittest.TestCase):
     def test_install_py_has_pep723_and_list_ports(self):

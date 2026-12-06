@@ -528,14 +528,19 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
         self.assertTrue((dst / 'item').is_file())
         self.assertEqual((dst / 'item').read_bytes(), b'now-a-file')
 
-    def test_rmtree_removes_readonly_files(self):
-        d = self.tmp / 'ro'
-        d.mkdir()
-        f = d / 'pack.idx'
-        f.write_bytes(b'readonly')
-        f.chmod(0o444)
-        build._rmtree(d)
-        self.assertFalse(d.exists())
+    def test_rmtree_removes_readonly_files_and_dirs(self):
+        sys.path.insert(0, str(ROOT / 'platform'))
+        import buildlib
+        for idx, fn in enumerate((build._rmtree, cbuild.rmtree, buildlib.rmtree)):
+            d = self.tmp / f'ro_{idx}'
+            sub = d / 'locked_dir'
+            sub.mkdir(parents=True)
+            f = sub / 'pack.idx'
+            f.write_bytes(b'readonly')
+            f.chmod(0o444)
+            sub.chmod(0o555)
+            fn(d)
+            self.assertFalse(d.exists(), f'{fn} failed on 0o555 parent dir')
 
     def test_export_tolerates_copymode_eperm(self):
         from unittest import mock
@@ -554,14 +559,26 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
                'CC': 'C:\\LLVM\\bin\\clang.exe', 'CXX': 'C:\\LLVM\\bin\\clang++.exe'}
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(build.platform, 'system', return_value='Windows'):
-            cmd = build.container_command('podman', ['host'], None, False, userns='keep-id')
+            cmd = build.container_command('podman', ['host'], None, False, posix_user='1001:1001', userns='keep-id')
         self.assertIn('--userns=keep-id', cmd)
-        self.assertNotIn('--user', cmd)
+        self.assertEqual(cmd[cmd.index('--user') + 1], '1001:1001')
         self.assertIn('LDFLAGS', cmd)
         self.assertIn('LDLIBS', cmd)
         self.assertIn('W1700K_OPENWRT_GIT', cmd)
         self.assertNotIn('CC', cmd)
         self.assertNotIn('CXX', cmd)
+
+        # On Linux: omit host-only absolute CC and whitespace-only CXX, forward bare compiler names
+        with mock.patch.dict(os.environ, {'CC': '/opt/custom/bin/gcc', 'CXX': '   '}, clear=False), \
+                mock.patch.object(build.platform, 'system', return_value='Linux'):
+            cmd_abs = build.container_command('docker', ['host'], None, False)
+        self.assertNotIn('CC', cmd_abs)
+        self.assertNotIn('CXX', cmd_abs)
+        with mock.patch.dict(os.environ, {'CC': 'gcc', 'CXX': 'g++'}, clear=False), \
+                mock.patch.object(build.platform, 'system', return_value='Linux'):
+            cmd_bare = build.container_command('docker', ['host'], None, False)
+        self.assertIn('CC', cmd_bare)
+        self.assertIn('CXX', cmd_bare)
 
     def test_cbuild_windows_split_words_exe_and_darwin_gc_sections(self):
         from unittest import mock

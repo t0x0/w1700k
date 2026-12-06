@@ -107,7 +107,11 @@ def rmtree(path):
         return
 
     def _on_error(func, target, _exc):
-        os.chmod(target, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0))
+        for p in (Path(target).parent, Path(target)):
+            try:
+                os.chmod(p, stat.S_IRWXU)
+            except OSError:
+                pass
         func(target)
 
     if sys.version_info >= (3, 12):

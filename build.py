@@ -169,7 +169,11 @@ def _rmtree(path):
         return
 
     def _on_error(func, target, _exc):
-        os.chmod(target, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0))
+        for p in (Path(target).parent, Path(target)):
+            try:
+                os.chmod(p, stat.S_IRWXU)
+            except OSError:
+                pass
         func(target)
 
     if sys.version_info >= (3, 12):
@@ -318,15 +322,18 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
         command.append('-t')
     if userns:
         command += [f'--userns={userns}']
-    elif posix_user is not None:                # what it writes back is then the user's, not root's
+    if posix_user is not None:                  # what it writes back is then the user's, not root's
         command += ['--user', posix_user]
     forward = ['JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
                'W1700K_UNIT', 'W1700K_OPENWRT_GIT', 'SOURCE_DATE_EPOCH']
-    if platform.system() == 'Linux':
-        forward += ['CC', 'CXX']
     for name in forward:
         if name in os.environ:
             command += ['-e', name]
+    if platform.system() == 'Linux':
+        for name in ('CC', 'CXX'):
+            parts = os.environ.get(name, '').split()
+            if parts and not os.path.isabs(parts[0]):
+                command += ['-e', name]
     command += [image_tag(), 'python3', f'{INSIDE_SOURCE}/build.py', '--inside']
     if jobs:
         command += ['--jobs', str(jobs)]
@@ -349,10 +356,9 @@ def in_container(targets, jobs, with_tx=False):
     user = None
     userns = None
     if hasattr(os, 'getuid') and platform.system() == 'Linux':
+        user = f'{os.getuid()}:{os.getgid()}'
         if _is_podman(tool) and os.getuid() != 0:
             userns = 'keep-id'
-        else:
-            user = f'{os.getuid()}:{os.getgid()}'
     command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx, userns=userns)
     if subprocess.run(command).returncode:
         raise Failed('the build in the container failed')

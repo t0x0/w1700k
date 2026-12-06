@@ -238,6 +238,47 @@ def cmd_build(names, with_tx=False):
             print(f'    {p.name}: {p.stat().st_size:,} B')
 
 
+def _is_case_sensitive(directory):
+    with tempfile.TemporaryDirectory(prefix='w1700k-case-', dir=directory) as td:
+        probe = Path(td) / 'w1700k_case_probe'
+        probe.write_bytes(b'1')
+        return not (Path(td) / 'W1700K_CASE_PROBE').exists()
+
+
+def _drain_channel(ch):
+    """Drain both stdout and stderr from a Paramiko channel until EOF without window deadlock."""
+    out_chunks = []
+    err_chunks = []
+    while True:
+        progressed = False
+        if ch.recv_ready():
+            chunk = ch.recv(4096)
+            if chunk:
+                out_chunks.append(chunk)
+                progressed = True
+        if ch.recv_stderr_ready():
+            chunk = ch.recv_stderr(4096)
+            if chunk:
+                err_chunks.append(chunk)
+                progressed = True
+        if not progressed:
+            if ch.exit_status_ready():
+                break
+            time.sleep(0.01)
+    while ch.recv_ready():
+        chunk = ch.recv(4096)
+        if not chunk:
+            break
+        out_chunks.append(chunk)
+    while ch.recv_stderr_ready():
+        chunk = ch.recv_stderr(4096)
+        if not chunk:
+            break
+        err_chunks.append(chunk)
+    rc = ch.recv_exit_status()
+    return rc, b''.join(out_chunks).decode(errors='replace'), b''.join(err_chunks).decode(errors='replace')
+
+
 def cmd_pack(scratch, with_tx=False):
     if os.name != 'posix':
         raise SystemExit(
@@ -254,6 +295,11 @@ def cmd_pack(scratch, with_tx=False):
     for req in (unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
         if not req.exists():
             raise SystemExit(f'Missing required sandbox asset: {req}')
+    if sys.platform == 'darwin' and not _is_case_sensitive(unit_dir):
+        raise SystemExit(
+            'SAFETY ABORT: cannot pack Linux rootfs on case-insensitive macOS APFS; '
+            'use a case-sensitive volume or Linux container.'
+        )
 
     # Copy built radio firmware set (if firmware/build/firmware.json exists)
     pack_firmware(unit_dir)
@@ -374,18 +420,11 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
         for off in range(0, len(data), 65536):
             ch.sendall(mv[off:off + 65536])
         ch.shutdown_write()
-        chunks = []
-        while True:
-            chunk = ch.recv(4096)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        out = b''.join(chunks).decode(errors='replace')
-        rc = ch.recv_exit_status()
+        rc, out, err = _drain_channel(ch)
         ch.close()
         tokens = out.strip().split()
         if rc != 0 or not tokens or tokens[0] != sha:
-            raise SystemExit(f'Upload checksum mismatch (rc={rc}): {out}')
+            raise SystemExit(f'Upload checksum mismatch (rc={rc}): {out}{err}')
 
         print('Staging with --no-rollback ...')
         rc, out, err = ssh_run(
