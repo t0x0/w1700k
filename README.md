@@ -187,7 +187,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── platform/                    # Buildroot rootfs overlay, Linux 6.18, U-Boot, BMT engine, Docker, images
 ├── init/                        # First-time install, SSH OTA flash, paperclip key, NAND backup/restore
 ├── include/                     # Hardware register datasheet headers (include/hw/) & UAPI ioctl ABI
-├── tools/                       # Build helpers, pkg_manager.py, w1700k_tui.py (Textual TUI), sandbox_deploy.py, hardware_report.py, CI/test reporting, RTL8159, DSP & RF benches
+├── tools/                       # Build helpers, pkg_manager.py, w1700k_tui.py (Textual TUI), dev_sandbox.py (hardware-free local sandbox), sandbox_deploy.py, hardware_report.py, CI/test reporting, RTL8159, DSP & RF benches
 └── tests/                       # Automated unit, DSP, protocol, loader, TUI Pilot, and integration test suite
 ```
 
@@ -232,9 +232,11 @@ PATH="$PWD/host/bin:$PATH" host/spectrum/build/w1700k-spectrum
 ### Testing
 
 ```sh
-uv run build.py check    # Full test suite -> tests/build/report.html (no hardware needed)
-uv run build.py sweep    # Live sweep of every band/rate/packing on a connected unit
-uv run build.py bench    # Measure host UDP loss, CPU, and IRQ load beside a live stream
+uv run build.py check                    # Full test suite -> tests/build/report.html (no hardware needed)
+uv run tools/dev_sandbox.py              # Hardware-free local multi-service Hub + SPAs on http://127.0.0.1:8080/
+uv run tools/dev_sandbox.py --smoke --json  # CI end-to-end smoke check across Hub, Radar, DDC, SigWatch, ESB-Video, Mesh & GNSS
+uv run build.py sweep                    # Live sweep of every band/rate/packing on a connected unit
+uv run build.py bench                    # Measure host UDP loss, CPU, and IRQ load beside a live stream
 ```
 
 ---

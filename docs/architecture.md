@@ -25,6 +25,7 @@ receiver controls. The MT7996 runs only our firmware.
 | Host | `w1700k-spectrum` | FFT and web UI over the served stream; drives the unit through `w1700k serve` |
 | Host | `sdr-recv` | records the served stream to raw `ci16` + JSON or GPS-tagged SigMF v1.x (`.sigmf-data` + `.sigmf-meta`) |
 | Host | `libw1700kSupport.so` | the SoapySDR module (`host/soapy`): the served stream and the controller as a SoapySDR device |
+| Host (dev/CI) | `tools/dev_sandbox.py` | hardware-free local multi-service dev sandbox (0 B NAND): launches real host-built `w1700k-hubd`, `w1700k-radard --demo`, `w1700k-ddcd --synth-tone-hz`, `w1700k-meshd` (1–4 nodes), `w1700k-sigwatchd`, `w1700k-esb-videod`, and `w1700k-gpsd` on loopback (`127.0.0.1`) with synthetic 802.11/BLE/ESB/GNSS feeds, single-radio mock wrappers, and `--smoke` CI checks |
 
 ## Bring-up
 

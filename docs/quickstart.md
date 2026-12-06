@@ -63,6 +63,26 @@ uv run tools/w1700k_tui.py --profile counter-uas --tab ota
 - All existing non-interactive CLI switches in `build.py`, `tools/sandbox_deploy.py`, `init/flash.py`, `init/install.py`, and `init/provision` remain 100% unchanged.
 - OTA operations in the TUI delegate strictly to `uv run tools/sandbox_deploy.py` (enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf`, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
 
+### Hardware-Free Local Multi-Service Dev Sandbox (`tools/dev_sandbox.py`)
+
+Develop and test the Control Hub SPA, single-origin `/svc/<id>/` reverse proxy, `/api/captures` RAM burst recorder, passive posture auditing, and multi-node mesh workflows on your workstation without physical W1700K hardware (host-only, **0 B NAND**):
+
+```sh
+# Launch full local sandbox on loopback (auto-building any missing host daemons):
+uv run tools/dev_sandbox.py --build
+
+# Open http://127.0.0.1:8080/ (and /svc/sigwatch/, /svc/radar/, /svc/ddc/, /svc/esb-video/, /svc/gpsview/)
+
+# Launch with a paired 2-node local mesh cluster on loopback:
+uv run tools/dev_sandbox.py --mesh-nodes 2
+
+# Run CI end-to-end smoke check (boots ephemeral loopback stack, verifies all endpoints, tears down cleanly):
+uv run tools/dev_sandbox.py --smoke --json
+```
+
+- Binds strictly to `127.0.0.1` by default (never `0.0.0.0` unless explicitly passed via `--listen`).
+- Uses 100% synthetic RF/BLE/ESB/GNSS streams (`02:00:00:...` MACs, `TestAP-*` SSIDs, `37.0, -122.0` coordinates) and mock service lifecycle wrappers enforcing single-radio mutual exclusion.
+
 Built images are written to `platform/build/images/`:
 - `w1700k-loader.itb` — U-Boot loader
 - `w1700k-system.itb` — Linux kernel + device tree FIT
