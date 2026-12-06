@@ -43,6 +43,7 @@
 
 #include "captures.h"
 #include "hub_proxy.h"
+#include "net_info.h"
 #include "patrol.h"
 
 extern const unsigned char hub_web_index_html[];
@@ -93,6 +94,7 @@ struct hub_cfg {
 	const char *listen;
 	int port;
 	const char *state_file;
+	const char *net_dir;
 	const char *net_state_file;
 	const char *mesh_state_file;
 	const char *mesh_host;
@@ -194,6 +196,7 @@ struct hub_server {
 	struct http_client clients[HTTP_CLIENTS_MAX];
 	struct action_job job;
 	struct cpu_meter cpu;
+	struct net_inventory net_inv;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
 	struct hub_capture_mgr captures;
@@ -1335,8 +1338,12 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_put_json_str(&sb, active_id);
 	else
 		sb_puts(&sb, "null");
+	net_info_collect(h->cfg.net_dir, &h->net_inv);
+	sb_puts(&sb, ",\"system\":{");
+	int sys_first = 1;
+
 	if (h->cpu.ready) {
-		sb_printf(&sb, ",\"system\":{\"cpu_pct\":%.1f,\"ncpus\":%d,\"cores\":[",
+		sb_printf(&sb, "\"cpu_pct\":%.1f,\"ncpus\":%d,\"cores\":[",
 			  h->cpu.total_pct, h->cpu.ncpus);
 		for (int i = 0; i < h->cpu.ncpus; i++) {
 			if (i > 0)
@@ -1346,10 +1353,56 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_puts(&sb, "]");
 		if (h->cpu.have_load)
 			sb_printf(&sb, ",\"load1\":%.2f", h->cpu.load1);
-		sb_printf(&sb, ",\"sample_s\":%d}", CPU_SAMPLE_MS / 1000);
-	} else {
-		sb_puts(&sb, ",\"system\":null");
+		sb_printf(&sb, ",\"sample_s\":%d", CPU_SAMPLE_MS / 1000);
+		sys_first = 0;
 	}
+	if (!sys_first)
+		sb_puts(&sb, ",");
+	if (h->net_inv.eth1_mbps >= 0)
+		sb_printf(&sb, "\"eth1_mbps\":%d", h->net_inv.eth1_mbps);
+	else
+		sb_puts(&sb, "\"eth1_mbps\":null");
+	if (h->net_inv.eth1_mtu > 0)
+		sb_printf(&sb, ",\"eth1_mtu\":%d", h->net_inv.eth1_mtu);
+	else
+		sb_puts(&sb, ",\"eth1_mtu\":null");
+	sb_puts(&sb, ",\"interfaces\":[");
+	for (int i = 0; i < h->net_inv.count; i++) {
+		const struct net_iface_info *ni = &h->net_inv.ifaces[i];
+
+		if (i > 0)
+			sb_puts(&sb, ",");
+		sb_puts(&sb, "{\"name\":");
+		sb_put_json_str(&sb, ni->name);
+		sb_puts(&sb, ",\"state\":");
+		sb_put_json_str(&sb, ni->state);
+		sb_printf(&sb, ",\"carrier\":%d", ni->carrier);
+		if (ni->speed_mbps >= 0)
+			sb_printf(&sb, ",\"speed_mbps\":%d", ni->speed_mbps);
+		else
+			sb_puts(&sb, ",\"speed_mbps\":null");
+		if (ni->duplex[0]) {
+			sb_puts(&sb, ",\"duplex\":");
+			sb_put_json_str(&sb, ni->duplex);
+		} else {
+			sb_puts(&sb, ",\"duplex\":null");
+		}
+		sb_printf(&sb, ",\"mtu\":%d", ni->mtu);
+		if (ni->ipv4[0]) {
+			sb_puts(&sb, ",\"ipv4\":");
+			sb_put_json_str(&sb, ni->ipv4);
+		} else {
+			sb_puts(&sb, ",\"ipv4\":null");
+		}
+		if (ni->role[0]) {
+			sb_puts(&sb, ",\"role\":");
+			sb_put_json_str(&sb, ni->role);
+		} else {
+			sb_puts(&sb, ",\"role\":null");
+		}
+		sb_printf(&sb, ",\"internal\":%s}", ni->internal ? "true" : "false");
+	}
+	sb_puts(&sb, "]}");
 	gps_hw_poll(h, 0);
 	if (h->gps_hw.available && h->gps_hw.valid) {
 		sb_puts(&sb, ",\"gps_hw\":{\"available\":true,\"gps\":");
@@ -1389,21 +1442,59 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 /* ---- Optional validated SDR launch override writer ------------------------------------------- */
 
+static int valid_sdr_iface(const char *s)
+{
+	if (!s || !*s)
+		return 1; /* empty clears override */
+	size_t n = strlen(s);
+
+	if (n > 15)
+		return 0;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)s[i];
+
+		if (!isalnum(c) && c != '_' && c != '-' && c != '.')
+			return 0;
+	}
+	return 1;
+}
+
 static int write_sdr_override(const char *run_dir, const char *body, char *err, size_t err_cap)
 {
-	int64_t band = -1, rate = -1, lo_hz = -1, piece = -1;
-	char packing[16] = "", dst_ip[32] = "";
+	int64_t band = -1, rate = -1, lo_hz = -1, piece = -1, link_mbps = -1;
+	char packing[16] = "", dst_ip[32] = "", iface[32] = "";
 	int have_band = json_get_i64(body, "band", &band);
 	int have_rate = json_get_i64(body, "rate", &rate);
 	int have_lo = json_get_i64(body, "lo_hz", &lo_hz);
 	int have_piece = json_get_i64(body, "piece", &piece);
 	int have_pack = json_get_str(body, "packing", packing, sizeof(packing));
 	int have_dst = json_get_str(body, "dst_ip", dst_ip, sizeof(dst_ip));
+	const char *lm_val = json_find_val(body, "link_mbps");
+	int have_link_mbps = 0;
+
+	if (lm_val && *lm_val != 'n') {
+		if (!json_get_i64(body, "link_mbps", &link_mbps)) {
+			snprintf(err, err_cap, "link_mbps must be integer 0 or 10..100000");
+			return -1;
+		}
+		have_link_mbps = 1;
+	}
+	const char *if_val = json_find_val(body, "iface");
+	int have_iface = 0;
+
+	if (if_val && *if_val != 'n') {
+		if (!json_get_str(body, "iface", iface, sizeof(iface))) {
+			snprintf(err, err_cap, "iface must be a valid interface name string");
+			return -1;
+		}
+		have_iface = 1;
+	}
 	char path[PATH_MAX];
 
 	if (snprintf(path, sizeof(path), "%s/override.conf", run_dir) >= (int)sizeof(path))
 		return -1;
-	if (!have_band && !have_rate && !have_lo && !have_piece && !have_pack && !have_dst) {
+	if (!have_band && !have_rate && !have_lo && !have_piece && !have_pack && !have_dst &&
+	    !have_link_mbps && !have_iface) {
 		unlink(path);
 		return 0;
 	}
@@ -1432,6 +1523,14 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 	}
 	if (have_piece && piece != 0 && (piece < 256 || piece > 8192)) {
 		snprintf(err, err_cap, "piece must be 0 or 256..8192");
+		return -1;
+	}
+	if (have_link_mbps && link_mbps != 0 && (link_mbps < 10 || link_mbps > 100000)) {
+		snprintf(err, err_cap, "link_mbps must be 0 or 10..100000");
+		return -1;
+	}
+	if (have_iface && !valid_sdr_iface(iface)) {
+		snprintf(err, err_cap, "iface contains invalid characters");
 		return -1;
 	}
 	if (have_pack && strcmp(packing, "auto") && strcmp(packing, "raw") && strcmp(packing, "half") &&
@@ -1466,7 +1565,7 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 	}
 
 	mkdir(run_dir, 0755);
-	char buf[512];
+	char buf[768];
 	struct sb sb;
 	sb_init(&sb, buf, sizeof(buf));
 	sb_puts(&sb, "# Generated by w1700k-hubd from validated API options\n");
@@ -1487,6 +1586,18 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 			sb_puts(&sb, "SDR_PIECE=\n");
 		else
 			sb_printf(&sb, "SDR_PIECE=%lld\n", (long long)piece);
+	}
+	if (have_link_mbps) {
+		if (link_mbps == 0)
+			sb_puts(&sb, "SDR_LINK_MBPS=\n");
+		else
+			sb_printf(&sb, "SDR_LINK_MBPS=%lld\n", (long long)link_mbps);
+	}
+	if (have_iface) {
+		if (!iface[0])
+			sb_puts(&sb, "SDR_IFACE=\n");
+		else
+			sb_printf(&sb, "SDR_IFACE=%s\n", iface);
 	}
 	if (write_file_atomic(path, sb.buf) != 0) {
 		snprintf(err, err_cap, "cannot write override.conf");
@@ -3283,7 +3394,7 @@ static int parse_port(const char *opt, const char *v, int *out)
 static int usage(void)
 {
 	fprintf(stderr,
-		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--net-state FILE]\n"
+		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--net-dir DIR] [--net-state FILE]\n"
 		"       [--mesh-state FILE] [--mesh-host ADDRESS] [--mesh-port N] [--status FILE] [--port-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
@@ -3323,6 +3434,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 				return -1;
 		} else if (!strcmp(a, "--state")) {
 			c->state_file = v;
+		} else if (!strcmp(a, "--net-dir")) {
+			c->net_dir = v;
 		} else if (!strcmp(a, "--net-state")) {
 			c->net_state_file = v;
 		} else if (!strcmp(a, "--mesh-state")) {
@@ -3496,6 +3609,7 @@ int main(int argc, char **argv)
 		.listen = "0.0.0.0",
 		.port = 80,
 		.state_file = "/tmp/w1700k-state.json",
+		.net_dir = "/sys/class/net",
 		.net_state_file = "/run/w1700k-net/state.json",
 		.mesh_state_file = "/run/w1700k-mesh/state.json",
 		.mesh_host = "127.0.0.1",

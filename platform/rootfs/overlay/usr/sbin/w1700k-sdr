@@ -53,11 +53,30 @@ live_iface_ip() {
 	return 1
 }
 
+resolve_egress_iface() {
+	_dst=$1
+	if [ -n "$_dst" ] && command -v ip >/dev/null 2>&1; then
+		_dev=$(ip -4 route get "$_dst" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+		case "$_dev" in
+		""|lo|eth0) ;;
+		*) printf '%s' "$_dev"; return 0 ;;
+		esac
+	fi
+	return 1
+}
+
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
 	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
-	iface=${EXPORT_IF:-eth1}
+	dst_ip=${SDR_DST_IP:-10.77.0.10}
+	iface=${SDR_IFACE:-}
+	if [ -z "$iface" ]; then
+		iface=$(resolve_egress_iface "$dst_ip" || :)
+	fi
+	if [ -z "$iface" ]; then
+		iface=${EXPORT_IF:-eth1}
+	fi
 	src_ip=${SDR_SRC_IP:-}
 	if [ -z "$src_ip" ]; then
 		src_ip=$(live_iface_ip "$iface" || :)
@@ -72,7 +91,7 @@ arguments() {
 	settings
 	printf '%s\n' --device "$DEV" --load "$SNIFFER" --eeprom "$SNIFFER_RUN/eeprom.bin" \
 		--stream-bin "$STREAM_BIN" --iface "$iface" --src-ip "$src_ip" \
-		--dst-ip "${SDR_DST_IP:-10.77.0.10}" --port "${SDR_PORT:-7700}" \
+		--dst-ip "$dst_ip" --port "${SDR_PORT:-7700}" \
 		--ports "${SDR_PORTS:-8}" --band "${SDR_BAND:-1}" --rate "${SDR_RATE:-160}" \
 		--packing "${SDR_PACKING:-auto}" --gain "${SDR_GAIN:-auto}" \
 		--status "$RUN/status.json" --state "$STATE" --hold "$HOLD"
@@ -80,6 +99,7 @@ arguments() {
 	[ -z "${SDR_FILTER:-}" ] || printf '%s\n' --filter "$SDR_FILTER"
 	[ -z "${SDR_DST_MAC:-}" ] || printf '%s\n' --dst-mac "$SDR_DST_MAC"
 	[ -z "${SDR_PIECE:-}" ] || printf '%s\n' --piece "$SDR_PIECE"
+	[ -z "${SDR_LINK_MBPS:-}" ] || printf '%s\n' --link-mbps "$SDR_LINK_MBPS"
 	if [ -n "${SDR_EXTRA:-}" ]; then
 		set -f
 		# shellcheck disable=SC2086  # SDR_EXTRA is words

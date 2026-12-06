@@ -3,8 +3,8 @@
  * w1700k-sdrd [--device DEV] [--load PATH] [--eeprom FILE] [--stream-bin PATH]
  *             [--iface IFACE] [--src-ip IP] [--dst-ip IP] [--dst-mac MAC]
  *             [--port N] [--ports N] [--band 0|1|2] [--lo HZ] [--rate 40|80|160|320]
- *             [--filter 20|40|80|160|320] [--packing auto|raw|half|full|split|16|14|8|7]
- *             [--piece BYTES] [--gain auto|agc|LNA,LPF]
+ *             [--packing auto|raw|half|full|split|16|14|8|7] [--piece BYTES]
+ *             [--link-mbps N] [--net-dir DIR] [--gain auto|agc|LNA,LPF]
  *             [--status FILE] [--state FILE] [--hold FILE] [--dry-run]
  *
  * Unit-side launcher/supervisor for Wideband SDR IQ streaming (mt7996-stream).
@@ -65,17 +65,21 @@ struct sdr_opts {
 	const char *status_path;
 	const char *state_path;
 	const char *hold_path;
+	const char *net_dir;
 	int port;
 	int ports;
 	int band;
 	int rate_msps;
 	int filter_mhz;
 	int piece;
+	int link_mbps_cap;
 	int agc;
 	int lna;
 	int lpf;
 	int dry_run;
 	int lo_given;
+	int status_given;
+	int state_given;
 	uint64_t lo_hz;
 };
 
@@ -248,37 +252,152 @@ static const char *choose_packing(const char *req, int rate_msps, int link_mbps,
 	return NULL;
 }
 
-static void read_link_info(const char *iface, int *speed_mbps, int *mtu)
+struct link_info {
+	int link_up;        /* 1 = up, 0 = down/missing, -1 = unknown */
+	int speed_known;    /* 1 = valid speed in 1..400000 Mbit/s */
+	int speed_mbps;     /* negotiated port speed when speed_known */
+	int mtu;            /* readable MTU (>0), or 0 if unreadable */
+	char operstate[32];
+};
+
+static int read_sysfs_str(const char *net_dir, const char *iface, const char *attr,
+			  char *out, size_t cap)
 {
-	char path[256], buf[64];
+	char path[PATH_MAX];
 	FILE *f;
 
-	*speed_mbps = 10000;
-	*mtu = 9216;
-	if (!iface || !*iface)
+	if (!net_dir || !*net_dir || !iface || !*iface || !out || cap == 0)
+		return -1;
+	if (snprintf(path, sizeof(path), "%s/%s/%s", net_dir, iface, attr) >= (int)sizeof(path))
+		return -1;
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	if (!fgets(out, (int)cap, f)) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	size_t n = strlen(out);
+
+	while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' '))
+		out[--n] = '\0';
+	return 0;
+}
+
+static void read_link_info(const char *net_dir, const char *iface, struct link_info *li)
+{
+	char buf[64];
+	int have_op = 0, have_car = 0, carrier = -1;
+
+	memset(li, 0, sizeof(*li));
+	li->link_up = -1;
+	if (!iface || !*iface) {
+		li->link_up = 0;
+		snprintf(li->operstate, sizeof(li->operstate), "missing");
 		return;
-	snprintf(path, sizeof(path), "/sys/class/net/%s/mtu", iface);
-	f = fopen(path, "r");
-	if (f) {
-		if (fgets(buf, sizeof(buf), f)) {
-			int v = atoi(buf);
-
-			if (v > 0)
-				*mtu = v;
-		}
-		fclose(f);
 	}
-	snprintf(path, sizeof(path), "/sys/class/net/%s/speed", iface);
-	f = fopen(path, "r");
-	if (f) {
-		if (fgets(buf, sizeof(buf), f)) {
-			int v = atoi(buf);
+	if (!net_dir || !*net_dir)
+		net_dir = "/sys/class/net";
 
-			if (v > 0)
-				*speed_mbps = v;
-		}
-		fclose(f);
+	if (read_sysfs_str(net_dir, iface, "mtu", buf, sizeof(buf)) == 0) {
+		char *end = NULL;
+		long v = strtol(buf, &end, 10);
+
+		if (end != buf && *end == '\0' && v > 0 && v <= 65536)
+			li->mtu = (int)v;
 	}
+	if (read_sysfs_str(net_dir, iface, "operstate", li->operstate, sizeof(li->operstate)) == 0)
+		have_op = 1;
+	if (read_sysfs_str(net_dir, iface, "carrier", buf, sizeof(buf)) == 0) {
+		char *end = NULL;
+		long v = strtol(buf, &end, 10);
+
+		if (end != buf && *end == '\0' && (v == 0 || v == 1)) {
+			carrier = (int)v;
+			have_car = 1;
+		}
+	}
+	if (read_sysfs_str(net_dir, iface, "speed", buf, sizeof(buf)) == 0) {
+		char *end = NULL;
+		long v = strtol(buf, &end, 10);
+
+		if (end != buf && *end == '\0' && v > 0 && v <= 400000) {
+			li->speed_known = 1;
+			li->speed_mbps = (int)v;
+		}
+	}
+
+	if (!have_op && !have_car && li->mtu == 0) {
+		li->link_up = 0;
+		snprintf(li->operstate, sizeof(li->operstate), "missing");
+	} else if ((have_car && carrier == 0) ||
+		   (have_op && (!strcmp(li->operstate, "down") ||
+				!strcmp(li->operstate, "dormant") ||
+				!strcmp(li->operstate, "notpresent") ||
+				!strcmp(li->operstate, "lowerlayerdown")))) {
+		li->link_up = 0;
+		if (!have_op)
+			snprintf(li->operstate, sizeof(li->operstate), "down");
+	} else if ((have_car && carrier == 1) || (have_op && !strcmp(li->operstate, "up"))) {
+		li->link_up = 1;
+	} else if (li->speed_known) {
+		li->link_up = 1;
+	}
+}
+
+static const char *resolve_link_and_packing(const struct sdr_opts *o, int *out_link_mbps,
+					    int *out_mtu, int *out_piece,
+					    char *err, size_t err_cap)
+{
+	struct link_info li;
+
+	read_link_info(o->net_dir, o->iface, &li);
+	*out_mtu = li.mtu > 0 ? li.mtu : 1500;
+	*out_piece = o->piece;
+	*out_link_mbps = 0;
+
+	if (li.link_up == 0) {
+		snprintf(err, err_cap, "%s link is down (operstate=%s)",
+			 o->iface ? o->iface : "eth1",
+			 li.operstate[0] ? li.operstate : "down");
+		return NULL;
+	}
+
+	int eff_link = 0;
+
+	if (o->link_mbps_cap > 0) {
+		eff_link = (li.speed_known && li.speed_mbps < o->link_mbps_cap)
+			   ? li.speed_mbps : o->link_mbps_cap;
+	} else if (li.speed_known) {
+		eff_link = li.speed_mbps;
+	} else {
+		snprintf(err, err_cap,
+			 "%s link speed unknown (still training or set --link-mbps)",
+			 o->iface ? o->iface : "eth1");
+		return NULL;
+	}
+	*out_link_mbps = eff_link;
+
+	const char *packing = choose_packing(o->packing, o->rate_msps, eff_link,
+					     o->piece, *out_mtu, err, err_cap);
+	if (!packing && o->piece == 0 && o->packing && !strcmp(o->packing, "auto") &&
+	    *out_mtu > HEADERS_OVERHEAD && *out_mtu < MIN_JUMBO_MTU) {
+		int auto_piece = (*out_mtu - HEADERS_OVERHEAD) & ~15;
+
+		if (auto_piece < 256)
+			auto_piece = 256;
+		if (auto_piece > 8192)
+			auto_piece = 8192;
+		char err2[256] = "";
+		const char *p2 = choose_packing(o->packing, o->rate_msps, eff_link,
+						auto_piece, *out_mtu, err2, sizeof(err2));
+		if (p2) {
+			*out_piece = auto_piece;
+			return p2;
+		}
+	}
+	return packing;
 }
 
 static int parse_mac(const char *s)
@@ -390,20 +509,23 @@ static void json_escape(const char *s, char *out, size_t cap)
 }
 
 static void write_status(const struct sdr_opts *o, const char *state, const char *packing,
-			 const char *transport, int link_mbps, int mtu, const char *err)
+			 const char *transport, int link_mbps, int mtu, int eff_piece, const char *err)
 {
 	char e_esc[512], buf[1536];
 
 	json_escape(err ? err : "", e_esc, sizeof(e_esc));
 	snprintf(buf, sizeof(buf),
 		 "{\"state\":\"%s\",\"error\":\"%s\",\"band\":%d,\"lo_hz\":%llu,"
-		 "\"rate_msps\":%d,\"filter_mhz\":%d,\"packing\":\"%s\",\"transport\":\"%s\","
-		 "\"iface\":\"%s\",\"src_ip\":\"%s\",\"dst_ip\":\"%s\",\"port\":%d,\"ports\":%d,"
-		 "\"piece\":%d,\"link_mbps\":%d,\"mtu\":%d,\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d}\n",
+		 "\"rate_msps\":%d,\"filter_mhz\":%d,\"packing\":\"%s\",\"packing_req\":\"%s\","
+		 "\"transport\":\"%s\",\"iface\":\"%s\",\"src_ip\":\"%s\",\"dst_ip\":\"%s\","
+		 "\"port\":%d,\"ports\":%d,\"piece\":%d,\"link_mbps\":%d,\"link_mbps_cap\":%d,"
+		 "\"mtu\":%d,\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d}\n",
 		 state, e_esc, o->band, (unsigned long long)o->lo_hz, o->rate_msps, o->filter_mhz,
-		 packing ? packing : "", transport ? transport : "",
-		 o->iface, o->src_ip, o->dst_ip, o->port, o->ports, o->piece,
-		 link_mbps, mtu, o->agc ? "agc" : "fixed", o->agc ? -1 : o->lna, o->agc ? -1 : o->lpf);
+		 packing ? packing : "", o->packing ? o->packing : "auto",
+		 transport ? transport : "",
+		 o->iface, o->src_ip, o->dst_ip, o->port, o->ports, eff_piece,
+		 link_mbps, o->link_mbps_cap, mtu, o->agc ? "agc" : "fixed",
+		 o->agc ? -1 : o->lna, o->agc ? -1 : o->lpf);
 	write_file_atomic(o->status_path, buf);
 }
 
@@ -427,12 +549,17 @@ static void publish_state(const struct sdr_opts *o, const char *packing, int lin
 			boot[0] = '\0';
 		fclose(f);
 	}
-	char pack_json[32];
+	char pack_json[32], pack_manual_json[32];
 
 	if (packing && *packing)
 		snprintf(pack_json, sizeof(pack_json), "\"%s\"", packing);
 	else
 		snprintf(pack_json, sizeof(pack_json), "null");
+
+	if (o->packing && strcmp(o->packing, "auto") != 0 && packing && *packing)
+		snprintf(pack_manual_json, sizeof(pack_manual_json), "\"%s\"", packing);
+	else
+		snprintf(pack_manual_json, sizeof(pack_manual_json), "null");
 
 	char lna_s[16], lpf_s[16];
 
@@ -450,7 +577,7 @@ static void publish_state(const struct sdr_opts *o, const char *packing, int lin
 		 "\"1\": {\"lo_hz\": %llu, \"sample_rate\": %llu, \"capture_rate\": %llu}, "
 		 "\"2\": {\"lo_hz\": %llu, \"sample_rate\": %llu, \"capture_rate\": %llu}}, "
 		 "\"bands_ready\": [0, 1, 2], \"packing\": %s, \"link_mbps\": %d, \"channels\": 1, "
-		 "\"gain_was_agc\": false, \"packing_manual\": null, \"filter_follows_rate\": %s, \"rf\": {"
+		 "\"gain_was_agc\": false, \"packing_manual\": %s, \"filter_follows_rate\": %s, \"rf\": {"
 		 "\"0\": {\"lo_hz\": %llu, \"agc\": %s, \"lna\": %s, \"lpf\": %s, \"filter_mhz\": %d}, "
 		 "\"1\": {\"lo_hz\": %llu, \"agc\": %s, \"lna\": %s, \"lpf\": %s, \"filter_mhz\": %d}, "
 		 "\"2\": {\"lo_hz\": %llu, \"agc\": %s, \"lna\": %s, \"lpf\": %s, \"filter_mhz\": %d}}, "
@@ -460,7 +587,7 @@ static void publish_state(const struct sdr_opts *o, const char *packing, int lin
 		 (unsigned long long)lo[0], (unsigned long long)sr[0] * 1000000ull, (unsigned long long)sr[0] * 1000000ull,
 		 (unsigned long long)lo[1], (unsigned long long)sr[1] * 1000000ull, (unsigned long long)sr[1] * 1000000ull,
 		 (unsigned long long)lo[2], (unsigned long long)sr[2] * 1000000ull, (unsigned long long)sr[2] * 1000000ull,
-		 pack_json, link_mbps, o->filter_mhz == o->rate_msps ? "true" : "false",
+		 pack_json, link_mbps, pack_manual_json, o->filter_mhz == o->rate_msps ? "true" : "false",
 		 (unsigned long long)lo[0], o->band == 0 ? (o->agc ? "true" : "false") : "true",
 		 o->band == 0 ? lna_s : "null", o->band == 0 ? lpf_s : "null", flt[0],
 		 (unsigned long long)lo[1], o->band == 1 ? (o->agc ? "true" : "false") : "true",
@@ -627,10 +754,11 @@ static int bring_up_all_bands(const struct radio_io *io, const struct sdr_opts *
 }
 
 static int build_stream_argv(const struct sdr_opts *o, const char *packing, const char *dst_mac,
-			     int mtu, char **argv, int max_args, char storage[8][32], const char **transport_out)
+			     int mtu, int eff_piece, char **argv, int max_args, char storage[8][32],
+			     const char **transport_out)
 {
 	int n = 0;
-	int use_send = uses_sender(packing, o->piece);
+	int use_send = uses_sender(packing, eff_piece);
 	int use_export = !use_send || !strcmp(packing, "split");
 
 	if (use_export && !parse_mac(dst_mac)) {
@@ -646,7 +774,7 @@ static int build_stream_argv(const struct sdr_opts *o, const char *packing, cons
 	snprintf(storage[2], 32, "0x%08x", MT7996_PROBE_GO_MAGIC);
 	snprintf(storage[3], 32, "%d", o->port);
 	snprintf(storage[4], 32, "%d", o->ports);
-	snprintf(storage[5], 32, "%d", o->piece);
+	snprintf(storage[5], 32, "%d", eff_piece);
 	snprintf(storage[6], 32, "%d", mtu > IP_UDP_OVERHEAD ? mtu - IP_UDP_OVERHEAD : 1472);
 
 #define ADD(X) do { if (n + 1 >= max_args) return -1; argv[n++] = (char *)(X); } while (0)
@@ -676,7 +804,7 @@ static int build_stream_argv(const struct sdr_opts *o, const char *packing, cons
 		} else if (packing_is_reduced(packing)) {
 			ADD("--format"); ADD(packing);
 		}
-		if (o->piece > 0) {
+		if (eff_piece > 0) {
 			ADD("--piece"); ADD(storage[5]);
 		} else if (mtu > IP_UDP_OVERHEAD) {
 			ADD("--datagram"); ADD(storage[6]);
@@ -722,8 +850,9 @@ static int usage(void)
 		"usage: w1700k-sdrd [--device DEV] [--load PATH] [--eeprom FILE] [--stream-bin PATH]\n"
 		"       [--iface IF] [--src-ip IP] [--dst-ip IP] [--dst-mac MAC] [--port N] [--ports N]\n"
 		"       [--band 0|1|2] [--lo HZ] [--rate 40|80|160|320] [--filter 20|40|80|160|320]\n"
-		"       [--packing auto|raw|half|full|split|16|14|8|7] [--piece BYTES] [--gain auto|agc|LNA,LPF]\n"
-		"       [--status FILE] [--state FILE] [--hold FILE] [--dry-run]\n");
+		"       [--packing auto|raw|half|full|split|16|14|8|7] [--piece BYTES] [--link-mbps N]\n"
+		"       [--net-dir DIR] [--gain auto|agc|LNA,LPF] [--status FILE] [--state FILE]\n"
+		"       [--hold FILE] [--dry-run]\n");
 	return 2;
 }
 
@@ -811,6 +940,18 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 		} else if (!strcmp(a, "--piece")) {
 			if (*v && (parse_int(v, 256, 8192, &o->piece)))
 				return -1;
+		} else if (!strcmp(a, "--link-mbps")) {
+			if (*v) {
+				int lm = 0;
+
+				if (parse_int(v, 0, 100000, &lm) || (lm > 0 && lm < 10))
+					return -1;
+				o->link_mbps_cap = lm;
+			}
+		} else if (!strcmp(a, "--net-dir")) {
+			if (!*v)
+				return -1;
+			o->net_dir = v;
 		} else if (!strcmp(a, "--gain")) {
 			if (!strcmp(v, "auto") || !strcmp(v, "agc")) {
 				o->agc = 1;
@@ -827,8 +968,10 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 			}
 		} else if (!strcmp(a, "--status")) {
 			o->status_path = v;
+			o->status_given = 1;
 		} else if (!strcmp(a, "--state")) {
 			o->state_path = v;
+			o->state_given = 1;
 		} else if (!strcmp(a, "--hold")) {
 			o->hold_path = v;
 		} else {
@@ -854,26 +997,23 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 
 static int run_session(const struct sdr_opts *o)
 {
-	int link_mbps = 10000, mtu = 9216;
-
-	read_link_info(o->iface, &link_mbps, &mtu);
-
+	int link_mbps = 0, mtu = 0, eff_piece = o->piece;
 	char perr[256] = "";
-	const char *packing = choose_packing(o->packing, o->rate_msps, link_mbps, o->piece, mtu, perr, sizeof(perr));
+	const char *packing = resolve_link_and_packing(o, &link_mbps, &mtu, &eff_piece, perr, sizeof(perr));
 
 	if (!packing) {
 		say("%s", perr);
-		write_status(o, "error", "", "", link_mbps, mtu, perr);
+		write_status(o, "error", "", "", link_mbps, mtu, eff_piece, perr);
 		return 1;
 	}
 
 	char mac_buf[32] = "";
 	const char *dst_mac = o->dst_mac;
 
-	write_status(o, "loading", packing, "", link_mbps, mtu, "");
+	write_status(o, "loading", packing, "", link_mbps, mtu, eff_piece, "");
 	if (run_load(o->load_bin) != 0) {
 		say("firmware load failed (%s load)", o->load_bin);
-		write_status(o, "error", packing, "", link_mbps, mtu, "firmware load failed");
+		write_status(o, "error", packing, "", link_mbps, mtu, eff_piece, "firmware load failed");
 		return 1;
 	}
 
@@ -882,7 +1022,7 @@ static int run_session(const struct sdr_opts *o)
 	if (!eeprom || read_eeprom(o->eeprom_path, eeprom) != 0) {
 		free(eeprom);
 		say("cannot read calibration EEPROM %s", o->eeprom_path);
-		write_status(o, "error", packing, "", link_mbps, mtu, "cannot read calibration EEPROM");
+		write_status(o, "error", packing, "", link_mbps, mtu, eff_piece, "cannot read calibration EEPROM");
 		return 1;
 	}
 
@@ -894,7 +1034,7 @@ static int run_session(const struct sdr_opts *o)
 		say("%s: %s", o->device, strerror(errno));
 		if (fd >= 0)
 			close(fd);
-		write_status(o, "error", packing, "", link_mbps, mtu, "cannot open radio device");
+		write_status(o, "error", packing, "", link_mbps, mtu, eff_piece, "cannot open radio device");
 		return 1;
 	}
 
@@ -906,12 +1046,12 @@ static int run_session(const struct sdr_opts *o)
 		free(eeprom);
 		say("radio bring-up failed: %s", rerr.text);
 		close(fd);
-		write_status(o, "error", packing, "", link_mbps, mtu, rerr.text);
+		write_status(o, "error", packing, "", link_mbps, mtu, eff_piece, rerr.text);
 		return 1;
 	}
 	free(eeprom);
 
-	if (!dst_mac && (!uses_sender(packing, o->piece) || !strcmp(packing, "split"))) {
+	if (!dst_mac && (!uses_sender(packing, eff_piece) || !strcmp(packing, "split"))) {
 		if (resolve_dst_mac(o->src_ip, o->dst_ip, o->iface, mac_buf, sizeof(mac_buf)))
 			dst_mac = mac_buf;
 		else
@@ -922,10 +1062,10 @@ static int run_session(const struct sdr_opts *o)
 	char stor[8][32];
 	const char *transport = "";
 
-	if (build_stream_argv(o, packing, dst_mac, mtu, sargv, 40, stor, &transport) < 0) {
+	if (build_stream_argv(o, packing, dst_mac, mtu, eff_piece, sargv, 40, stor, &transport) < 0) {
 		say("cannot build mt7996-stream command for packing %s (MAC unresolved?)", packing);
 		close(fd);
-		write_status(o, "error", packing, "", link_mbps, mtu, "destination MAC unresolved for split packing");
+		write_status(o, "error", packing, "", link_mbps, mtu, eff_piece, "destination MAC unresolved for split packing");
 		return 1;
 	}
 
@@ -935,7 +1075,7 @@ static int run_session(const struct sdr_opts *o)
 	if (radio_post(&io, RADIO_OP_STREAM, sargs, &sreq, &rerr) != 0) {
 		say("RADIO_OP_STREAM post failed: %s", rerr.text);
 		close(fd);
-		write_status(o, "error", packing, transport, link_mbps, mtu, rerr.text);
+		write_status(o, "error", packing, transport, link_mbps, mtu, eff_piece, rerr.text);
 		return 1;
 	}
 	usleep(50000);
@@ -947,7 +1087,7 @@ static int run_session(const struct sdr_opts *o)
 				snprintf(rerr.text, sizeof(rerr.text), "WM refused stream (result %#x)", sres);
 			say("%s", rerr.text);
 			close(fd);
-			write_status(o, "error", packing, transport, link_mbps, mtu, rerr.text);
+			write_status(o, "error", packing, transport, link_mbps, mtu, eff_piece, rerr.text);
 			return 1;
 		}
 	}
@@ -957,7 +1097,7 @@ static int run_session(const struct sdr_opts *o)
 	if (spid < 0) {
 		say("fork failed: %s", strerror(errno));
 		close(fd);
-		write_status(o, "error", packing, transport, link_mbps, mtu, "fork failed");
+		write_status(o, "error", packing, transport, link_mbps, mtu, eff_piece, "fork failed");
 		return 1;
 	}
 	if (spid == 0) {
@@ -1017,12 +1157,12 @@ static int run_session(const struct sdr_opts *o)
 		for (int w = 0; w < 6000 && radio_acked(&io, sreq, &sres, &rerr) == 0; w += 100)
 			usleep(100000);
 		close(fd);
-		write_status(o, "error", packing, transport, link_mbps, mtu, "producer did not take go word");
+		write_status(o, "error", packing, transport, link_mbps, mtu, eff_piece, "producer did not take go word");
 		return 1;
 	}
 
 	publish_state(o, packing, link_mbps, locked);
-	write_status(o, "streaming", packing, transport, link_mbps, mtu, "");
+	write_status(o, "streaming", packing, transport, link_mbps, mtu, eff_piece, "");
 	say("streaming band %d (%.3f MHz, %d Msps, packing=%s via %s) -> %s:%d",
 	    o->band, (double)o->lo_hz / 1e6, o->rate_msps, packing, transport, o->dst_ip, o->port);
 
@@ -1081,7 +1221,7 @@ static int run_session(const struct sdr_opts *o)
 			unlink(o->status_path);
 		return 0;
 	}
-	write_status(o, "error", packing, transport, link_mbps, mtu, "stream ended unexpectedly");
+	write_status(o, "error", packing, transport, link_mbps, mtu, eff_piece, "stream ended unexpectedly");
 	return 1;
 }
 
@@ -1099,6 +1239,7 @@ int main(int argc, char **argv)
 		.status_path = "/run/w1700k-sdr/status.json",
 		.state_path = "/tmp/w1700k-state.json",
 		.hold_path = "/run/w1700k-sdr/hold",
+		.net_dir = "/sys/class/net",
 		.port = 7700,
 		.ports = 8,
 		.band = 1,
@@ -1117,27 +1258,36 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	if (o.dry_run) {
-		int link_mbps = 10000, mtu = 9216;
+		int link_mbps = 0, mtu = 0, eff_piece = o.piece;
 		char perr[256] = "";
-
-		read_link_info(o.iface, &link_mbps, &mtu);
-		const char *packing = choose_packing(o.packing, o.rate_msps, link_mbps, o.piece, mtu, perr, sizeof(perr));
+		const char *packing = resolve_link_and_packing(&o, &link_mbps, &mtu, &eff_piece, perr, sizeof(perr));
 
 		if (!packing) {
 			say("%s", perr);
+			if (o.status_given)
+				write_status(&o, "error", "", "", link_mbps, mtu, eff_piece, perr);
 			return 1;
 		}
 		const char *dst_mac = o.dst_mac ? o.dst_mac : "02:00:00:00:00:01";
 		char *sargv[40];
 		char stor[8][32];
 		const char *tr = "";
-		int n = build_stream_argv(&o, packing, dst_mac, mtu, sargv, 40, stor, &tr);
+		int n = build_stream_argv(&o, packing, dst_mac, mtu, eff_piece, sargv, 40, stor, &tr);
 
 		if (n < 0)
 			return 1;
+		if (o.status_given)
+			write_status(&o, "streaming", packing, tr, link_mbps, mtu, eff_piece, "");
+		if (o.state_given) {
+			const int locked[3] = { 1, 1, 1 };
+
+			publish_state(&o, packing, link_mbps, locked);
+		}
 		printf("{\"band\":%d,\"lo_hz\":%llu,\"rate_msps\":%d,\"filter_mhz\":%d,"
-		       "\"packing\":\"%s\",\"transport\":\"%s\",\"argv\":[",
-		       o.band, (unsigned long long)o.lo_hz, o.rate_msps, o.filter_mhz, packing, tr);
+		       "\"packing\":\"%s\",\"packing_req\":\"%s\",\"link_mbps\":%d,\"mtu\":%d,"
+		       "\"piece\":%d,\"transport\":\"%s\",\"argv\":[",
+		       o.band, (unsigned long long)o.lo_hz, o.rate_msps, o.filter_mhz,
+		       packing, o.packing, link_mbps, mtu, eff_piece, tr);
 		for (int i = 0; i < n; i++) {
 			char esc[128];
 

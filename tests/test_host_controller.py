@@ -1262,5 +1262,19 @@ class Sessions(ControllerTest):
         other.poll()
         self.assertFalse(other.state()['radio']['loaded'])
 
+    def test_restore_clamps_link_mbps_against_export_config(self):
+        """Restoring state.json with link_mbps=10000 must still honor export.link_mbps=2500."""
+        import dataclasses
+        self.loaded(1)
+        self.write(link_mbps=10000, packing='raw', packing_manual=None)
+        cfg = self.ctl.config
+        capped = dataclasses.replace(cfg, export=dataclasses.replace(cfg.export, link_mbps=2500))
+        other = Controller(capped, unit=self.unit)
+        other.attach()
+        self.addCleanup(other.close)
+        other.poll()
+        self.assertEqual(other.link_mbps, 2500)
+        self.assertEqual(other._packing_at(160_000_000, None), '14')
+
 if __name__ == '__main__':
     unittest.main()

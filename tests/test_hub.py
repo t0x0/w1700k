@@ -657,39 +657,256 @@ class HubUnitAndSourceTest(unittest.TestCase):
 
     @unittest.skipUnless(SDRD_BIN.is_file(), f'build {SDRD_BIN} first (uv run services/hub/build.py host)')
     def test_sdrd_dry_run_packing_and_argv(self):
-        # Default 160 Msps on 10G -> raw via zero-copy export
-        res = run_sdrd_cli('--iface', 'nonexistent0', '--band', '1', '--rate', '160', '--dry-run')
+        def make_sysfs(name, *, mtu=9216, speed=10000, operstate='up', carrier=1, duplex='full'):
+            nd = self.tmp / f'sysnet-{name}-{mtu}-{speed}-{operstate}-{carrier}'
+            ifd = nd / name
+            ifd.mkdir(parents=True, exist_ok=True)
+            if mtu is not None:
+                (ifd / 'mtu').write_text(f'{mtu}\n')
+            if speed is not None:
+                (ifd / 'speed').write_text(f'{speed}\n')
+            if operstate is not None:
+                (ifd / 'operstate').write_text(f'{operstate}\n')
+            if carrier is not None:
+                (ifd / 'carrier').write_text(f'{carrier}\n')
+            if duplex is not None:
+                (ifd / 'duplex').write_text(f'{duplex}\n')
+            return str(nd)
+
+        nd10g = make_sysfs('eth1', mtu=9216, speed=10000)
+        nd5g = make_sysfs('eth1', mtu=9216, speed=5000)
+        nd2g5 = make_sysfs('eth1', mtu=9216, speed=2500)
+        nd1g = make_sysfs('eth1', mtu=9216, speed=1000)
+        nd2g5_1500 = make_sysfs('eth1', mtu=1500, speed=2500)
+        nd2g5_3800 = make_sysfs('eth1', mtu=3800, speed=2500)
+        nd_down = make_sysfs('eth1', mtu=9216, speed=-1, operstate='down', carrier=0)
+        nd_nocar = make_sysfs('eth1', mtu=9216, speed=2500, operstate='up', carrier=0)
+        nd_unk_spd = make_sysfs('eth1', mtu=9216, speed=-1, operstate='up', carrier=1)
+
+        # (a) 2500 Mbps + 160 Msps + auto -> "14" + --send --format 14 --datagram 9188
+        st_auto = self.tmp / 'sdr-status-auto.json'
+        state_auto = self.tmp / 'sdr-state-auto.json'
+        res_2g5 = run_sdrd_cli('--net-dir', nd2g5, '--iface', 'eth1', '--band', '1', '--rate', '160',
+                               '--packing', 'auto', '--status', str(st_auto), '--state', str(state_auto),
+                               '--dry-run')
+        self.assertEqual(res_2g5.returncode, 0, res_2g5.stderr)
+        d25 = json.loads(res_2g5.stdout)
+        self.assertEqual((d25['packing'], d25['packing_req'], d25['link_mbps'], d25['transport']),
+                         ('14', 'auto', 2500, 'send'))
+        self.assertIn('--send', d25['argv'])
+        self.assertEqual(d25['argv'][d25['argv'].index('--format') + 1], '14')
+        self.assertEqual(d25['argv'][d25['argv'].index('--datagram') + 1], '9188')
+        # (g) status.json preserves packing_req="auto" alongside resolved packing="14",
+        #     and publish_state() sets packing_manual=null for auto
+        sj = json.loads(st_auto.read_text())
+        self.assertEqual((sj['packing'], sj['packing_req'], sj['link_mbps']), ('14', 'auto', 2500))
+        stj = json.loads(state_auto.read_text())
+        self.assertEqual(stj['packing'], '14')
+        self.assertIsNone(stj['packing_manual'])
+        self.assertEqual(stj['link_mbps'], 2500)
+
+        # (b) 10000 Mbps + --link-mbps 2500 + 160 Msps + auto -> "14"
+        res_cap = run_sdrd_cli('--net-dir', nd10g, '--iface', 'eth1', '--band', '1', '--rate', '160',
+                               '--packing', 'auto', '--link-mbps', '2500', '--dry-run')
+        self.assertEqual(res_cap.returncode, 0, res_cap.stderr)
+        dcap = json.loads(res_cap.stdout)
+        self.assertEqual((dcap['packing'], dcap['packing_req'], dcap['link_mbps']), ('14', 'auto', 2500))
+        self.assertEqual(dcap['argv'][dcap['argv'].index('--format') + 1], '14')
+
+        # 10G + 160 Msps -> raw via zero-copy export; 10G + 320 Msps -> half
+        res = run_sdrd_cli('--net-dir', nd10g, '--iface', 'eth1', '--band', '1', '--rate', '160', '--dry-run')
         self.assertEqual(res.returncode, 0, res.stderr)
         d = json.loads(res.stdout)
         self.assertEqual((d['band'], d['lo_hz'], d['rate_msps'], d['packing'], d['transport']),
                          (1, 5250000000, 160, 'raw', 'export'))
         self.assertIn('--export', d['argv'])
 
-        # 320 Msps on 10G -> half via zero-copy export
-        res2 = run_sdrd_cli('--iface', 'nonexistent0', '--band', '2', '--rate', '320', '--dry-run')
+        res2 = run_sdrd_cli('--net-dir', nd10g, '--iface', 'eth1', '--band', '2', '--rate', '320', '--dry-run')
         self.assertEqual(res2.returncode, 0, res2.stderr)
         d2 = json.loads(res2.stdout)
         self.assertEqual((d2['band'], d2['lo_hz'], d2['packing']), (2, 6105000000, 'half'))
 
-        # Reduced packing 14 -> kernel UDP --send --format 14
-        res3 = run_sdrd_cli('--iface', 'nonexistent0', '--band', '0', '--rate', '160', '--packing', '14', '--dry-run')
+        # (c) 5000 Mbps + 160 -> full, + 320 -> split
+        res5_160 = run_sdrd_cli('--net-dir', nd5g, '--iface', 'eth1', '--band', '1', '--rate', '160', '--dry-run')
+        self.assertEqual(res5_160.returncode, 0, res5_160.stderr)
+        self.assertEqual(json.loads(res5_160.stdout)['packing'], 'full')
+        res5_320 = run_sdrd_cli('--net-dir', nd5g, '--iface', 'eth1', '--band', '1', '--rate', '320', '--dry-run')
+        self.assertEqual(res5_320.returncode, 0, res5_320.stderr)
+        self.assertEqual(json.loads(res5_320.stdout)['packing'], 'split')
+
+        # (d) 1000 Mbps + 40 -> 16, + 80 -> 8, + 160 -> cleanly refused
+        res1_40 = run_sdrd_cli('--net-dir', nd1g, '--iface', 'eth1', '--band', '0', '--rate', '40', '--dry-run')
+        self.assertEqual(res1_40.returncode, 0, res1_40.stderr)
+        self.assertEqual(json.loads(res1_40.stdout)['packing'], '16')
+        res1_80 = run_sdrd_cli('--net-dir', nd1g, '--iface', 'eth1', '--band', '0', '--rate', '80', '--dry-run')
+        self.assertEqual(res1_80.returncode, 0, res1_80.stderr)
+        self.assertEqual(json.loads(res1_80.stdout)['packing'], '8')
+        res1_160 = run_sdrd_cli('--net-dir', nd1g, '--iface', 'eth1', '--band', '0', '--rate', '160', '--dry-run')
+        self.assertEqual(res1_160.returncode, 1)
+
+        # (e) Link down / carrier=0 / missing iface / unknown speed without cap -> refused (NEVER silent 10G raw!)
+        for bad_nd, bad_if in ((nd_down, 'eth1'), (nd_nocar, 'eth1'), (nd10g, 'nonexistent0'), (nd_unk_spd, 'eth1')):
+            r_bad = run_sdrd_cli('--net-dir', bad_nd, '--iface', bad_if, '--band', '1', '--rate', '160', '--dry-run')
+            self.assertEqual(r_bad.returncode, 1, f'must refuse {bad_nd}/{bad_if}, got {r_bad.stdout}')
+        # Unknown port speed WITH explicit --link-mbps 2500 works cleanly -> "14"
+        r_unk_cap = run_sdrd_cli('--net-dir', nd_unk_spd, '--iface', 'eth1', '--band', '1', '--rate', '160',
+                                 '--link-mbps', '2500', '--dry-run')
+        self.assertEqual(r_unk_cap.returncode, 0, r_unk_cap.stderr)
+        self.assertEqual(json.loads(r_unk_cap.stdout)['packing'], '14')
+
+        # (f) MTU 1500 auto-piece (1456) on 2.5G -> succeeds instead of failing outright
+        res_mtu1500 = run_sdrd_cli('--net-dir', nd2g5_1500, '--iface', 'eth1', '--band', '1', '--rate', '160',
+                                   '--packing', 'auto', '--dry-run')
+        self.assertEqual(res_mtu1500.returncode, 0, res_mtu1500.stderr)
+        dm = json.loads(res_mtu1500.stdout)
+        self.assertEqual((dm['piece'], dm['packing'], dm['transport']), (1456, '8', 'send'))
+        self.assertEqual(dm['argv'][dm['argv'].index('--piece') + 1], '1456')
+        self.assertEqual(dm['argv'][dm['argv'].index('--format') + 1], '8')
+        # MTU 3800 fits whole-slice "14" (needs 3628) without fragmentation
+        res_mtu3800 = run_sdrd_cli('--net-dir', nd2g5_3800, '--iface', 'eth1', '--band', '1', '--rate', '160',
+                                   '--packing', 'auto', '--dry-run')
+        self.assertEqual(res_mtu3800.returncode, 0, res_mtu3800.stderr)
+        dm38 = json.loads(res_mtu3800.stdout)
+        self.assertEqual((dm38['piece'], dm38['packing']), (0, '14'))
+
+        # (g) Explicit manual packing sets packing_req="14" and publish_state() packing_manual="14"
+        st_man = self.tmp / 'sdr-status-man.json'
+        state_man = self.tmp / 'sdr-state-man.json'
+        res3 = run_sdrd_cli('--net-dir', nd10g, '--iface', 'eth1', '--band', '0', '--rate', '160',
+                            '--packing', '14', '--status', str(st_man), '--state', str(state_man), '--dry-run')
         self.assertEqual(res3.returncode, 0, res3.stderr)
         d3 = json.loads(res3.stdout)
-        self.assertEqual((d3['band'], d3['lo_hz'], d3['packing'], d3['transport']),
-                         (0, 2442000000, '14', 'send'))
+        self.assertEqual((d3['band'], d3['lo_hz'], d3['packing'], d3['packing_req'], d3['transport']),
+                         (0, 2442000000, '14', '14', 'send'))
         self.assertIn('--send', d3['argv'])
         self.assertIn('--format', d3['argv'])
+        self.assertEqual(json.loads(state_man.read_text())['packing_manual'], '14')
+        self.assertEqual(json.loads(st_man.read_text())['packing_req'], '14')
 
         # Fragmented --piece 1456 -> --send --piece 1456
-        res4 = run_sdrd_cli('--iface', 'nonexistent0', '--band', '0', '--rate', '80', '--piece', '1456', '--dry-run')
+        res4 = run_sdrd_cli('--net-dir', nd10g, '--iface', 'eth1', '--band', '0', '--rate', '80',
+                            '--piece', '1456', '--dry-run')
         self.assertEqual(res4.returncode, 0, res4.stderr)
         d4 = json.loads(res4.stdout)
         self.assertEqual(d4['transport'], 'send')
         self.assertIn('--piece', d4['argv'])
 
-        # Invalid band / rate / LO / iface -> exit 2
-        for bad in [['--band', '3'], ['--rate', '100'], ['--band', '0', '--lo', '5250e6'], ['--iface', 'bad;if']]:
+        # Invalid band / rate / LO / iface / link-mbps -> exit 2
+        for bad in (
+            ['--band', '3'], ['--rate', '100'], ['--band', '0', '--lo', '5250e6'],
+            ['--iface', 'bad;if'], ['--link-mbps', '5'], ['--link-mbps', '-1'], ['--link-mbps', 'bogus'],
+        ):
             self.assertEqual(run_sdrd_cli(*bad, '--dry-run').returncode, 2, bad)
+
+    def test_hub_all_interfaces_enum_and_sdr_override_validation(self):
+        """HUB-NIC-01 & BUG-PACK-01: hubd --net-dir lists every NIC (no MACs) and validates link_mbps/iface."""
+        net_dir = self.tmp / 'fake-sys-net'
+        specs = [
+            ('eth0', 1500, 10000, 'up', 1, 'full'),
+            ('lan4', 1500, -1, 'down', 0, 'unknown'),
+            ('eth2', 9216, -1, 'down', 0, 'unknown'),
+            ('lan3', 1500, 1000, 'up', 1, 'full'),
+            ('eth1', 9216, 2500, 'up', 1, 'full'),
+            ('usb0', 1500, 5000, 'up', 1, 'full'),
+            ('lo', 65536, -1, 'unknown', 1, 'unknown'),
+        ]
+        for name, mtu, spd, op, car, dup in specs:
+            d = net_dir / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'mtu').write_text(f'{mtu}\n')
+            (d / 'speed').write_text(f'{spd}\n')
+            (d / 'operstate').write_text(f'{op}\n')
+            (d / 'carrier').write_text(f'{car}\n')
+            (d / 'duplex').write_text(f'{dup}\n')
+            # Plant a fake MAC file to confirm hubd NEVER reads/exposes MAC addresses
+            (d / 'address').write_text('aa:bb:cc:dd:ee:ff\n')
+
+        port_file = self.tmp / 'hub-nic.port'
+        sdr_run = self.tmp / 'run-sdr-ov'
+        sdr_script = self.tmp / 'fake-sdr-ov'
+        sdr_script.write_text('#!/bin/sh\nexit 0\n')
+        sdr_script.chmod(0o755)
+        proc = subprocess.Popen(
+            [str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+             '--port-file', str(port_file),
+             '--net-dir', str(net_dir),
+             '--state', str(self.tmp / 'missing-state.json'),
+             '--net-state', str(self.tmp / 'missing-net.json'),
+             '--mesh-state', str(self.tmp / 'missing-mesh.json'),
+             '--sdr-script', str(sdr_script),
+             '--sdr-run', str(sdr_run)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not port_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            port = int(port_file.read_text().strip())
+
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            conn.request('GET', '/api/services')
+            resp = conn.getresponse()
+            raw = resp.read().decode()
+            self.assertEqual(resp.status, 200)
+            self.assertNotIn('aa:bb:cc:dd:ee:ff', raw.lower(), 'MAC address must never be exposed')
+            body = json.loads(raw)
+            sys_obj = body['system']
+            self.assertEqual(sys_obj['eth1_mbps'], 2500)
+            self.assertEqual(sys_obj['eth1_mtu'], 9216)
+            ifaces = sys_obj['interfaces']
+            self.assertEqual([x['name'] for x in ifaces], ['eth1', 'eth2', 'lan3', 'lan4', 'usb0', 'eth0'])
+            by_name = {x['name']: x for x in ifaces}
+            self.assertEqual((by_name['eth1']['speed_mbps'], by_name['eth1']['duplex'], by_name['eth1']['mtu'],
+                              by_name['eth1']['state'], by_name['eth1']['internal'], by_name['eth1']['ipv4']),
+                             (2500, 'full', 9216, 'up', False, None))
+            self.assertEqual((by_name['eth2']['speed_mbps'], by_name['eth2']['state'], by_name['eth2']['duplex']),
+                             (0, 'down', None))
+            self.assertEqual((by_name['lan3']['speed_mbps'], by_name['lan3']['mtu']), (1000, 1500))
+            self.assertEqual((by_name['eth0']['internal'], by_name['eth0']['role']), (True, 'dsa'))
+            conn.close()
+
+            # Verify Hub SDR override accepts valid link_mbps & iface and rejects invalid values with 400
+            def post_action(payload):
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                c.request('POST', '/api/action', body=json.dumps(payload),
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                txt = r.read().decode()
+                c.close()
+                return r.status, json.loads(txt)
+
+            for bad_payload in (
+                {'service': 'sdr', 'action': 'start', 'link_mbps': 5},
+                {'service': 'sdr', 'action': 'start', 'link_mbps': -10},
+                {'service': 'sdr', 'action': 'start', 'link_mbps': 'bogus'},
+                {'service': 'sdr', 'action': 'start', 'iface': 'eth1;id'},
+                {'service': 'sdr', 'action': 'start', 'iface': 123},
+            ):
+                code, err = post_action(bad_payload)
+                self.assertEqual(code, 400, f'expected 400 for {bad_payload}, got {code}: {err}')
+
+            code, ok = post_action({
+                'service': 'sdr', 'action': 'start',
+                'band': 1, 'rate': 160, 'packing': 'auto',
+                'link_mbps': 2500, 'iface': 'eth2', 'dst_ip': '10.77.1.10',
+            })
+            self.assertEqual(code, 200, ok)
+            ov = (sdr_run / 'override.conf').read_text()
+            self.assertIn('SDR_PACKING=auto\n', ov)
+            self.assertIn('SDR_LINK_MBPS=2500\n', ov)
+            self.assertIn('SDR_IFACE=eth2\n', ov)
+
+            # Verify SPA syncs sdrForm.packing ONLY from packing_req (never resolved packing)
+            hub_html = (ROOT / 'services/hub/web/index.html').read_text()
+            self.assertIn('s.status.packing_req', hub_html)
+            self.assertNotIn('if (s.status.packing) sdrForm.packing', hub_html)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
     def test_hub_and_sdr_script_args_and_config_isolation(self):
         net = self.tmp / 'network.conf'
@@ -760,7 +977,8 @@ class HubUnitAndSourceTest(unittest.TestCase):
             if w.startswith('--'):
                 self.assertIn(f'"{w}"', main_src, w)
 
-        # w1700k-sdr args propagation & flag validity
+        # w1700k-sdr args propagation & flag validity (incl. SDR_LINK_MBPS & SDR_IFACE)
+        sdr_conf.write_text('SDR_PORT=7705\nSDR_BAND=2\nSDR_RATE=320\nSDR_DST_IP=10.77.0.25\nSDR_LINK_MBPS=2500\nSDR_IFACE=eth2\n')
         sres = subprocess.run(['sh', str(SDR_SCRIPT), 'args'], capture_output=True, text=True, env=env)
         self.assertEqual(sres.returncode, 0, sres.stderr)
         sargs = sres.stdout.splitlines()
@@ -768,6 +986,8 @@ class HubUnitAndSourceTest(unittest.TestCase):
         self.assertEqual(sargs[sargs.index('--rate') + 1], '320')
         self.assertEqual(sargs[sargs.index('--port') + 1], '7705')
         self.assertEqual(sargs[sargs.index('--dst-ip') + 1], '10.77.0.25')
+        self.assertEqual(sargs[sargs.index('--link-mbps') + 1], '2500')
+        self.assertEqual(sargs[sargs.index('--iface') + 1], 'eth2')
         sdr_src = (HUB_SRC / 'sdr_stream.c').read_text()
         for w in sargs:
             if w.startswith('--'):
