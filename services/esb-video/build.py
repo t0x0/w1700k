@@ -16,6 +16,7 @@ When `upx` is available, `unit` binaries are LZMA-compressed so the SquashFS roo
 fits comfortably inside the unit's staged OTA update margin.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -24,30 +25,53 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cbuild                                  # noqa: E402
+
 NAME = 'w1700k-esb-videod'
 
 
-def _newest_input_mtime():
-    newest = (HERE / 'go.mod').stat().st_mtime
-    for pat in ('*.go', 'cmd/esb-monitor/static/**/*'):
-        for p in HERE.rglob(pat) if '**' not in pat else HERE.glob(pat):
-            if p.is_file() and 'build' not in p.relative_to(HERE).parts:
-                mt = p.stat().st_mtime
-                if mt > newest:
-                    newest = mt
-    return newest
+def _input_digest(kind, go, upx):
+    """Content digest over go.mod, go.sum, Go sources, embedded SPA assets, and build flags."""
+    hasher = hashlib.sha256()
+    for part in (kind, str(go or ''), str(upx or ''), os.environ.get('GOFLAGS', ''), '-trimpath', '-ldflags=-s -w'):
+        hasher.update(part.encode('utf-8'))
+        hasher.update(b'\0')
+    inputs = set()
+    for fixed in ('go.mod', 'go.sum'):
+        p = HERE / fixed
+        if p.is_file():
+            inputs.add(p)
+    for p in HERE.rglob('*.go'):
+        if p.is_file() and 'build' not in p.relative_to(HERE).parts:
+            inputs.add(p)
+    static_dir = HERE / 'cmd/esb-monitor/static'
+    if static_dir.is_dir():
+        for p in static_dir.rglob('*'):
+            if p.is_file():
+                inputs.add(p)
+    for p in sorted(inputs, key=lambda x: x.relative_to(HERE).as_posix()):
+        rel = p.relative_to(HERE).as_posix()
+        hasher.update(rel.encode('utf-8'))
+        hasher.update(b'\0')
+        hasher.update(p.read_bytes())
+        hasher.update(b'\0')
+    return hasher.hexdigest()
 
 
 def build(kind):
     """Build w1700k-esb-videod for 'host' or 'unit'; returns its path."""
     out_dir = HERE / 'build' / kind
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / NAME
-    if out.is_file() and out.stat().st_mtime >= _newest_input_mtime():
-        return out
+    out = out_dir / cbuild.exe_name(NAME, kind)
     go = shutil.which('go')
     if not go:
         raise RuntimeError('go toolchain not found in PATH')
+    upx = shutil.which('upx') if kind == 'unit' else None
+    stamp_path = out.with_name(out.name + '.stamp')
+    digest = _input_digest(kind, go, upx)
+    if out.is_file() and stamp_path.is_file() and stamp_path.read_text(encoding='utf-8').strip() == digest:
+        return out
     env = dict(os.environ)
     env['CGO_ENABLED'] = '0'
     if kind == 'unit':
@@ -57,10 +81,13 @@ def build(kind):
     res = subprocess.run(cmd, cwd=HERE, env=env)
     if res.returncode != 0:
         raise RuntimeError(f'go build ({kind}) failed with status {res.returncode}')
-    if kind == 'unit':
-        upx = shutil.which('upx')
-        if upx:
-            subprocess.run([upx, '--best', '--lzma', '-q', str(out)], check=False)
+    if upx:
+        upx_res = subprocess.run([upx, '--best', '--lzma', '-q', str(out)],
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace')
+        if upx_res.returncode != 0:
+            out.unlink(missing_ok=True)
+            raise RuntimeError(f'upx failed ({upx_res.returncode}): {(upx_res.stderr or upx_res.stdout).strip()}')
+    stamp_path.write_text(digest + '\n', encoding='utf-8', newline='\n')
     return out
 
 
@@ -74,7 +101,7 @@ def main(argv=None):
     try:
         for what in args.what or ['host']:
             if what == 'clean':
-                shutil.rmtree(HERE / 'build', ignore_errors=True)
+                cbuild.rmtree(HERE / 'build')
             else:
                 print(f'esb-video: {build(what).relative_to(ROOT)}')
     except RuntimeError as error:

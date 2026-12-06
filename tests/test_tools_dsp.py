@@ -15,9 +15,10 @@ sys.path.insert(0, str(ROOT / 'firmware'))
 
 import container  # noqa: E402
 import own  # noqa: E402
+import toolchain  # noqa: E402
 
 DSP = ROOT / 'tools' / 'dsp'
-TOOLS = all(shutil.which(t) for t in ('clang', 'ld.lld', 'llvm-objcopy'))
+TOOLS = all(shutil.which(t) for t in ('clang', 'ld.lld', 'llvm-objcopy')) or toolchain._zig_prefix() is not None
 ULM1 = re.compile(r'0x009[0-9a-fA-F]{5}\b')          # an address in the WM's code memory
 HELPER_LIMIT = 2048                                   # the helper's code ends where its rings begin
 PATTERN, PATTERN_SIZE = 0x00936000, 8192              # dma_bench.py's largest pattern

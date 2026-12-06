@@ -50,20 +50,8 @@ def build(kind):
     """The program for 'host' or 'unit'; returns its path."""
     out = HERE / 'build' / kind
     if kind == 'unit':
-        prefix = os.environ.get('CROSS_COMPILE') or str(CROSS_DEFAULT)
-        compiler, extra, ldflags = [prefix + 'gcc'], list(UNIT_CFLAGS), ['-static']
-        if not cbuild.have(compiler):
-            import importlib.util
-            zig = shutil.which('zig')
-            if zig:
-                compiler = [zig, 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            elif importlib.util.find_spec('ziglang') is not None:
-                compiler = [sys.executable, '-m', 'ziglang', 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            else:
-                raise cbuild.BuildFailed(f'{compiler[0]} is not there: build the toolchain first (uv run build.py toolchain) '
-                                         'or set CROSS_COMPILE')
+        compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS)
+        ldflags = ['-static']
     else:
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     includes = [f'-I{ROOT / path}' for path in INCLUDES]
@@ -72,8 +60,9 @@ def build(kind):
     objects = cbuild.compile_all(compiler, flags, own_sources, out / 'obj')
     objects += cbuild.compile_all(compiler, [*VENDORED_CFLAGS, *extra, *includes], [ROOT / path for path in VENDORED],
                                   out / 'obj')
-    cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], out / NAME)
-    return out / NAME
+    target = out / cbuild.exe_name(NAME, kind)
+    cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], target)
+    return target
 
 
 def main(argv=None):
@@ -87,7 +76,7 @@ def main(argv=None):
     try:
         for what in args.what or ['host']:
             if what == 'clean':
-                shutil.rmtree(HERE / 'build', ignore_errors=True)
+                cbuild.rmtree(HERE / 'build')
             else:
                 print(f'sniffer: {build(what).relative_to(ROOT)}')
     except cbuild.BuildFailed as error:

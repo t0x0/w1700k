@@ -30,17 +30,29 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-import paramiko
+try:
+    import paramiko
+except ImportError:
+    paramiko = None
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOTFS_LIMIT = 7_618_560
 
-DEFAULT_SCRATCH = Path(os.environ.get('W1700K_SANDBOX_SCRATCH', '/tmp/w1700k-sandbox-scratch'))
+DEFAULT_SCRATCH = Path(
+    os.environ.get('W1700K_SANDBOX_SCRATCH')
+    or (Path(tempfile.gettempdir()) / 'w1700k-sandbox-scratch')
+)
+MODE_LINE_RE = re.compile(r'^[dlcbps-][rwxstST-]{9}\s+(\S+)\s+')
+PROVISIONED_FILES = (
+    ('root/.ssh/authorized_keys', 'authorized_keys', 0o600),
+    ('etc/w1700k/network.conf', 'network.conf', 0o644),
+)
 
 RX_SERVICES = {
     'sniffer':   ('services/sniffer/build.py',   ['services/sniffer/build/unit/w1700k-sniffd']),
@@ -76,10 +88,95 @@ TX_OVERLAY_CONFS = ('tx.conf',)
 TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'
 
 
-def build_firmware():
+def default_key_path():
+    for candidate in (ROOT / '.ssh/id_ed25519', ROOT.parent / '.ssh/id_ed25519'):
+        if candidate.is_file():
+            return candidate
+    return ROOT / '.ssh/id_ed25519'
+
+
+def find_squashfs_tool(scratch, name):
+    """Locate `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH."""
+    candidates = [
+        Path(scratch) / 'sqtools' / name,
+        ROOT / 'platform/build/buildroot/host/bin' / name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    raise SystemExit(
+        f'Missing required SquashFS tool "{name}" '
+        f'(checked {Path(scratch) / "sqtools"}, Buildroot host/bin, and PATH)'
+    )
+
+
+def verify_squashfs_ownership(unsq, img):
+    """Gate #1: verify 100% of SquashFS entries are owned by root/root (non-empty listing)."""
+    listing = subprocess.check_output(
+        [str(unsq), '-ll', str(img)],
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    entries = 0
+    bad_own = []
+    for line in listing.splitlines():
+        m = MODE_LINE_RE.match(line)
+        if not m:
+            continue
+        entries += 1
+        if m.group(1) != 'root/root':
+            bad_own.append(line)
+    if entries == 0:
+        raise SystemExit(f'SAFETY ABORT: unsquashfs -ll produced zero parseable entries for {img}')
+    if bad_own:
+        raise SystemExit(f'SAFETY ABORT: non-root files in SquashFS: {bad_own[:5]}')
+    return entries
+
+
+def verify_squashfs_provisioned(unsq, img, prov):
+    """Gate #2: verify provisioned credentials inside SquashFS match backups byte-for-byte."""
+    for _, prov_name, _ in PROVISIONED_FILES:
+        backup = Path(prov) / prov_name
+        if not backup.is_file():
+            raise SystemExit(f'SAFETY ABORT: missing provisioned backup {backup}')
+    with tempfile.TemporaryDirectory(prefix='w1700k-verify-') as td:
+        extract_dir = Path(td) / 'root'
+        members = [rel for rel, _, _ in PROVISIONED_FILES]
+        subprocess.check_call(
+            [str(unsq), '-no-xattrs', '-quiet', '-no-progress', '-d', str(extract_dir), str(img), *members],
+            stdout=subprocess.DEVNULL,
+        )
+        for rel, prov_name, _ in PROVISIONED_FILES:
+            extracted = extract_dir / rel
+            backup = Path(prov) / prov_name
+            if not extracted.is_file():
+                raise SystemExit(f'SAFETY ABORT: {rel} missing from SquashFS image {img}')
+            if extracted.read_bytes() != backup.read_bytes():
+                raise SystemExit(f'SAFETY ABORT: {rel} inside SquashFS differs from provisioned backup {backup}')
+
+
+def verify_squashfs_image(unsq, img, prov):
+    """Enforce Gates #1 (ownership), #2 (provisioned backups), and #3 (size limit) on `img`."""
+    data = Path(img).read_bytes()
+    if len(data) > ROOTFS_LIMIT:
+        raise SystemExit(f'SAFETY ABORT: rootfs {len(data):,} B exceeds {ROOTFS_LIMIT:,} B limit!')
+    verify_squashfs_ownership(unsq, img)
+    verify_squashfs_provisioned(unsq, img, prov)
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def build_firmware(with_tx=False):
     out_dir = ROOT / 'firmware/build'
-    print('==> Building firmware (WM/DSP/WA/patch)...')
-    subprocess.check_call([sys.executable, str(ROOT / 'firmware/build.py'), '--out', str(out_dir)], cwd=str(ROOT))
+    tx_flag = '--with-tx' if with_tx else '--without-tx'
+    print(f'==> Building firmware (WM/DSP/WA/patch, {tx_flag})...')
+    subprocess.check_call(
+        [sys.executable, str(ROOT / 'firmware/build.py'), '--out', str(out_dir), tx_flag],
+        cwd=str(ROOT),
+    )
 
 
 def pack_firmware(unit_dir):
@@ -87,7 +184,7 @@ def pack_firmware(unit_dir):
     meta_path = fw_dir / 'firmware.json'
     if not meta_path.is_file():
         return
-    described = json.loads(meta_path.read_text())
+    described = json.loads(meta_path.read_text(encoding='utf-8'))
     rom = described['rom']
     dst_dir = unit_dir / 'usr/share/w1700k/firmware'
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -110,7 +207,7 @@ def pack_firmware(unit_dir):
         f"ROM_SHA256='{' '.join(rom['sha256'])}'\n"
         "IMAGES='" + '\n'.join(lines) + "'\n"
     )
-    (dst_dir / 'manifest').write_text(manifest)
+    (dst_dir / 'manifest').write_text(manifest, encoding='utf-8', newline='\n')
     (dst_dir / 'manifest').chmod(0o644)
     shutil.copy2(meta_path, dst_dir / 'firmware.json')
     (dst_dir / 'firmware.json').chmod(0o644)
@@ -125,7 +222,7 @@ def cmd_build(names, with_tx=False):
     valid_choices = ['firmware', *SERVICES]
     for name in targets:
         if name == 'firmware':
-            build_firmware()
+            build_firmware(with_tx=with_tx)
             continue
         if name not in SERVICES:
             raise SystemExit(f'Unknown target "{name}". Choices: {", ".join(valid_choices)}')
@@ -141,16 +238,68 @@ def cmd_build(names, with_tx=False):
             print(f'    {p.name}: {p.stat().st_size:,} B')
 
 
+def _is_case_sensitive(directory):
+    with tempfile.TemporaryDirectory(prefix='w1700k-case-', dir=directory) as td:
+        probe = Path(td) / 'w1700k_case_probe'
+        probe.write_bytes(b'1')
+        return not (Path(td) / 'W1700K_CASE_PROBE').exists()
+
+
+def _drain_channel(ch):
+    """Drain both stdout and stderr from a Paramiko channel until EOF without window deadlock."""
+    out_chunks = []
+    err_chunks = []
+    while True:
+        progressed = False
+        if ch.recv_ready():
+            chunk = ch.recv(4096)
+            if chunk:
+                out_chunks.append(chunk)
+                progressed = True
+        if ch.recv_stderr_ready():
+            chunk = ch.recv_stderr(4096)
+            if chunk:
+                err_chunks.append(chunk)
+                progressed = True
+        if not progressed:
+            if ch.exit_status_ready():
+                break
+            time.sleep(0.01)
+    while ch.recv_ready():
+        chunk = ch.recv(4096)
+        if not chunk:
+            break
+        out_chunks.append(chunk)
+    while ch.recv_stderr_ready():
+        chunk = ch.recv_stderr(4096)
+        if not chunk:
+            break
+        err_chunks.append(chunk)
+    rc = ch.recv_exit_status()
+    return rc, b''.join(out_chunks).decode(errors='replace'), b''.join(err_chunks).decode(errors='replace')
+
+
 def cmd_pack(scratch, with_tx=False):
-    sq = scratch / 'sqtools/mksquashfs'
-    unsq = scratch / 'sqtools/unsquashfs'
+    if os.name != 'posix':
+        raise SystemExit(
+            'SAFETY ABORT: SquashFS packing requires POSIX (Windows NTFS cannot preserve Linux modes/symlinks); '
+            'run under WSL or a Linux container.'
+        )
+    scratch = Path(scratch)
+    sq = find_squashfs_tool(scratch, 'mksquashfs')
+    unsq = find_squashfs_tool(scratch, 'unsquashfs')
     unit_dir = scratch / 'rootfs_new_unit'
     prov = scratch / 'provision'
     out = prov / 'rootfs-10.77.0.1.squashfs'
 
-    for req in (sq, unsq, unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
+    for req in (unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
         if not req.exists():
             raise SystemExit(f'Missing required sandbox asset: {req}')
+    if sys.platform == 'darwin' and not _is_case_sensitive(unit_dir):
+        raise SystemExit(
+            'SAFETY ABORT: cannot pack Linux rootfs on case-insensitive macOS APFS; '
+            'use a case-sensitive volume or Linux container.'
+        )
 
     # Copy built radio firmware set (if firmware/build/firmware.json exists)
     pack_firmware(unit_dir)
@@ -181,47 +330,30 @@ def cmd_pack(scratch, with_tx=False):
             dst = unit_dir / 'etc/w1700k' / c
             shutil.copy2(src, dst)
             dst.chmod(0o644)
-    inittab_lines = (ov / 'etc/inittab').read_text().splitlines()
+    inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
     if not with_tx:
         inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]
         for stale in ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
             (unit_dir / stale).unlink(missing_ok=True)
-    (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n')
+    (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n', encoding='utf-8', newline='\n')
 
-    # Ensure provisioned unit credentials are intact
-    for rel, prov_name, mode in (
-        ('root/.ssh/authorized_keys', 'authorized_keys', 0o600),
-        ('etc/w1700k/network.conf', 'network.conf', 0o644),
-    ):
+    # Ensure provisioned unit credentials are intact in staging tree
+    for rel, prov_name, mode in PROVISIONED_FILES:
         if (unit_dir / rel).read_bytes() != (prov / prov_name).read_bytes():
             raise SystemExit(f'SAFETY ABORT: {rel} differs from provisioned backup {prov / prov_name}')
         (unit_dir / rel).chmod(mode)
     (unit_dir / 'root/.ssh').chmod(0o700)
     (unit_dir / 'root').chmod(0o700)
 
-    # Pack with mandatory -all-root
-    if out.exists():
-        out.unlink()
-    subprocess.check_call([
-        str(sq), str(unit_dir), str(out),
-        '-comp', 'zstd', '-b', '131072', '-all-root', '-no-xattrs', '-noappend', '-quiet',
-    ])
-
-    data = out.read_bytes()
-    sha = hashlib.sha256(data).hexdigest()
-
-    # Hard verification #1: size limit
-    if len(data) > ROOTFS_LIMIT:
-        raise SystemExit(f'SAFETY ABORT: rootfs {len(data):,} B exceeds {ROOTFS_LIMIT:,} B limit!')
-
-    # Hard verification #2: 100% root/root ownership in SquashFS
-    listing = subprocess.check_output([str(unsq), '-ll', str(out)], text=True)
-    bad_own = [
-        line for line in listing.splitlines()
-        if line.startswith(('d', '-', 'l', 'c', 'b')) and ' root/root ' not in line
-    ]
-    if bad_own:
-        raise SystemExit(f'SAFETY ABORT: non-root files in SquashFS: {bad_own[:5]}')
+    # Pack with mandatory -all-root into a temporary image; only publish after all gates pass
+    with tempfile.TemporaryDirectory(prefix='.pack-', dir=out.parent) as td:
+        tmp_out = Path(td) / out.name
+        subprocess.check_call([
+            str(sq), str(unit_dir), str(tmp_out),
+            '-comp', 'zstd', '-b', '131072', '-all-root', '-no-xattrs', '-noappend', '-quiet',
+        ])
+        data, sha = verify_squashfs_image(unsq, tmp_out, prov)
+        tmp_out.replace(out)
 
     print(f'PACK OK: {out}')
     print(f'  size:   {len(data):,} / {ROOTFS_LIMIT:,} B ({100.0 * len(data) / ROOTFS_LIMIT:.1f}%, free {ROOTFS_LIMIT - len(data):,} B)')
@@ -231,16 +363,17 @@ def cmd_pack(scratch, with_tx=False):
 
 
 def ssh_connect(ip, key_path, timeout=5):
+    if paramiko is None:
+        raise SystemExit('paramiko is required for SSH operations (run via `uv run tools/sandbox_deploy.py`)')
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     with tempfile.TemporaryDirectory(prefix='w1700k-ssh-') as td:
         os.chmod(td, 0o700)
         tmp_key = Path(td) / 'id'
-        fd = os.open(tmp_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, Path(key_path).read_bytes())
-        finally:
-            os.close(fd)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+        fd = os.open(tmp_key, flags, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(Path(key_path).read_bytes())
         c.connect(ip, username='root', key_filename=str(tmp_key), timeout=timeout)
     return c
 
@@ -254,24 +387,15 @@ def ssh_run(c, cmd):
 
 
 def cmd_push(scratch, ip, key_path, no_reboot=False):
-    img = scratch / 'provision/rootfs-10.77.0.1.squashfs'
-    unsq = scratch / 'sqtools/unsquashfs'
+    scratch = Path(scratch)
+    prov = scratch / 'provision'
+    img = prov / 'rootfs-10.77.0.1.squashfs'
+    unsq = find_squashfs_tool(scratch, 'unsquashfs')
     if not img.is_file():
         raise SystemExit(f'Missing {img}; run `pack` first')
 
-    # Re-verify ownership & size even if `push` is invoked standalone
-    listing = subprocess.check_output([str(unsq), '-ll', str(img)], text=True)
-    bad_own = [
-        line for line in listing.splitlines()
-        if line.startswith(('d', '-', 'l', 'c', 'b')) and ' root/root ' not in line
-    ]
-    if bad_own:
-        raise SystemExit(f'SAFETY ABORT: refusing to push non-root SquashFS: {bad_own[:5]}')
-
-    data = img.read_bytes()
-    if len(data) > ROOTFS_LIMIT:
-        raise SystemExit(f'SAFETY ABORT: {len(data):,} B > {ROOTFS_LIMIT:,} B')
-    sha = hashlib.sha256(data).hexdigest()
+    # Re-verify Gates #1, #2, and #3 even if `push` is invoked standalone
+    data, sha = verify_squashfs_image(unsq, img, prov)
 
     c = ssh_connect(ip, key_path)
     try:
@@ -296,11 +420,11 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
         for off in range(0, len(data), 65536):
             ch.sendall(mv[off:off + 65536])
         ch.shutdown_write()
-        out = ch.recv(4096).decode(errors='replace')
-        rc = ch.recv_exit_status()
+        rc, out, err = _drain_channel(ch)
         ch.close()
-        if rc != 0 or sha not in out:
-            raise SystemExit(f'Upload checksum mismatch (rc={rc}): {out}')
+        tokens = out.strip().split()
+        if rc != 0 or not tokens or tokens[0] != sha:
+            raise SystemExit(f'Upload checksum mismatch (rc={rc}): {out}{err}')
 
         print('Staging with --no-rollback ...')
         rc, out, err = ssh_run(
@@ -342,19 +466,24 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
     raise SystemExit('Timed out waiting for unit to come back after reboot')
 
 
-def main():
+def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--scratch', type=Path, default=argparse.SUPPRESS)
     common.add_argument('--ip', default=argparse.SUPPRESS)
     common.add_argument('--key', type=Path, default=argparse.SUPPRESS)
-    common.add_argument('--with-tx', action='store_true', default=argparse.SUPPRESS)
+    common_tx = common.add_mutually_exclusive_group()
+    common_tx.add_argument('--with-tx', action='store_true', default=argparse.SUPPRESS)
+    common_tx.add_argument('--without-tx', action='store_true', default=argparse.SUPPRESS)
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--scratch', type=Path, default=DEFAULT_SCRATCH)
     p.add_argument('--ip', default='10.77.0.1')
-    p.add_argument('--key', type=Path, default=ROOT / '.ssh/id_ed25519')
-    p.add_argument('--with-tx', action='store_true', default=False,
-                   help='Include opt-in TX service (w1700k-txd / w1700k-tx); omitted by default')
+    p.add_argument('--key', type=Path, default=default_key_path())
+    tx_mode = p.add_mutually_exclusive_group()
+    tx_mode.add_argument('--with-tx', action='store_true', default=False,
+                         help='Include opt-in TX service (w1700k-txd / w1700k-tx); omitted by default')
+    tx_mode.add_argument('--without-tx', action='store_true', default=False,
+                         help='Build/pack receive-only image without TX (overrides W1700K_TX=1)')
     sub = p.add_subparsers(dest='cmd', required=True)
 
     pb = sub.add_parser('build', parents=[common], help='Cross-compile unit services')
@@ -369,16 +498,19 @@ def main():
     pa.add_argument('services', nargs='*')
     pa.add_argument('--no-reboot', action='store_true')
 
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.with_tx and args.without_tx:
+        p.error('--with-tx and --without-tx cannot be used together')
+    with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
     if args.cmd == 'build':
-        cmd_build(args.services, with_tx=args.with_tx)
+        cmd_build(args.services, with_tx=with_tx)
     elif args.cmd == 'pack':
-        cmd_pack(args.scratch, with_tx=args.with_tx)
+        cmd_pack(args.scratch, with_tx=with_tx)
     elif args.cmd == 'push':
         cmd_push(args.scratch, args.ip, args.key, no_reboot=args.no_reboot)
     elif args.cmd == 'all':
-        cmd_build(args.services, with_tx=args.with_tx)
-        cmd_pack(args.scratch, with_tx=args.with_tx)
+        cmd_build(args.services, with_tx=with_tx)
+        cmd_pack(args.scratch, with_tx=with_tx)
         cmd_push(args.scratch, args.ip, args.key, no_reboot=args.no_reboot)
 
 

@@ -34,7 +34,8 @@ COMMON_SOURCES = (
 )
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
           '-ffunction-sections', '-fdata-sections')
-UNIT_CFLAGS = ('-O2', '-mcpu=cortex-a53',)
+UNIT_CFLAGS = ('-mcpu=cortex-a53',)
+UNIT_EXTRA_CFLAGS = ('-O2',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'
 
 
@@ -50,36 +51,16 @@ def web_assets(html_path):
     return '\n'.join(lines)
 
 
-def _write_if_changed(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.read_text() != text:
-        path.write_text(text)
-
-
 def build(kind):
     out = HERE / 'build' / kind
     if kind == 'unit':
-        prefix = os.environ.get('CROSS_COMPILE') or str(CROSS_DEFAULT)
-        compiler = [prefix + 'gcc']
-        extra = list(UNIT_CFLAGS)
-        ldflags = ['-static', '-Wl,--gc-sections', '-s']
-        if not cbuild.have(compiler):
-            import importlib.util
-            zig = shutil.which('zig')
-            if zig:
-                compiler = [zig, 'cc', '-target', 'aarch64-linux-musl', '-O2', '-mcpu=cortex_a53']
-                extra = []
-            elif importlib.util.find_spec('ziglang') is not None:
-                compiler = [sys.executable, '-m', 'ziglang', 'cc', '-target', 'aarch64-linux-musl', '-O2', '-mcpu=cortex_a53']
-                extra = []
-            else:
-                raise cbuild.BuildFailed(f'{compiler[0]} is not there: build the toolchain first (uv run build.py toolchain) '
-                                         'or set CROSS_COMPILE')
+        compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS, extra_unit_cflags=UNIT_EXTRA_CFLAGS)
+        ldflags = ['-static', *cbuild.gc_sections_ldflags(kind), '-s']
     else:
-        compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], ['-Wl,--gc-sections']
+        compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], cbuild.gc_sections_ldflags(kind)
 
     web_c = out / 'web_assets.c'
-    _write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
+    cbuild.write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
     flags = [
         *CFLAGS, *extra,
         f'-I{HERE / "src"}',
@@ -92,8 +73,9 @@ def build(kind):
     ]
     sources = [HERE / 'src' / name for name in SOURCES] + list(COMMON_SOURCES) + [web_c]
     objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
-    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm', '-lpthread'], out / NAME)
-    return out / NAME
+    target = out / cbuild.exe_name(NAME, kind)
+    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm', '-lpthread'], target)
+    return target
 
 
 def main(argv=None):
@@ -106,7 +88,7 @@ def main(argv=None):
     try:
         for what in args.what or ['host']:
             if what == 'clean':
-                shutil.rmtree(HERE / 'build', ignore_errors=True)
+                cbuild.rmtree(HERE / 'build')
             else:
                 print(f'radar: {build(what).relative_to(ROOT)}')
     except cbuild.BuildFailed as error:

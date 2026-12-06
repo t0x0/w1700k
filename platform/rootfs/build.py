@@ -32,7 +32,7 @@ UNIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(UNIT.parent))
 from buildlib import (BUILD, BUILDROOT_OUT, DOWNLOADS, HOST_BIN, LOGS, PLATFORM, ROOT,
                       ROOTFS_IMAGE, REPRODUCIBLE_ENV, BuildError, kconfig, main_guard,
-                      require, run, write_if_changed)
+                      require, rmtree, run, write_if_changed)
 import fetch
 import partitions
 
@@ -143,7 +143,7 @@ def firmware_files(directory=FIRMWARE):
     downloaded."""
     directory = Path(directory)
     try:
-        described = json.loads((directory / 'firmware.json').read_text())
+        described = json.loads((directory / 'firmware.json').read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
         raise BuildError(f'{directory}/firmware.json: {error}; run uv run build.py firmware')
     require(isinstance(described, dict) and described.get('schema') == FIRMWARE_SCHEMA,
@@ -238,10 +238,10 @@ def stage_overlay(files):
     overlay put there, so a file dropped from the overlay would otherwise stay in
     every later image.
     """
-    previous = ({str(p.relative_to(OVERLAY)) for p in OVERLAY.rglob('*') if p.is_file()}
+    previous = ({p.relative_to(OVERLAY).as_posix() for p in OVERLAY.rglob('*') if p.is_file()}
                 if OVERLAY.is_dir() else set())
     if OVERLAY.exists():
-        shutil.rmtree(OVERLAY)
+        rmtree(OVERLAY)
     for name, (data, mode) in files.items():
         target = OVERLAY / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -256,15 +256,15 @@ def stage_overlay(files):
 def configure():
     """Generate the Buildroot defconfig and apply it when it changed."""
     source = fetch.buildroot()
-    seed = (UNIT / 'config.seed').read_text()
-    seed += (f'BR2_ROOTFS_OVERLAY="{OVERLAY}"\n'
-             f'BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="{UNIT / "busybox.fragment"}"\n'
-             f'BR2_DL_DIR="{DOWNLOADS / "buildroot"}"\n')
+    seed = (UNIT / 'config.seed').read_text(encoding='utf-8')
+    seed += (f'BR2_ROOTFS_OVERLAY="{OVERLAY.as_posix()}"\n'
+             f'BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="{(UNIT / "busybox.fragment").as_posix()}"\n'
+             f'BR2_DL_DIR="{(DOWNLOADS / "buildroot").as_posix()}"\n')
     changed = write_if_changed(DEFCONFIG, seed)
     if changed or not (BUILDROOT_OUT / '.config').is_file():
         run(['make', '-C', source, f'O={BUILDROOT_OUT}', f'BR2_DEFCONFIG={DEFCONFIG}',
              'defconfig'], log=LOG)
-    config = (BUILDROOT_OUT / '.config').read_text().splitlines()
+    config = (BUILDROOT_OUT / '.config').read_text(encoding='utf-8').splitlines()
     dropped = [line for line in REQUIRED if line not in config]
     require(not dropped, 'Buildroot dropped required options: ' + ', '.join(dropped))
 
@@ -283,20 +283,20 @@ def check_image():
 
 def current(path, *parts):
     """True when the marker file `path` records the digest of exactly these inputs."""
-    return path.is_file() and path.read_text() == digest(*parts)
+    return path.is_file() and path.read_text(encoding='utf-8') == digest(*parts)
 
 
 def digest(*parts):
     hasher = hashlib.sha256()
     for part in parts:
-        hasher.update(part if isinstance(part, bytes) else part.encode())
+        hasher.update(part if isinstance(part, bytes) else part.encode('utf-8'))
         hasher.update(b'\0')
     return hasher.hexdigest()
 
 
 def toolchain():
     configure()
-    inputs = (DEFCONFIG.read_text(), (UNIT / 'busybox.fragment').read_text())
+    inputs = (DEFCONFIG.read_text(encoding='utf-8'), (UNIT / 'busybox.fragment').read_text(encoding='utf-8'))
     marker = BUILDROOT_OUT / '.w1700k-toolchain'
     if current(marker, *inputs) and (HOST_BIN / 'bison').is_file():
         print('rootfs: toolchain is current')
@@ -305,20 +305,20 @@ def toolchain():
         stage_overlay(overlay_files(with_sdr=False))
     buildroot_make()
     buildroot_make(*HOST_PACKAGES)
-    marker.write_text(digest(*inputs))
+    marker.write_text(digest(*inputs), encoding='utf-8', newline='\n')
     print(f'rootfs: toolchain and packages built in {BUILDROOT_OUT}')
 
 
 def image(with_tx=False):
     configure()
     files = overlay_files(with_sdr=True, with_tx=with_tx)
-    inputs = [DEFCONFIG.read_text()] + [name.encode() + mode.to_bytes(2, 'little') + data
-                                        for name, (data, mode) in sorted(files.items())]
+    inputs = [DEFCONFIG.read_text(encoding='utf-8')] + [name.encode('utf-8') + mode.to_bytes(2, 'little') + data
+                                                        for name, (data, mode) in sorted(files.items())]
     marker = BUILDROOT_OUT / '.w1700k-image'
     if not (current(marker, *inputs) and ROOTFS_IMAGE.is_file()):
         stage_overlay(files)
         buildroot_make()
-        marker.write_text(digest(*inputs))
+        marker.write_text(digest(*inputs), encoding='utf-8', newline='\n')
     size = check_image()
     variant = 'with TX' if with_tx else 'RX-only (no TX)'
     print(f'rootfs: {ROOTFS_IMAGE} ({size} bytes, {variant})')

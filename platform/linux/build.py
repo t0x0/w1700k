@@ -115,9 +115,22 @@ def phy_firmware(openwrt):
             path = cache / name
             if not path.is_file():
                 cache.mkdir(parents=True, exist_ok=True)
-                with urllib.request.urlopen(pin['url'] + name, timeout=60) as response:
-                    path.write_bytes(response.read())
-            require(sha256_file(path) == digest, f'rtl8261n: {name} is not the pinned file')
+                fd, tmp_name = tempfile.mkstemp(dir=cache, prefix=f'.{name}.', suffix='.part')
+                partial = Path(tmp_name)
+                try:
+                    with urllib.request.urlopen(pin['url'] + name, timeout=60) as response, \
+                            os.fdopen(fd, 'wb') as stream:
+                        shutil.copyfileobj(response, stream)
+                    if sha256_file(partial) != digest:
+                        partial.unlink(missing_ok=True)
+                        require(False, f'rtl8261n: {name} is not the pinned file')
+                    partial.replace(path)
+                except BaseException:
+                    partial.unlink(missing_ok=True)
+                    raise
+            if sha256_file(path) != digest:
+                path.unlink(missing_ok=True)
+                require(False, f'rtl8261n: {name} is not the pinned file')
             shutil.copyfile(path, work / name)
         package = openwrt / 'package/firmware/rtl826x-firmware'
         for name, digest in pin['openwrt_files'].items():
@@ -165,8 +178,8 @@ def configure():
     requested = UNIT / 'receiver.config'
     merged = BUILD / 'linux-receiver.config'
     # Relative to the source tree, so no build path ends up in /proc/config.gz.
-    firmware = os.path.relpath(FIRMWARE_DIR, LINUX_SRC)
-    write_if_changed(merged, requested.read_text() + f'CONFIG_EXTRA_FIRMWARE_DIR="{firmware}"\n')
+    firmware = Path(os.path.relpath(FIRMWARE_DIR, LINUX_SRC)).as_posix()
+    write_if_changed(merged, requested.read_text(encoding='utf-8') + f'CONFIG_EXTRA_FIRMWARE_DIR="{firmware}"\n')
     LINUX_OUT.mkdir(parents=True, exist_ok=True)
     kernel_make(f'KCONFIG_ALLCONFIG={merged}', 'allnoconfig')
     resolved = kconfig(LINUX_OUT / '.config')
