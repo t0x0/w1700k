@@ -396,11 +396,136 @@ static void test_zero_false_positives_clutter_and_noise(void)
 	fpv_links_free(fl);
 }
 
+static void test_band0_ambient_wifi_and_ble_clutter_zero_fp(void)
+{
+	/* Reproduces live 10.77.0.1 Band-0 ambient 2.4 GHz clutter (#473):
+	 * - Wi-Fi Ch 1/6/11 OFDM @ 15-35% duty with fluctuating 10-20 MHz apparent BW
+	 * - Dense ~2,800/s BLE/BT 1.0-2.2 MHz bursts across 2402-2480 MHz over 12 s
+	 *   (including both mixed-RSSI and uniform-RSSI worst-case intervals)
+	 * MUST yield ZERO false positives at every instant! */
+	struct fpv_links *fl = fpv_links_new(15000.0);
+
+	assert(fl != NULL);
+
+	const double wifi_ch[3] = { 2412.17e6, 2437.0e6, 2462.0e6 };
+	const double ble_adv[3] = { 2402.0e6, 2426.0e6, 2480.0e6 };
+	const double t_end = 12000000.0; /* 12.0 simulated seconds */
+	double t_ble = 1000.0;
+	double t_wf = 1200.0;
+	int ble_cnt = 0;
+	int wf_cnt = 0;
+
+	while (t_ble < t_end || t_wf < t_end) {
+		if (t_ble <= t_wf && t_ble < t_end) {
+			/* ~2,800/s BLE bursts: first 6 s mixed RSSI, next 6 s uniform RSSI worst case. */
+			int is_adv = (rand_u01() < 0.30);
+			double f_hz = is_adv ? ble_adv[xorshift64() % 3]
+					     : (2404.0e6 + (double)(xorshift64() % 74) * 1.0e6);
+			float rssi = t_ble < 6000000.0
+					 ? (-78.0f + (float)((rand_u01() - 0.5) * 26.0))
+					 : (-70.0f + (float)((rand_u01() - 0.5) * 4.0));
+			struct fpv_obs ble = {
+				.center_hz = f_hz,
+				.bw_10db_hz = 1.0e6 + rand_u01() * 1.2e6,
+				.bw_3db_hz = 0.8e6 + rand_u01() * 0.6e6,
+				.rssi_db = rssi,
+				.snr_db = 12.0f + (float)(rand_u01() * 10.0),
+				.flat_frac = 0.70f,
+				.peak_to_mean_db = 2.8f,
+				.papr_db = 3.5f,
+				.dur_us = 420.0 + rand_u01() * 350.0,
+				.t_us = t_ble,
+			};
+			fpv_links_feed_obs(fl, &ble);
+			ble_cnt++;
+			t_ble += 357.0; /* ~2,800/s */
+		} else {
+			/* Wi-Fi Ch 1/6/11 @ 15-35% duty, varying 10-20 MHz apparent BW. */
+			int ch_i = wf_cnt % 3;
+			double bw = (wf_cnt % 5 == 0) ? 12.6e6 : 19.2e6;
+			double dur = ch_i == 0 ? 1100.0 : (ch_i == 1 ? 2100.0 : 1500.0);
+			struct fpv_obs wf = {
+				.center_hz = wifi_ch[ch_i] + (rand_u01() - 0.5) * 0.8e6,
+				.bw_10db_hz = bw,
+				.bw_3db_hz = bw * 0.82,
+				.rssi_db = -76.0f + (float)((rand_u01() - 0.5) * 4.0),
+				.snr_db = 15.1f,
+				.flat_frac = 0.82f,
+				.peak_to_mean_db = 2.4f,
+				.papr_db = 8.4f,
+				.dur_us = dur,
+				.t_us = t_wf,
+			};
+			fpv_links_feed_obs(fl, &wf);
+			wf_cnt++;
+			t_wf += 2200.0; /* ~15-35% duty per AP across 3 APs */
+		}
+		if (((ble_cnt + wf_cnt) & 255) == 0)
+			assert(fpv_links_active_count(fl) == 0);
+	}
+	assert(ble_cnt >= 30000);
+	assert(fpv_links_active_count(fl) == 0);
+
+	/* Also verify light (40/s uniform-RSSI) BLE + 35% duty Wi-Fi Ch 1 AP -> still 0 FPs! */
+	fpv_links_clear(fl);
+	for (int i = 0; i < 400; i++) {
+		double t = 1000.0 + (double)i * 25000.0; /* 40/s over 10 s */
+		struct fpv_obs ble = {
+			.center_hz = 2406.0e6 + (double)((i * 7) % 68) * 1.0e6,
+			.bw_10db_hz = 1.4e6,
+			.bw_3db_hz = 1.1e6,
+			.rssi_db = -68.0f,
+			.snr_db = 14.0f,
+			.dur_us = 600.0,
+			.t_us = t,
+		};
+		fpv_links_feed_obs(fl, &ble);
+		for (int k = 0; k < 5; k++) {
+			struct fpv_obs wf = {
+				.center_hz = 2412.0e6,
+				.bw_10db_hz = 19.2e6,
+				.bw_3db_hz = 16.0e6,
+				.rssi_db = -72.0f,
+				.snr_db = 16.0f,
+				.flat_frac = 0.84f,
+				.peak_to_mean_db = 2.3f,
+				.papr_db = 8.5f,
+				.dur_us = 1700.0, /* 34% duty */
+				.t_us = t + (double)k * 5000.0,
+			};
+			fpv_links_feed_obs(fl, &wf);
+		}
+		assert(fpv_links_active_count(fl) == 0);
+	}
+
+	/* Verify real Band-0 DJI O3/O4 paired with decoded DroneID STILL classifies cleanly! */
+	fpv_links_note_droneid(fl, 2437.0e6, 11000000.0);
+	for (int i = 0; i < 12; i++) {
+		struct fpv_obs o3 = {
+			.center_hz = 2437.0e6,
+			.bw_10db_hz = 19.5e6,
+			.bw_3db_hz = 16.2e6,
+			.rssi_db = -60.0f,
+			.snr_db = 20.0f,
+			.flat_frac = 0.85f,
+			.peak_to_mean_db = 2.2f,
+			.papr_db = 8.5f,
+			.dur_us = 1200.0,
+			.t_us = 11001000.0 + (double)i * 2000.0,
+		};
+		fpv_links_feed_obs(fl, &o3);
+	}
+	assert(fpv_links_active_count(fl) == 1);
+
+	fpv_links_free(fl);
+}
+
 int main(void)
 {
 	test_dji_o3_o4_and_bw_adaptation();
 	test_walksnail_hdzero_analog_separation();
 	test_zero_false_positives_clutter_and_noise();
+	test_band0_ambient_wifi_and_ble_clutter_zero_fp();
 	printf("fpv_links_check: ALL PASS\n");
 	return 0;
 }

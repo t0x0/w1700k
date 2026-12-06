@@ -120,6 +120,12 @@ struct fpv_c2_band {
 	double last_t_us;
 	double last_freq_mhz;
 	uint64_t total_hops;
+	/* Sliding 1.0 s narrowband burst-rate estimator (suppresses Band-0 BLE/BT saturation). */
+	double rate_win_start_us;
+	uint32_t rate_win_cnt;
+	double rate_hz;
+	double last_nb_t_us;
+	double last_nb_freq_mhz;
 };
 
 struct fpv_link_slot {
@@ -264,10 +270,17 @@ static int is_wifi_2g4_channel(double mhz)
 	for (int ch = 1; ch <= 13; ch++) {
 		double c = 2407.0 + 5.0 * (double)ch;
 
-		if (fabs(mhz - c) <= 2.0)
+		if (fabs(mhz - c) <= 2.5)
 			return 1;
 	}
 	return 0;
+}
+
+static int is_ble_adv_2g4(double mhz)
+{
+	return fabs(mhz - 2402.0) <= 1.5 ||
+	       fabs(mhz - 2426.0) <= 1.5 ||
+	       fabs(mhz - 2480.0) <= 1.5;
 }
 
 static int is_wifi_5g_channel(double mhz)
@@ -295,15 +308,63 @@ static int quantize_bw_mhz(double bw_hz, int is_hdzero)
 	return 10;
 }
 
+/* Track deduplicated narrowband hop rate per band to detect ambient 2.4 GHz BLE/BT saturation. */
+static void c2_note_nb_rate(struct fpv_c2_band *cb, double t_us, double freq_mhz)
+{
+	/* Deduplicate consecutive spectra of the same narrowband burst (same +/-1.2 MHz within 2 ms). */
+	if (cb->last_nb_t_us > 0.0 && t_us >= cb->last_nb_t_us &&
+	    t_us - cb->last_nb_t_us <= 2000.0 && fabs(freq_mhz - cb->last_nb_freq_mhz) <= 1.2) {
+		return;
+	}
+	cb->last_nb_t_us = t_us;
+	cb->last_nb_freq_mhz = freq_mhz;
+
+	if (cb->rate_win_start_us <= 0.0 || t_us < cb->rate_win_start_us ||
+	    (t_us - cb->rate_win_start_us) > 3000000.0) {
+		cb->rate_win_start_us = t_us;
+		cb->rate_win_cnt = 1;
+		cb->rate_hz = 0.0;
+		return;
+	}
+	cb->rate_win_cnt++;
+	double dt = t_us - cb->rate_win_start_us;
+
+	if (dt >= 1000000.0) {
+		double inst = (double)cb->rate_win_cnt / (dt * 1e-6);
+
+		cb->rate_hz = cb->rate_hz > 0.0 ? (cb->rate_hz * 0.5 + inst * 0.5) : inst;
+		cb->rate_win_start_us = t_us;
+		cb->rate_win_cnt = 0;
+	} else if (dt >= 250000.0) {
+		double inst = (double)cb->rate_win_cnt / (dt * 1e-6);
+
+		if (inst > cb->rate_hz)
+			cb->rate_hz = inst;
+	}
+}
+
 /* Count recent C2 hops & distinct 1-MHz bins in band within FPV_C2_WINDOW_US. */
-static int c2_band_active(const struct fpv_c2_band *cb, double now_us,
+static int c2_band_active(const struct fpv_c2_band *cb, int band, double now_us,
 			  uint32_t *out_hops, double *out_freq_mhz)
 {
+	/* On Band 0 (2.4 GHz), >220 narrowband hops/s indicates ambient BLE/BT saturation,
+	 * not a dedicated 50-100 Hz DJI OcuSync 1.4 MHz FHSS C2 uplink. */
+	if (band == 0 && cb->rate_hz > 220.0 &&
+	    now_us >= cb->last_nb_t_us && (now_us - cb->last_nb_t_us) <= FPV_C2_WINDOW_US) {
+		if (out_hops)
+			*out_hops = 0;
+		if (out_freq_mhz)
+			*out_freq_mhz = 0.0;
+		return 0;
+	}
+
 	int bins[FPV_C2_HIST_MAX];
 	int n_bins = 0;
 	uint32_t recent = 0;
 	double last_f = 0.0;
+	double first_t = 1e30;
 	double last_t = -1.0;
+	double rssi_sum = 0.0;
 
 	for (int i = 0; i < cb->count; i++) {
 		const struct fpv_c2_hop *h = &cb->hops[i];
@@ -311,6 +372,9 @@ static int c2_band_active(const struct fpv_c2_band *cb, double now_us,
 		if (now_us >= h->t_us && now_us - h->t_us > FPV_C2_WINDOW_US)
 			continue;
 		recent++;
+		rssi_sum += (double)h->rssi_db;
+		if (h->t_us < first_t)
+			first_t = h->t_us;
 		if (h->t_us >= last_t) {
 			last_t = h->t_us;
 			last_f = h->freq_mhz;
@@ -331,7 +395,32 @@ static int c2_band_active(const struct fpv_c2_band *cb, double now_us,
 		*out_hops = recent;
 	if (out_freq_mhz)
 		*out_freq_mhz = last_f;
-	/* Require >= 4 hops across >= 3 distinct frequencies so random spikes never fake C2 pairing. */
+
+	if (band == 0) {
+		if (recent < 6 || n_bins < 4)
+			return 0;
+		/* Immediate instantaneous-rate saturation guard (zero startup race before 250 ms). */
+		double span_s = last_t > first_t ? (last_t - first_t) * 1e-6 : 0.0;
+
+		if (span_s < 0.005 || ((double)(recent - 1) / span_s) > 220.0)
+			return 0;
+		/* Single RC controller FHSS hops exhibit consistent RSSI (<= 8 dB MAD). */
+		double mean_rssi = rssi_sum / (double)recent;
+		double mad_sum = 0.0;
+
+		for (int i = 0; i < cb->count; i++) {
+			const struct fpv_c2_hop *h = &cb->hops[i];
+
+			if (now_us >= h->t_us && now_us - h->t_us > FPV_C2_WINDOW_US)
+				continue;
+			mad_sum += fabs((double)h->rssi_db - mean_rssi);
+		}
+		if (mad_sum / (double)recent > 8.0)
+			return 0;
+		return 1;
+	}
+
+	/* Band 1 (5.8 GHz): require >= 4 hops across >= 3 distinct frequencies. */
 	return recent >= 4 && n_bins >= 3;
 }
 
@@ -405,7 +494,7 @@ static int classify_slot_locked(struct fpv_links *fl, struct fpv_link_slot *s, d
 
 	uint32_t c2_hops = 0;
 	double c2_freq = 0.0;
-	int has_c2 = c2_band_active(&fl->c2[s->band], now_us, &c2_hops, &c2_freq);
+	int has_c2 = c2_band_active(&fl->c2[s->band], s->band, now_us, &c2_hops, &c2_freq);
 	int has_did = fl->last_droneid_t_us[s->band] > 0.0 &&
 		      now_us >= fl->last_droneid_t_us[s->band] &&
 		      (now_us - fl->last_droneid_t_us[s->band]) <= FPV_DID_WINDOW_US;
@@ -455,9 +544,17 @@ static int classify_slot_locked(struct fpv_links *fl, struct fpv_link_slot *s, d
 			conf += 4;
 	}
 	/* 3. DJI OcuSync O3 / O4: 10/20/40 MHz flat-top OFDM (+ 1.4 MHz C2 pairing or 40 MHz or DroneID). */
-	else if (flat_top && bw10_mhz >= 7.5 && bw10_mhz <= 46.0 && duty >= 12.0 &&
-		 (bw10_mhz >= 31.0 || has_c2 || has_did ||
-		  (s->band == 0 && duty >= 40.0 && !is_wifi_2g4_channel(mhz)))) {
+	else if (flat_top && bw10_mhz >= 7.5 && bw10_mhz <= 46.0 &&
+		 ((s->band == 0 &&
+		   ((has_did && duty >= 12.0) ||
+		    (!is_wifi_2g4_channel(mhz) && duty >= 45.0 &&
+		     (bw10_mhz >= 31.0 || has_c2 || duty >= 55.0)) ||
+		    (is_wifi_2g4_channel(mhz) && has_c2 && duty >= 50.0 &&
+		     span_us >= 1500000.0 && s->obs_count >= 40))) ||
+		  (s->band == 1 &&
+		   ((has_did && duty >= 12.0) ||
+		    (has_c2 && duty >= 18.0) ||
+		    (bw10_mhz >= 31.0 && duty >= (is_wifi_5g_channel(mhz) ? 45.0 : 25.0)))))) {
 		fam = FPV_FAMILY_DJI_O3_O4;
 		dir = has_c2 ? FPV_DIR_DUPLEX : FPV_DIR_DOWNLINK;
 		conf = 70;
@@ -517,7 +614,7 @@ static int classify_slot_locked(struct fpv_links *fl, struct fpv_link_slot *s, d
 
 	int qbw = quantize_bw_mhz(s->bw_10db_ema_hz, fam == FPV_FAMILY_HDZERO);
 
-	if (s->bw_mhz == 0) {
+	if (s->bw_mhz == 0 || !was_confirmed) {
 		s->bw_mhz = qbw;
 		s->bw_prev_mhz = qbw;
 		s->bw_cand_mhz = qbw;
@@ -529,7 +626,7 @@ static int classify_slot_locked(struct fpv_links *fl, struct fpv_link_slot *s, d
 			s->bw_cand_mhz = qbw;
 			s->bw_cand_streak = 1;
 		}
-		if (s->bw_cand_streak >= 3) {
+		if (s->bw_cand_streak >= 5) {
 			s->bw_prev_mhz = s->bw_mhz;
 			s->bw_mhz = qbw;
 			s->bw_changes++;
@@ -636,7 +733,24 @@ static int feed_obs_locked(struct fpv_links *fl, const struct fpv_obs *obs)
 	/* Narrowband 1.4 MHz FHSS C2 uplink observation (0.8..3.6 MHz -10 dB BW w/ Blackman-Harris). */
 	if (obs->bw_10db_hz >= 0.8e6 && obs->bw_10db_hz <= 3.6e6) {
 		if (obs->snr_db >= 6.0f && obs->dur_us >= 150.0 && obs->dur_us <= 3500.0) {
-			c2_band_record(&fl->c2[band], obs->t_us, obs->center_hz * 1e-6, obs->rssi_db);
+			double mhz = obs->center_hz * 1e-6;
+			struct fpv_c2_band *cb = &fl->c2[band];
+
+			c2_note_nb_rate(cb, obs->t_us, mhz);
+			/* On Band 0 (2.4 GHz), ignore BLE advertising channels (2402/2426/2480 MHz),
+			 * non-1.4 MHz widths outside [1.0, 2.8] MHz, and BLE-saturated clutter (>220/s). */
+			if (band == 0 && (is_ble_adv_2g4(mhz) || obs->bw_10db_hz < 1.0e6 ||
+					  obs->bw_10db_hz > 2.8e6 || cb->rate_hz > 220.0)) {
+				fl->rejected_clutter++;
+				return 0;
+			}
+			/* Deduplicate consecutive spectra of the same narrowband burst. */
+			if (cb->last_t_us > 0.0 && obs->t_us >= cb->last_t_us &&
+			    obs->t_us - cb->last_t_us <= 2000.0 &&
+			    fabs(mhz - cb->last_freq_mhz) <= 1.2) {
+				return 0;
+			}
+			c2_band_record(cb, obs->t_us, mhz, obs->rssi_db);
 			fl->c2_hops_total++;
 			/* Re-evaluate wideband slots in this band so newly active C2 pairs immediately. */
 			int changed = 0;

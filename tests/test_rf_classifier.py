@@ -420,6 +420,32 @@ class DroneidFpvLinksE2ETest(unittest.TestCase):
         self.assertEqual(summary['fpv_links_active'], 0)
         self.assertEqual(links_j.get('links', []), [])
 
+    def test_band0_ambient_wifi_and_ble_zero_false_positives(self):
+        # Reproduce live 2.4 GHz indoor clutter (#473): Wi-Fi Ch 1/6 OFDM (~20-30% duty,
+        # fluctuating 10-20 MHz apparent width) + dense ~2,500/s BLE 1-2 MHz bursts -> 0 FPs!
+        lo = 2442e6
+        scene, rng = self._make_scene(0.100, seed=107)
+        wf20 = synth_flat_ofdm_burst(int(round(0.0012 * FS_HZ)), 19.2e6, FS_HZ, rng)
+        wf12 = synth_flat_ofdm_burst(int(round(0.0010 * FS_HZ)), 12.6e6, FS_HZ, rng)
+        # Wi-Fi Ch 1 (2412 MHz) ~20% duty & Ch 6 (2437 MHz) ~28% duty.
+        for k in range(18):
+            b = wf12 if (k % 3 == 0) else wf20
+            mix_at(scene, b, 0.002 + k * 0.0052, FS_HZ, 2412e6, lo, 0.13)
+        for k in range(22):
+            mix_at(scene, wf20, 0.001 + k * 0.0043, FS_HZ, 2437e6, lo, 0.14)
+        # Dense ~2,500/s BLE bursts across 2402-2480 MHz (250 bursts over 100 ms).
+        ble_b = synth_bandlimited_burst(int(round(0.0005 * FS_HZ)), 1.4e6, FS_HZ, rng)
+        for k in range(250):
+            f_hz = [2402e6, 2426e6, 2480e6][k % 3] if (k % 3 == 0) else (2404e6 + ((k * 7) % 74) * 1e6)
+            mix_at(scene, ble_b, 0.0005 + k * 0.00039, FS_HZ, f_hz, lo, float(rng.uniform(0.07, 0.14)))
+        iq = self.tmp / 'band0_ambient_clutter.iq'
+        iq.write_bytes(pack_raw14(scene))
+        summary, links_j, _ = run_replay_and_query_links(
+            DID_BIN, iq, ['--band', '0', '--rate', '160', '--lo', str(int(lo))]
+        )
+        self.assertEqual(summary['fpv_links_active'], 0, links_j)
+        self.assertEqual(links_j.get('links', []), [])
+
 
 @NEEDS_BOTH
 class ElrsRcClassifierE2ETest(unittest.TestCase):
