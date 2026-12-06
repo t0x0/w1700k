@@ -164,6 +164,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── build.py                     # Unified PEP 723 build orchestrator (native Linux or Docker/Podman)
 ├── docs/                        # Centralized project documentation (all guides & hardware notes)
 ├── services/                    # On-unit user-space C11 daemons (cross-compiled to aarch64 musl)
+│   ├── manifest.json            #   Declarative package catalog, dependencies, profiles & SquashFS estimates
 │   ├── common/                  #   Shared radio, GPS, socket server, Viterbi, kissfft & minmea
 │   ├── hub/                     #   w1700k-hubd (Control Hub + CPU/network meter) & w1700k-sdrd
 │   ├── netd/                    #   w1700k-netd (DHCP-first + fallback supervisor + mDNS/LLMNR responder)
@@ -183,7 +184,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── platform/                    # Buildroot rootfs overlay, Linux 6.18, U-Boot, BMT engine, Docker, images
 ├── init/                        # First-time install, SSH OTA flash, paperclip key, NAND backup/restore
 ├── include/                     # Hardware register datasheet headers (include/hw/) & UAPI ioctl ABI
-├── tools/                       # Build helpers, hardware_report.py, sandbox_deploy.py, CI/test reporting, RTL8159, DSP & RF benches
+├── tools/                       # Build helpers, pkg_manager.py, hardware_report.py, sandbox_deploy.py, CI/test reporting, RTL8159, DSP & RF benches
 └── tests/                       # Automated unit, DSP, protocol, loader, and integration test suite
 ```
 
@@ -198,6 +199,11 @@ See [docs/quickstart.md](docs/quickstart.md) for prerequisites, OS-specific inst
 uv run build.py
 # Or include the opt-in full-duplex 3-band TX SDR service (silent on boot, loopback default):
 uv run build.py --with-tx
+# Or select a mission profile / specific services to keep SquashFS headroom & OTA rollback margin:
+uv run build.py --list-packages
+uv run build.py --profile counter-uas sdr rootfs images
+uv run tools/sandbox_deploy.py packages budget --profile counter-uas
+uv run tools/sandbox_deploy.py pack --profile counter-uas --prune-unselected
 
 # 2. First-time install from stock (backs up NAND & calibration EEPROM first):
 uv run init/install.py

@@ -173,6 +173,26 @@ def tx():
 RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
+TARGET_TO_STEP = {'esb-video': 'esb_video'}
+
+
+def _selected_default_steps(with_tx=False):
+    pkg_env = os.environ.get('W1700K_PACKAGES', '').strip()
+    if not pkg_env:
+        return list(STEPS) if with_tx else list(RX_STEPS)
+    import pkg_manager
+    selection = pkg_manager.resolve_selection(
+        selected_ids=pkg_env.split(','),
+        with_tx=True if with_tx else False,
+    )
+    if not selection.ok:
+        raise cbuild.BuildFailed('package selection conflicts: ' + '; '.join(selection.conflicts))
+    steps = ['module', 'clients']
+    for target in pkg_manager.selected_build_targets(selection.resolved):
+        step = TARGET_TO_STEP.get(target, target)
+        if step in STEPS and step not in steps:
+            steps.append(step)
+    return steps
 
 
 def main(argv=None):
@@ -186,11 +206,11 @@ def main(argv=None):
     if unknown:
         parser.error('unknown step: ' + ', '.join(unknown))
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
-    default_steps = list(STEPS) if with_tx else list(RX_STEPS)
     try:
+        default_steps = _selected_default_steps(with_tx=with_tx)
         for step in args.steps or default_steps:
             STEPS[step]()
-    except cbuild.BuildFailed as error:
+    except (cbuild.BuildFailed, ValueError) as error:
         print(f'platform/linux/sdr.py: {error}', file=sys.stderr)
         return 1
     return 0

@@ -11,6 +11,11 @@
 
     uv run build.py                 build the receive-only image & tools (default, no TX)
     uv run build.py --with-tx       build everything including the opt-in 3-band TX SDR service
+    uv run build.py --profile counter-uas
+                                    build a named service profile from services/manifest.json
+    uv run build.py --packages sniffer,sigwatch --exclude-packages esb-video
+                                    select or exclude optional on-unit services
+    uv run build.py --list-packages list declarative packages, profiles, and SquashFS estimates
     uv run build.py check           run the test suite; its report is tests/build/report.html
     uv run build.py firmware host   only these (and what they need)
     uv run build.py --list          the targets
@@ -135,14 +140,76 @@ class Failed(RuntimeError):
     pass
 
 
-def order(targets, with_tx=False):
+SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub', 'tx')
+
+
+def _load_pkg_manager():
+    """Lazy-load tools/pkg_manager.py so standalone copies of build.py still run without tools/."""
+    tools_dir = str(ROOT / 'tools')
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import pkg_manager
+    except ImportError as exc:
+        raise Failed(f'package management requires tools/pkg_manager.py: {exc}') from exc
+    return pkg_manager
+
+
+def _resolve_package_selection(packages=None, exclude_packages=None, profile=None, with_tx=False,
+                               explicit_with_tx=False, explicit_without_tx=False):
+    """Resolve optional --packages / --exclude-packages / --profile flags."""
+    if not packages and not exclude_packages and not profile:
+        return None, None, None
+    pm = _load_pkg_manager()
+    tx_arg = True if explicit_with_tx else (False if explicit_without_tx else None)
+    try:
+        selection = pm.resolve_selection(
+            selected_ids=packages,
+            profile=profile,
+            exclude_ids=exclude_packages,
+            with_tx=tx_arg,
+        )
+        budget = pm.estimate_squashfs_budget(selection.resolved, built_dir=ROOT)
+    except pm.PackageError as exc:
+        raise Failed(str(exc)) from exc
+    if not selection.ok:
+        raise Failed('package selection conflicts: ' + '; '.join(selection.conflicts))
+    if selection.requires_tx and not with_tx:
+        raise Failed('package "tx" requires --with-tx (default builds are receive-only)')
+    mf = pm.load_manifest()
+    unimplemented = [pid for pid in selection.resolved if not mf.packages[pid].is_implemented]
+    if unimplemented:
+        raise Failed(
+            'cannot build planned (not yet implemented) package(s): ' + ', '.join(unimplemented)
+        )
+    if not budget.within_cap:
+        raise Failed(
+            f'projected SquashFS {budget.projected_bytes:,} B exceeds {budget.hard_limit_bytes:,} B hard cap'
+        )
+    if budget.status == 'rollback_warn':
+        print(
+            f'build.py: warning: projected SquashFS {budget.projected_bytes:,} B exceeds '
+            f'{budget.rollback_safe_bytes:,} B rollback-safe threshold',
+            file=sys.stderr,
+        )
+    for warning in selection.warnings:
+        print(f'build.py: warning: {warning}', file=sys.stderr)
+    service_targets = tuple(t for t in pm.selected_build_targets(selection.resolved, mf) if t in TARGETS)
+    return selection, budget, service_targets
+
+
+def order(targets, with_tx=False, selected_service_targets=None):
     """`targets` and everything they need, each once, what is needed first."""
     out = []
 
     def visit(name):
         needs = TARGETS[name][0]
-        if name == 'all' and with_tx:
-            needs = (*needs, 'tx')
+        if name == 'all':
+            if selected_service_targets is not None:
+                base_needs = tuple(n for n in needs if n not in SERVICE_TARGETS)
+                needs = (*base_needs, *selected_service_targets)
+            elif with_tx:
+                needs = (*needs, 'tx')
         for needed in needs:
             visit(needed)
         if name not in out:
@@ -189,9 +256,9 @@ def remove(paths):
         _rmtree(ROOT / path)
 
 
-def build(targets, env, with_tx=False):
+def build(targets, env, with_tx=False, selected_service_targets=None):
     tx_flag = '--with-tx' if with_tx else '--without-tx'
-    for target in order(targets, with_tx=with_tx):
+    for target in order(targets, with_tx=with_tx, selected_service_targets=selected_service_targets):
         if target == 'clean':
             remove(CLEAN)
         elif target == 'distclean':
@@ -316,7 +383,8 @@ def image_tag():
     return f'{IMAGE}:{hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:12]}'
 
 
-def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False, userns=None):
+def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False, userns=None,
+                      packages=None, exclude_packages=None, profile=None):
     """The command that runs `targets` in the container."""
     command = [tool, 'run', '--rm', '--init', '-v', f'{ROOT}:{INSIDE_SOURCE}', '-v', f'{VOLUME}:{INSIDE_WORK}',
                '-e', f'HOME={INSIDE_WORK}/home']
@@ -327,7 +395,8 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
     if posix_user is not None:                  # what it writes back is then the user's, not root's
         command += ['--user', posix_user]
     forward = ['JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
-               'W1700K_UNIT', 'W1700K_OPENWRT_GIT', 'SOURCE_DATE_EPOCH']
+               'W1700K_UNIT', 'W1700K_OPENWRT_GIT', 'SOURCE_DATE_EPOCH',
+               'W1700K_PACKAGES', 'W1700K_PROFILE']
     for name in forward:
         if name in os.environ:
             command += ['-e', name]
@@ -341,6 +410,12 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
         command += ['--jobs', str(jobs)]
     if with_tx:
         command.append('--with-tx')
+    if profile:
+        command += ['--profile', profile]
+    for pkg in (packages or ()):
+        command += ['--packages', pkg]
+    for pkg in (exclude_packages or ()):
+        command += ['--exclude-packages', pkg]
     return command + list(targets)
 
 
@@ -348,7 +423,7 @@ def volume_exists(tool):
     return subprocess.run([tool, 'volume', 'inspect', VOLUME], capture_output=True).returncode == 0
 
 
-def in_container(targets, jobs, with_tx=False):
+def in_container(targets, jobs, with_tx=False, packages=None, exclude_packages=None, profile=None):
     tool = engine()
     tag = image_tag()
     if subprocess.run([tool, 'image', 'inspect', tag], capture_output=True).returncode:
@@ -361,14 +436,15 @@ def in_container(targets, jobs, with_tx=False):
         user = f'{os.getuid()}:{os.getgid()}'
         if _is_podman(tool) and os.getuid() != 0:
             userns = 'keep-id'
-    command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx, userns=userns)
+    command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx, userns=userns,
+                                packages=packages, exclude_packages=exclude_packages, profile=profile)
     if subprocess.run(command).returncode:
         raise Failed('the build in the container failed')
 
 
 # ---- inside: copy in, build, copy out --------------------------------------------------------
 
-def inside(targets, jobs, with_tx=False):
+def inside(targets, jobs, with_tx=False, packages=None, exclude_packages=None, profile=None):
     """In the container: the checkout (mounted at /src) is copied into the volume, built there
     (a Linux filesystem, with the modes and the letter cases the build needs), and what was
     built is copied back."""
@@ -377,7 +453,14 @@ def inside(targets, jobs, with_tx=False):
     copied, removed = mirror(INSIDE_SOURCE, tree)
     print(f'build.py: {copied} files into the build tree, {removed} removed', flush=True)
     tx_arg = ['--with-tx'] if with_tx else ['--without-tx']
-    command = [sys.executable, str(tree / 'build.py'), '--native', *tx_arg,
+    pkg_args = []
+    if profile:
+        pkg_args += ['--profile', profile]
+    for pkg in (packages or ()):
+        pkg_args += ['--packages', pkg]
+    for pkg in (exclude_packages or ()):
+        pkg_args += ['--exclude-packages', pkg]
+    command = [sys.executable, str(tree / 'build.py'), '--native', *tx_arg, *pkg_args,
                *(['--jobs', str(jobs)] if jobs else []), *targets]
     status = subprocess.run(command, cwd=tree).returncode
     files = export(tree, INSIDE_SOURCE)
@@ -391,6 +474,14 @@ def main(argv=None):
     parser.add_argument('targets', nargs='*', metavar='TARGET', help='what to build (default: all)')
     parser.add_argument('--jobs', '-j', type=int, help='parallel compile jobs (default: JOBS, or all CPUs)')
     parser.add_argument('--list', action='store_true', help='print the targets and what each needs')
+    parser.add_argument('--list-packages', action='store_true',
+                        help='print the declarative package catalog, built-in profiles, and SquashFS estimates')
+    parser.add_argument('--packages', action='append', default=None, metavar='PKG[,PKG...]',
+                        help='select specific service packages (comma-separated or repeatable; dependencies auto-added)')
+    parser.add_argument('--exclude-packages', action='append', default=None, metavar='PKG[,PKG...]',
+                        help='exclude optional service packages from the selected set')
+    parser.add_argument('--profile', default=None, metavar='PROFILE',
+                        help='select a named package profile from services/manifest.json')
     tx_mode = parser.add_mutually_exclusive_group()
     tx_mode.add_argument('--with-tx', action='store_true',
                          help='include the 3-band TX SDR service (services/tx) in sdr, rootfs, images, and all')
@@ -402,6 +493,14 @@ def main(argv=None):
     where.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
+    if args.list_packages:
+        try:
+            pm = _load_pkg_manager()
+            print(pm.format_packages_table(include_planned=True))
+            return 0
+        except Failed as failure:
+            print(f'build.py: {failure}', file=sys.stderr)
+            return 1
     if args.list:
         for name, (needs, _) in TARGETS.items():
             if name == 'all' and with_tx:
@@ -418,13 +517,30 @@ def main(argv=None):
     if args.jobs:
         env['JOBS'] = str(args.jobs)
     try:
+        selection, _budget, selected_service_targets = _resolve_package_selection(
+            packages=args.packages,
+            exclude_packages=args.exclude_packages,
+            profile=args.profile,
+            with_tx=with_tx,
+            explicit_with_tx=args.with_tx,
+            explicit_without_tx=args.without_tx,
+        )
+        if selection is not None:
+            env['W1700K_PACKAGES'] = ','.join(selection.resolved)
+            if selection.profile:
+                env['W1700K_PROFILE'] = selection.profile
+            else:
+                env.pop('W1700K_PROFILE', None)
         if args.inside:
-            inside(targets, args.jobs, with_tx=with_tx)
+            inside(targets, args.jobs, with_tx=with_tx,
+                   packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
             return 0
         # Where each target given runs: in the container when asked to, or when this is not
         # Linux and the target or something it needs builds on Linux only.
         elsewhere = not args.native and (args.docker or platform.system() != 'Linux')
-        contained = [t for t in targets if elsewhere and (args.docker or set(order([t], with_tx=with_tx)) & LINUX_ONLY)]
+        contained = [t for t in targets if elsewhere and (
+            args.docker or set(order([t], with_tx=with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
+        )]
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:
             # the container's tree is build output too
@@ -439,10 +555,11 @@ def main(argv=None):
                     in_container(['clean'], args.jobs, with_tx=with_tx)
             contained = [t for t in contained if t not in cleaning]
         if contained:
-            in_container(contained, args.jobs, with_tx=with_tx)
+            in_container(contained, args.jobs, with_tx=with_tx,
+                         packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
         here = [t for t in targets if t not in contained]
         if here:
-            build(here, env, with_tx=with_tx)
+            build(here, env, with_tx=with_tx, selected_service_targets=selected_service_targets)
     except Failed as failure:
         print(f'build.py: {failure}', file=sys.stderr)
         return 1

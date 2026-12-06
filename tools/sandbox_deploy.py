@@ -20,10 +20,12 @@ can be staged or flashed:
   5. Verifies remote SHA-256 after upload, stages cleanly, reboots, and confirms.
 
 Usage:
-    uv run tools/sandbox_deploy.py build [spectrum hub ...]
-    uv run tools/sandbox_deploy.py pack
+    uv run tools/sandbox_deploy.py build [spectrum hub ...] [--profile NAME | --packages A,B]
+    uv run tools/sandbox_deploy.py pack [--profile NAME | --packages A,B] [--prune-unselected]
     uv run tools/sandbox_deploy.py push [--ip 10.77.0.1] [--key .ssh/id_ed25519]
-    uv run tools/sandbox_deploy.py all [spectrum hub ...]   # build + pack + push
+    uv run tools/sandbox_deploy.py all [spectrum hub ...] [--profile NAME] [--prune-unselected]
+    uv run tools/sandbox_deploy.py packages list [--include-planned] [--json]
+    uv run tools/sandbox_deploy.py packages budget [--profile NAME | --packages A,B] [--json]
 """
 import argparse
 import hashlib
@@ -42,7 +44,17 @@ except ImportError:
     paramiko = None
 
 ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+import pkg_manager  # noqa: E402
+
 ROOTFS_LIMIT = 7_618_560
+NEVER_OVERWRITE_OVERLAY = frozenset({
+    'root/.ssh/authorized_keys',
+    'etc/w1700k/network.conf',
+    'etc/w1700k/sniffer.conf',
+})
 
 DEFAULT_SCRATCH = Path(
     os.environ.get('W1700K_SANDBOX_SCRATCH')
@@ -217,12 +229,78 @@ def pack_firmware(unit_dir):
     (dst_dir / 'firmware.json').chmod(0o644)
 
 
-def cmd_build(names, with_tx=False):
+def _resolve_deploy_selection(
+    packages=None,
+    exclude_packages=None,
+    profile=None,
+    with_tx=False,
+    explicit_with_tx=False,
+    explicit_without_tx=False,
+    require_implemented=True,
+):
+    """Resolve optional package selection flags for build/pack/push."""
+    if not packages and not exclude_packages and not profile:
+        return None, None, None
+    mf = pkg_manager.load_manifest()
+    tx_arg = True if explicit_with_tx else (False if explicit_without_tx else None)
+    try:
+        selection = pkg_manager.resolve_selection(
+            selected_ids=packages,
+            profile=profile,
+            exclude_ids=exclude_packages,
+            manifest=mf,
+            with_tx=tx_arg,
+        )
+        budget = pkg_manager.estimate_squashfs_budget(selection.resolved, built_dir=ROOT, manifest=mf)
+    except pkg_manager.PackageError as exc:
+        raise SystemExit(f'Package selection error: {exc}') from exc
+    if not selection.ok:
+        raise SystemExit('Package selection conflicts: ' + '; '.join(selection.conflicts))
+    if selection.requires_tx and not with_tx:
+        raise SystemExit('Service "tx" requires --with-tx (default builds are receive-only).')
+    if require_implemented:
+        planned = [pid for pid in selection.resolved if not mf.packages[pid].is_implemented]
+        if planned:
+            raise SystemExit('Cannot build/pack planned (not yet implemented) package(s): ' + ', '.join(planned))
+    for warn in selection.warnings:
+        print(f'WARNING: {warn}', file=sys.stderr)
+    return mf, selection, budget
+
+
+def cmd_build(
+    names,
+    with_tx=False,
+    *,
+    packages=None,
+    exclude_packages=None,
+    profile=None,
+    explicit_with_tx=False,
+    explicit_without_tx=False,
+):
     active = SERVICES if with_tx else RX_SERVICES
-    default_targets = (['firmware'] if (ROOT / 'firmware/build.py').is_file() else []) + [
-        k for k in active if (ROOT / active[k][0]).is_file()
-    ]
-    targets = names or default_targets
+    mf, selection, _ = _resolve_deploy_selection(
+        packages=packages,
+        exclude_packages=exclude_packages,
+        profile=profile,
+        with_tx=with_tx,
+        explicit_with_tx=explicit_with_tx,
+        explicit_without_tx=explicit_without_tx,
+        require_implemented=True,
+    )
+    if selection is not None:
+        sel_targets = [t for t in pkg_manager.selected_build_targets(selection.resolved, mf) if t in SERVICES]
+        if names:
+            targets = list(names)
+            for t in sel_targets:
+                if t not in targets:
+                    targets.append(t)
+        else:
+            targets = (['firmware'] if (ROOT / 'firmware/build.py').is_file() else []) + sel_targets
+    else:
+        default_targets = (['firmware'] if (ROOT / 'firmware/build.py').is_file() else []) + [
+            k for k in active if (ROOT / active[k][0]).is_file()
+        ]
+        targets = names or default_targets
     valid_choices = ['firmware', *SERVICES]
     for name in targets:
         if name == 'firmware':
@@ -283,7 +361,17 @@ def _drain_channel(ch):
     return rc, b''.join(out_chunks).decode(errors='replace'), b''.join(err_chunks).decode(errors='replace')
 
 
-def cmd_pack(scratch, with_tx=False):
+def cmd_pack(
+    scratch,
+    with_tx=False,
+    *,
+    packages=None,
+    exclude_packages=None,
+    profile=None,
+    prune_unselected=False,
+    explicit_with_tx=False,
+    explicit_without_tx=False,
+):
     if os.name != 'posix':
         raise SystemExit(
             'SAFETY ABORT: SquashFS packing requires POSIX (Windows NTFS cannot preserve Linux modes/symlinks); '
@@ -295,6 +383,23 @@ def cmd_pack(scratch, with_tx=False):
     unit_dir = scratch / 'rootfs_new_unit'
     prov = scratch / 'provision'
     out = prov / 'rootfs-10.77.0.1.squashfs'
+
+    mf, selection, budget = _resolve_deploy_selection(
+        packages=packages,
+        exclude_packages=exclude_packages,
+        profile=profile,
+        with_tx=with_tx,
+        explicit_with_tx=explicit_with_tx,
+        explicit_without_tx=explicit_without_tx,
+        require_implemented=True,
+    )
+    if selection is None and prune_unselected:
+        mf = pkg_manager.load_manifest()
+        selection = pkg_manager.resolve_selection(
+            with_tx=True if with_tx else False,
+            manifest=mf,
+        )
+        budget = pkg_manager.estimate_squashfs_budget(selection.resolved, built_dir=ROOT, manifest=mf)
 
     for req in (unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
         if not req.exists():
@@ -308,38 +413,87 @@ def cmd_pack(scratch, with_tx=False):
     # Copy built radio firmware set (if firmware/build/firmware.json exists)
     pack_firmware(unit_dir)
 
-    # Copy all built unit binaries that exist (respecting --with-tx / --without-tx)
-    active = SERVICES if with_tx else RX_SERVICES
-    for _, (_, bins) in active.items():
-        for b in bins:
-            src = ROOT / b
+    ov = ROOT / 'platform/rootfs/overlay'
+    if selection is None:
+        # Copy all built unit binaries that exist (respecting --with-tx / --without-tx)
+        active = SERVICES if with_tx else RX_SERVICES
+        for _, (_, bins) in active.items():
+            for b in bins:
+                src = ROOT / b
+                if src.is_file():
+                    dst = unit_dir / 'usr/sbin' / src.name
+                    shutil.copy2(src, dst)
+                    dst.chmod(0o755)
+
+        # Copy overlay scripts, configs, and inittab (never overwriting unit's network.conf / sniffer.conf / SSH keys)
+        scripts = OVERLAY_SCRIPTS + (TX_OVERLAY_SCRIPTS if with_tx else ())
+        confs = OVERLAY_CONFS + (TX_OVERLAY_CONFS if with_tx else ())
+        for s in scripts:
+            src = ov / 'usr/sbin' / s
             if src.is_file():
-                dst = unit_dir / 'usr/sbin' / src.name
+                dst = unit_dir / 'usr/sbin' / s
                 shutil.copy2(src, dst)
                 dst.chmod(0o755)
+        for c in confs:
+            src = ov / 'etc/w1700k' / c
+            if src.is_file():
+                dst = unit_dir / 'etc/w1700k' / c
+                shutil.copy2(src, dst)
+                dst.chmod(0o644)
+    else:
+        # Selective package mode: copy only binaries and overlay files for resolved packages
+        for pid in selection.resolved:
+            pkg = mf.packages[pid]
+            for art in pkg.built_artifacts:
+                src = ROOT / art
+                if src.is_file():
+                    dst = unit_dir / 'usr/sbin' / src.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    dst.chmod(0o755)
+            for rel in pkg.overlay_files:
+                if rel in NEVER_OVERWRITE_OVERLAY or rel == 'etc/inittab':
+                    continue
+                src = ov / rel
+                if src.is_file():
+                    dst = unit_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    dst.chmod(0o755 if rel.startswith(('usr/sbin/', 'etc/init.d/')) else 0o644)
 
-    # Copy overlay scripts, configs, and inittab (never overwriting unit's network.conf / sniffer.conf / SSH keys)
-    ov = ROOT / 'platform/rootfs/overlay'
-    scripts = OVERLAY_SCRIPTS + (TX_OVERLAY_SCRIPTS if with_tx else ())
-    confs = OVERLAY_CONFS + (TX_OVERLAY_CONFS if with_tx else ())
-    for s in scripts:
-        src = ov / 'usr/sbin' / s
-        if src.is_file():
-            dst = unit_dir / 'usr/sbin' / s
-            shutil.copy2(src, dst)
-            dst.chmod(0o755)
-    for c in confs:
-        src = ov / 'etc/w1700k' / c
-        if src.is_file():
-            dst = unit_dir / 'etc/w1700k' / c
-            shutil.copy2(src, dst)
-            dst.chmod(0o644)
     inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
     if not with_tx:
         inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]
         for stale in ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
             (unit_dir / stale).unlink(missing_ok=True)
+    if selection is not None and not prune_unselected:
+        selected_set = set(selection.resolved)
+        missing_inittab = set()
+        for pkg in mf.packages.values():
+            if pkg.required or pkg.id in selected_set:
+                continue
+            scripts_in_pkg = [p for p in pkg.overlay_files if p.startswith('usr/sbin/')]
+            if scripts_in_pkg and not any((unit_dir / s).exists() for s in scripts_in_pkg):
+                missing_inittab.update(e.strip() for e in pkg.inittab_entries)
+        if missing_inittab:
+            inittab_lines = [ln for ln in inittab_lines if ln.strip() not in missing_inittab]
     (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n', encoding='utf-8', newline='\n')
+
+    if selection is not None:
+        apply_res = pkg_manager.apply_rootfs_selection(
+            unit_dir,
+            selection.resolved,
+            manifest=mf,
+            prune_unselected=prune_unselected,
+            profile=selection.profile,
+            budget=budget,
+        )
+        for warn in apply_res.warnings:
+            print(f'WARNING: {warn}', file=sys.stderr)
+        print(
+            f'PACKAGE SELECTION: {len(apply_res.installed_packages)} installed'
+            + (f', {len(apply_res.removed_files)} pruned file(s)' if prune_unselected else ' (prune disabled)')
+        )
 
     # Ensure provisioned unit credentials are intact in staging tree
     for rel, prov_name, mode in PROVISIONED_FILES:
@@ -361,6 +515,10 @@ def cmd_pack(scratch, with_tx=False):
 
     print(f'PACK OK: {out}')
     print(f'  size:   {len(data):,} / {ROOTFS_LIMIT:,} B ({100.0 * len(data) / ROOTFS_LIMIT:.1f}%, free {ROOTFS_LIMIT - len(data):,} B)')
+    if len(data) > pkg_manager.ROLLBACK_SAFE_BYTES:
+        print(
+            f'  notice: size exceeds {pkg_manager.ROLLBACK_SAFE_BYTES:,} B W25N04LV automatic rollback threshold'
+        )
     print(f'  sha256: {sha}')
     print('  owner:  100% root/root verified')
     return out, sha
@@ -471,11 +629,55 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
     raise SystemExit('Timed out waiting for unit to come back after reboot')
 
 
+def cmd_packages(args, explicit_with_tx=False, explicit_without_tx=False):
+    mf = pkg_manager.load_manifest()
+    if args.pkg_cmd == 'list':
+        pkgs = pkg_manager.list_packages(mf, include_planned=args.include_planned, category=args.category)
+        if args.as_json:
+            print(json.dumps({
+                'packages': [p.to_dict() for p in pkgs],
+                'profiles': [p.to_dict() for p in pkg_manager.list_profiles(mf)],
+            }, indent=2))
+        else:
+            print(pkg_manager.format_packages_table(mf, include_planned=args.include_planned))
+        return 0
+    if args.pkg_cmd == 'budget':
+        tx_arg = True if explicit_with_tx else (False if explicit_without_tx else None)
+        try:
+            selection = pkg_manager.resolve_selection(
+                selected_ids=args.packages,
+                profile=args.profile,
+                exclude_ids=args.exclude_packages,
+                manifest=mf,
+                with_tx=tx_arg,
+            )
+            report = pkg_manager.estimate_squashfs_budget(
+                selection.resolved,
+                base_bytes=args.base_bytes,
+                built_dir=args.built_dir or ROOT,
+                manifest=mf,
+            )
+        except pkg_manager.PackageError as exc:
+            raise SystemExit(f'Package budget error: {exc}') from exc
+        if args.as_json:
+            print(json.dumps({'selection': selection.to_dict(), 'budget': report.to_dict()}, indent=2))
+        else:
+            print(pkg_manager.format_budget_report(report, selection))
+        if not selection.ok or not report.within_cap:
+            raise SystemExit(2)
+        return 0
+    raise SystemExit(f'Unknown packages subcommand: {args.pkg_cmd}')
+
+
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--scratch', type=Path, default=argparse.SUPPRESS)
     common.add_argument('--ip', default=argparse.SUPPRESS)
     common.add_argument('--key', type=Path, default=argparse.SUPPRESS)
+    common.add_argument('--packages', action='append', default=argparse.SUPPRESS)
+    common.add_argument('--exclude-packages', action='append', default=argparse.SUPPRESS)
+    common.add_argument('--profile', default=argparse.SUPPRESS)
+    common.add_argument('--prune-unselected', action='store_true', default=argparse.SUPPRESS)
     common_tx = common.add_mutually_exclusive_group()
     common_tx.add_argument('--with-tx', action='store_true', default=argparse.SUPPRESS)
     common_tx.add_argument('--without-tx', action='store_true', default=argparse.SUPPRESS)
@@ -484,6 +686,14 @@ def main(argv=None):
     p.add_argument('--scratch', type=Path, default=DEFAULT_SCRATCH)
     p.add_argument('--ip', default='10.77.0.1')
     p.add_argument('--key', type=Path, default=default_key_path())
+    p.add_argument('--packages', action='append', default=None, metavar='PKG[,PKG...]',
+                   help='Select specific service packages from services/manifest.json')
+    p.add_argument('--exclude-packages', action='append', default=None, metavar='PKG[,PKG...]',
+                   help='Exclude optional service packages from the selected set')
+    p.add_argument('--profile', default=None, metavar='PROFILE',
+                   help='Select a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, full)')
+    p.add_argument('--prune-unselected', action='store_true', default=False,
+                   help='Prune unselected optional service binaries/scripts/inittab lines when packing')
     tx_mode = p.add_mutually_exclusive_group()
     tx_mode.add_argument('--with-tx', action='store_true', default=False,
                          help='Include opt-in TX service (w1700k-txd / w1700k-tx); omitted by default')
@@ -503,19 +713,41 @@ def main(argv=None):
     pa.add_argument('services', nargs='*')
     pa.add_argument('--no-reboot', action='store_true')
 
+    ppkg = sub.add_parser('packages', parents=[common], help='Inspect declarative package catalog and SquashFS budgets')
+    pkg_sub = ppkg.add_subparsers(dest='pkg_cmd', required=True)
+    ppl = pkg_sub.add_parser('list', parents=[common], help='List available packages and built-in profiles')
+    ppl.add_argument('--include-planned', action='store_true', help='Include planned roadmap packages')
+    ppl.add_argument('--category', default=None, help='Filter packages by category')
+    ppl.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON')
+
+    ppb = pkg_sub.add_parser('budget', parents=[common], help='Compute SquashFS size budget for a package selection')
+    ppb.add_argument('--built-dir', type=Path, default=None, help='Directory to scan for built unit binaries')
+    ppb.add_argument('--base-bytes', type=int, default=None, help='Override base OS compressed bytes')
+    ppb.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON')
+
     args = p.parse_args(argv)
     if args.with_tx and args.without_tx:
         p.error('--with-tx and --without-tx cannot be used together')
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
-    if args.cmd == 'build':
-        cmd_build(args.services, with_tx=with_tx)
+    pkg_kwargs = {
+        'packages': args.packages,
+        'exclude_packages': args.exclude_packages,
+        'profile': args.profile,
+        'explicit_with_tx': args.with_tx,
+        'explicit_without_tx': args.without_tx,
+    }
+    if args.cmd == 'packages':
+        cmd_packages(args, explicit_with_tx=args.with_tx, explicit_without_tx=args.without_tx)
+    elif args.cmd == 'build':
+        cmd_build(args.services, with_tx=with_tx, **pkg_kwargs)
     elif args.cmd == 'pack':
-        cmd_pack(args.scratch, with_tx=with_tx)
+        cmd_pack(args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected, **pkg_kwargs)
     elif args.cmd == 'push':
+        _resolve_deploy_selection(with_tx=with_tx, require_implemented=True, **pkg_kwargs)
         cmd_push(args.scratch, args.ip, args.key, no_reboot=args.no_reboot)
     elif args.cmd == 'all':
-        cmd_build(args.services, with_tx=with_tx)
-        cmd_pack(args.scratch, with_tx=with_tx)
+        cmd_build(args.services, with_tx=with_tx, **pkg_kwargs)
+        cmd_pack(args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected, **pkg_kwargs)
         cmd_push(args.scratch, args.ip, args.key, no_reboot=args.no_reboot)
 
 

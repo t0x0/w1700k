@@ -182,12 +182,62 @@ def firmware_files(directory=FIRMWARE):
     return files
 
 
-def overlay_files(with_sdr, with_tx=False):
+def _pkg_filter(with_tx=False, selected_packages=None):
+    """Return `(pkg_manager, manifest, selection)` when package selection is active, else None."""
+    pkg_list = selected_packages
+    if pkg_list is None:
+        env_val = os.environ.get('W1700K_PACKAGES', '').strip()
+        if not env_val:
+            return None
+        pkg_list = env_val.split(',')
+    tools_dir = str(ROOT / 'tools')
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import pkg_manager
+    mf = pkg_manager.load_manifest()
+    selection = pkg_manager.resolve_selection(
+        selected_ids=pkg_list,
+        with_tx=True if with_tx else False,
+        manifest=mf,
+    )
+    require(selection.ok, 'package selection conflicts: ' + '; '.join(selection.conflicts))
+    return pkg_manager, mf, selection
+
+
+def overlay_files(with_sdr, with_tx=False, selected_packages=None):
     """Every overlay file as {relative path: (bytes, mode)}.
 
     When `with_tx` is False (the default RX-only build path), the TX wrapper,
     TX config, TX daemon, and the w1700k-tx line in /etc/inittab are omitted.
+    When `selected_packages` (or `W1700K_PACKAGES`) is set, unselected optional
+    service binaries, wrappers, configs, and inittab lines are omitted and
+    `/etc/w1700k/packages.json` is written.
     """
+    pkg_ctx = _pkg_filter(with_tx=with_tx, selected_packages=selected_packages)
+    omit_overlay = set()
+    omit_inittab = set()
+    installed_set = None
+    if pkg_ctx is not None:
+        pm, mf, selection = pkg_ctx
+        installed_set = set(selection.resolved)
+        claimed = set()
+        protected_inittab = set()
+        for pid in installed_set:
+            pkg = mf.packages[pid]
+            claimed.update(pkg.binaries)
+            claimed.update(pkg.overlay_files)
+            protected_inittab.update(ln.strip() for ln in pkg.inittab_entries)
+        for pkg in mf.packages.values():
+            if pkg.required or pkg.id in installed_set:
+                continue
+            for rel in (*pkg.binaries, *pkg.overlay_files):
+                if not pm._is_protected_path(rel, claimed):
+                    omit_overlay.add(rel)
+            for ln in pkg.inittab_entries:
+                stripped = ln.strip()
+                if stripped and not pm._is_protected_inittab_line(stripped, protected_inittab):
+                    omit_inittab.add(stripped)
+
     files = {}
     templates = UNIT / 'overlay'
     for path in sorted(templates.rglob('*')):
@@ -195,17 +245,57 @@ def overlay_files(with_sdr, with_tx=False):
             name = path.relative_to(templates).as_posix()
             if not with_tx and name in TX_OVERLAY_FILES:
                 continue
+            if name in omit_overlay:
+                continue
             data = path.read_bytes()
-            if not with_tx and name == 'etc/inittab':
-                lines = [line for line in data.decode().splitlines(keepends=True)
-                         if line.strip() != TX_INITTAB_LINE]
+            if name == 'etc/inittab' and (not with_tx or omit_inittab):
+                lines = [
+                    line for line in data.decode().splitlines(keepends=True)
+                    if (with_tx or line.strip() != TX_INITTAB_LINE) and line.strip() not in omit_inittab
+                ]
                 data = ''.join(lines).encode()
             files[name] = (data, overlay_mode(name))
     files['etc/fw_env.config'] = (fw_env_config().encode(), 0o644)
+    if pkg_ctx is not None:
+        pm, mf, selection = pkg_ctx
+        budget = pm.estimate_squashfs_budget(selection.resolved, built_dir=ROOT, manifest=mf)
+        stamp = {
+            'schema': 1,
+            'profile': os.environ.get('W1700K_PROFILE') or None,
+            'packages': list(selection.resolved),
+            'pruned_packages': [
+                pkg.id for pkg in mf.packages.values()
+                if not pkg.required and pkg.id not in installed_set
+            ],
+            'with_tx': 'tx' in installed_set,
+            'budget': {
+                'projected_bytes': budget.projected_bytes,
+                'hard_limit_bytes': budget.hard_limit_bytes,
+                'rollback_safe_bytes': budget.rollback_safe_bytes,
+                'status': budget.status,
+            },
+        }
+        files[pm.PACKAGES_STAMP_PATH] = ((json.dumps(stamp, indent=2) + '\n').encode('utf-8'), 0o644)
     if with_sdr:
-        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPSD, SPECTRUM, RADAR, ELRS, ESB, ESB_VIDEO, DRONEID, HUB, SDRD, NETD]
+        service_bins = [
+            ('sniffer', SNIFFER),
+            ('sigwatch', SIGWATCH),
+            ('gps', GPSD),
+            ('spectrum', SPECTRUM),
+            ('radar', RADAR),
+            ('elrs', ELRS),
+            ('esb', ESB),
+            ('esb-video', ESB_VIDEO),
+            ('droneid', DRONEID),
+            ('hub', HUB),
+            ('sdr', SDRD),
+            ('netd', NETD),
+        ]
         if with_tx:
-            needed.append(TX)
+            service_bins.append(('tx', TX))
+        if installed_set is not None:
+            service_bins = [(pkg_id, path) for pkg_id, path in service_bins if pkg_id in installed_set]
+        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), *(path for _, path in service_bins)]
         missing = [path for path in needed if not path.is_file()]
         hint = '; run uv run platform/linux/sdr.py' + (' --with-tx' if with_tx else '')
         require(not missing, 'missing ' + ', '.join(str(p.relative_to(ROOT)) for p in missing) + hint)
@@ -213,20 +303,8 @@ def overlay_files(with_sdr, with_tx=False):
         for name in CLIENTS:
             files[f'usr/sbin/{name}'] = ((CLIENT_DIR / name).read_bytes(), 0o755)
         files['usr/share/licenses/w1700k_sdr/LICENSE.mt76'] = (LICENSE.read_bytes(), 0o644)
-        files[f'usr/sbin/{SNIFFER.name}'] = (SNIFFER.read_bytes(), 0o755)
-        files[f'usr/sbin/{SIGWATCH.name}'] = (SIGWATCH.read_bytes(), 0o755)
-        files[f'usr/sbin/{GPSD.name}'] = (GPSD.read_bytes(), 0o755)
-        files[f'usr/sbin/{SPECTRUM.name}'] = (SPECTRUM.read_bytes(), 0o755)
-        files[f'usr/sbin/{RADAR.name}'] = (RADAR.read_bytes(), 0o755)
-        files[f'usr/sbin/{ELRS.name}'] = (ELRS.read_bytes(), 0o755)
-        files[f'usr/sbin/{ESB.name}'] = (ESB.read_bytes(), 0o755)
-        files[f'usr/sbin/{ESB_VIDEO.name}'] = (ESB_VIDEO.read_bytes(), 0o755)
-        files[f'usr/sbin/{DRONEID.name}'] = (DRONEID.read_bytes(), 0o755)
-        files[f'usr/sbin/{HUB.name}'] = (HUB.read_bytes(), 0o755)
-        files[f'usr/sbin/{SDRD.name}'] = (SDRD.read_bytes(), 0o755)
-        files[f'usr/sbin/{NETD.name}'] = (NETD.read_bytes(), 0o755)
-        if with_tx:
-            files[f'usr/sbin/{TX.name}'] = (TX.read_bytes(), 0o755)
+        for _, bin_path in service_bins:
+            files[f'usr/sbin/{bin_path.name}'] = (bin_path.read_bytes(), 0o755)
         for name, path in SNIFFER_LICENSES.items():
             files[f'usr/share/licenses/{name}'] = (path.read_bytes(), 0o644)
         files.update(firmware_files())

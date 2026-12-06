@@ -1,0 +1,730 @@
+{
+  "schema_version": 1,
+  "rootfs_hard_cap_bytes": 7618560,
+  "rollback_safe_bytes": 5500000,
+  "packages": [
+    {
+      "id": "base",
+      "name": "Base OS & MT7996 Core",
+      "description": "Required musl/BusyBox OS, Dropbear SSH, w1700k_sdr.ko kernel module, MT7996 firmware set, system-update, networking, and hardware CLI tools.",
+      "category": "core",
+      "required": true,
+      "default_selected": true,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [22],
+      "binaries": [
+        "lib/modules/w1700k_sdr.ko",
+        "usr/sbin/mt7996-probe",
+        "usr/sbin/mt7996-download",
+        "usr/sbin/mt7996-stream",
+        "usr/sbin/mt7996-ctl",
+        "usr/sbin/w1700k-led",
+        "usr/sbin/w1700k-key",
+        "usr/sbin/w1700k-gps-line",
+        "usr/sbin/w1700k-efr32-line",
+        "usr/sbin/w1700k-port-link"
+      ],
+      "built_artifacts": [],
+      "overlay_files": [
+        "etc/default/dropbear",
+        "etc/init.d/rcS",
+        "etc/inittab",
+        "etc/w1700k/network.conf",
+        "etc/w1700k/storage.conf",
+        "usr/sbin/durable-close",
+        "usr/sbin/durable-open",
+        "usr/sbin/durable-run",
+        "usr/sbin/system-update",
+        "usr/sbin/verify-storage",
+        "usr/sbin/w1700k-dhcp",
+        "usr/sbin/w1700k-efr32",
+        "usr/sbin/w1700k-gps",
+        "usr/sbin/w1700k-keyslot",
+        "usr/sbin/w1700k-network"
+      ],
+      "inittab_entries": [
+        "::sysinit:/etc/init.d/rcS",
+        "console::respawn:/bin/sh",
+        "::respawn:/usr/sbin/w1700k-keyslot serve",
+        "::respawn:/usr/sbin/w1700k-dhcp",
+        "::respawn:/usr/sbin/w1700k-dhcp serve mgmt"
+      ],
+      "build_target": null,
+      "build_script": null,
+      "depends_on": [],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 3550000
+    },
+    {
+      "id": "hub",
+      "name": "Control Hub",
+      "description": "Always-on HTTP/1.1 service orchestration dashboard, system CPU meter, and GPS/EFR32 hardware control portal on port 80.",
+      "category": "core",
+      "required": true,
+      "default_selected": true,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [80],
+      "binaries": [
+        "usr/sbin/w1700k-hubd"
+      ],
+      "built_artifacts": [
+        "services/hub/build/unit/w1700k-hubd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-hub",
+        "etc/w1700k/hub.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-hub run"
+      ],
+      "build_target": "hub",
+      "build_script": "services/hub/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 95000
+    },
+    {
+      "id": "sdr",
+      "name": "Wideband SDR Stream",
+      "description": "Unit-side supervisor for 40-320 Msps tri-band UDP IQ export (port 7700) to host tools (w1700k-stream, w1700k-spectrum, SoapySDR, sdr-recv).",
+      "category": "sdr",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [7700],
+      "binaries": [
+        "usr/sbin/w1700k-sdrd"
+      ],
+      "built_artifacts": [
+        "services/hub/build/unit/w1700k-sdrd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-sdr",
+        "etc/w1700k/sdr.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-sdr run"
+      ],
+      "build_target": "hub",
+      "build_script": "services/hub/build.py",
+      "depends_on": ["base", "hub"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 65000
+    },
+    {
+      "id": "sniffer",
+      "name": "802.11 Wi-Fi Sniffer",
+      "description": "Simultaneous tri-band 802.11b/g/n wideband (2.4 GHz 160 Msps) + 5/6 GHz HW-MAC wardriving sniffer streaming live pcapng on TCP :57012.",
+      "category": "wifi",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57012],
+      "binaries": [
+        "usr/sbin/w1700k-sniffd"
+      ],
+      "built_artifacts": [
+        "services/sniffer/build/unit/w1700k-sniffd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-sniffer",
+        "etc/w1700k/sniffer.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-sniffer run"
+      ],
+      "build_target": "sniffer",
+      "build_script": "services/sniffer/build.py",
+      "depends_on": ["base"],
+      "recommends": ["gps"],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 165000
+    },
+    {
+      "id": "sigwatch",
+      "name": "SigWatch Counter-Surveillance",
+      "description": "Fuses tri-band 802.11 frames from sniffer, passive EFR32 BLE adv scans, and Band-0 WF4 DFS radar pulses into a live threat dashboard on :57018.",
+      "category": "surveillance",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57018],
+      "binaries": [
+        "usr/sbin/w1700k-sigwatchd"
+      ],
+      "built_artifacts": [
+        "services/sigwatch/build/unit/w1700k-sigwatchd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-sigwatch",
+        "etc/w1700k/sigwatch.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-sigwatch run"
+      ],
+      "build_target": "sigwatch",
+      "build_script": "services/sigwatch/build.py",
+      "depends_on": ["base", "sniffer"],
+      "recommends": ["gps"],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 115000
+    },
+    {
+      "id": "gps",
+      "name": "GNSS / GPS Viewer",
+      "description": "Airoha AG3352Q WAAS/RTK/L1-jamming telemetry SPA (:57019), raw NMEA/RTCM3 TCP stream (:57020), and local NMEA mirror (:57021). Independent of MT7996.",
+      "category": "gnss",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57019, 57020, 57021],
+      "binaries": [
+        "usr/sbin/w1700k-gpsd"
+      ],
+      "built_artifacts": [
+        "services/gps/build/unit/w1700k-gpsd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-gpsview",
+        "etc/w1700k/gpsview.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-gpsview run"
+      ],
+      "build_target": "gps",
+      "build_script": "services/gps/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 110000
+    },
+    {
+      "id": "elrs",
+      "name": "ExpressLRS 2.4 GHz Sniffer",
+      "description": "Wideband 2.4 GHz LoRa/FLRC ExpressLRS RC link sniffer and live telemetry SPA on :57013.",
+      "category": "rc",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57013],
+      "binaries": [
+        "usr/sbin/w1700k-elrsd"
+      ],
+      "built_artifacts": [
+        "services/elrs/build/unit/w1700k-elrsd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-elrs",
+        "etc/w1700k/elrs.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-elrs run"
+      ],
+      "build_target": "elrs",
+      "build_script": "services/elrs/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 115000
+    },
+    {
+      "id": "esb",
+      "name": "nRF24 / ESB / XN297 Sniffer",
+      "description": "Dual-RX 160 Msps 2.4 GHz Enhanced ShockBurst / nRF24 / XN297 sniffer with live pcapng (:57014), Unix socket (/tmp/esb.sock), and Web UI (:57015).",
+      "category": "ism",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57014, 57015],
+      "binaries": [
+        "usr/sbin/w1700k-esbd"
+      ],
+      "built_artifacts": [
+        "services/esb/build/unit/w1700k-esbd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-esb",
+        "etc/w1700k/esb.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-esb run"
+      ],
+      "build_target": "esb",
+      "build_script": "services/esb/build.py",
+      "depends_on": ["base"],
+      "recommends": ["esb-video"],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 130000
+    },
+    {
+      "id": "esb-video",
+      "name": "ESB Video Monitor",
+      "description": "Companion service attaching to /tmp/esb.sock to reconstruct and display live 2.4 GHz ESB wireless camera video streams on :57017.",
+      "category": "video",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57017],
+      "binaries": [
+        "usr/sbin/w1700k-esb-videod"
+      ],
+      "built_artifacts": [
+        "services/esb-video/build/unit/w1700k-esb-videod"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-esb-video",
+        "etc/w1700k/esb-video.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-esb-video run"
+      ],
+      "build_target": "esb-video",
+      "build_script": "services/esb-video/build.py",
+      "depends_on": ["base", "esb"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 110000
+    },
+    {
+      "id": "droneid",
+      "name": "DJI OcuSync DroneID Tracker",
+      "description": "2.4 / 5.8 GHz DJI OcuSync DroneID OFDM receiver and live flight/pilot telemetry SPA on :57016.",
+      "category": "surveillance",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57016],
+      "binaries": [
+        "usr/sbin/w1700k-droneidd"
+      ],
+      "built_artifacts": [
+        "services/droneid/build/unit/w1700k-droneidd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-droneid",
+        "etc/w1700k/droneid.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-droneid run"
+      ],
+      "build_target": "droneid",
+      "build_script": "services/droneid/build.py",
+      "depends_on": ["base"],
+      "recommends": ["gps"],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 140000
+    },
+    {
+      "id": "spectrum",
+      "name": "RF Spectrum Analyzer",
+      "description": "On-unit tri-band (2.4/5/6 GHz) FFT spectrum analyzer and waterfall Web SPA on :57022.",
+      "category": "spectrum",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57022],
+      "binaries": [
+        "usr/sbin/w1700k-specd"
+      ],
+      "built_artifacts": [
+        "services/spectrum/build/unit/w1700k-specd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-spectrum",
+        "etc/w1700k/spectrum.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-spectrum run"
+      ],
+      "build_target": "spectrum",
+      "build_script": "services/spectrum/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 125000
+    },
+    {
+      "id": "radar",
+      "name": "Wi-Fi Micro-Doppler Radar",
+      "description": "Dual-RX coherent CSI motion and micro-Doppler sensing SPA on :57023.",
+      "category": "radar",
+      "required": false,
+      "default_selected": true,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [57023],
+      "binaries": [
+        "usr/sbin/w1700k-radard"
+      ],
+      "built_artifacts": [
+        "services/radar/build/unit/w1700k-radard"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-radar",
+        "etc/w1700k/radar.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-radar run"
+      ],
+      "build_target": "radar",
+      "build_script": "services/radar/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 120000
+    },
+    {
+      "id": "tx",
+      "name": "Full-Duplex TX SDR (Opt-In)",
+      "description": "Opt-in 3-band TX SDR daemon (IQ :7701, JSON control :7702); disabled by default (TX_ENABLE=0, loopback ePA OFF). Requires --with-tx.",
+      "category": "tx",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": true,
+      "opt_in": true,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [7701, 7702],
+      "binaries": [
+        "usr/sbin/w1700k-txd"
+      ],
+      "built_artifacts": [
+        "services/tx/build/unit/w1700k-txd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-tx",
+        "etc/w1700k/tx.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-tx run"
+      ],
+      "build_target": "tx",
+      "build_script": "services/tx/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 120000
+    },
+    {
+      "id": "netd",
+      "name": "Plug-and-Play Network & .local Daemon",
+      "description": "Roadmap (T0-09): DHCP-client-first + static/DHCP-server fallback with rogue-DHCP guard and mDNS/LLMNR w1700k.local responder.",
+      "category": "networking",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "planned",
+      "roadmap_id": "T0-09",
+      "ports": [5353, 5355],
+      "binaries": [
+        "usr/sbin/w1700k-netd"
+      ],
+      "built_artifacts": [
+        "services/netd/build/unit/w1700k-netd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-net"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-net run"
+      ],
+      "build_target": "netd",
+      "build_script": "services/netd/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 45000
+    },
+    {
+      "id": "mesh",
+      "name": "Multi-Unit Mesh Coordinator",
+      "description": "Roadmap (T3-01): Zero-config multi-unit discovery, floating w1700k.local leader election, HMAC-SHA256 pairing, and federated Hub orchestration.",
+      "category": "networking",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "planned",
+      "roadmap_id": "T3-01",
+      "ports": [57030],
+      "binaries": [
+        "usr/sbin/w1700k-meshd"
+      ],
+      "built_artifacts": [
+        "services/mesh/build/unit/w1700k-meshd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-mesh",
+        "etc/w1700k/mesh.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-mesh run"
+      ],
+      "build_target": "mesh",
+      "build_script": "services/mesh/build.py",
+      "depends_on": ["base", "hub", "netd"],
+      "recommends": ["gps"],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 40000
+    },
+    {
+      "id": "fpvd",
+      "name": "Analog 5.8/2.4 GHz FPV Video Decoder",
+      "description": "Roadmap (T2-01): Live 5.8 GHz & 2.4 GHz analog NTSC/PAL FPV video receiver with dual-RX diversity and browser WebGL2 viewer.",
+      "category": "video",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "planned",
+      "roadmap_id": "T2-01",
+      "ports": [57024],
+      "binaries": [
+        "usr/sbin/w1700k-fpvd"
+      ],
+      "built_artifacts": [
+        "services/fpvd/build/unit/w1700k-fpvd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-fpv",
+        "etc/w1700k/fpv.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-fpv run"
+      ],
+      "build_target": "fpvd",
+      "build_script": "services/fpvd/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 110000
+    },
+    {
+      "id": "ddcd",
+      "name": "1 GbE Narrowband DDC Exporter",
+      "description": "Roadmap (T1-07): Multi-VFO wideband-to-narrowband digital downconverter exporting 1-20 Msps CS16/CF32/rtl_tcp streams over 1 GbE.",
+      "category": "sdr",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "planned",
+      "roadmap_id": "T1-07",
+      "ports": [57025],
+      "binaries": [
+        "usr/sbin/w1700k-ddcd"
+      ],
+      "built_artifacts": [
+        "services/ddcd/build/unit/w1700k-ddcd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-ddc",
+        "etc/w1700k/ddc.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-ddc run"
+      ],
+      "build_target": "ddcd",
+      "build_script": "services/ddcd/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 85000
+    },
+    {
+      "id": "auracastd",
+      "name": "BLE Audio / Auracast BIS+LC3 Receiver",
+      "description": "Roadmap (T2-19): Live 2.4 GHz Bluetooth LE Audio / Auracast BIS receiver with LC3 decode to browser WebAudio.",
+      "category": "audio",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "planned",
+      "roadmap_id": "T2-19",
+      "ports": [57026],
+      "binaries": [
+        "usr/sbin/w1700k-auracastd"
+      ],
+      "built_artifacts": [
+        "services/auracastd/build/unit/w1700k-auracastd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-auracast",
+        "etc/w1700k/auracast.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-auracast run"
+      ],
+      "build_target": "auracastd",
+      "build_script": "services/auracastd/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 115000
+    },
+    {
+      "id": "tapd",
+      "name": "Inline 1G/10G L2 Network Tap",
+      "description": "Roadmap (T2-21): Transparent L2 switch tap with /work RAM PCAPNG ring and passive LLDP/CDP/VLAN/ARP/DHCP/mDNS inventory.",
+      "category": "networking",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "planned",
+      "roadmap_id": "T2-21",
+      "ports": [57027],
+      "binaries": [
+        "usr/sbin/w1700k-tapd"
+      ],
+      "built_artifacts": [
+        "services/tapd/build/unit/w1700k-tapd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-tap",
+        "etc/w1700k/tap.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-tap run"
+      ],
+      "build_target": "tapd",
+      "build_script": "services/tapd/build.py",
+      "depends_on": ["base", "netd"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 55000
+    }
+  ],
+  "profiles": [
+    {
+      "id": "minimal",
+      "name": "Minimal Core & SDR",
+      "description": "Base OS, Control Hub, and Wideband SDR UDP IQ streamer only. Maximum SquashFS headroom and OTA rollback margin.",
+      "packages": ["base", "hub", "sdr"]
+    },
+    {
+      "id": "default",
+      "name": "Default Receive-Only Suite",
+      "description": "All standard receive-only on-unit services without opt-in TX; matches historical W1700K default build.",
+      "packages": [
+        "base",
+        "hub",
+        "sdr",
+        "sniffer",
+        "sigwatch",
+        "gps",
+        "elrs",
+        "esb",
+        "esb-video",
+        "droneid",
+        "spectrum",
+        "radar"
+      ]
+    },
+    {
+      "id": "counter-uas",
+      "name": "Counter-UAS & Surveillance",
+      "description": "DroneID, ExpressLRS, Wi-Fi Sniffer, SigWatch counter-surveillance, GNSS/jamming viewer, and Spectrum Analyzer.",
+      "packages": [
+        "base",
+        "hub",
+        "sdr",
+        "sniffer",
+        "sigwatch",
+        "gps",
+        "elrs",
+        "droneid",
+        "spectrum"
+      ]
+    },
+    {
+      "id": "ism-esb",
+      "name": "2.4 GHz ISM & ESB Video",
+      "description": "nRF24/ESB/XN297 sniffer, ESB Video monitor, Spectrum Analyzer, and GNSS viewer.",
+      "packages": [
+        "base",
+        "hub",
+        "sdr",
+        "esb",
+        "esb-video",
+        "spectrum",
+        "gps"
+      ]
+    },
+    {
+      "id": "rf-survey",
+      "name": "RF Survey & Sensing",
+      "description": "Tri-band Wi-Fi Sniffer, SigWatch, Spectrum Analyzer, Micro-Doppler Radar, and GNSS viewer.",
+      "packages": [
+        "base",
+        "hub",
+        "sdr",
+        "sniffer",
+        "sigwatch",
+        "gps",
+        "spectrum",
+        "radar"
+      ]
+    },
+    {
+      "id": "full",
+      "name": "Full Suite (RX + Opt-In TX)",
+      "description": "Every implemented receive-only service plus the opt-in 3-band TX SDR daemon (requires --with-tx to build/pack).",
+      "packages": [
+        "base",
+        "hub",
+        "sdr",
+        "sniffer",
+        "sigwatch",
+        "gps",
+        "elrs",
+        "esb",
+        "esb-video",
+        "droneid",
+        "spectrum",
+        "radar",
+        "tx"
+      ]
+    }
+  ]
+}

@@ -368,3 +368,28 @@ To build static ARM64 unit binaries and pack them into `rootfs.squashfs`:
 uv run build.py sdr rootfs images             # RX-only image (default, no TX)
 uv run build.py sdr rootfs images --with-tx   # full-duplex image including w1700k-txd / w1700k-tx
 ```
+
+---
+
+## 14. Declarative Package Management & Selective Service Packaging
+
+As the service suite grows, operators can choose exact subsets of optional services to stay comfortably under the **7,618,560 B** NAND rootfs UBI cap and the **5,500,000 B (~5.25 MiB)** W25N04LV automatic OTA rollback threshold without breaking existing default builds.
+
+- **Catalog (`services/manifest.json`):** Declares every existing package (`base`, `hub`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, opt-in `tx`) plus planned roadmap slots (`netd`, `mesh`, `fpvd`, `ddcd`, `auracastd`, `tapd`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
+- **Built-in Profiles:** `minimal` (`base`, `hub`, `sdr`), `default` (all RX services), `counter-uas`, `ism-esb`, `rf-survey`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
+- **Package Manager (`tools/pkg_manager.py`):** Resolves transitive dependencies (e.g., selecting `sigwatch` auto-adds `sniffer`; selecting `esb-video` auto-adds `esb`), protects required packages (`base`, `hub`), measures dynamic compressed sizes from built binaries when present, and prunes unselected optional binaries/scripts/configs/`inittab` lines while stamping `/etc/w1700k/packages.json` and refusing to remove core OS, Dropbear SSH, `authorized_keys`, `network.conf`, or `system-update` files.
+
+```sh
+# Inspect catalog, profiles, and projected SquashFS budget (including dynamic binary sizes):
+uv run build.py --list-packages
+uv run tools/sandbox_deploy.py packages list --include-planned
+uv run tools/sandbox_deploy.py packages budget --profile counter-uas
+
+# Selective Buildroot / build.py build (all existing flags unchanged):
+uv run build.py --profile counter-uas sdr rootfs images
+uv run build.py --packages sniffer,sigwatch,gps --exclude-packages radar sdr rootfs images
+
+# Selective sandbox build & SquashFS repack (all 4 pre-flash safety gates remain enforced):
+uv run tools/sandbox_deploy.py build --profile ism-esb
+uv run tools/sandbox_deploy.py pack --profile ism-esb --prune-unselected
+```
