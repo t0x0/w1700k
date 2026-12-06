@@ -39,9 +39,10 @@ from tools.tui.runner import AsyncCommandRunner, RunResult  # noqa: E402
 
 try:
     import textual  # noqa: F401
-    from textual.widgets import Button, DataTable, Input, Select, Static, Switch, TabbedContent
+    from textual.widgets import Button, Input, ProgressBar, Select, SelectionList, Static, Switch, TabbedContent
+    from textual.widgets._progress_bar import Bar as ProgressBarInner
     from tools.tui.app import W1700KTuiApp
-    from tools.tui.widgets import BudgetBar, ConfirmCommandModal, StatusBanner
+    from tools.tui.widgets import BudgetBar, ConfirmCommandModal, PackageSelectionList, StatusBanner
     HAS_TEXTUAL = True
 except ImportError:
     HAS_TEXTUAL = False
@@ -735,9 +736,11 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.query_one('#pkg-profile-select', Select).value, 'default')
             self.assertNotIn('tx', app.selected_ids)
 
-            # DataTable reflects every catalog package
-            table = app.query_one('#pkg-table', DataTable)
-            self.assertEqual(table.row_count, len(app.catalog.list_packages()))
+            # Native PackageSelectionList reflects every catalog package and current selection
+            pkg_list = app.query_one('#pkg-list', PackageSelectionList)
+            self.assertIsInstance(pkg_list, SelectionList)
+            self.assertEqual(pkg_list.option_count, len(app.catalog.list_packages()))
+            self.assertEqual(set(pkg_list.selected), app.selected_ids)
 
     async def test_conflict_blocks_ota_trigger(self):
         executed: list[CommandSpec] = []
@@ -948,6 +951,266 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             prov_spec = app.current_serial_spec()
             self.assertEqual(prov_spec.argv[:5], ('uv', 'run', 'init/provision', '--unit', 'SN0001'))
+
+    async def test_native_checkbox_visibility_contrast_and_interaction(self):
+        """Regression for TUI-FIX-01 Bug 1: native SelectionList checkboxes stay visible in checked, unchecked, and required states."""
+        import html
+
+        for theme in ('textual-dark', 'textual-light'):
+            app = W1700KTuiApp(root=ROOT, serial_ports_override=[])
+            app.theme = theme
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                pkg_list = app.query_one('#pkg-list', PackageSelectionList)
+                self.assertIsInstance(pkg_list, SelectionList)
+
+                pkgs = app.catalog.list_packages()
+                idx_by_id = {pkg.id: idx for idx, pkg in enumerate(pkgs)}
+                req_idx = idx_by_id['base']
+                sel_idx = idx_by_id['sdr']
+                unsel_idx = idx_by_id['tx']
+
+                # Required row: locked in required_ids, visibly checked '[✓]' with '(req)' badge
+                self.assertIn('base', pkg_list.required_ids)
+                req_strip = pkg_list.render_line(req_idx)
+                self.assertTrue(req_strip.text.startswith('[✓] base'))
+                self.assertIn('(req)', req_strip.text)
+                req_seg = list(req_strip)[0]
+                self.assertEqual(req_seg.text, '[✓]')
+                self.assertIsNotNone(req_seg.style)
+                self.assertNotEqual(req_seg.style.color, req_seg.style.bgcolor)
+
+                # Selected toggleable row: visibly checked '[✓]' (never disappears!)
+                sel_strip = pkg_list.render_line(sel_idx)
+                self.assertTrue(sel_strip.text.startswith('[✓] sdr'))
+                sel_seg = list(sel_strip)[0]
+                self.assertEqual(sel_seg.text, '[✓]')
+                self.assertIsNotNone(sel_seg.style)
+                self.assertNotEqual(sel_seg.style.color, sel_seg.style.bgcolor)
+                # Required checkbox color must be visually distinct from optional checked checkbox
+                self.assertNotEqual(req_seg.style.color, sel_seg.style.color)
+
+                # Unselected toggleable row: visibly unchecked '[ ]'
+                unsel_strip = pkg_list.render_line(unsel_idx)
+                self.assertTrue(unsel_strip.text.startswith('[ ] tx'))
+                unsel_seg = list(unsel_strip)[0]
+                self.assertEqual(unsel_seg.text, '[ ]')
+                self.assertIsNotNone(unsel_seg.style)
+                self.assertNotEqual(unsel_seg.style.color, unsel_seg.style.bgcolor)
+
+                # Exported SVG proves all three states appear cleanly in rendered screen
+                svg_text = html.unescape(app.export_screenshot()).replace('\xa0', ' ')
+                self.assertIn('[✓]', svg_text)
+                self.assertIn('[ ]', svg_text)
+                self.assertIn('(req)', svg_text)
+
+                # Native keyboard Space toggles highlighted option ('sdr') checked -> unchecked -> checked
+                pkg_list.focus()
+                await pilot.pause()
+                self.assertEqual(pkg_list.highlighted_package_id, 'sdr')
+                await pilot.press('space')
+                await pilot.pause()
+                self.assertNotIn('sdr', app.selected_ids)
+                self.assertTrue(pkg_list.render_line(sel_idx).text.startswith('[ ] sdr'))
+
+                # Toggle Selected button re-enables highlighted option
+                await pilot.click('#btn-pkg-toggle')
+                await pilot.pause()
+                self.assertIn('sdr', app.selected_ids)
+                self.assertTrue(pkg_list.render_line(sel_idx).text.startswith('[✓] sdr'))
+
+                # Clicking required row ('base') must NOT deselect it and must show guard feedback
+                await pilot.click('#pkg-list', offset=(2, 1))
+                await pilot.pause()
+                self.assertIn('base', app.selected_ids)
+                self.assertTrue(pkg_list.render_line(req_idx).text.startswith('[✓] base'))
+                self.assertIn('Required package cannot be deselected: base', app._feedback_message)
+
+                # Clicking a toggleable row's checkbox directly toggles it and cascades dependencies
+                sniffer_idx = idx_by_id['sniffer']
+                sigwatch_idx = idx_by_id['sigwatch']
+                await pilot.click('#pkg-list', offset=(2, sniffer_idx + 1))
+                await pilot.pause()
+                self.assertNotIn('sniffer', app.selected_ids)
+                self.assertNotIn('sigwatch', app.selected_ids)
+                self.assertTrue(pkg_list.render_line(sniffer_idx).text.startswith('[ ] sniffer'))
+                self.assertTrue(pkg_list.render_line(sigwatch_idx).text.startswith('[ ] sigwatch'))
+
+    async def test_spacebar_toggle_packages_required_guard_and_select_lists(self):
+        """Regression for TUI-FIX-01 #3: Spacebar toggles optional items, guards required packages, preserves cursor/focus, and selects in dropdown lists."""
+        app = W1700KTuiApp(root=ROOT, serial_ports_override=[])
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            pkg_list = app.query_one('#pkg-list', PackageSelectionList)
+            pkgs = app.catalog.list_packages()
+            idx_by_id = {pkg.id: idx for idx, pkg in enumerate(pkgs)}
+            sdr_idx = idx_by_id['sdr']
+            hub_idx = idx_by_id['hub']
+
+            # Packages list gets initial focus on Packages tab, starting on first optional package ('sdr')
+            self.assertIs(app.focused, pkg_list)
+            self.assertEqual(pkg_list.highlighted, sdr_idx)
+            self.assertEqual(pkg_list.highlighted_package_id, 'sdr')
+            scroll_before = pkg_list.scroll_y
+
+            # Space toggles 'sdr' OFF without losing cursor, scroll, or focus
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertNotIn('sdr', app.selected_ids)
+            self.assertNotIn('sdr', pkg_list.selected)
+            self.assertEqual(pkg_list.highlighted, sdr_idx)
+            self.assertEqual(pkg_list.scroll_y, scroll_before)
+            self.assertIs(app.focused, pkg_list)
+            self.assertTrue(pkg_list.render_line(sdr_idx).text.startswith('[ ] sdr'))
+
+            # Space toggles 'sdr' back ON without losing cursor or focus
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertIn('sdr', app.selected_ids)
+            self.assertIn('sdr', pkg_list.selected)
+            self.assertEqual(pkg_list.highlighted, sdr_idx)
+            self.assertIs(app.focused, pkg_list)
+            self.assertTrue(pkg_list.render_line(sdr_idx).text.startswith('[✓] sdr'))
+
+            # Arrow up to required 'hub' and press Space -> stays selected with clear guard feedback
+            steps_up = sdr_idx - hub_idx
+            for _ in range(steps_up):
+                await pilot.press('up')
+            await pilot.pause()
+            self.assertEqual(pkg_list.highlighted, hub_idx)
+            self.assertEqual(pkg_list.highlighted_package_id, 'hub')
+
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertIn('hub', app.selected_ids)
+            self.assertIn('hub', pkg_list.selected)
+            self.assertEqual(pkg_list.highlighted, hub_idx)
+            self.assertIs(app.focused, pkg_list)
+            self.assertTrue(pkg_list.render_line(hub_idx).text.startswith('[✓] hub'))
+            self.assertIn('Required package cannot be deselected: hub', app._feedback_message)
+
+            # Enter on required 'hub' also enforces the same guard
+            app._feedback_message = ''
+            await pilot.press('enter')
+            await pilot.pause()
+            self.assertIn('hub', app.selected_ids)
+            self.assertIn('Required package cannot be deselected: hub', app._feedback_message)
+
+            # Spacebar also selects highlighted option inside open Select dropdown overlays
+            prof_sel = app.query_one('#pkg-profile-select', Select)
+            prof_sel.focus()
+            await pilot.pause()
+            await pilot.press('space')  # opens SelectOverlay
+            await pilot.pause()
+            await pilot.press('home', 'space')  # selects first profile ('minimal') with Space
+            await pilot.pause()
+            self.assertEqual(prof_sel.value, 'minimal')
+            self.assertEqual(app.active_profile, 'minimal')
+
+    async def test_budget_progress_bar_full_width_70pct_proportion_endpoints_and_colors(self):
+        """Regression for TUI-FIX-01 Bug 2: full-width native ProgressBar with 0%/100% bounds, 70% proportion, contrasting unfilled track, and ok/warn/fail colors."""
+        import html
+
+        custom_manifest = {
+            'schema_version': 1,
+            'rootfs_hard_cap_bytes': ROOTFS_HARD_CAP,
+            'rollback_safe_bytes': ROLLBACK_SAFE_THRESHOLD,
+            'base_squashfs_bytes': 5_332_992,  # exactly 70.0% of 7,618,560 B
+            'packages': [
+                {
+                    'id': 'base', 'name': 'Base', 'description': 'Base', 'category': 'core',
+                    'required': True, 'default_selected': True, 'est_squashfs_bytes': 0,
+                },
+                {
+                    'id': 'warn_pkg', 'name': 'Warn Service', 'description': 'Crosses 5.5M rollback threshold', 'category': 'rf',
+                    'required': False, 'default_selected': False, 'est_squashfs_bytes': 600_000,
+                },
+                {
+                    'id': 'fail_pkg', 'name': 'Over Cap Service', 'description': 'Exceeds 7.27 MiB NAND cap', 'category': 'rf',
+                    'required': False, 'default_selected': False, 'est_squashfs_bytes': 2_500_000,
+                },
+            ],
+            'profiles': {
+                'default': {'name': 'Default', 'description': '70% baseline', 'packages': ['base']},
+            },
+        }
+
+        def _segment_runs(bar_widget: ProgressBarInner) -> list[tuple[object, object, int]]:
+            runs: list[tuple[object, object, int]] = []
+            for seg in bar_widget.render_line(0):
+                fg = seg.style.color if seg.style else None
+                bg = seg.style.bgcolor if seg.style else None
+                if runs and runs[-1][0] == fg and runs[-1][1] == bg:
+                    runs[-1] = (fg, bg, runs[-1][2] + len(seg.text))
+                else:
+                    runs.append((fg, bg, len(seg.text)))
+            return runs
+
+        for theme in ('textual-dark', 'textual-light'):
+            cat = CatalogAdapter(root=ROOT, manifest_override=custom_manifest)
+            app = W1700KTuiApp(root=ROOT, catalog=cat, serial_ports_override=[])
+            app.theme = theme
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                budget_bar = app.query_one('#pkg-budget-bar', BudgetBar)
+                pb = budget_bar.query_one(ProgressBar)
+                inner_bar = pb.query_one(ProgressBarInner)
+
+                # Full-width native Bar (NOT stuck at Textual's default 32-column width)
+                self.assertGreaterEqual(inner_bar.size.width, 80)
+                self.assertEqual(inner_bar.size.width, pb.size.width)
+
+                # Explicit 0% and 100% (7.27 MiB cap) endpoints rendered on screen and in SVG
+                start_txt = budget_bar.query_one('.budget-bound-start', Static).render_line(0).text
+                end_txt = budget_bar.query_one('.budget-bound-end', Static).render_line(0).text
+                self.assertIn('0% (0 B)', start_txt)
+                self.assertIn('100% (7.27 MiB cap)', end_txt)
+                svg_text = html.unescape(app.export_screenshot()).replace('\xa0', ' ')
+                self.assertIn('0% (0 B)', svg_text)
+                self.assertIn('100% (7.27 MiB cap)', svg_text)
+
+                # 70.0% OK state: ~70% green filled + ~30% visibly contrasting unfilled track
+                self.assertTrue(budget_bar.has_class('budget-ok'))
+                ok_runs = _segment_runs(inner_bar)
+                self.assertEqual(len(ok_runs), 2, f'Expected filled + unfilled track segments, got {ok_runs}')
+                ok_fg, ok_bg, ok_filled_w = ok_runs[0]
+                unfilled_fg, unfilled_bg, unfilled_w = ok_runs[1]
+                self.assertEqual(ok_filled_w + unfilled_w, inner_bar.size.width)
+                fill_ratio = ok_filled_w / inner_bar.size.width
+                self.assertGreaterEqual(fill_ratio, 0.68)
+                self.assertLessEqual(fill_ratio, 0.72)
+                # Unfilled track MUST contrast with surface background AND differ from filled color
+                self.assertNotEqual(unfilled_fg, unfilled_bg)
+                self.assertNotEqual(unfilled_fg, ok_fg)
+
+                # Amber rollback_warn (~77.9%): switches to distinct amber fill color, unfilled track stays visible
+                app.toggle_package('warn_pkg')
+                await pilot.pause()
+                self.assertTrue(budget_bar.has_class('budget-warn'))
+                warn_runs = _segment_runs(inner_bar)
+                self.assertEqual(len(warn_runs), 2)
+                warn_fg, _, warn_filled_w = warn_runs[0]
+                self.assertNotEqual(warn_fg, ok_fg)
+                self.assertGreater(warn_filled_w, ok_filled_w)
+
+                # Red exceeds_cap (>100%): fills 100% of track in red (bar--complete must NOT revert to green!)
+                app.toggle_package('fail_pkg')
+                await pilot.pause()
+                self.assertTrue(budget_bar.has_class('budget-fail'))
+                fail_runs = _segment_runs(inner_bar)
+                self.assertEqual(len(fail_runs), 1)
+                fail_fg, _, fail_filled_w = fail_runs[0]
+                self.assertEqual(fail_filled_w, inner_bar.size.width)
+                self.assertNotEqual(fail_fg, ok_fg)
+                self.assertNotEqual(fail_fg, warn_fg)
+
+                # Also verify OTA tab's BudgetBar renders full-width with matching state
+                await pilot.press('3')
+                await pilot.pause()
+                ota_bar = app.query_one('#ota-budget-bar', BudgetBar)
+                ota_inner = ota_bar.query_one(ProgressBar).query_one(ProgressBarInner)
+                self.assertGreaterEqual(ota_inner.size.width, 80)
+                self.assertTrue(ota_bar.has_class('budget-fail'))
 
 
 class AsyncRunnerCancellationTest(unittest.IsolatedAsyncioTestCase):

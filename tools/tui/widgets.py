@@ -2,13 +2,214 @@
 """Reusable Textual widgets for the W1700K TUI."""
 from __future__ import annotations
 
+from typing import Iterable
+
+from rich.segment import Segment
+from rich.style import Style
+from rich.text import Text
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, ProgressBar, Static
+from textual.strip import Strip
+from textual.widgets import Button, ProgressBar, SelectionList, Static
+from textual.widgets.option_list import OptionDoesNotExist
 
-from .catalog import BudgetReport, format_bytes
+from .catalog import BudgetReport, PackageInfo, format_bytes
 from .commands import CommandSpec, SafetyGateStatus
+
+
+def _clip_col(text: str, width: int) -> str:
+    """Fit text into a fixed column width with single-char ellipsis if needed."""
+    if len(text) <= width:
+        return text.ljust(width)
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + '…'
+
+
+def format_package_header() -> Text:
+    """Return column-aligned header matching PackageSelectionList rows."""
+    header = (
+        f'{"Sel":<4}'
+        f'{"ID":<10} '
+        f'{"Name":<41} '
+        f'{"Category":<12} '
+        f'{"Req":<6} '
+        f'{"RF":<2} '
+        f'{"Ports":<19} '
+        f'{"Depends":<15} '
+        f'{"Est. Size":>9}'
+    )
+    return Text(header)
+
+
+def format_package_row(pkg: PackageInfo, size_bytes: int) -> Text:
+    """Format a package metadata row as plain Rich Text (never parsed as markup)."""
+    req_badge = '(req)' if pkg.required else ('OPT-IN' if pkg.opt_in else 'opt')
+    radio_badge = 'RF' if pkg.radio_owner else '—'
+    size_str = format_bytes(size_bytes) if size_bytes else '0 B'
+    row = (
+        f'{_clip_col(pkg.id, 10)} '
+        f'{_clip_col(pkg.name, 41)} '
+        f'{_clip_col(pkg.category, 12)} '
+        f'{_clip_col(req_badge, 6)} '
+        f'{_clip_col(radio_badge, 2)} '
+        f'{_clip_col(pkg.ports_display, 19)} '
+        f'{_clip_col(pkg.depends_display, 15)} '
+        f'{size_str:>9}'
+    )
+    return Text(row)
+
+
+class PackageSelectionList(SelectionList[str]):
+    """Native Textual SelectionList with unmistakable [✓] / [ ] checkboxes and required-row lock."""
+
+    CHECKED_GLYPH = '[✓]'
+    UNCHECKED_GLYPH = '[ ]'
+
+    BINDINGS = [
+        Binding('space', 'select', 'Toggle', show=True),
+    ]
+
+    COMPONENT_CLASSES = SelectionList.COMPONENT_CLASSES | {
+        'selection-list--button-required',
+    }
+
+    DEFAULT_CSS = """
+    PackageSelectionList {
+        height: 1fr;
+        min-height: 10;
+        border: solid $primary;
+        padding: 0 1;
+        background: $surface;
+        margin-bottom: 1;
+    }
+    PackageSelectionList:focus {
+        border: solid $accent;
+    }
+    PackageSelectionList > .option-list--option-disabled {
+        color: $text-muted;
+    }
+    PackageSelectionList > .selection-list--button {
+        color: $text;
+        background: $panel;
+    }
+    PackageSelectionList > .selection-list--button-highlighted {
+        color: $text;
+        background: $panel;
+        text-style: bold;
+    }
+    PackageSelectionList > .selection-list--button-selected {
+        color: $text-success;
+        background: $panel;
+        text-style: bold;
+    }
+    PackageSelectionList > .selection-list--button-selected-highlighted {
+        color: $text-success;
+        background: $panel;
+        text-style: bold;
+    }
+    PackageSelectionList > .selection-list--button-required {
+        color: $text-accent;
+        background: $panel;
+        text-style: bold;
+    }
+    PackageSelectionList:ansi > .selection-list--button {
+        color: $ansi-foreground;
+        background: $ansi-background;
+    }
+    PackageSelectionList:ansi > .selection-list--button-selected,
+    PackageSelectionList:ansi > .selection-list--button-selected-highlighted {
+        color: $success;
+        background: $ansi-background;
+        text-style: bold;
+    }
+    PackageSelectionList:ansi > .selection-list--button-required {
+        color: $warning;
+        background: $ansi-background;
+        text-style: bold;
+    }
+    """
+
+    def __init__(self, *selections, required_ids: Iterable[str] = (), **kwargs) -> None:
+        super().__init__(*selections, **kwargs)
+        self.required_ids: set[str] = set(required_ids)
+
+    def set_required_ids(self, ids: Iterable[str]) -> None:
+        self.required_ids = set(ids)
+        self.refresh()
+
+    def _get_left_gutter_width(self) -> int:
+        return len(self.CHECKED_GLYPH) + 1  # '[✓] ' or '[ ] '
+
+    def _toggle(self, value: str) -> bool:
+        if value in self.required_ids:
+            # Keep required packages locked selected while still notifying the app
+            # so Space / Enter / click shows the required-package guard warning.
+            self._select(value)
+            if value in self._values:
+                self._message_toggled(self._values[value])
+            return False
+        return super()._toggle(value)
+
+    @property
+    def highlighted_package_id(self) -> str | None:
+        if self.highlighted is None:
+            return None
+        try:
+            opt = self.get_option_at_index(self.highlighted)
+        except OptionDoesNotExist:
+            return None
+        return str(opt.value)
+
+    def render_line(self, y: int) -> Strip:
+        line = super(SelectionList, self).render_line(y)
+        _, scroll_y = self.scroll_offset
+        selection_index = scroll_y + y
+        try:
+            selection = self.get_option_at_index(selection_index)
+        except OptionDoesNotExist:
+            return line
+
+        is_selected = selection.value in self._selected
+        is_highlighted = self.highlighted == selection_index
+        is_required = str(selection.value) in self.required_ids or bool(selection.disabled)
+
+        if is_required:
+            component_style = 'selection-list--button-required'
+        else:
+            component_style = 'selection-list--button'
+            if is_selected:
+                component_style += '-selected'
+            if is_highlighted:
+                component_style += '-highlighted'
+
+        underlying_style = (next(iter(line)).style if line else None) or self.rich_style
+        meta = {'option': selection_index}
+        button_style = self.get_component_rich_style(component_style) + Style(meta=meta)
+        spacer_style = underlying_style + Style(meta=meta)
+        glyph = self.CHECKED_GLYPH if (is_selected or is_required) else self.UNCHECKED_GLYPH
+
+        row_segments = list(line)
+        if is_required and not is_highlighted:
+            muted_style = self.get_component_rich_style('option-list--option-disabled')
+            row_segments = [
+                Segment(
+                    seg.text,
+                    style=(seg.style + muted_style) if seg.style is not None else muted_style,
+                    control=seg.control,
+                )
+                for seg in row_segments
+            ]
+
+        return Strip(
+            [
+                Segment(glyph, style=button_style),
+                Segment(' ', style=spacer_style),
+                *row_segments,
+            ]
+        )
 
 
 class BudgetBar(Vertical):
@@ -35,13 +236,48 @@ class BudgetBar(Vertical):
         height: auto;
         text-style: bold;
     }
+    BudgetBar .budget-track-row {
+        height: 1;
+        width: 100%;
+    }
+    BudgetBar .budget-bound-start,
+    BudgetBar .budget-bound-end {
+        width: auto;
+        height: 1;
+        color: $text-muted;
+        text-style: bold;
+    }
+    BudgetBar ProgressBar {
+        width: 1fr;
+        height: 1;
+        padding: 0;
+    }
+    BudgetBar ProgressBar Bar {
+        width: 1fr;
+    }
+    BudgetBar ProgressBar Bar > .bar--bar,
+    BudgetBar ProgressBar Bar > .bar--complete {
+        color: $primary;
+        background: $foreground 45%;
+    }
+    BudgetBar.budget-ok ProgressBar Bar > .bar--bar,
+    BudgetBar.budget-ok ProgressBar Bar > .bar--complete {
+        color: $success;
+        background: $foreground 45%;
+    }
+    BudgetBar.budget-warn ProgressBar Bar > .bar--bar,
+    BudgetBar.budget-warn ProgressBar Bar > .bar--complete {
+        color: $warning;
+        background: $foreground 45%;
+    }
+    BudgetBar.budget-fail ProgressBar Bar > .bar--bar,
+    BudgetBar.budget-fail ProgressBar Bar > .bar--complete {
+        color: $error;
+        background: $foreground 45%;
+    }
     BudgetBar .budget-meta {
         height: auto;
         color: $text-muted;
-    }
-    BudgetBar ProgressBar {
-        width: 100%;
-        padding: 0;
     }
     """
 
@@ -51,7 +287,10 @@ class BudgetBar(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static('SquashFS Budget: calculating...', classes='budget-header')
-        yield ProgressBar(total=100, show_eta=False, show_percentage=True)
+        with Horizontal(classes='budget-track-row'):
+            yield Static('0% (0 B) ▕', classes='budget-bound-start')
+            yield ProgressBar(total=100, show_eta=False, show_percentage=False)
+            yield Static('▏ 100% (7.27 MiB cap)', classes='budget-bound-end')
         yield Static('', classes='budget-meta')
 
     @property
@@ -77,6 +316,11 @@ class BudgetBar(Vertical):
             f'({report.projected_bytes:,} / {report.hard_limit:,} B, {report.pct_of_cap:.1f}%)  {badge}'
         )
 
+        self.query_one('.budget-bound-start', Static).update('0% (0 B) ▕')
+        self.query_one('.budget-bound-end', Static).update(
+            f'▏ 100% ({format_bytes(report.hard_limit)} cap)'
+        )
+
         bar = self.query_one(ProgressBar)
         bar.update(total=100, progress=min(100.0, max(0.0, report.pct_of_cap)))
 
@@ -86,6 +330,7 @@ class BudgetBar(Vertical):
             if report.remaining_bytes < 0
             else f'UBI headroom {format_bytes(report.remaining_bytes)}'
         )
+        rb_pct = (100.0 * report.rollback_threshold / report.hard_limit) if report.hard_limit > 0 else 0.0
         rb_label = (
             f'Rollback margin +{format_bytes(report.rollback_margin_bytes)}'
             if report.rollback_margin_bytes >= 0
@@ -93,7 +338,7 @@ class BudgetBar(Vertical):
         )
         meta.update(
             f'Base {format_bytes(report.base_bytes)} + Packages {format_bytes(report.packages_bytes)} | '
-            f'{rem_label} | {rb_label} (threshold {report.rollback_threshold:,} B)'
+            f'{rem_label} | {rb_label} (threshold {report.rollback_threshold:,} B / {rb_pct:.1f}%)'
         )
 
 

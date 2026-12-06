@@ -6,21 +6,24 @@ from pathlib import Path
 from typing import Iterable
 
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Button,
-    DataTable,
     Footer,
     Header,
     Input,
     Label,
+    OptionList,
     RichLog,
     Select,
+    SelectionList,
     Static,
     Switch,
     TabbedContent,
     TabPane,
 )
+from textual.widgets.selection_list import Selection
 
 from .catalog import BudgetReport, CatalogAdapter, ROOT, SelectionResult, format_bytes
 from .commands import (
@@ -40,7 +43,15 @@ from .commands import (
     validate_optional_int,
 )
 from .runner import AsyncCommandRunner, RunnerOverride, RunResult
-from .widgets import BudgetBar, ConfirmCommandModal, SafetyGateList, StatusBanner
+from .widgets import (
+    BudgetBar,
+    ConfirmCommandModal,
+    PackageSelectionList,
+    SafetyGateList,
+    StatusBanner,
+    format_package_header,
+    format_package_row,
+)
 
 TAB_IDS = {
     'packages': 'tab-packages',
@@ -63,6 +74,7 @@ class W1700KTuiApp(App[None]):
         ('4', 'switch_tab("tab-serial")', 'Serial'),
         ('r', 'refresh_state', 'Refresh'),
         ('q', 'quit', 'Quit'),
+        Binding('space', 'select_list_option', 'Select', show=False, priority=True),
     ]
 
     DEFAULT_CSS = """
@@ -127,10 +139,12 @@ class W1700KTuiApp(App[None]):
     .action-bar Button {
         margin-right: 1;
     }
-    DataTable {
-        height: 1fr;
-        min-height: 10;
-        margin-bottom: 1;
+    .pkg-list-header {
+        height: 1;
+        padding: 0 2;
+        color: $text-muted;
+        text-style: bold;
+        background: $boost;
     }
     RichLog {
         height: 1fr;
@@ -217,6 +231,7 @@ class W1700KTuiApp(App[None]):
                         profile_options,
                         value=initial_profile_val,
                         allow_blank=False,
+                        type_to_search=False,
                         id='pkg-profile-select',
                         classes='field-select',
                     )
@@ -224,7 +239,8 @@ class W1700KTuiApp(App[None]):
                     yield Button('Reset Default', variant='default', id='btn-pkg-reset')
                 yield BudgetBar(id='pkg-budget-bar')
                 yield Static(self._feedback_message, id='pkg-feedback', classes='feedback-box')
-                yield DataTable(id='pkg-table', cursor_type='row')
+                yield Static(format_package_header(), id='pkg-list-header', classes='pkg-list-header')
+                yield PackageSelectionList(id='pkg-list')
 
             # 2. BUILD TAB
             with TabPane('2. Build', id='tab-build'):
@@ -239,6 +255,7 @@ class W1700KTuiApp(App[None]):
                             ],
                             value=self.initial_build_mode,
                             allow_blank=False,
+                            type_to_search=False,
                             id='build-mode-select',
                             classes='field-select',
                         )
@@ -247,6 +264,7 @@ class W1700KTuiApp(App[None]):
                             [(f'{k} — {desc}', k) for k, desc in FULL_BUILD_PRESETS],
                             value='all',
                             allow_blank=False,
+                            type_to_search=False,
                             id='build-target-select',
                             classes='field-select',
                         )
@@ -260,6 +278,7 @@ class W1700KTuiApp(App[None]):
                             ],
                             value='auto',
                             allow_blank=False,
+                            type_to_search=False,
                             id='build-container-select',
                             classes='field-select',
                         )
@@ -336,6 +355,7 @@ class W1700KTuiApp(App[None]):
                             ],
                             value='flash',
                             allow_blank=False,
+                            type_to_search=False,
                             id='serial-tool-select',
                             classes='field-select',
                         )
@@ -353,6 +373,7 @@ class W1700KTuiApp(App[None]):
                             ],
                             value='system',
                             allow_blank=False,
+                            type_to_search=False,
                             id='serial-flash-action',
                             classes='field-select',
                         )
@@ -362,6 +383,7 @@ class W1700KTuiApp(App[None]):
                             [('auto — Auto-detect USB UART', 'auto')],
                             value='auto',
                             allow_blank=False,
+                            type_to_search=False,
                             id='serial-port-select',
                             classes='field-select',
                         )
@@ -386,6 +408,7 @@ class W1700KTuiApp(App[None]):
                             ],
                             value='tftp',
                             allow_blank=False,
+                            type_to_search=False,
                             id='serial-transport',
                             classes='field-select',
                         )
@@ -434,11 +457,11 @@ class W1700KTuiApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one('#pkg-table', DataTable)
-        table.add_columns('Sel', 'ID', 'Name', 'Category', 'Req', 'Radio', 'Ports', 'Depends', 'Est. Size')
-        self._populate_package_table()
+        self._populate_package_list()
         self._refresh_serial_ports()
         self._sync_all_views()
+        if self.initial_tab == 'tab-packages':
+            self.query_one('#pkg-list', PackageSelectionList).focus()
 
     # ---- Navigation & global actions --------------------------------------------------------
 
@@ -457,34 +480,52 @@ class W1700KTuiApp(App[None]):
 
     # ---- Package selection state ------------------------------------------------------------
 
-    def _populate_package_table(self) -> None:
-        table = self.query_one('#pkg-table', DataTable)
-        cursor_row = table.cursor_row if table.row_count else 0
-        table.clear()
-        per_pkg = self.budget_report.per_package_bytes
-        for pkg in self.catalog.list_packages():
-            selected = pkg.id in self.selected_ids
-            sel_mark = '[REQ]' if pkg.required else ('[x]' if selected else '[ ]')
-            req_badge = 'REQ' if pkg.required else ('OPT-IN' if pkg.opt_in else 'opt')
-            radio_badge = 'RF' if pkg.radio_owner else '—'
+    def _populate_package_list(self) -> None:
+        pkg_list = self.query_one('#pkg-list', PackageSelectionList)
+        pkgs = self.catalog.list_packages()
+        full_budget = self.catalog.estimate_squashfs_budget([p.id for p in pkgs])
+        per_pkg = full_budget.per_package_bytes
+        required_ids = {pkg.id for pkg in pkgs if pkg.required}
+        selections: list[Selection[str]] = []
+        for pkg in pkgs:
+            selected = pkg.id in self.selected_ids or pkg.required
             size_val = (
-                self.budget_report.base_bytes if pkg.id == 'base'
+                full_budget.base_bytes if pkg.id == 'base'
                 else per_pkg.get(pkg.id, pkg.est_squashfs_bytes)
             )
-            table.add_row(
-                sel_mark,
-                pkg.id,
-                pkg.name,
-                pkg.category,
-                req_badge,
-                radio_badge,
-                pkg.ports_display,
-                pkg.depends_display,
-                format_bytes(size_val) if size_val else '0 B',
-                key=pkg.id,
+            selections.append(
+                Selection(
+                    format_package_row(pkg, size_val),
+                    pkg.id,
+                    initial_state=selected,
+                    id=f'pkg-opt-{pkg.id}',
+                    disabled=False,
+                )
             )
-        if table.row_count:
-            table.move_cursor(row=min(cursor_row, table.row_count - 1))
+        prev_highlighted = pkg_list.highlighted
+        pkg_list.set_required_ids(required_ids)
+        with pkg_list.prevent(SelectionList.SelectedChanged, SelectionList.SelectionToggled):
+            pkg_list.clear_options()
+            pkg_list.add_options(selections)
+        if prev_highlighted is not None and 0 <= prev_highlighted < len(selections):
+            pkg_list.highlighted = prev_highlighted
+        else:
+            first_optional = next((idx for idx, pkg in enumerate(pkgs) if not pkg.required), 0 if pkgs else None)
+            if first_optional is not None:
+                pkg_list.highlighted = first_optional
+
+    def _sync_package_list(self) -> None:
+        pkg_list = self.query_one('#pkg-list', PackageSelectionList)
+        pkgs = self.catalog.list_packages()
+        if pkg_list.option_count != len(pkgs):
+            self._populate_package_list()
+            return
+        with pkg_list.prevent(SelectionList.SelectedChanged, SelectionList.SelectionToggled):
+            for pkg in pkgs:
+                if pkg.id in self.selected_ids or pkg.required:
+                    pkg_list.select(pkg.id)
+                else:
+                    pkg_list.deselect(pkg.id)
 
     def apply_profile(self, profile_id: str) -> None:
         prof = self.catalog.get_profile(profile_id)
@@ -572,7 +613,7 @@ class W1700KTuiApp(App[None]):
 
     def _sync_all_views(self) -> None:
         self.budget_report = self.catalog.estimate_squashfs_budget(self.selection_result.resolved_ids)
-        self._populate_package_table()
+        self._sync_package_list()
         self.query_one('#pkg-budget-bar', BudgetBar).update_budget(self.budget_report)
         self.query_one('#ota-budget-bar', BudgetBar).update_budget(self.budget_report)
         self.query_one('#pkg-feedback', Static).update(self._feedback_message)
@@ -735,9 +776,24 @@ class W1700KTuiApp(App[None]):
 
     # ---- Textual Event Handlers -------------------------------------------------------------
 
-    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if event.data_table.id == 'pkg-table' and event.row_key.value is not None:
-            self.toggle_package(str(event.row_key.value))
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == 'select_list_option':
+            focused = self.focused
+            if isinstance(focused, OptionList) and not isinstance(focused, SelectionList):
+                if getattr(focused, '_search_query', ''):
+                    return False
+                return True
+            return False
+        return True
+
+    def action_select_list_option(self) -> None:
+        focused = self.focused
+        if isinstance(focused, OptionList) and not isinstance(focused, SelectionList):
+            focused.action_select()
+
+    def on_selection_list_selection_toggled(self, event: SelectionList.SelectionToggled[str]) -> None:
+        if event.selection_list.id == 'pkg-list' and event.selection.value is not None:
+            self.toggle_package(str(event.selection.value))
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.value is Select.BLANK:
@@ -777,11 +833,10 @@ class W1700KTuiApp(App[None]):
 
         # Packages tab
         if bid == 'btn-pkg-toggle':
-            table = self.query_one('#pkg-table', DataTable)
-            if table.row_count:
-                row_key = table.ordered_rows[table.cursor_row].key.value
-                if row_key is not None:
-                    self.toggle_package(str(row_key))
+            pkg_list = self.query_one('#pkg-list', PackageSelectionList)
+            pkg_id = pkg_list.highlighted_package_id
+            if pkg_id is not None:
+                self.toggle_package(pkg_id)
             return
         if bid == 'btn-pkg-reset':
             self.apply_profile('default')
