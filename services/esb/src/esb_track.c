@@ -129,6 +129,12 @@ static const char *kind_name(enum esb_kind k)
 		return "xn297_esb";
 	case ESB_EXT9:
 		return "esb9";
+	case ESB_FLYSKY_AFHDS2A:
+		return "flysky_afhds2a";
+	case ESB_FRSKY_D8:
+		return "frsky_d8";
+	case ESB_FRSKY_D16:
+		return "frsky_d16";
 	}
 	return "esb";
 }
@@ -224,6 +230,8 @@ void esb_classify_hid(const struct esb_packet *p, int rate_bps, struct esb_hid_i
  * Explicitly skips s == 8 (shift == 0) so byte-aligned sibling pipes (cc/cd/ce/cf) are never matched. */
 static int is_shifted_shadow_locked(const struct esb_tracker *t, const struct esb_device *cand)
 {
+	if (cand->kind >= ESB_FLYSKY_AFHDS2A)
+		return 0;
 	uint64_t cval = 0;
 	int cbits = cand->addr_len * 8;
 
@@ -233,7 +241,7 @@ static int is_shifted_shadow_locked(const struct esb_tracker *t, const struct es
 	for (int ci = 0; ci < t->n_conf; ci++) {
 		const struct esb_device *e = &t->devs[t->conf_list[ci]];
 
-		if (!e->used || !e->confirmed || e == cand)
+		if (!e->used || !e->confirmed || e == cand || e->kind >= ESB_FLYSKY_AFHDS2A)
 			continue;
 		if (e->hits < 10 || e->rate_bps != cand->rate_bps || e->addr_len < 4)
 			continue;
@@ -344,7 +352,8 @@ static void expire_locked(struct esb_tracker *t, uint64_t now_ns)
 		track_rebuild_index_locked(t);
 }
 
-int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m)
+static int track_add_impl(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m,
+			  const struct esb_rc_frame *pre_rc, struct esb_rc_frame *rc_out)
 {
 	if (!t || !p || !m)
 		return 0;
@@ -476,11 +485,23 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 
 	{
 		struct esb_rc_frame rcf;
+		int have_rc = 0;
 
-		if (esb_rc_decode(p->payload, p->payload_len, &rcf)) {
+		if (pre_rc && pre_rc->proto != ESB_RC_NONE) {
+			rcf = *pre_rc;
+			have_rc = 1;
+		} else if (p->kind < ESB_FLYSKY_AFHDS2A && esb_rc_decode(p->payload, p->payload_len, &rcf)) {
+			have_rc = 1;
+		}
+		if (have_rc) {
+			rcf.stream_t_ns = m->t_ns;
 			if (!d->has_rc) {
 				d->has_rc = 1;
 				d->rc = rcf;
+				if (rcf.hub_raw_len > 0 || rcf.sport_raw_len > 0) {
+					memset(&d->rc.stream, 0, sizeof(d->rc.stream));
+					esb_rc_merge(&d->rc, &rcf);
+				}
 				d->rc_first_ns = m->t_ns;
 				d->rc_last_ns = m->t_ns;
 				d->rc_packets = 1;
@@ -509,33 +530,16 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 						d->rc_last_ns = m->t_ns;
 					}
 				} else if (d->rc.proto == rcf.proto) {
-					/* Delayed older packet: never overwrite newer sticks/VBat, only backfill missing. */
-					if (!d->rc.has_sticks && rcf.has_sticks) {
-						d->rc.has_sticks = 1;
-						d->rc.is_telemetry = 0;
-						d->rc.throttle = rcf.throttle;
-						d->rc.yaw = rcf.yaw;
-						d->rc.pitch = rcf.pitch;
-						d->rc.roll = rcf.roll;
-						d->rc.flags = rcf.flags;
-						if (rcf.has_trims) {
-							d->rc.has_trims = 1;
-							d->rc.trim_roll = rcf.trim_roll;
-							d->rc.trim_pitch = rcf.trim_pitch;
-							d->rc.trim_yaw = rcf.trim_yaw;
-						}
-					}
-					if (!d->rc.has_vbat && rcf.has_vbat) {
-						d->rc.has_vbat = 1;
-						d->rc.vbat_mv = rcf.vbat_mv;
-						d->rc.rx_lqi = rcf.rx_lqi;
-					}
+					esb_rc_backfill(&d->rc, &rcf);
 				}
 			}
+			if (rc_out)
+				*rc_out = d->rc;
 		}
 	}
 
-	int need = ((p->kind == ESB_ENHANCED || p->kind == ESB_EXT9) && p->crc_len == 2 && p->addr_len >= 4)
+	int is_rc_gfsk = (p->kind >= ESB_FLYSKY_AFHDS2A);
+	int need = (is_rc_gfsk || ((p->kind == ESB_ENHANCED || p->kind == ESB_EXT9) && p->crc_len == 2 && p->addr_len >= 4))
 			   ? t->cfg.confirm_crc16
 			   : t->cfg.confirm_other;
 	int eff_hits = (p->kind == ESB_LEGACY && p->payload_len >= 0 && p->payload_len <= ESB_PAYLOAD_MAX)
@@ -561,6 +565,17 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 	(void)is_new;
 	pthread_mutex_unlock(&t->lock);
 	return ret;
+}
+
+int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m)
+{
+	return track_add_impl(t, p, m, NULL, NULL);
+}
+
+int esb_track_add_rc(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m,
+		     const struct esb_rc_frame *rcf, struct esb_rc_frame *rc_out)
+{
+	return track_add_impl(t, p, m, rcf, rc_out);
 }
 
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps)
@@ -680,7 +695,7 @@ static int parse_hex_addr(const char *hex, uint8_t out[ESB_ADDR_MAX])
 		return 0;
 	size_t slen = strlen(hex);
 
-	if (slen < (size_t)(ESB_ADDR_MIN * 2) || slen > (size_t)(ESB_ADDR_MAX * 2) || (slen & 1u))
+	if (slen < 4u || slen > (size_t)(ESB_ADDR_MAX * 2) || (slen & 1u))
 		return 0;
 	int n = (int)(slen / 2);
 
@@ -856,7 +871,7 @@ int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now
 
 	for (int i = 0; i < ESB_TRACK_MAX; i++) {
 		const struct esb_device *d = &t->devs[i];
-		char item[768];
+		char item[1536];
 		struct esb_sb isb;
 
 		if (!d->used || !d->confirmed || !d->has_rc)
@@ -887,8 +902,9 @@ int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now
 	return (int)sb.len;
 }
 
-int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int confirmed,
-		    int include_payload, char *buf, size_t cap)
+int esb_packet_json_rc(const struct esb_packet *p, const struct esb_rx_meta *m,
+		       const struct esb_rc_frame *rcf_in, int confirmed,
+		       int include_payload, char *buf, size_t cap)
 {
 	struct esb_sb sb;
 
@@ -930,10 +946,13 @@ int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int
 			esb_sb_put_json_str(&sb, hi.vendor);
 		}
 	}
-	{
+	if (rcf_in && rcf_in->proto != ESB_RC_NONE) {
+		esb_sb_puts(&sb, ",\"rc\":");
+		esb_rc_format_json(rcf_in, 0.0f, 0, &sb);
+	} else {
 		struct esb_rc_frame rcf;
 
-		if (esb_rc_decode(p->payload, p->payload_len, &rcf)) {
+		if (p->kind < ESB_FLYSKY_AFHDS2A && esb_rc_decode(p->payload, p->payload_len, &rcf)) {
 			esb_sb_puts(&sb, ",\"rc\":");
 			esb_rc_format_json(&rcf, 0.0f, 0, &sb);
 		}
@@ -944,4 +963,10 @@ int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int
 	}
 	esb_sb_puts(&sb, "}");
 	return (int)sb.len;
+}
+
+int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int confirmed,
+		    int include_payload, char *buf, size_t cap)
+{
+	return esb_packet_json_rc(p, m, NULL, confirmed, include_payload, buf, cap);
 }

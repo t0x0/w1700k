@@ -48,6 +48,12 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
 .rc-fill{position:absolute;top:0;bottom:0;background:var(--acc);border-radius:5px}
 .rc-mid{position:absolute;top:0;bottom:0;left:50%;width:1px;background:#6e7681}
 .rc-flags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}
+.rc-tlm{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}
+.rc-ch-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:4px 8px;margin-top:8px}
+.rc-ch-item{display:grid;grid-template-columns:30px 1fr 34px;gap:4px;align-items:center;font-size:10.5px}
+.rc-ch-bar{position:relative;height:7px;background:#21262d;border-radius:3px;overflow:hidden}
+.rc-ch-fill{position:absolute;top:0;bottom:0;left:0;background:var(--purp);border-radius:3px}
+.proto-badge{border-color:var(--purp);color:var(--purp)}
 </style>
 </head>
 <body>
@@ -69,6 +75,7 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
       <label><input type="checkbox" id="c-xn"> XN297</label>
       <label><input type="checkbox" id="c-leg"> Legacy</label>
       <label><input type="checkbox" id="c-crc8"> CRC-8</label>
+      <label><input type="checkbox" id="c-rcg"> RC GFSK (FrSky/FlySky)</label>
       <label>Gain
         <select id="c-gain">
           <option value="auto">auto</option>
@@ -98,12 +105,14 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
 
   <section class="card" id="rc-panel">
     <h2>
-      <span>RC Micro-Drone Sticks (Bayang · SymaX · Hubsan · CX-10 · H8)</span>
+      <span>RC Sticks &amp; Telemetry (FrSky D8/D16 · FlySky AFHDS 2A · Bayang · SymaX · Hubsan · CX-10 · H8)</span>
       <span class="controls">
         <select id="rc-sel" style="display:none"></select>
         <span id="rc-proto" class="pill">no RC link</span>
         <span id="rc-rate" class="pill dim" style="display:none"></span>
         <span id="rc-vbat" class="pill ok" style="display:none"></span>
+        <span id="rc-lq" class="pill" style="display:none"></span>
+        <span id="rc-alt" class="pill" style="display:none"></span>
       </span>
     </h2>
     <div class="rc-grid">
@@ -115,9 +124,11 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
           <div class="rc-row"><span>PIT</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-pit" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-pit" class="dim">0%</span></div>
           <div class="rc-row"><span>ROL</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-rol" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-rol" class="dim">0%</span></div>
         </div>
-        <div id="rc-flags" class="rc-flags"><span class="dim" style="font-size:11px">Waiting for Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…</span></div>
+        <div id="rc-flags" class="rc-flags"><span class="dim" style="font-size:11px">Waiting for FrSky D8/D16, FlySky AFHDS 2A, Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…</span></div>
+        <div id="rc-tlm" class="rc-tlm"></div>
       </div>
     </div>
+    <div id="rc-ch-grid" class="rc-ch-grid" style="display:none"></div>
   </section>
 
   <section class="split">
@@ -177,7 +188,7 @@ let rcMap = new Map();
   }
 })();
 
-function fmtRate(r){ return r >= 1500000 ? '2M' : r >= 500000 ? '1M' : '250k'; }
+function fmtRate(r){ return r >= 1500000 ? '2M' : r >= 750000 ? '1M' : r >= 400000 ? '500k' : r >= 175000 ? '250k' : '100k'; }
 function fmtRssi(o){ return o.rssi_dbm !== undefined ? `${o.rssi_dbm.toFixed(1)} dBm` : `${o.rssi_dbfs.toFixed(1)} dBFS`; }
 
 function drawPolarRose(devs, aoa){
@@ -296,6 +307,7 @@ function renderStatus(s){
   $('c-xn').checked = !!s.xn297;
   $('c-leg').checked = !!s.legacy;
   $('c-crc8').checked = !!s.crc8;
+  if($('c-rcg')) $('c-rcg').checked = s.rc_gfsk !== false;
   if(['auto','agc'].includes(s.gain)) $('c-gain').value = s.gain;
   else if(s.gain === 'fixed' && s.lna != null && s.lpf != null) {
     const k = `${s.lna},${s.lpf}`;
@@ -391,13 +403,21 @@ function renderRcPanel(){
   const protoEl = $('rc-proto');
   const rateEl = $('rc-rate');
   const vbatEl = $('rc-vbat');
+  const lqEl = $('rc-lq');
+  const altEl = $('rc-alt');
   const flagsEl = $('rc-flags');
+  const tlmEl = $('rc-tlm');
+  const chGrid = $('rc-ch-grid');
 
   drawRcGimbals(rc);
   if(!rc){
     if(protoEl){ protoEl.textContent = 'no RC link'; protoEl.className = 'pill'; }
     if(rateEl) rateEl.style.display = 'none';
     if(vbatEl) vbatEl.style.display = 'none';
+    if(lqEl) lqEl.style.display = 'none';
+    if(altEl) altEl.style.display = 'none';
+    if(tlmEl) tlmEl.textContent = '';
+    if(chGrid){ chGrid.style.display = 'none'; chGrid.textContent = ''; }
     if($('rc-bar-thr')) $('rc-bar-thr').style.width = '0%';
     if($('rc-val-thr')) $('rc-val-thr').textContent = '0%';
     setBiBar('rc-bar-yaw', 'rc-val-yaw', 0);
@@ -408,14 +428,17 @@ function renderRcPanel(){
       const sp = document.createElement('span');
       sp.className = 'dim';
       sp.style.fontSize = '11px';
-      sp.textContent = 'Waiting for Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…';
+      sp.textContent = 'Waiting for FrSky D8/D16, FlySky AFHDS 2A, Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…';
       flagsEl.appendChild(sp);
     }
     return;
   }
+  const tlm = rc.telemetry || null;
+  const isGfskRc = rc.protocol === 'FRSKY_D8' || rc.protocol === 'FRSKY_D16' || rc.protocol === 'FLYSKY_AFHDS2A';
   if(protoEl){
-    protoEl.textContent = (rc.protocol || 'RC') + ' · ' + entry.addr + (entry.channel != null ? ' · ch ' + entry.channel : '');
-    protoEl.className = 'pill ok';
+    const idLabel = rc.tx_id ? rc.tx_id : entry.addr;
+    protoEl.textContent = (rc.protocol || 'RC') + ' · ' + idLabel + (entry.channel != null ? ' · ch ' + entry.channel : '');
+    protoEl.className = 'pill ' + (isGfskRc ? 'proto-badge' : 'ok');
   }
   if(rateEl){
     if(rc.pkt_rate_hz > 0){
@@ -434,6 +457,29 @@ function renderRcPanel(){
       vbatEl.style.display = 'none';
     }
   }
+  if(lqEl){
+    const parts = [];
+    if(tlm && tlm.rssi !== undefined) parts.push('RSSI ' + tlm.rssi);
+    if(rc.rx_lqi !== undefined && (rc.rx_lqi > 0 || (tlm && tlm.err_pct !== undefined))) parts.push('LQ ' + rc.rx_lqi + '%');
+    if(parts.length){
+      lqEl.style.display = 'inline-block';
+      lqEl.textContent = parts.join(' · ');
+      lqEl.className = 'pill ' + (rc.rx_lqi !== undefined && rc.rx_lqi < 50 ? 'warn' : 'ok');
+    } else {
+      lqEl.style.display = 'none';
+    }
+  }
+  if(altEl){
+    if(tlm && tlm.alt_m !== undefined){
+      altEl.style.display = 'inline-block';
+      let txt = 'Alt ' + Number(tlm.alt_m).toFixed(1) + ' m';
+      if(tlm.vario_mps !== undefined) txt += ' (' + (tlm.vario_mps >= 0 ? '+' : '') + Number(tlm.vario_mps).toFixed(1) + ' m/s)';
+      altEl.textContent = txt;
+      altEl.className = 'pill ok';
+    } else {
+      altEl.style.display = 'none';
+    }
+  }
   const thr = clamp(rc.throttle, 0, 1);
   if($('rc-bar-thr')){
     $('rc-bar-thr').style.width = (thr * 100).toFixed(1) + '%';
@@ -450,7 +496,7 @@ function renderRcPanel(){
     if(fl.length === 0){
       const sp = document.createElement('span');
       sp.className = 'pill dim';
-      sp.textContent = 'FLAGS: none';
+      sp.textContent = isGfskRc ? ('PROTO: ' + rc.protocol) : 'FLAGS: none';
       flagsEl.appendChild(sp);
     } else {
       for(const f of fl){
@@ -466,6 +512,64 @@ function renderRcPanel(){
       tr.style.fontSize = '11px';
       tr.textContent = `trims R:${rc.trims.roll} P:${rc.trims.pitch} Y:${rc.trims.yaw}`;
       flagsEl.appendChild(tr);
+    }
+  }
+  if(tlmEl){
+    tlmEl.textContent = '';
+    const addPill = (txt, cls) => {
+      const p = document.createElement('span');
+      p.className = 'pill ' + (cls || 'dim');
+      p.textContent = txt;
+      tlmEl.appendChild(p);
+    };
+    if(tlm){
+      if(tlm.int_vbat_mv > 0) addPill('RX ' + (tlm.int_vbat_mv / 1000).toFixed(2) + ' V', 'dim');
+      if(tlm.curr_a !== undefined) addPill('Curr ' + Number(tlm.curr_a).toFixed(1) + ' A', 'dim');
+      if(tlm.snr !== undefined) addPill('SNR ' + tlm.snr + ' dB', 'dim');
+      if(tlm.noise !== undefined) addPill('Noise ' + tlm.noise + ' dBm', 'dim');
+      if(tlm.err_pct !== undefined) addPill('Err ' + tlm.err_pct + '%', tlm.err_pct > 15 ? 'warn' : 'dim');
+      if(tlm.temp_c !== undefined) addPill('Temp ' + Number(tlm.temp_c).toFixed(1) + ' °C', 'dim');
+      if(tlm.rpm !== undefined) addPill('RPM ' + tlm.rpm, 'dim');
+      if(tlm.gps){
+        const g = tlm.gps;
+        let gtxt = 'GPS';
+        if(g.lat !== undefined && g.lon !== undefined) gtxt += ' ' + Number(g.lat).toFixed(5) + ',' + Number(g.lon).toFixed(5);
+        if(g.alt_m !== undefined) gtxt += ' ' + Number(g.alt_m).toFixed(0) + 'm';
+        if(g.speed_mps !== undefined) gtxt += ' ' + Number(g.speed_mps).toFixed(1) + 'm/s';
+        addPill(gtxt, 'ok');
+      }
+    }
+  }
+  if(chGrid){
+    const chs = Array.isArray(rc.channels) ? rc.channels : [];
+    if(chs.length > 0){
+      chGrid.style.display = 'grid';
+      chGrid.textContent = '';
+      for(let i = 0; i < chs.length && i < 16; i++){
+        const us = Number(chs[i]) || 0;
+        const pct = us > 0 ? clamp((us - 1000) / 1000, 0, 1) * 100 : 0;
+        const row = document.createElement('div');
+        row.className = 'rc-ch-item';
+        const lbl = document.createElement('span');
+        lbl.className = 'dim';
+        lbl.textContent = 'CH' + (i + 1);
+        const bar = document.createElement('div');
+        bar.className = 'rc-ch-bar';
+        const fill = document.createElement('div');
+        fill.className = 'rc-ch-fill';
+        fill.style.width = pct.toFixed(1) + '%';
+        bar.appendChild(fill);
+        const val = document.createElement('span');
+        val.className = 'dim';
+        val.textContent = us > 0 ? String(us) : '—';
+        row.appendChild(lbl);
+        row.appendChild(bar);
+        row.appendChild(val);
+        chGrid.appendChild(row);
+      }
+    } else {
+      chGrid.style.display = 'none';
+      chGrid.textContent = '';
     }
   }
 }
@@ -509,10 +613,17 @@ function renderDevices(devs){
   }
   if(!devs.length){
     prevHits.clear();
-    tb.innerHTML = '<tr><td colspan="11" class="dim">No confirmed devices yet.</td></tr>';
+    tb.textContent = '';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 11;
+    td.className = 'dim';
+    td.textContent = 'No confirmed devices yet.';
+    tr.appendChild(td);
+    tb.appendChild(tr);
     return;
   }
-  tb.innerHTML = '';
+  tb.textContent = '';
   devs.slice().sort((a,b) => (b.hits||0) - (a.hits||0)).forEach(d => {
     const tr = document.createElement('tr');
     tr.className = 'pick' + (d.addr === selectedAddr ? ' sel' : '');
@@ -562,6 +673,7 @@ $('c-pay').onchange = e => postControl({payloads: e.target.checked});
 $('c-xn').onchange = e => postControl({xn297: e.target.checked});
 $('c-leg').onchange = e => postControl({legacy: e.target.checked});
 $('c-crc8').onchange = e => postControl({crc8: e.target.checked});
+if($('c-rcg')) $('c-rcg').onchange = e => postControl({rc_gfsk: e.target.checked});
 $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-filter').onchange = e => postControl({filter_mhz: Number(e.target.value)});
 $('b-clear').onclick = () => postControl({clear_devices: true});
@@ -597,7 +709,12 @@ try {
           merged.vbat_mv = msg.rc.vbat_mv;
           if(msg.rc.vbat_v != null) merged.vbat_v = msg.rc.vbat_v;
           if(msg.rc.rx_lqi != null) merged.rx_lqi = msg.rc.rx_lqi;
+        } else if(msg.rc.rx_lqi != null){
+          merged.rx_lqi = msg.rc.rx_lqi;
         }
+        if(msg.rc.tx_id) merged.tx_id = msg.rc.tx_id;
+        if(Array.isArray(msg.rc.channels) && msg.rc.channels.length) merged.channels = msg.rc.channels;
+        if(msg.rc.telemetry) merged.telemetry = Object.assign({}, merged.telemetry || {}, msg.rc.telemetry);
       } else {
         merged = Object.assign({}, msg.rc);
       }

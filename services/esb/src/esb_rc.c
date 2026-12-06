@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 /*
- * Toy / Micro-Drone ESB & XN297 RC Dissector (T2-05).
+ * Multi-Protocol 2.4 GHz RC Dissector & Normalized JSON Formatter (T2-05 + T2-06).
  *
- * Authentic passive protocol dissectors for:
+ * Authentic passive protocol dissectors for ESB / XN297 micro-drones:
  *   1. Bayang (15 B, 0xA5 sticks / 0xA2 Silverware VBat telemetry, 8-bit sum checksum)
  *   2. SymaX  (10 B, XOR + 0x55 checksum, signed-magnitude AETR sticks)
  *   3. Hubsan H107 (16 B, 0x20 header, 8-bit two's-complement checksum)
  *   4. CX-10 Green/Blue (15 B, 0x55 header, four 16-bit LE sticks 1000..2000)
  *   5. H8 Mini / H8-3D (20 B, 0x13 header, 8-bit sum checksum over bytes 9..18)
+ *
+ * Also normalizes, merges, and formats frames decoded by rc_gfsk.c:
+ *   6. FlySky AFHDS 2A (FLYSKY_AFHDS2A)
+ *   7. FrSky ACCST D8  (FRSKY_D8)
+ *   8. FrSky ACCST D16 (FRSKY_D16)
  */
 #include "esb_rc.h"
 #include "esb.h"
@@ -34,12 +39,15 @@ static float norm_signed_mag8(uint8_t b, float scale)
 const char *esb_rc_proto_name(enum esb_rc_proto proto)
 {
 	switch (proto) {
-	case ESB_RC_BAYANG: return "Bayang";
-	case ESB_RC_SYMAX:  return "SymaX";
-	case ESB_RC_HUBSAN: return "Hubsan";
-	case ESB_RC_CX10:   return "CX-10";
-	case ESB_RC_H8:     return "H8";
-	default:            return "";
+	case ESB_RC_BAYANG:         return "Bayang";
+	case ESB_RC_SYMAX:          return "SymaX";
+	case ESB_RC_HUBSAN:         return "Hubsan";
+	case ESB_RC_CX10:           return "CX-10";
+	case ESB_RC_H8:             return "H8";
+	case ESB_RC_FLYSKY_AFHDS2A: return "FLYSKY_AFHDS2A";
+	case ESB_RC_FRSKY_D8:       return "FRSKY_D8";
+	case ESB_RC_FRSKY_D16:      return "FRSKY_D16";
+	default:                    return "";
 	}
 }
 
@@ -83,6 +91,7 @@ static int decode_bayang(const uint8_t *b, int len, struct esb_rc_frame *out)
 		out->has_sticks = 0;
 		out->has_vbat = 1;
 		out->vbat_mv = vbat_mv;
+		out->has_lqi = 1;
 		out->rx_lqi = b[7];
 		return 1;
 	}
@@ -312,6 +321,467 @@ int esb_rc_decode(const uint8_t *payload, int payload_len, struct esb_rc_frame *
 	return 0;
 }
 
+static inline uint16_t rc_rd_le16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t rc_rd_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* ---- Telemetry sub-stream decoders (FrSky D8 Hub 0x5E & FrSky D16 S.Port 0x7E) ----------------- */
+
+static double hub_ddmm_to_deg(uint16_t bp, uint16_t ap, int neg)
+{
+	int deg = (int)(bp / 100u);
+	double min = (double)(bp % 100u) + (double)ap * 1e-4;
+	double v = (double)deg + min / 60.0;
+
+	return neg ? -v : v;
+}
+
+static int hub_apply_kv(struct esb_rc_frame *dst, uint8_t id, uint16_t raw)
+{
+	int16_t sraw = (int16_t)raw;
+	struct esb_rc_stream *st = &dst->stream;
+
+	switch (id) {
+	case 0x39u: /* VFAS battery voltage in 0.1 V (or 0.21 V legacy -> standard OpenTX 0.1 V) */
+		if (raw < 10u || raw > 600u)
+			return 0;
+		dst->has_vbat = 1;
+		dst->vbat_mv = (uint16_t)(raw * 100u);
+		return 1;
+	case 0x28u: /* Current in 0.1 A */
+		if (raw > 3000u)
+			return 0;
+		dst->has_curr = 1;
+		dst->curr_a = (float)raw * 0.1f;
+		return 1;
+	case 0x10u: /* Baro Alt integer meters */
+		if (sraw < -500 || sraw > 15000)
+			return 0;
+		st->hub_baro_bp = sraw;
+		st->hub_have_baro_bp = 1;
+		dst->has_alt = 1;
+		dst->alt_m = (float)sraw;
+		return 1;
+	case 0x21u: /* Baro Alt fractional 0.01 m */
+		if (raw > 99u)
+			return 0;
+		if (st->hub_have_baro_bp) {
+			float frac = (float)raw * 0.01f;
+
+			dst->has_alt = 1;
+			dst->alt_m = (float)st->hub_baro_bp + (st->hub_baro_bp < 0 ? -frac : frac);
+		}
+		return 1;
+	case 0x01u: /* GPS Alt integer meters */
+		if (sraw < -500 || sraw > 15000)
+			return 0;
+		st->hub_gps_alt_bp = sraw;
+		st->hub_have_gps_alt_bp = 1;
+		dst->has_gps_alt = 1;
+		dst->gps_alt_m = (float)sraw;
+		return 1;
+	case 0x09u: /* GPS Alt decimal */
+		if (raw > 99u)
+			return 0;
+		if (st->hub_have_gps_alt_bp) {
+			float frac = (float)raw * 0.01f;
+
+			dst->has_gps_alt = 1;
+			dst->gps_alt_m = (float)st->hub_gps_alt_bp + (st->hub_gps_alt_bp < 0 ? -frac : frac);
+		}
+		return 1;
+	case 0x13u: /* GPS Lat ddmm */
+		if (raw > 9000u)
+			return 0;
+		st->hub_lat_bp = raw;
+		st->hub_have_lat_bp = 1;
+		return 1;
+	case 0x1Bu: /* GPS Lat .mmmm */
+		if (raw > 9999u)
+			return 0;
+		st->hub_lat_ap = raw;
+		st->hub_have_lat_ap = 1;
+		return 1;
+	case 0x23u: /* GPS Lat N/S */
+		if (raw != (uint16_t)'N' && raw != (uint16_t)'S')
+			return 0;
+		if (st->hub_have_lat_bp) {
+			double lat = hub_ddmm_to_deg(st->hub_lat_bp, st->hub_have_lat_ap ? st->hub_lat_ap : 0u,
+						     raw == (uint16_t)'S');
+
+			if (lat >= -90.0 && lat <= 90.0) {
+				dst->has_gps_lat = 1;
+				dst->gps_lat = lat;
+				if (dst->has_gps_lon)
+					dst->has_gps = 1;
+			}
+		}
+		return 1;
+	case 0x12u: /* GPS Lon dddmm */
+		if (raw > 18000u)
+			return 0;
+		st->hub_lon_bp = raw;
+		st->hub_have_lon_bp = 1;
+		return 1;
+	case 0x1Au: /* GPS Lon .mmmm */
+		if (raw > 9999u)
+			return 0;
+		st->hub_lon_ap = raw;
+		st->hub_have_lon_ap = 1;
+		return 1;
+	case 0x22u: /* GPS Lon E/W */
+		if (raw != (uint16_t)'E' && raw != (uint16_t)'W')
+			return 0;
+		if (st->hub_have_lon_bp) {
+			double lon = hub_ddmm_to_deg(st->hub_lon_bp, st->hub_have_lon_ap ? st->hub_lon_ap : 0u,
+						     raw == (uint16_t)'W');
+
+			if (lon >= -180.0 && lon <= 180.0) {
+				dst->has_gps_lon = 1;
+				dst->gps_lon = lon;
+				if (dst->has_gps_lat)
+					dst->has_gps = 1;
+			}
+		}
+		return 1;
+	case 0x11u: /* GPS Speed knots integer */
+		if (raw > 500u)
+			return 0;
+		st->hub_spd_bp = raw;
+		dst->has_gps_speed = 1;
+		dst->gps_speed_mps = (float)raw * 0.514444f;
+		return 1;
+	case 0x02u: /* Temp1 in deg C */
+		if (sraw < -40 || sraw > 150)
+			return 0;
+		dst->has_temp = 1;
+		dst->temp_c = (float)sraw;
+		return 1;
+	case 0x03u: /* RPM (x60) */
+		dst->has_rpm = 1;
+		dst->rpm = (uint32_t)raw * 60u;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+int esb_rc_hub_feed(struct esb_rc_frame *dst, const uint8_t *bytes, int len)
+{
+	if (!dst || !bytes || len <= 0)
+		return 0;
+	struct esb_rc_stream *st = &dst->stream;
+	int decoded = 0;
+
+	for (int i = 0; i < len; i++) {
+		uint8_t b = bytes[i];
+
+		if (b == 0x5Eu) {
+			if (st->hub_in_frame && st->hub_len == 3) {
+				uint16_t val = (uint16_t)((uint16_t)st->hub_buf[1] | ((uint16_t)st->hub_buf[2] << 8));
+
+				if (hub_apply_kv(dst, st->hub_buf[0], val))
+					decoded++;
+			}
+			st->hub_in_frame = 1;
+			st->hub_len = 0;
+			st->hub_esc = 0;
+			continue;
+		}
+		if (!st->hub_in_frame)
+			continue;
+		if (b == 0x5Du) {
+			st->hub_esc = 1;
+			continue;
+		}
+		if (st->hub_esc) {
+			b ^= 0x60u;
+			st->hub_esc = 0;
+		}
+		if (st->hub_len < sizeof(st->hub_buf)) {
+			st->hub_buf[st->hub_len++] = b;
+		} else {
+			st->hub_in_frame = 0;
+			st->hub_len = 0;
+		}
+	}
+	return decoded;
+}
+
+static int sport_crc_ok(const uint8_t p[8])
+{
+	uint16_t sum = 0;
+
+	for (int i = 0; i < 8; i++) {
+		sum = (uint16_t)(sum + p[i]);
+		sum = (uint16_t)((sum & 0xFFu) + (sum >> 8));
+	}
+	return (sum & 0xFFu) == 0xFFu;
+}
+
+static int sport_apply_frame(struct esb_rc_frame *dst, const uint8_t p[8])
+{
+	if (p[0] != 0x10u || !sport_crc_ok(p))
+		return 0;
+	uint16_t data_id = rc_rd_le16(p + 1);
+	uint32_t uval = rc_rd_le32(p + 3);
+	int32_t sval = (int32_t)uval;
+
+	if ((data_id & 0xFFF0u) == 0x0210u) {
+		/* VFAS: 0.01 V (10 mV) */
+		if (uval < 100u || uval > 6000u)
+			return 0;
+		dst->has_vbat = 1;
+		dst->vbat_mv = (uint16_t)(uval * 10u);
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0200u) {
+		/* CURR: 0.1 A */
+		if (uval > 3000u)
+			return 0;
+		dst->has_curr = 1;
+		dst->curr_a = (float)uval * 0.1f;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0100u) {
+		/* ALT: 0.01 m (cm) */
+		if (sval < -50000 || sval > 1500000)
+			return 0;
+		dst->has_alt = 1;
+		dst->alt_m = (float)sval * 0.01f;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0110u) {
+		/* VSPD (Vario): 0.01 m/s */
+		if (sval < -10000 || sval > 10000)
+			return 0;
+		dst->has_vario = 1;
+		dst->vario_mps = (float)sval * 0.01f;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0800u) {
+		/* GPS_LONG_LATI: bit31 = lon(1)/lat(0), bit30 = S/W(1), bits0..29 = min * 10000 */
+		int is_lon = (uval & 0x80000000u) != 0;
+		int is_neg = (uval & 0x40000000u) != 0;
+		double deg = (double)(uval & 0x3FFFFFFFu) / 600000.0;
+
+		if (is_neg)
+			deg = -deg;
+		if (is_lon) {
+			if (deg < -180.0 || deg > 180.0)
+				return 0;
+			dst->has_gps_lon = 1;
+			dst->gps_lon = deg;
+		} else {
+			if (deg < -90.0 || deg > 90.0)
+				return 0;
+			dst->has_gps_lat = 1;
+			dst->gps_lat = deg;
+		}
+		if (dst->has_gps_lat && dst->has_gps_lon)
+			dst->has_gps = 1;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0820u) {
+		/* GPS_ALT: 0.01 m */
+		if (sval < -50000 || sval > 1500000)
+			return 0;
+		dst->has_gps_alt = 1;
+		dst->gps_alt_m = (float)sval * 0.01f;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0830u) {
+		/* GPS_SPEED: 0.001 knots */
+		if (uval > 500000u)
+			return 0;
+		dst->has_gps_speed = 1;
+		dst->gps_speed_mps = (float)uval * 0.000514444f;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0400u) {
+		/* T1 temperature deg C */
+		if (sval < -40 || sval > 150)
+			return 0;
+		dst->has_temp = 1;
+		dst->temp_c = (float)sval;
+		return 1;
+	}
+	if ((data_id & 0xFFF0u) == 0x0500u) {
+		/* RPM */
+		if (uval > 200000u)
+			return 0;
+		dst->has_rpm = 1;
+		dst->rpm = uval;
+		return 1;
+	}
+	if (data_id == 0xF101u) {
+		/* S.Port RSSI */
+		uint32_t r = uval & 0xFFu;
+
+		if (r > 120u)
+			return 0;
+		dst->has_tlm_rssi = 1;
+		dst->tlm_rssi = (int16_t)r;
+		dst->has_lqi = 1;
+		dst->rx_lqi = (uint8_t)(r <= 100u ? r : 100u);
+		return 1;
+	}
+	if (data_id == 0xF104u) {
+		/* S.Port RX_BATT: 0.01 V or 3.3*4/255 scaling (accept 100..6000 as 10mV) */
+		uint16_t mv = (uval >= 100u && uval <= 6000u) ? (uint16_t)(uval * 10u) : (uint16_t)((uval * 13200u) / 255u);
+
+		if (mv < 1000u || mv > 60000u)
+			return 0;
+		dst->has_int_vbat = 1;
+		dst->int_vbat_mv = mv;
+		if (!dst->has_vbat) {
+			dst->has_vbat = 1;
+			dst->vbat_mv = mv;
+		}
+		return 1;
+	}
+	return 0;
+}
+
+static int sport_try_flush(struct esb_rc_frame *dst, struct esb_rc_stream *st)
+{
+	int ok = 0;
+
+	if (st->sport_len == 9 && st->sport_buf[1] == 0x10u)
+		ok = sport_apply_frame(dst, st->sport_buf + 1);
+	else if (st->sport_len == 8 && st->sport_buf[0] == 0x10u)
+		ok = sport_apply_frame(dst, st->sport_buf);
+	st->sport_len = 0;
+	st->sport_esc = 0;
+	return ok;
+}
+
+int esb_rc_sport_feed(struct esb_rc_frame *dst, const uint8_t *bytes, int len)
+{
+	if (!dst || !bytes || len <= 0)
+		return 0;
+	struct esb_rc_stream *st = &dst->stream;
+	int decoded = 0;
+
+	for (int i = 0; i < len; i++) {
+		uint8_t b = bytes[i];
+
+		if (b == 0x7Eu) {
+			if (st->sport_in_frame && st->sport_len >= 8)
+				decoded += sport_try_flush(dst, st);
+			st->sport_in_frame = 1;
+			st->sport_len = 0;
+			st->sport_esc = 0;
+			continue;
+		}
+		if (!st->sport_in_frame) {
+			/* Also accept delimiter-less S.Port frames starting directly with 0x10. */
+			if (b == 0x10u) {
+				st->sport_in_frame = 1;
+				st->sport_len = 0;
+				st->sport_esc = 0;
+			} else {
+				continue;
+			}
+		}
+		if (b == 0x7Du) {
+			st->sport_esc = 1;
+			continue;
+		}
+		if (st->sport_esc) {
+			b ^= 0x20u;
+			st->sport_esc = 0;
+		}
+		if (st->sport_len < sizeof(st->sport_buf)) {
+			st->sport_buf[st->sport_len++] = b;
+			if ((st->sport_len == 8 && st->sport_buf[0] == 0x10u) ||
+			    (st->sport_len == 9 && st->sport_buf[1] == 0x10u)) {
+				if (sport_try_flush(dst, st)) {
+					decoded++;
+					st->sport_in_frame = 0;
+				}
+			}
+		} else {
+			st->sport_in_frame = 0;
+			st->sport_len = 0;
+		}
+	}
+	return decoded;
+}
+
+static void rc_stream_reset_parsers(struct esb_rc_stream *st)
+{
+	st->sport_len = 0;
+	st->sport_esc = 0;
+	st->sport_in_frame = 0;
+	st->hub_len = 0;
+	st->hub_esc = 0;
+	st->hub_in_frame = 0;
+	st->hub_have_baro_bp = 0;
+	st->hub_have_gps_alt_bp = 0;
+	st->hub_have_lat_bp = 0;
+	st->hub_have_lat_ap = 0;
+	st->hub_have_lon_bp = 0;
+	st->hub_have_lon_ap = 0;
+}
+
+static void rc_stream_push_and_replay(struct esb_rc_frame *dst, uint64_t t_ns,
+				      const uint8_t *raw, uint8_t len, uint8_t is_sport)
+{
+	if (!dst || !raw || len == 0u || len > 10u)
+		return;
+	struct esb_rc_stream *st = &dst->stream;
+	uint64_t key = t_ns ? t_ns : (++st->seq_gen);
+
+	/* Ignore duplicate timestamped chunk */
+	for (int i = 0; i < (int)st->win_n; i++) {
+		if (st->win[i].t_ns == key && st->win[i].is_sport == is_sport &&
+		    st->win[i].len == len && memcmp(st->win[i].data, raw, len) == 0)
+			return;
+	}
+	struct esb_rc_chunk ch;
+
+	memset(&ch, 0, sizeof(ch));
+	ch.t_ns = key;
+	memcpy(ch.data, raw, len);
+	ch.len = len;
+	ch.is_sport = is_sport;
+
+	if (st->win_n < ESB_RC_STREAM_WIN) {
+		st->win[st->win_n++] = ch;
+	} else if (key > st->win[0].t_ns) {
+		memmove(&st->win[0], &st->win[1], (ESB_RC_STREAM_WIN - 1) * sizeof(st->win[0]));
+		st->win[ESB_RC_STREAM_WIN - 1] = ch;
+	} else {
+		return;
+	}
+	/* Insertion-sort the 4-element window by t_ns */
+	for (int i = 1; i < (int)st->win_n; i++) {
+		struct esb_rc_chunk cur = st->win[i];
+		int j = i - 1;
+
+		while (j >= 0 && st->win[j].t_ns > cur.t_ns) {
+			st->win[j + 1] = st->win[j];
+			j--;
+		}
+		st->win[j + 1] = cur;
+	}
+	/* Replay the sorted window through clean parser state so out-of-order workers reassemble identically */
+	rc_stream_reset_parsers(st);
+	for (int i = 0; i < (int)st->win_n; i++) {
+		if (st->win[i].is_sport)
+			esb_rc_sport_feed(dst, st->win[i].data, (int)st->win[i].len);
+		else
+			esb_rc_hub_feed(dst, st->win[i].data, (int)st->win[i].len);
+	}
+}
+
 void esb_rc_merge(struct esb_rc_frame *dst, const struct esb_rc_frame *in)
 {
 	if (!dst || !in || in->proto == ESB_RC_NONE)
@@ -319,6 +789,15 @@ void esb_rc_merge(struct esb_rc_frame *dst, const struct esb_rc_frame *in)
 	if (dst->proto != in->proto) {
 		*dst = *in;
 		return;
+	}
+	if (in->has_tx_id) {
+		dst->has_tx_id = 1;
+		dst->tx_id = in->tx_id;
+		dst->tx_id_bytes = in->tx_id_bytes;
+	}
+	if (in->has_rx_id) {
+		dst->has_rx_id = 1;
+		dst->rx_id = in->rx_id;
 	}
 	if (in->has_sticks) {
 		dst->has_sticks = 1;
@@ -335,11 +814,212 @@ void esb_rc_merge(struct esb_rc_frame *dst, const struct esb_rc_frame *in)
 			dst->trim_yaw = in->trim_yaw;
 		}
 	}
+	if (in->ch_mask) {
+		for (int i = 0; i < ESB_RC_MAX_CHANNELS; i++) {
+			if (in->ch_mask & (1u << i)) {
+				dst->channels_us[i] = in->channels_us[i];
+				dst->ch_mask |= (uint16_t)(1u << i);
+				if ((uint8_t)(i + 1) > dst->num_channels)
+					dst->num_channels = (uint8_t)(i + 1);
+			}
+		}
+	}
 	if (in->has_vbat) {
 		dst->has_vbat = 1;
 		dst->vbat_mv = in->vbat_mv;
+	}
+	if (in->has_int_vbat) {
+		dst->has_int_vbat = 1;
+		dst->int_vbat_mv = in->int_vbat_mv;
+		if (!dst->has_vbat) {
+			dst->has_vbat = 1;
+			dst->vbat_mv = in->int_vbat_mv;
+		}
+	}
+	if (in->has_curr) {
+		dst->has_curr = 1;
+		dst->curr_a = in->curr_a;
+	}
+	if (in->has_lqi) {
+		dst->has_lqi = 1;
 		dst->rx_lqi = in->rx_lqi;
 	}
+	if (in->has_tlm_rssi) {
+		dst->has_tlm_rssi = 1;
+		dst->tlm_rssi = in->tlm_rssi;
+	}
+	if (in->has_tlm_noise) {
+		dst->has_tlm_noise = 1;
+		dst->tlm_noise = in->tlm_noise;
+	}
+	if (in->has_tlm_snr) {
+		dst->has_tlm_snr = 1;
+		dst->tlm_snr = in->tlm_snr;
+	}
+	if (in->has_err_pct) {
+		dst->has_err_pct = 1;
+		dst->err_pct = in->err_pct;
+	}
+	if (in->has_temp) {
+		dst->has_temp = 1;
+		dst->temp_c = in->temp_c;
+	}
+	if (in->has_rpm) {
+		dst->has_rpm = 1;
+		dst->rpm = in->rpm;
+	}
+	if (in->has_alt) {
+		dst->has_alt = 1;
+		dst->alt_m = in->alt_m;
+	}
+	if (in->has_vario) {
+		dst->has_vario = 1;
+		dst->vario_mps = in->vario_mps;
+	}
+	if (in->has_gps_lat) {
+		dst->has_gps_lat = 1;
+		dst->gps_lat = in->gps_lat;
+	}
+	if (in->has_gps_lon) {
+		dst->has_gps_lon = 1;
+		dst->gps_lon = in->gps_lon;
+	}
+	if (in->has_gps_alt) {
+		dst->has_gps_alt = 1;
+		dst->gps_alt_m = in->gps_alt_m;
+	}
+	if (in->has_gps_speed) {
+		dst->has_gps_speed = 1;
+		dst->gps_speed_mps = in->gps_speed_mps;
+	}
+	if (in->hub_raw_len > 0) {
+		if (dst->stream.win_n == 0 && dst->hub_raw_len > 0)
+			rc_stream_push_and_replay(dst, dst->stream_t_ns, dst->hub_raw, dst->hub_raw_len, 0);
+		rc_stream_push_and_replay(dst, in->stream_t_ns, in->hub_raw, in->hub_raw_len, 0);
+	}
+	if (in->sport_raw_len > 0) {
+		if (dst->stream.win_n == 0 && dst->sport_raw_len > 0)
+			rc_stream_push_and_replay(dst, dst->stream_t_ns, dst->sport_raw, dst->sport_raw_len, 1);
+		rc_stream_push_and_replay(dst, in->stream_t_ns, in->sport_raw, in->sport_raw_len, 1);
+	}
+	if (dst->has_gps_lat && dst->has_gps_lon)
+		dst->has_gps = 1;
+}
+
+void esb_rc_backfill(struct esb_rc_frame *dst, const struct esb_rc_frame *in)
+{
+	if (!dst || !in || dst->proto != in->proto)
+		return;
+	if (!dst->has_tx_id && in->has_tx_id) {
+		dst->has_tx_id = 1;
+		dst->tx_id = in->tx_id;
+		dst->tx_id_bytes = in->tx_id_bytes;
+	}
+	if (!dst->has_rx_id && in->has_rx_id) {
+		dst->has_rx_id = 1;
+		dst->rx_id = in->rx_id;
+	}
+	if (!dst->has_sticks && in->has_sticks) {
+		dst->has_sticks = 1;
+		dst->is_telemetry = 0;
+		dst->throttle = in->throttle;
+		dst->yaw = in->yaw;
+		dst->pitch = in->pitch;
+		dst->roll = in->roll;
+		dst->flags = in->flags;
+		if (in->has_trims) {
+			dst->has_trims = 1;
+			dst->trim_roll = in->trim_roll;
+			dst->trim_pitch = in->trim_pitch;
+			dst->trim_yaw = in->trim_yaw;
+		}
+	}
+	if (in->ch_mask) {
+		for (int i = 0; i < ESB_RC_MAX_CHANNELS; i++) {
+			if ((in->ch_mask & (1u << i)) && !(dst->ch_mask & (1u << i))) {
+				dst->channels_us[i] = in->channels_us[i];
+				dst->ch_mask |= (uint16_t)(1u << i);
+				if ((uint8_t)(i + 1) > dst->num_channels)
+					dst->num_channels = (uint8_t)(i + 1);
+			}
+		}
+	}
+	if (!dst->has_vbat && in->has_vbat) {
+		dst->has_vbat = 1;
+		dst->vbat_mv = in->vbat_mv;
+	}
+	if (!dst->has_int_vbat && in->has_int_vbat) {
+		dst->has_int_vbat = 1;
+		dst->int_vbat_mv = in->int_vbat_mv;
+	}
+	if (!dst->has_lqi && in->has_lqi) {
+		dst->has_lqi = 1;
+		dst->rx_lqi = in->rx_lqi;
+	}
+	if (!dst->has_curr && in->has_curr) {
+		dst->has_curr = 1;
+		dst->curr_a = in->curr_a;
+	}
+	if (!dst->has_tlm_rssi && in->has_tlm_rssi) {
+		dst->has_tlm_rssi = 1;
+		dst->tlm_rssi = in->tlm_rssi;
+	}
+	if (!dst->has_tlm_noise && in->has_tlm_noise) {
+		dst->has_tlm_noise = 1;
+		dst->tlm_noise = in->tlm_noise;
+	}
+	if (!dst->has_tlm_snr && in->has_tlm_snr) {
+		dst->has_tlm_snr = 1;
+		dst->tlm_snr = in->tlm_snr;
+	}
+	if (!dst->has_err_pct && in->has_err_pct) {
+		dst->has_err_pct = 1;
+		dst->err_pct = in->err_pct;
+	}
+	if (!dst->has_temp && in->has_temp) {
+		dst->has_temp = 1;
+		dst->temp_c = in->temp_c;
+	}
+	if (!dst->has_rpm && in->has_rpm) {
+		dst->has_rpm = 1;
+		dst->rpm = in->rpm;
+	}
+	if (!dst->has_alt && in->has_alt) {
+		dst->has_alt = 1;
+		dst->alt_m = in->alt_m;
+	}
+	if (!dst->has_vario && in->has_vario) {
+		dst->has_vario = 1;
+		dst->vario_mps = in->vario_mps;
+	}
+	if (!dst->has_gps_lat && in->has_gps_lat) {
+		dst->has_gps_lat = 1;
+		dst->gps_lat = in->gps_lat;
+	}
+	if (!dst->has_gps_lon && in->has_gps_lon) {
+		dst->has_gps_lon = 1;
+		dst->gps_lon = in->gps_lon;
+	}
+	if (!dst->has_gps_alt && in->has_gps_alt) {
+		dst->has_gps_alt = 1;
+		dst->gps_alt_m = in->gps_alt_m;
+	}
+	if (!dst->has_gps_speed && in->has_gps_speed) {
+		dst->has_gps_speed = 1;
+		dst->gps_speed_mps = in->gps_speed_mps;
+	}
+	if (in->hub_raw_len > 0) {
+		if (dst->stream.win_n == 0 && dst->hub_raw_len > 0)
+			rc_stream_push_and_replay(dst, dst->stream_t_ns, dst->hub_raw, dst->hub_raw_len, 0);
+		rc_stream_push_and_replay(dst, in->stream_t_ns, in->hub_raw, in->hub_raw_len, 0);
+	}
+	if (in->sport_raw_len > 0) {
+		if (dst->stream.win_n == 0 && dst->sport_raw_len > 0)
+			rc_stream_push_and_replay(dst, dst->stream_t_ns, dst->sport_raw, dst->sport_raw_len, 1);
+		rc_stream_push_and_replay(dst, in->stream_t_ns, in->sport_raw, in->sport_raw_len, 1);
+	}
+	if (dst->has_gps_lat && dst->has_gps_lon)
+		dst->has_gps = 1;
 }
 
 void esb_rc_format_json(const struct esb_rc_frame *f, float pkt_rate_hz,
@@ -363,6 +1043,13 @@ void esb_rc_format_json(const struct esb_rc_frame *f, float pkt_rate_hz,
 		return;
 	esb_sb_puts(sb, "{\"protocol\":");
 	esb_sb_put_json_str(sb, esb_rc_proto_name(f->proto));
+	if (f->has_tx_id) {
+		int w = f->tx_id_bytes >= 2 && f->tx_id_bytes <= 4 ? (int)f->tx_id_bytes * 2 : 8;
+
+		esb_sb_printf(sb, ",\"tx_id\":\"0x%0*x\"", w, (unsigned)f->tx_id);
+	}
+	if (f->has_rx_id)
+		esb_sb_printf(sb, ",\"rx_id\":\"0x%08x\"", (unsigned)f->rx_id);
 	esb_sb_printf(sb,
 		      ",\"has_sticks\":%s,\"throttle\":%.3f,\"yaw\":%.3f,\"pitch\":%.3f,\"roll\":%.3f,"
 		      "\"flags\":[",
@@ -383,9 +1070,91 @@ void esb_rc_format_json(const struct esb_rc_frame *f, float pkt_rate_hz,
 		esb_sb_printf(sb, ",\"trims\":{\"roll\":%d,\"pitch\":%d,\"yaw\":%d}",
 			      (int)f->trim_roll, (int)f->trim_pitch, (int)f->trim_yaw);
 	}
+	if (f->num_channels > 0) {
+		int nc = f->num_channels <= ESB_RC_MAX_CHANNELS ? (int)f->num_channels : ESB_RC_MAX_CHANNELS;
+
+		esb_sb_puts(sb, ",\"channels\":[");
+		for (int i = 0; i < nc; i++) {
+			if (i > 0)
+				esb_sb_puts(sb, ",");
+			esb_sb_printf(sb, "%u", (unsigned)f->channels_us[i]);
+		}
+		esb_sb_puts(sb, "]");
+	}
 	if (f->has_vbat) {
 		esb_sb_printf(sb, ",\"vbat_mv\":%u,\"vbat_v\":%.2f,\"rx_lqi\":%u",
 			      (unsigned)f->vbat_mv, (double)f->vbat_mv / 1000.0, (unsigned)f->rx_lqi);
+	} else if (f->has_lqi) {
+		esb_sb_printf(sb, ",\"rx_lqi\":%u", (unsigned)f->rx_lqi);
+	}
+
+	int has_ext = f->has_int_vbat || f->has_curr || f->has_tlm_rssi || f->has_tlm_noise ||
+		      f->has_tlm_snr || f->has_err_pct || f->has_temp || f->has_rpm ||
+		      f->has_alt || f->has_vario || f->has_gps || f->has_gps_alt || f->has_gps_speed;
+
+	if (has_ext) {
+		int tf = 1;
+
+		esb_sb_puts(sb, ",\"telemetry\":{");
+		if (f->has_int_vbat) {
+			esb_sb_printf(sb, "%s\"int_vbat_mv\":%u,\"int_vbat_v\":%.2f",
+				      tf ? "" : ",", (unsigned)f->int_vbat_mv, (double)f->int_vbat_mv / 1000.0);
+			tf = 0;
+		}
+		if (f->has_curr) {
+			esb_sb_printf(sb, "%s\"curr_a\":%.2f", tf ? "" : ",", (double)f->curr_a);
+			tf = 0;
+		}
+		if (f->has_tlm_rssi) {
+			esb_sb_printf(sb, "%s\"rssi\":%d", tf ? "" : ",", (int)f->tlm_rssi);
+			tf = 0;
+		}
+		if (f->has_tlm_noise) {
+			esb_sb_printf(sb, "%s\"noise\":%d", tf ? "" : ",", (int)f->tlm_noise);
+			tf = 0;
+		}
+		if (f->has_tlm_snr) {
+			esb_sb_printf(sb, "%s\"snr\":%d", tf ? "" : ",", (int)f->tlm_snr);
+			tf = 0;
+		}
+		if (f->has_err_pct) {
+			esb_sb_printf(sb, "%s\"err_pct\":%u", tf ? "" : ",", (unsigned)f->err_pct);
+			tf = 0;
+		}
+		if (f->has_temp) {
+			esb_sb_printf(sb, "%s\"temp_c\":%.1f", tf ? "" : ",", (double)f->temp_c);
+			tf = 0;
+		}
+		if (f->has_rpm) {
+			esb_sb_printf(sb, "%s\"rpm\":%u", tf ? "" : ",", (unsigned)f->rpm);
+			tf = 0;
+		}
+		if (f->has_alt) {
+			esb_sb_printf(sb, "%s\"alt_m\":%.2f", tf ? "" : ",", (double)f->alt_m);
+			tf = 0;
+		}
+		if (f->has_vario) {
+			esb_sb_printf(sb, "%s\"vario_mps\":%.2f", tf ? "" : ",", (double)f->vario_mps);
+			tf = 0;
+		}
+		if (f->has_gps || f->has_gps_alt || f->has_gps_speed) {
+			int gf = 1;
+
+			esb_sb_printf(sb, "%s\"gps\":{", tf ? "" : ",");
+			if (f->has_gps) {
+				esb_sb_printf(sb, "\"lat\":%.7f,\"lon\":%.7f", f->gps_lat, f->gps_lon);
+				gf = 0;
+			}
+			if (f->has_gps_alt) {
+				esb_sb_printf(sb, "%s\"alt_m\":%.2f", gf ? "" : ",", (double)f->gps_alt_m);
+				gf = 0;
+			}
+			if (f->has_gps_speed) {
+				esb_sb_printf(sb, "%s\"speed_mps\":%.2f", gf ? "" : ",", (double)f->gps_speed_mps);
+			}
+			esb_sb_puts(sb, "}");
+		}
+		esb_sb_puts(sb, "}");
 	}
 	if (rc_packets > 0) {
 		esb_sb_printf(sb, ",\"pkt_rate_hz\":%.1f,\"rc_packets\":%llu",

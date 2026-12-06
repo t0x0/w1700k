@@ -11,6 +11,7 @@
 #include "aoa.h"
 #include "esb_rc.h"
 #include "gps.h"
+#include "rc_gfsk.h"
 
 typedef float _Complex cf;
 
@@ -116,7 +117,10 @@ enum esb_kind {
 	ESB_LEGACY = 1,
 	ESB_XN297 = 2,
 	ESB_XN297_ENHANCED = 3,
-	ESB_EXT9 = 4			/* 9-bit extended header (MSB=1 + seq8) + 31B payload = 257b + CRC16 */
+	ESB_EXT9 = 4,			/* 9-bit extended header (MSB=1 + seq8) + 31B payload = 257b + CRC16 */
+	ESB_FLYSKY_AFHDS2A = 5,		/* FlySky AFHDS 2A (A7105 500 kbps GFSK) */
+	ESB_FRSKY_D8 = 6,		/* FrSky ACCST D8 (CC2500 100 kbps 2-FSK) */
+	ESB_FRSKY_D16 = 7		/* FrSky ACCST D16 v1.x (CC2500 100 kbps 2-FSK) */
 };
 
 struct esb_packet {
@@ -299,6 +303,10 @@ void esb_track_set_keep_payload(struct esb_tracker *t, int keep);
 void esb_track_clear(struct esb_tracker *t);
 /* Fold in one validated packet. Returns 1 if device just became confirmed, 2 if already confirmed, 0 if unconfirmed. */
 int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m);
+/* Fold in a pre-decoded wideband GFSK RC packet (FlySky AFHDS 2A / FrSky D8 / FrSky D16),
+ * optionally returning the merged per-device RC state snapshot in `rc_out`. */
+int esb_track_add_rc(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m,
+		     const struct esb_rc_frame *rcf, struct esb_rc_frame *rc_out);
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps);
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
@@ -312,6 +320,9 @@ int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
 /* Format a single validated packet/device SSE event JSON into buf; returns length written. */
 int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int confirmed,
 		    int include_payload, char *buf, size_t cap);
+int esb_packet_json_rc(const struct esb_packet *p, const struct esb_rx_meta *m,
+		       const struct esb_rc_frame *rcf, int confirmed,
+		       int include_payload, char *buf, size_t cap);
 
 /* ---- classic PCAP DLT_USER0 writer (esb_capture.c) -------------------------------------------- */
 
@@ -339,6 +350,7 @@ struct esb_pipe_cfg {
 	struct esb_scan_cfg scan;
 	struct esb_track_cfg track;
 	int include_payload;		/* emit payloads in PCAP, SSE, and tracker JSON (default 1; --no-payloads to strip) */
+	int try_rc_gfsk;		/* enable FlySky AFHDS 2A & FrSky D8/D16 GFSK demodulator (default 1) */
 	int have_cal;
 	float cal_db;
 	int have_noise;
@@ -354,7 +366,7 @@ struct esb_pipe_cfg {
 struct esb_pipe_stats {
 	uint64_t slices, slices_lost;
 	uint64_t bursts, bursts_dropped, bursts_lapped, images;
-	uint64_t packets, packets_confirmed, duplicates;
+	uint64_t packets, packets_confirmed, duplicates, rc_gfsk_packets;
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
 	int hid_devices, hid_unencrypted, mousejack_exposed;
@@ -389,6 +401,7 @@ int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap);
 int esb_pipe_rc_json(struct esb_pipe *p, char *dst, size_t cap);
 void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
+void esb_pipe_set_rc_gfsk(struct esb_pipe *p, int enable);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
 void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal);
 int esb_pipe_get_aoa_target_phase(struct esb_pipe *p, const char *addr_hex,
