@@ -7,8 +7,10 @@ Verifies:
      Walksnail, HDZero 20/27 MHz vs Analog FPV, AoA reuse, 0 FP on 250+ clutter/noise,
      rollback-safe JSON truncation)
    - tests/rc_classifier_check.c (TBS Tracer 250 Hz, ImmersionRC Ghost 250/500 Hz,
-     FrSky ACCESS/Twin 150 Hz, FlySky AFHDS 3 300 Hz duplex, >=8 hops / >=4 ch gate,
-     0 FP on 300+ Wi-Fi/BLE/noise bursts, AoA reuse, rollback-safe JSON truncation)
+     FrSky ACCESS/Twin 150 Hz, FlySky AFHDS 3 300 Hz duplex, >=16 crystal-locked hops /
+     >=6 ch / >=400 ms gate, 0 FP on 20s @ 900 bursts/s live-ambient 2.4 GHz Poisson
+     BLE/BT/Wi-Fi clutter + 15s adversarial homogeneous clutter, real RC link inside
+     600 bursts/s clutter, AoA reuse, rollback-safe JSON truncation)
 2. Live wideband 160 Msps IQ replay & HTTP/SSE E2E through w1700k-droneidd:
    - DJI O3/O4 20 MHz OFDM + 1.4 MHz FHSS C2 uplink -> GET /api/links + SSE rf_links
    - DJI O3/O4 40 MHz OFDM -> bw_mhz == 40
@@ -429,92 +431,102 @@ class ElrsRcClassifierE2ETest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-rc-e2e-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def _make_scene(self, dur_s: float, seed: int) -> tuple['np.ndarray', object]:
+    def _make_scene(self, dur_s: float, seed: int, fs_hz: float = 40e6) -> tuple['np.ndarray', object]:
         rng = np.random.default_rng(seed)
-        n = ((int(round(dur_s * FS_HZ)) + SLICE_SAMPLES - 1) // SLICE_SAMPLES) * SLICE_SAMPLES
+        n = ((int(round(dur_s * fs_hz)) + SLICE_SAMPLES - 1) // SLICE_SAMPLES) * SLICE_SAMPLES
         scene = (0.0025 / math.sqrt(2.0)) * (
             rng.standard_normal(n) + 1j * rng.standard_normal(n)
         ).astype(np.complex64)
         return scene, rng
 
-    def _run_rc_scene(self, scene: 'np.ndarray', name: str) -> tuple[dict, dict]:
+    def _run_rc_scene(self, scene: 'np.ndarray', name: str, rate_mhz: int = 40) -> tuple[dict, dict]:
         iq = self.tmp / f'{name}.iq'
         iq.write_bytes(pack_raw14(scene))
         summary, links_j, _ = run_replay_and_query_links(
-            ELRS_BIN, iq, ['--workers', '2', '--rate', '160', '--lo', '2437900000']
+            ELRS_BIN, iq, ['--workers', '2', '--rate', str(rate_mhz), '--lo', '2437900000']
         )
         return summary, links_j
 
     def test_tbs_tracer_250hz_iq_e2e(self):
+        fs = 40e6
         lo = 2437.9e6
-        scene, rng = self._make_scene(0.110, seed=201)
-        burst = synth_bandlimited_burst(int(round(0.0014 * FS_HZ)), 1.30e6, FS_HZ, rng)
-        for k in range(25):
-            ch = (6 + k * 5) % 72
-            mix_at(scene, burst, 0.004 + k * 0.004, FS_HZ, 2400.4e6 + ch * 1e6, lo, 0.14)
-        summary, links_j = self._run_rc_scene(scene, 'tracer')
+        scene, rng = self._make_scene(0.480, seed=201, fs_hz=fs)
+        burst = synth_bandlimited_burst(int(round(0.0014 * fs)), 1.30e6, fs, rng)
+        for k in range(116):
+            ch = 22 + ((k * 5) % 30)
+            mix_at(scene, burst, 0.004 + k * 0.004, fs, 2400.4e6 + ch * 1e6, lo, 0.14)
+        summary, links_j = self._run_rc_scene(scene, 'tracer', rate_mhz=40)
         self.assertGreaterEqual(summary['rc_classified_links'], 1)
         self.assertFalse(links_j.get('truncated', True))
         fams = {l['family']: l for l in links_j.get('links', [])}
         self.assertIn('tbs_tracer', fams, links_j)
         tr = fams['tbs_tracer']
         self.assertTrue(tr['encrypted'])
-        self.assertGreaterEqual(tr['hops_confirmed'], 8)
-        self.assertGreaterEqual(tr['channels_seen'], 4)
-        self.assertAlmostEqual(tr['hop_hz'], 250.0, delta=20.0)
+        self.assertGreaterEqual(tr['hops_confirmed'], 16)
+        self.assertGreaterEqual(tr['channels_seen'], 6)
+        self.assertAlmostEqual(tr['hop_hz'], 250.0, delta=15.0)
 
     def test_irc_ghost_500hz_iq_e2e(self):
+        fs = 40e6
         lo = 2437.9e6
-        scene, rng = self._make_scene(0.090, seed=202)
-        burst = synth_bandlimited_burst(int(round(0.00075 * FS_HZ)), 812.5e3, FS_HZ, rng)
-        for k in range(40):
-            ch = (8 + k * 4) % 72
-            mix_at(scene, burst, 0.004 + k * 0.002, FS_HZ, 2400.4e6 + ch * 1e6, lo, 0.14)
-        summary, links_j = self._run_rc_scene(scene, 'ghost500')
+        scene, rng = self._make_scene(0.470, seed=202, fs_hz=fs)
+        burst = synth_bandlimited_burst(int(round(0.00075 * fs)), 812.5e3, fs, rng)
+        for k in range(228):
+            ch = 22 + ((k * 7) % 30)
+            mix_at(scene, burst, 0.004 + k * 0.002, fs, 2400.4e6 + ch * 1e6, lo, 0.14)
+        summary, links_j = self._run_rc_scene(scene, 'ghost500', rate_mhz=40)
         self.assertGreaterEqual(summary['rc_classified_links'], 1)
         fams = {l['family']: l for l in links_j.get('links', [])}
         self.assertIn('irc_ghost', fams, links_j)
-        self.assertAlmostEqual(fams['irc_ghost']['hop_hz'], 500.0, delta=35.0)
+        self.assertAlmostEqual(fams['irc_ghost']['hop_hz'], 500.0, delta=25.0)
 
     def test_frsky_access_150hz_iq_e2e(self):
+        fs = 40e6
         lo = 2437.9e6
-        scene, rng = self._make_scene(0.150, seed=203)
-        burst = synth_bandlimited_burst(int(round(0.0012 * FS_HZ)), 620e3, FS_HZ, rng)
-        for k in range(21):
-            ch = (10 + k * 5) % 72
-            mix_at(scene, burst, 0.004 + k * 0.006667, FS_HZ, 2400.4e6 + ch * 1e6, lo, 0.14)
-        summary, links_j = self._run_rc_scene(scene, 'access150')
+        scene, rng = self._make_scene(0.490, seed=203, fs_hz=fs)
+        burst = synth_bandlimited_burst(int(round(0.0012 * fs)), 620e3, fs, rng)
+        for k in range(72):
+            ch = 22 + ((k * 5) % 30)
+            mix_at(scene, burst, 0.004 + k * 0.006667, fs, 2400.4e6 + ch * 1e6, lo, 0.14)
+        summary, links_j = self._run_rc_scene(scene, 'access150', rate_mhz=40)
         self.assertGreaterEqual(summary['rc_classified_links'], 1)
         fams = {l['family']: l for l in links_j.get('links', [])}
         self.assertIn('frsky_access', fams, links_j)
 
     def test_flysky_afhds3_300hz_duplex_iq_e2e(self):
+        fs = 40e6
         lo = 2437.9e6
-        scene, rng = self._make_scene(0.110, seed=204)
-        ul = synth_bandlimited_burst(int(round(0.00085 * FS_HZ)), 1.00e6, FS_HZ, rng)
-        dl = synth_bandlimited_burst(int(round(0.00060 * FS_HZ)), 1.00e6, FS_HZ, rng)
-        for k in range(30):
-            ch = (5 + k * 6) % 72
+        scene, rng = self._make_scene(0.480, seed=204, fs_hz=fs)
+        ul = synth_bandlimited_burst(int(round(0.00085 * fs)), 1.00e6, fs, rng)
+        dl = synth_bandlimited_burst(int(round(0.00060 * fs)), 1.00e6, fs, rng)
+        for k in range(140):
+            ch = 22 + ((k * 7) % 30)
             t0 = 0.004 + k * 0.003333
-            mix_at(scene, ul, t0, FS_HZ, 2400.4e6 + ch * 1e6, lo, 0.14)
-            mix_at(scene, dl, t0 + 0.0017, FS_HZ, 2400.4e6 + ch * 1e6, lo, 0.10)
-        summary, links_j = self._run_rc_scene(scene, 'afhds3')
+            mix_at(scene, ul, t0, fs, 2400.4e6 + ch * 1e6, lo, 0.14)
+            mix_at(scene, dl, t0 + 0.0017, fs, 2400.4e6 + ch * 1e6, lo, 0.10)
+        summary, links_j = self._run_rc_scene(scene, 'afhds3', rate_mhz=40)
         self.assertGreaterEqual(summary['rc_classified_links'], 1)
         fams = {l['family']: l for l in links_j.get('links', [])}
         self.assertIn('flysky_afhds3', fams, links_j)
         self.assertTrue(fams['flysky_afhds3']['duplex'])
 
     def test_noise_and_ble_3ch_zero_false_positives(self):
+        fs = 40e6
         lo = 2437.9e6
-        scene, rng = self._make_scene(0.060, seed=205)
-        # 3-channel BLE advertising (ch 2, 26, 78) + wideband 20 MHz Wi-Fi burst -> 0 FPs!
-        ble_b = synth_bandlimited_burst(int(round(0.0008 * FS_HZ)), 1.0e6, FS_HZ, rng)
-        for k in range(12):
-            ch = [2, 26, 78][k % 3]
-            mix_at(scene, ble_b, 0.004 + k * 0.004, FS_HZ, 2400.4e6 + ch * 1e6, lo, 0.12)
-        wf_b = synth_flat_ofdm_burst(int(round(0.0012 * FS_HZ)), 19.5e6, FS_HZ, rng)
-        mix_at(scene, wf_b, 0.015, FS_HZ, 2437e6, lo, 0.15)
-        summary, links_j = self._run_rc_scene(scene, 'clutter2g4')
+        scene, rng = self._make_scene(0.550, seed=205, fs_hz=fs)
+        # Dense ambient 2.4 GHz BLE/BT Poisson clutter (~650 bursts/s across 0.55 s = ~350 bursts,
+        # 840 kHz / 0.48 ms GFSK on BLE Ch 38 (ch 26) + random channels) + 20 MHz Wi-Fi -> 0 FPs!
+        ble_b = synth_bandlimited_burst(int(round(0.00048 * fs)), 840e3, fs, rng)
+        t = 0.002
+        while t < 0.545:
+            ch = 26 if rng.random() < 0.35 else int(rng.integers(21, 55))
+            amp = float(rng.uniform(0.06, 0.16))
+            mix_at(scene, ble_b, t, fs, 2400.4e6 + ch * 1e6, lo, amp)
+            t += float(rng.exponential(1.0 / 650.0))
+        wf_b = synth_flat_ofdm_burst(int(round(0.0012 * fs)), 19.5e6, fs, rng)
+        for k in range(5):
+            mix_at(scene, wf_b, 0.050 + k * 0.100, fs, 2437e6, lo, 0.15)
+        summary, links_j = self._run_rc_scene(scene, 'clutter2g4', rate_mhz=40)
         self.assertEqual(summary['rc_classified_links'], 0)
         self.assertEqual(links_j.get('links', []), [])
 

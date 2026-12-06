@@ -386,7 +386,7 @@ function renderRcLinks(data){
   clearNode(tb);
   if(!links.length){
     const tr = document.createElement('tr');
-    const td = el('td', 'No encrypted/RF-tracked SX1280 RC links confirmed yet (requires >=8 hops across >=4 ch)');
+    const td = el('td', 'No encrypted/RF-tracked SX1280 RC links confirmed yet (requires >=16 crystal-locked hops across >=6 ch, >=400 ms)');
     td.colSpan = 12;
     td.style.color = 'var(--soft)';
     tr.appendChild(td);

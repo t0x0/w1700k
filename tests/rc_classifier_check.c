@@ -35,6 +35,15 @@ static double rand_u01(void)
 	return (double)(xorshift64() >> 11) * (1.0 / 9007199254740992.0);
 }
 
+static double rand_exp(double rate_hz)
+{
+	double u = rand_u01();
+
+	if (u < 1e-12)
+		u = 1e-12;
+	return (-log(u) / rate_hz) * 1e6;
+}
+
 static void assert_valid_closed_json(const char *s, int expect_truncated)
 {
 	size_t n = strlen(s);
@@ -92,15 +101,16 @@ static void feed_protocol(struct rc_classifier *rc, double t0_us, double period_
 
 	for (int i = 0; i < n_hops; i++) {
 		int ch = (start_ch + i * ch_step) % 80;
-		double jitter = (rand_u01() - 0.5) * 40.0;
+		double jitter = (rand_u01() - 0.5) * 50.0;
 		double t_us = t0_us + (double)i * period_us + jitter;
+		float rssi = -68.0f + (float)((rand_u01() - 0.5) * 4.0);
 		struct rc_burst_obs ul = {
 			.t_us = t_us,
 			.time_ns = (uint64_t)(t_us * 1000.0),
-			.dur_us = dur_us,
+			.dur_us = dur_us + (rand_u01() - 0.5) * 40.0,
 			.channel = ch,
-			.bw_khz = bw_khz,
-			.rssi_db = -68.0f,
+			.bw_khz = bw_khz + (float)((rand_u01() - 0.5) * 30.0),
+			.rssi_db = rssi,
 			.snr_db = 16.0f,
 			.mod = mod,
 		};
@@ -143,21 +153,27 @@ static void feed_protocol(struct rc_classifier *rc, double t0_us, double period_
 
 static void test_all_four_rc_protocols(void)
 {
-	char json[8192];
+	char *json = malloc(8192);
+
+	assert(json != NULL);
 
 	/* 1. TBS Tracer 2.4G: 250 Hz (4.0 ms), 1.4 ms burst, 1300 kHz FLRC. */
 	{
 		struct rc_classifier *rc = rc_clf_new(10000.0);
 
 		assert(rc != NULL);
-		/* 7 hops must NOT confirm yet! */
-		feed_protocol(rc, 10000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 7, 5, 9, 0, 0);
+		/* 15 hops (56 ms < 400 ms and < 16 hops) MUST NOT confirm yet! */
+		feed_protocol(rc, 10000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 15, 5, 9, 0, 0);
 		assert(rc_clf_active_count(rc) == 0);
 
-		/* Hop 8..12 confirms TBS Tracer! */
-		feed_protocol(rc, 10000.0 + 7 * 4000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 5, 5 + 7 * 9, 9, 0, 0);
+		/* 60 hops (236 ms < 400 ms) MUST NOT confirm yet! */
+		feed_protocol(rc, 10000.0 + 15 * 4000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 45, 5 + 15 * 9, 9, 0, 0);
+		assert(rc_clf_active_count(rc) == 0);
+
+		/* Hops 60..120 (> 450 ms sustained) confirms TBS Tracer! */
+		feed_protocol(rc, 10000.0 + 60 * 4000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 60, 5 + 60 * 9, 9, 0, 0);
 		assert(rc_clf_active_count(rc) == 1);
-		rc_clf_json(rc, json, sizeof(json));
+		rc_clf_json(rc, json, 8192);
 		assert_valid_closed_json(json, 0);
 		assert(strstr(json, "\"family\":\"tbs_tracer\"") != NULL);
 		assert(strstr(json, "\"encrypted\":true") != NULL);
@@ -167,7 +183,7 @@ static void test_all_four_rc_protocols(void)
 		struct aoa_cal cal;
 
 		aoa_cal_init(&cal);
-		int last_ch = (5 + 11 * 9) % 80;
+		int last_ch = (5 + 119 * 9) % 80;
 		double freq_hz = (2400.4 + (double)last_ch) * 1e6;
 		double lam_mm = aoa_lambda_mm(freq_hz);
 		double d_mm = cal.band[AOA_BAND_2G4].d_mm;
@@ -183,7 +199,7 @@ static void test_all_four_rc_protocols(void)
 			x1[i] = s * (cosf((float)phi) + I * sinf((float)phi));
 		}
 		assert(rc_clf_feed_aoa_iq(rc, last_ch, x0, x1, 128) == 0);
-		rc_clf_json(rc, json, sizeof(json));
+		rc_clf_json(rc, json, 8192);
 		assert(strstr(json, "\"aoa_valid\":true") != NULL);
 		const char *ad = strstr(json, "\"aoa_deg\":");
 
@@ -194,51 +210,53 @@ static void test_all_four_rc_protocols(void)
 		rc_clf_free(rc);
 	}
 
-	/* 2. ImmersionRC Ghost 2.4G: 500 Hz (2.0 ms) & 250 Hz LoRa (812.5 kHz). */
+	/* 2. ImmersionRC Ghost 2.4G: 500 Hz (2.0 ms, 230 hops = 460 ms) & 250 Hz LoRa (115 hops = 460 ms). */
 	{
 		struct rc_classifier *rc = rc_clf_new(10000.0);
 
-		feed_protocol(rc, 20000.0, 2000.0, 800.0, 812.5f, RC_MOD_FLRC, 14, 3, 11, 0, 1);
+		feed_protocol(rc, 20000.0, 2000.0, 800.0, 812.5f, RC_MOD_FLRC, 230, 3, 11, 0, 1);
 		assert(rc_clf_active_count(rc) == 1);
-		rc_clf_json(rc, json, sizeof(json));
+		rc_clf_json(rc, json, 8192);
 		assert_valid_closed_json(json, 0);
 		assert(strstr(json, "\"family\":\"irc_ghost\"") != NULL);
 		rc_clf_free(rc);
 
 		rc = rc_clf_new(10000.0);
-		feed_protocol(rc, 20000.0, 4000.0, 1500.0, 812.5f, RC_MOD_LORA, 14, 7, 13, 0, 0);
+		feed_protocol(rc, 20000.0, 4000.0, 1500.0, 812.5f, RC_MOD_LORA, 115, 7, 13, 0, 0);
 		assert(rc_clf_active_count(rc) == 1);
-		rc_clf_json(rc, json, sizeof(json));
+		rc_clf_json(rc, json, 8192);
 		assert_valid_closed_json(json, 0);
 		assert(strstr(json, "\"family\":\"irc_ghost\"") != NULL);
 		assert(strstr(json, "\"modulation\":\"lora\"") != NULL);
 		rc_clf_free(rc);
 	}
 
-	/* 3. FrSky ACCESS / Twin: 150 Hz (6.67 ms), 650 kHz BW. */
+	/* 3. FrSky ACCESS / Twin: 150 Hz (6.67 ms, 72 hops = 480 ms), 650 kHz BW. */
 	{
 		struct rc_classifier *rc = rc_clf_new(10000.0);
 
-		feed_protocol(rc, 30000.0, 6667.0, 1350.0, 650.0f, RC_MOD_GFSK, 14, 2, 7, 0, 0);
+		feed_protocol(rc, 30000.0, 6667.0, 1350.0, 650.0f, RC_MOD_GFSK, 72, 4, 7, 0, 0);
 		assert(rc_clf_active_count(rc) == 1);
-		rc_clf_json(rc, json, sizeof(json));
+		rc_clf_json(rc, json, 8192);
 		assert_valid_closed_json(json, 0);
 		assert(strstr(json, "\"family\":\"frsky_access\"") != NULL);
 		rc_clf_free(rc);
 	}
 
-	/* 4. FlySky AFHDS 3: 300 Hz (3.33 ms), 1000 kHz BW, symmetric UL/DL slots. */
+	/* 4. FlySky AFHDS 3: 300 Hz (3.33 ms, 145 hops = 483 ms), 1000 kHz BW, symmetric UL/DL slots. */
 	{
 		struct rc_classifier *rc = rc_clf_new(10000.0);
 
-		feed_protocol(rc, 40000.0, 3333.0, 900.0, 1000.0f, RC_MOD_FLRC, 14, 1, 17, 1, 0);
+		feed_protocol(rc, 40000.0, 3333.0, 900.0, 1000.0f, RC_MOD_FLRC, 145, 1, 17, 1, 0);
 		assert(rc_clf_active_count(rc) == 1);
-		rc_clf_json(rc, json, sizeof(json));
+		rc_clf_json(rc, json, 8192);
 		assert_valid_closed_json(json, 0);
 		assert(strstr(json, "\"family\":\"flysky_afhds3\"") != NULL);
 		assert(strstr(json, "\"duplex\":true") != NULL);
 		rc_clf_free(rc);
 	}
+
+	free(json);
 }
 
 static void test_strict_gate_and_zero_false_positives(void)
@@ -247,16 +265,16 @@ static void test_strict_gate_and_zero_false_positives(void)
 
 	assert(rc != NULL);
 
-	/* 1. BLE advertising on ONLY 3 channels (2402, 2426, 2480 -> ch 2, 26, 79) at 250 Hz:
-	 *    MUST NEVER confirm because distinct channels == 3 < 4! */
+	/* 1. BLE advertising on ONLY 3 channels (ch 2, 26, 79) at 250 Hz over 600 ms:
+	 *    MUST NEVER confirm (only 3 channels < 6 and all BLE adv!). */
 	const int ble_ch[3] = { 2, 26, 79 };
 
-	for (int i = 0; i < 30; i++) {
+	for (int i = 0; i < 160; i++) {
 		struct rc_burst_obs ble = {
 			.t_us = 1000.0 + i * 4000.0,
-			.dur_us = 900.0,
+			.dur_us = 480.0,
 			.channel = ble_ch[i % 3],
-			.bw_khz = 1000.0f,
+			.bw_khz = 840.0f,
 			.rssi_db = -65.0f,
 			.snr_db = 18.0f,
 			.mod = RC_MOD_GFSK,
@@ -265,17 +283,80 @@ static void test_strict_gate_and_zero_false_positives(void)
 	}
 	assert(rc_clf_active_count(rc) == 0);
 
-	/* 2. 300 random Wi-Fi/BLE/noise bursts + broadband splashes -> ZERO false positives! */
-	double t = 500000.0;
+	/* 2. 5-channel periodic interferer (< RC_CLF_MIN_CHANNELS=6) over 600 ms -> 0 FPs! */
+	const int five_ch[5] = { 5, 15, 25, 35, 45 };
 
-	for (int i = 0; i < 300; i++) {
-		int kind = i % 4;
+	for (int i = 0; i < 160; i++) {
+		struct rc_burst_obs f5 = {
+			.t_us = 2000000.0 + i * 4000.0,
+			.dur_us = 1400.0,
+			.channel = five_ch[i % 5],
+			.bw_khz = 1300.0f,
+			.rssi_db = -62.0f,
+			.snr_db = 18.0f,
+			.mod = RC_MOD_FLRC,
+		};
+		rc_clf_feed(rc, &f5);
+	}
+	assert(rc_clf_active_count(rc) == 0);
 
-		if (kind == 0) {
+	/* 3. High-density live-ambient 2.4 GHz Poisson BLE/BT/Wi-Fi clutter stress test:
+	 *    20 simulated seconds at ~900 bursts/s (~18,000 bursts total), matching and
+	 *    exceeding live indoor 2.4 GHz density (~532 bursts/s on 10.77.0.1), including:
+	 *    - Heavy BLE Ch 37/38/39 (ch 2, 26, 79) @ 800-880 kHz, 0.44-0.54 ms
+	 *    - Dense random BLE data / BT Classic across all 80 channels (mixed + tight RSSI)
+	 *    - Narrowband 550-850 kHz / 0.7-1.5 ms random clutter
+	 *    - Wideband Wi-Fi & broadband simultaneous splashes
+	 *    MUST produce ZERO false positives at every instant across the full 20 seconds! */
+	double t = 4000000.0;
+	const double t_end = t + 20000000.0; /* 20.0 simulated seconds */
+	int total_clutter = 0;
+	int max_active = 0;
+
+	while (t < t_end) {
+		double u = rand_u01();
+
+		if (u < 0.30) {
+			/* BLE adv on Ch 37/38/39 (matches 2402/2426/2480 MHz clutter). */
+			struct rc_burst_obs ble = {
+				.t_us = t,
+				.dur_us = 440.0 + rand_u01() * 100.0,
+				.channel = ble_ch[xorshift64() % 3],
+				.bw_khz = 805.0f + (float)(rand_u01() * 75.0),
+				.rssi_db = -74.0f + (float)((rand_u01() - 0.5) * 14.0),
+				.snr_db = 10.0f + (float)(rand_u01() * 12.0),
+				.mod = RC_MOD_GFSK,
+			};
+			rc_clf_feed(rc, &ble);
+		} else if (u < 0.72) {
+			/* Dense BLE data / BT Classic 1M across all 80 channels (tight RSSI worst case). */
+			struct rc_burst_obs bt = {
+				.t_us = t,
+				.dur_us = 430.0 + rand_u01() * 240.0,
+				.channel = (int)(xorshift64() % 80),
+				.bw_khz = 780.0f + (float)(rand_u01() * 140.0),
+				.rssi_db = -68.0f + (float)((rand_u01() - 0.5) * 10.0),
+				.snr_db = 9.0f + (float)(rand_u01() * 14.0),
+				.mod = RC_MOD_UNKNOWN,
+			};
+			rc_clf_feed(rc, &bt);
+		} else if (u < 0.90) {
+			/* Narrowband FrSky/Ghost-like random Poisson clutter across all 80 channels. */
+			struct rc_burst_obs nb = {
+				.t_us = t,
+				.dur_us = 680.0 + rand_u01() * 900.0,
+				.channel = (int)(xorshift64() % 80),
+				.bw_khz = 540.0f + (float)(rand_u01() * 340.0),
+				.rssi_db = -72.0f + (float)((rand_u01() - 0.5) * 16.0),
+				.snr_db = 8.0f + (float)(rand_u01() * 14.0),
+				.mod = RC_MOD_UNKNOWN,
+			};
+			rc_clf_feed(rc, &nb);
+		} else if (u < 0.95) {
 			/* Wideband Wi-Fi burst (> 2 MHz BW): rejected by BW gate. */
 			struct rc_burst_obs wf = {
 				.t_us = t,
-				.dur_us = 1200.0,
+				.dur_us = 900.0 + rand_u01() * 1200.0,
 				.channel = (int)(xorshift64() % 80),
 				.bw_khz = 3500.0f + (float)(rand_u01() * 16500.0),
 				.rssi_db = -60.0f,
@@ -283,9 +364,20 @@ static void test_strict_gate_and_zero_false_positives(void)
 				.mod = RC_MOD_UNKNOWN,
 			};
 			rc_clf_feed(rc, &wf);
-			t += 500.0 + rand_u01() * 5000.0;
-		} else if (kind == 1) {
-			/* Broadband simultaneous splash across 6 channels at same timestamp. */
+		} else if (u < 0.98) {
+			/* Long Meshtastic/Wi-Fi packet (> 2.65 ms): rejected by duration gate. */
+			struct rc_burst_obs lng = {
+				.t_us = t,
+				.dur_us = 3500.0 + rand_u01() * 18000.0,
+				.channel = (int)(xorshift64() % 80),
+				.bw_khz = 812.5f,
+				.rssi_db = -70.0f,
+				.snr_db = 14.0f,
+				.mod = RC_MOD_LORA,
+			};
+			rc_clf_feed(rc, &lng);
+		} else {
+			/* Broadband simultaneous splash across 6 channels. */
 			for (int c = 0; c < 6; c++) {
 				struct rc_burst_obs sp = {
 					.t_us = t + c * 20.0,
@@ -298,37 +390,109 @@ static void test_strict_gate_and_zero_false_positives(void)
 				};
 				rc_clf_feed(rc, &sp);
 			}
-			t += 2200.0 + rand_u01() * 4000.0;
-		} else if (kind == 2) {
-			/* Long Meshtastic/Wi-Fi packet (> 2.65 ms): rejected by duration gate. */
-			struct rc_burst_obs lng = {
-				.t_us = t,
-				.dur_us = 4000.0 + rand_u01() * 20000.0,
-				.channel = (int)(xorshift64() % 80),
-				.bw_khz = 812.5f,
-				.rssi_db = -70.0f,
-				.snr_db = 14.0f,
-				.mod = RC_MOD_LORA,
-			};
-			rc_clf_feed(rc, &lng);
-			t += 8000.0;
-		} else {
-			/* Random Poisson narrowband clutter across all 80 channels. */
-			struct rc_burst_obs rnd = {
-				.t_us = t,
-				.dur_us = 400.0 + rand_u01() * 2000.0,
-				.channel = (int)(xorshift64() % 80),
-				.bw_khz = 500.0f + (float)(rand_u01() * 1200.0),
-				.rssi_db = -82.0f + (float)(rand_u01() * 20.0),
-				.snr_db = 6.0f + (float)(rand_u01() * 14.0),
-				.mod = RC_MOD_UNKNOWN,
-			};
-			rc_clf_feed(rc, &rnd);
-			t += 1000.0 + rand_u01() * 9000.0;
 		}
+
+		total_clutter++;
+		if ((total_clutter & 63) == 0) {
+			rc_clf_expire(rc, t);
+			int act = rc_clf_active_count(rc);
+
+			if (act > max_active)
+				max_active = act;
+		}
+		t += rand_exp(900.0);
 	}
+	assert(total_clutter >= 15000);
+	assert(max_active == 0);
 	assert(rc_clf_active_count(rc) == 0);
 
+	/* 4. Adversarial worst-case homogeneous Poisson clutter: 800 bursts/s over 15 s where
+	 *    EVERY burst has identical FrSky-like BW (650 kHz), dur (1200 us), and RSSI (-68 +/- 3 dBm)
+	 *    across all 80 channels — only crystal-locked timing + OLS grid + Poisson fill gate
+	 *    separates it from a real RC link -> MUST still yield ZERO false positives! */
+	rc_clf_clear(rc);
+	t = 100000.0;
+	const double t_adv_end = t + 15000000.0;
+	int adv_cnt = 0;
+
+	while (t < t_adv_end) {
+		struct rc_burst_obs adv = {
+			.t_us = t,
+			.dur_us = 1200.0 + (rand_u01() - 0.5) * 40.0,
+			.channel = (int)(xorshift64() % 80),
+			.bw_khz = 650.0f + (float)((rand_u01() - 0.5) * 30.0),
+			.rssi_db = -68.0f + (float)((rand_u01() - 0.5) * 6.0),
+			.snr_db = 15.0f,
+			.mod = RC_MOD_GFSK,
+		};
+		rc_clf_feed(rc, &adv);
+		adv_cnt++;
+		if ((adv_cnt & 63) == 0) {
+			rc_clf_expire(rc, t);
+			assert(rc_clf_active_count(rc) == 0);
+		}
+		t += rand_exp(800.0);
+	}
+	assert(adv_cnt >= 10000);
+	assert(rc_clf_active_count(rc) == 0);
+
+	rc_clf_free(rc);
+}
+
+static void test_real_rc_link_inside_dense_clutter(void)
+{
+	/* Verify a real 250 Hz TBS Tracer link STILL confirms cleanly while embedded
+	 * inside 600 bursts/s ambient 2.4 GHz BLE/BT Poisson clutter, with 0 clutter FPs! */
+	struct rc_classifier *rc = rc_clf_new(10000.0);
+	const int ble_ch[3] = { 2, 26, 79 };
+	char *json = malloc(8192);
+
+	assert(rc != NULL && json != NULL);
+
+	double t_start = 100000.0;
+	double t_end = t_start + 700000.0; /* 0.70 s */
+	double t_rc = t_start + 5000.0;
+	double t_clut = t_start + rand_exp(600.0);
+	int rc_hop = 0;
+
+	while (t_rc < t_end || t_clut < t_end) {
+		if (t_rc <= t_clut && t_rc < t_end) {
+			int ch = (7 + rc_hop * 9) % 80;
+			struct rc_burst_obs obs = {
+				.t_us = t_rc + (rand_u01() - 0.5) * 45.0,
+				.time_ns = (uint64_t)(t_rc * 1000.0),
+				.dur_us = 1400.0 + (rand_u01() - 0.5) * 35.0,
+				.channel = ch,
+				.bw_khz = 1300.0f + (float)((rand_u01() - 0.5) * 30.0),
+				.rssi_db = -66.0f + (float)((rand_u01() - 0.5) * 4.0),
+				.snr_db = 16.0f,
+				.mod = RC_MOD_FLRC,
+			};
+			rc_clf_feed(rc, &obs);
+			rc_hop++;
+			t_rc = t_start + 5000.0 + (double)rc_hop * 4000.0;
+		} else {
+			int is_adv = (rand_u01() < 0.4);
+			struct rc_burst_obs c = {
+				.t_us = t_clut,
+				.dur_us = 450.0 + rand_u01() * 140.0,
+				.channel = is_adv ? ble_ch[xorshift64() % 3] : (int)(xorshift64() % 80),
+				.bw_khz = 810.0f + (float)(rand_u01() * 90.0),
+				.rssi_db = -72.0f + (float)((rand_u01() - 0.5) * 14.0),
+				.snr_db = 11.0f + (float)(rand_u01() * 10.0),
+				.mod = RC_MOD_GFSK,
+			};
+			rc_clf_feed(rc, &c);
+			t_clut += rand_exp(600.0);
+		}
+	}
+
+	assert(rc_clf_active_count(rc) == 1);
+	rc_clf_json(rc, json, 8192);
+	assert_valid_closed_json(json, 0);
+	assert(strstr(json, "\"family\":\"tbs_tracer\"") != NULL);
+
+	free(json);
 	rc_clf_free(rc);
 }
 
@@ -337,10 +501,10 @@ static void test_json_truncation_rollback(void)
 	struct rc_classifier *rc = rc_clf_new(10000.0);
 
 	assert(rc != NULL);
-	/* Populate 3 simultaneous confirmed links. */
-	feed_protocol(rc, 10000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 14, 1, 5, 0, 0);
-	feed_protocol(rc, 10500.0, 2000.0, 750.0, 812.5f, RC_MOD_FLRC, 14, 40, 3, 0, 0);
-	feed_protocol(rc, 11200.0, 6667.0, 1300.0, 650.0f, RC_MOD_GFSK, 14, 20, 7, 0, 0);
+	/* Populate 3 simultaneous confirmed sustained links (> 450 ms each). */
+	feed_protocol(rc, 10000.0, 4000.0, 1400.0, 1300.0f, RC_MOD_FLRC, 120, 1, 5, 0, 0);
+	feed_protocol(rc, 10500.0, 2000.0, 750.0, 812.5f, RC_MOD_FLRC, 235, 40, 3, 0, 0);
+	feed_protocol(rc, 11200.0, 6667.0, 1300.0, 650.0f, RC_MOD_GFSK, 72, 20, 7, 0, 0);
 	assert(rc_clf_active_count(rc) == 3);
 
 	const size_t caps[] = { 48, 80, 128, 256, 384, 512, 768, 1024, 4096 };
@@ -362,6 +526,7 @@ int main(void)
 {
 	test_all_four_rc_protocols();
 	test_strict_gate_and_zero_false_positives();
+	test_real_rc_link_inside_dense_clutter();
 	test_json_truncation_rollback();
 	printf("rc_classifier_check: ALL PASS\n");
 	return 0;

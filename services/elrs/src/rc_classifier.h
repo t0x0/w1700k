@@ -10,8 +10,10 @@
  *   - FrSky ACCESS / Twin     (100-200 Hz ~500-800 kHz BW)
  *   - FlySky AFHDS 3          (200-400 Hz ~800-1200 kHz BW, UL/DL symmetry)
  *
- * Enforces a strict multi-hop confirmation gate (>= 8 consistent cadence hops
- * across >= 4 distinct channels) for ZERO false positives on Wi-Fi/BLE/noise.
+ * Enforces a strict multi-hop confirmation gate (>= 16 crystal-locked hops
+ * across >= 6 distinct channels, >= 5 non-BLE-adv, >= 400 ms sustained span,
+ * physical RSSI/duration/BW consistency, and adaptive Poisson fill gating)
+ * for ZERO false positives on live ambient 2.4 GHz Wi-Fi/BLE/BT clutter.
  * Reuses services/common/src/aoa.{h,c} (T1-09) when dual-RX IQ/phase is provided.
  */
 #ifndef ELRS_RC_CLASSIFIER_H
@@ -24,8 +26,9 @@
 #include "aoa.h"
 
 #define RC_CLF_MAX_LINKS      16
-#define RC_CLF_MIN_HOPS       8
-#define RC_CLF_MIN_CHANNELS   4
+#define RC_CLF_MIN_HOPS       16
+#define RC_CLF_MIN_CHANNELS   6
+#define RC_CLF_MIN_SPAN_US    400000.0	/* >= 400 ms sustained crystal-locked hopping */
 
 enum rc_family {
 	RC_FAMILY_NONE = 0,
