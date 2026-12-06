@@ -153,7 +153,11 @@ class CtldEndToEndTest(unittest.TestCase):
             tok_file.write_text(TEST_TOKEN + '\n', encoding='utf-8')
             tok_file.chmod(0o600)
             ctl_pf = td / 'ctl.port'
-            (td / 'state.json').write_text('{"session":"sdr","loaded":true}\n', encoding='utf-8')
+            # Multi-line pretty-printed state.json (regression for NDJSON framing)
+            (td / 'state.json').write_text(
+                json.dumps({'session': 'sdr', 'loaded': True, 'band': 1}, indent=2) + '\n',
+                encoding='utf-8',
+            )
 
             proc, http_port = self._spawn_hub(
                 td,
@@ -187,6 +191,13 @@ class CtldEndToEndTest(unittest.TestCase):
                     line = s.recv(1024)
                     self.assertIn(b'"line_too_long"', line)
                     self.assertEqual(s.recv(1024), b'')
+
+                # Empty line & embedded NUL before newline return bad_json
+                with socket.create_connection(('127.0.0.1', ctl_port), timeout=3.0) as s:
+                    s.sendall(b'\n')
+                    self.assertIn(b'"bad_json"', s.recv(1024))
+                    s.sendall(b'{"op":"ping"}\x00junk\n')
+                    self.assertIn(b'"bad_json"', s.recv(1024))
 
                 # Valid authenticated persistent TCP session: ping, status, tune, gain, filter, rate
                 with CtlClient('127.0.0.1', ctl_port, token_file=tok_file) as cli:
@@ -258,6 +269,70 @@ class CtldEndToEndTest(unittest.TestCase):
                 self.assertNotIn(TEST_TOKEN, stderr_txt, 'bearer token must NEVER appear in stderr logs')
 
 
+    @unittest.skipUnless(CC, 'no C compiler')
+    def test_hw_backend_rejects_unsupported_per_chain_gain(self):
+        with tempfile.TemporaryDirectory(prefix='w1700k-ctld-hw-') as td:
+            td = Path(td)
+            tok_file = td / 'ctl.token'
+            tok_file.write_text(TEST_TOKEN + '\n', encoding='utf-8')
+            tok_file.chmod(0o600)
+            ctl_pf = td / 'ctl.port'
+            proc, _ = self._spawn_hub(
+                td,
+                ['--ctl-token', str(tok_file), '--ctl-port', '0',
+                 '--ctl-port-file', str(ctl_pf),
+                 '--ctl-device', str(td / 'no-such-device')],
+            )
+            try:
+                ctl_port = _wait_port(ctl_pf)
+                with CtlClient('127.0.0.1', ctl_port, TEST_TOKEN) as cli:
+                    with self.assertRaises(CtlClientError) as ctx:
+                        cli.gain(0, lna=2, lpf=5, chain=1)
+                    self.assertIn('per-chain gain', str(ctx.exception))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                proc.stderr.close()
+
+    def test_ctl_client_transparent_reconnect_after_server_fin(self):
+        import threading
+
+        conns = [0]
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+
+        def serve():
+            # Connection 1: accept auth, then close cleanly (simulating idle timeout FIN)
+            c1, _ = srv.accept()
+            conns[0] += 1
+            c1.recv(1024)
+            c1.sendall(b'{"ok":true,"op":"auth","proto":1}\n')
+            c1.shutdown(socket.SHUT_WR)
+            c1.close()
+            # Connection 2: accept auth + ping
+            c2, _ = srv.accept()
+            conns[0] += 1
+            c2.recv(1024)
+            c2.sendall(b'{"ok":true,"op":"auth","proto":1}\n')
+            c2.recv(1024)
+            c2.sendall(b'{"ok":true,"op":"ping","proto":1,"uptime_s":42}\n')
+            c2.close()
+            srv.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        with CtlClient('127.0.0.1', port, TEST_TOKEN, timeout=3.0) as cli:
+            time.sleep(0.05)  # let FIN arrive on c1
+            pong = cli.ping()
+            self.assertTrue(pong['ok'])
+            self.assertEqual(pong['uptime_s'], 42)
+        t.join(timeout=3.0)
+        self.assertEqual(conns[0], 2)
+
+
 class CtldConfigAndScriptTest(unittest.TestCase):
     def test_host_config_transport_validation(self):
         # Default remains backward-compatible 'ssh'
@@ -273,11 +348,14 @@ class CtldConfigAndScriptTest(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             config.parse({'unit': {'ctl_port': True}})
         with self.assertRaises(config.ConfigError):
+            config.parse({'unit': {'ctl_port': None}})
+        with self.assertRaises(config.ConfigError):
             config.parse({'unit': {'ctl_port': 70000}})
 
         c_tcp = config.parse({'unit': {'transport': 'tcp', 'ctl_token': TEST_TOKEN}})
         self.assertEqual(c_tcp.unit.transport, 'tcp')
         self.assertEqual(c_tcp.unit.ctl_port, 7703)
+        self.assertNotIn(TEST_TOKEN, repr(c_tcp.unit), 'ctl_token must never appear in UnitConfig repr')
 
     def test_w1700k_hub_script_ctld_args(self):
         with tempfile.TemporaryDirectory(prefix='w1700k-hub-ctl-') as td:

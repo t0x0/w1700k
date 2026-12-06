@@ -26,6 +26,10 @@ class CtlAuthError(CtlClientError):
     """Bearer token rejected by w1700k-ctld."""
 
 
+class _CtlIoError(CtlClientError):
+    """Internal marker for recoverable socket I/O / peer-EOF errors."""
+
+
 def load_token_file(path: str | Path) -> str:
     """Read the first line of a bearer token file without echoing its contents on error."""
     p = Path(path).expanduser()
@@ -85,7 +89,7 @@ class CtlClient:
 
     def _send_and_recv(self, payload: dict) -> dict:
         if self._sock is None:
-            raise CtlClientError('not connected')
+            raise _CtlIoError('not connected')
         wire = (json.dumps(payload, separators=(',', ':')) + '\n').encode('utf-8')
         if len(wire) > LINE_MAX:
             raise CtlClientError('request exceeds 4 KiB line limit')
@@ -98,14 +102,16 @@ class CtlClient:
                     del self._buf[:nl + 1]
                     break
                 if len(self._buf) > LINE_MAX * 2:
-                    raise CtlClientError('response line exceeded limit')
+                    self.close()
+                    raise _CtlIoError('response line exceeded limit')
                 chunk = self._sock.recv(4096)
                 if not chunk:
-                    raise CtlClientError('connection closed by unit')
+                    self.close()
+                    raise _CtlIoError('connection closed by unit')
                 self._buf.extend(chunk)
         except OSError as exc:
             self.close()
-            raise CtlClientError(f'control socket I/O error: {exc}') from exc
+            raise _CtlIoError(f'control socket I/O error: {exc}') from exc
         try:
             resp = json.loads(line.decode('utf-8'))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -143,7 +149,7 @@ class CtlClient:
                 self.connect()
             try:
                 resp = self._send_and_recv(payload)
-            except CtlClientError:
+            except _CtlIoError:
                 if attempt == 0:
                     continue
                 raise

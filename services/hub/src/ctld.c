@@ -89,9 +89,11 @@ int ctld_load_token(const char *path, char *out, size_t cap, size_t *out_len)
 		close(fd);
 		return -1;
 	}
-	/* Require owner-only permissions (no group/world read/write/exec bits). */
-	if ((st.st_mode & 0077) != 0) {
-		fprintf(stderr, "w1700k-hubd: ctld: refusing insecure token file permissions (require 0600)\n");
+	/* Require owner match (geteuid) and strict mode 0600 or 0400 (no group/world/exec/suid). */
+	mode_t perms = st.st_mode & 07777;
+
+	if (st.st_uid != geteuid() || (perms != 0600 && perms != 0400)) {
+		fprintf(stderr, "w1700k-hubd: ctld: refusing insecure token file ownership/mode (require owner 0600/0400)\n");
 		close(fd);
 		return -1;
 	}
@@ -104,7 +106,7 @@ int ctld_load_token(const char *path, char *out, size_t cap, size_t *out_len)
 	ssize_t n = read(fd, raw, sizeof(raw) - 1);
 
 	close(fd);
-	if (n < (ssize_t)CTLD_TOKEN_MIN) {
+	if (n < (ssize_t)CTLD_TOKEN_MIN || memchr(raw, '\0', (size_t)n) != NULL) {
 		ctld_memzero(raw, sizeof(raw));
 		return -1;
 	}
@@ -201,6 +203,8 @@ static int read_state_file_json(const char *path, char *out, size_t cap)
 	size_t n = fread(out, 1, cap - 1, f);
 
 	fclose(f);
+	if (n == 0 || memchr(out, '\0', n) != NULL)
+		return 0;
 	while (n > 0 && isspace((unsigned char)out[n - 1]))
 		n--;
 	out[n] = '\0';
@@ -210,9 +214,37 @@ static int read_state_file_json(const char *path, char *out, size_t cap)
 		p++;
 	if (*p != '{' || n < 2 || out[n - 1] != '}')
 		return 0;
-	if (p != out)
-		memmove(out, p, strlen(p) + 1);
-	return 1;
+	if (p != out) {
+		n = strlen(p);
+		memmove(out, p, n + 1);
+	}
+	/* Flatten multi-line JSON to single-line NDJSON and reject raw control chars inside strings. */
+	int in_str = 0;
+
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)out[i];
+
+		if (in_str) {
+			if (c < 0x20u || c == 0x7fu)
+				return 0;
+			if (c == '\\') {
+				if (i + 1 >= n)
+					return 0;
+				i++;
+			} else if (c == '"') {
+				in_str = 0;
+			}
+		} else {
+			if (c == '"') {
+				in_str = 1;
+			} else if (c == '\r' || c == '\n' || c == '\t') {
+				out[i] = ' ';
+			} else if (c < 0x20u || c == 0x7fu) {
+				return 0;
+			}
+		}
+	}
+	return in_str ? 0 : 1;
 }
 
 static int hw_backend_status(void *ctx, int band, char *out, size_t cap)
@@ -306,7 +338,11 @@ static int hw_backend_gain(void *ctx, int band, int agc, int lna, int lpf, int c
 			   char *err, size_t err_cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
-	(void)chain; /* Standard RF_GAIN applies across chains on band */
+
+	if (chain >= 0) {
+		snprintf(err, err_cap, "per-chain gain is not supported by hardware RF_GAIN (omit chain)");
+		return -1;
+	}
 	int fd = open_sdr_device(s, err, err_cap);
 
 	if (fd < 0)
@@ -725,7 +761,9 @@ size_t ctld_process_line(struct ctld_server *s, struct ctld_client *c, const cha
 
 	size_t len = strlen(line);
 
-	if (len == 0 || len > CTLD_LINE_MAX)
+	if (len == 0)
+		return reply_err(resp_out, resp_cap, "bad_json", NULL);
+	if (len > CTLD_LINE_MAX)
 		return reply_err(resp_out, resp_cap, "line_too_long", NULL);
 	if (validate_flat_json(line, len) != 0)
 		return reply_err(resp_out, resp_cap, "bad_json", NULL);
@@ -1238,12 +1276,17 @@ static void drain_client_lines(struct ctld_server *s, struct ctld_client *c, uin
 			flush_client_tx(c, now_ms);
 			break;
 		}
-		*nl = '\0';
-		if (linelen > 0 && c->rx[linelen - 1] == '\r')
-			c->rx[--linelen] = '\0';
+		if (memchr(c->rx, '\0', linelen) != NULL) {
+			c->tx_len = reply_err(c->tx, sizeof(c->tx), "bad_json", NULL);
+			c->tx_sent = 0;
+		} else {
+			*nl = '\0';
+			if (linelen > 0 && c->rx[linelen - 1] == '\r')
+				c->rx[--linelen] = '\0';
 
-		c->tx_len = ctld_process_line(s, c, c->rx, now_ms, c->tx, sizeof(c->tx));
-		c->tx_sent = 0;
+			c->tx_len = ctld_process_line(s, c, c->rx, now_ms, c->tx, sizeof(c->tx));
+			c->tx_sent = 0;
+		}
 		/* Wipe processed line (may contain bearer token) and shift remaining bytes down. */
 		size_t rem = c->rx_len - consume;
 

@@ -59,7 +59,7 @@ class UnitConfig:
     module: str = '/lib/modules/w1700k_sdr.ko'
     transport: str = 'ssh'            # 'ssh' (default) or 'tcp' (opt-in authenticated w1700k-ctld :7703)
     ctl_port: int = 7703
-    ctl_token: str | None = None      # bearer token string (opt-in; prefer ctl_token_file)
+    ctl_token: str | None = field(default=None, repr=False)  # bearer token string (opt-in; prefer ctl_token_file)
     ctl_token_file: str | None = None # local path to bearer token file for transport='tcp'
 
 
@@ -153,7 +153,7 @@ def _validate(config):
         raise ConfigError('unit.bin_dir and unit.module must be absolute unit paths')
     if config.unit.transport not in ('ssh', 'tcp'):
         raise ConfigError("unit.transport: expected 'ssh' or 'tcp'")
-    if isinstance(config.unit.ctl_port, bool) or not 1 <= config.unit.ctl_port <= 65535:
+    if isinstance(config.unit.ctl_port, bool) or not isinstance(config.unit.ctl_port, int) or not 1 <= config.unit.ctl_port <= 65535:
         raise ConfigError('unit.ctl_port: expected TCP port in 1..65535')
     if config.unit.ctl_token is not None and not isinstance(config.unit.ctl_token, str):
         raise ConfigError('unit.ctl_token: expected string or null')

@@ -129,18 +129,30 @@ static void test_constant_time_and_token_loading(void)
 	char *td = mkdtemp(dir_tmpl);
 
 	CHECK(td != NULL);
-	char p_good[256], p_perm[256], p_short[256], p_badch[256], p_link[256];
+	char p_good[256], p_ro[256], p_perm[256], p_exec[256], p_short[256], p_badch[256], p_nul[256], p_link[256];
 
 	snprintf(p_good, sizeof(p_good), "%s/good.token", td);
+	snprintf(p_ro, sizeof(p_ro), "%s/ro.token", td);
 	snprintf(p_perm, sizeof(p_perm), "%s/perm.token", td);
+	snprintf(p_exec, sizeof(p_exec), "%s/exec.token", td);
 	snprintf(p_short, sizeof(p_short), "%s/short.token", td);
 	snprintf(p_badch, sizeof(p_badch), "%s/badch.token", td);
+	snprintf(p_nul, sizeof(p_nul), "%s/nul.token", td);
 	snprintf(p_link, sizeof(p_link), "%s/link.token", td);
 
 	write_file_mode(p_good, "test-token-0123456789abcdef\n", 0600);
+	write_file_mode(p_ro, "test-token-0123456789abcdef\n", 0400);
 	write_file_mode(p_perm, "test-token-0123456789abcdef\n", 0644);
+	write_file_mode(p_exec, "test-token-0123456789abcdef\n", 0700);
 	write_file_mode(p_short, "too-short\n", 0600);
 	write_file_mode(p_badch, "bad token with \"quotes\"!\n", 0600);
+	{
+		int nfd = open(p_nul, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+
+		CHECK(nfd >= 0 && fchmod(nfd, 0600) == 0);
+		CHECK(write(nfd, "test-token-0123456789\0tail\n", 27) == 27);
+		close(nfd);
+	}
 	CHECK(symlink(p_good, p_link) == 0);
 
 	char out[CTLD_TOKEN_MAX + 1];
@@ -148,16 +160,23 @@ static void test_constant_time_and_token_loading(void)
 
 	CHECK(ctld_load_token(p_good, out, sizeof(out), &out_len) == 0);
 	CHECK(out_len == tlen && strcmp(out, tok) == 0);
+	CHECK(ctld_load_token(p_ro, out, sizeof(out), &out_len) == 0);
+	CHECK(out_len == tlen && strcmp(out, tok) == 0);
 	CHECK(ctld_load_token(p_perm, out, sizeof(out), &out_len) != 0);
+	CHECK(ctld_load_token(p_exec, out, sizeof(out), &out_len) != 0);
 	CHECK(ctld_load_token(p_short, out, sizeof(out), &out_len) != 0);
 	CHECK(ctld_load_token(p_badch, out, sizeof(out), &out_len) != 0);
+	CHECK(ctld_load_token(p_nul, out, sizeof(out), &out_len) != 0);
 	CHECK(ctld_load_token(p_link, out, sizeof(out), &out_len) != 0);
 	CHECK(ctld_load_token("/nonexistent/w1700k/ctl.token", out, sizeof(out), &out_len) != 0);
 
 	unlink(p_link);
+	unlink(p_nul);
 	unlink(p_badch);
 	unlink(p_short);
+	unlink(p_exec);
 	unlink(p_perm);
+	unlink(p_ro);
 	unlink(p_good);
 	rmdir(td);
 	printf("  [PASS] ctld constant-time auth & mode-0600 token loader\n");
@@ -262,6 +281,10 @@ static void test_protocol_auth_ops_and_validation(void)
 	int calls_after = st.status_calls + st.tune_calls + st.gain_calls + st.filter_calls + st.rate_calls;
 
 	CHECK(calls_after == calls_before);
+
+	/* Empty line returns bad_json (not line_too_long) */
+	CHECK(ctld_process_line(&s, &c, "", 7000, resp, sizeof(resp)) > 0);
+	CHECK(strstr(resp, "\"bad_json\"") != NULL);
 
 	/* 5. Cleanup wipes bearer token from memory */
 	ctld_cleanup(&s);
