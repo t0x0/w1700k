@@ -699,8 +699,24 @@ static const struct sw_air_ap *lookup_ap_locked(const struct sw_airspace *a, con
 	return NULL;
 }
 
+/* Roll back a partially-emitted JSON element if it would exhaust the reserved tail space
+ * needed to close all remaining arrays and top-level object cleanly. */
+static int sb_try_commit(struct sw_sb *sb, size_t mark, size_t tail_reserve, int *any_trunc)
+{
+	if (sb->truncated || sb->len + tail_reserve >= sb->cap) {
+		sb->len = mark;
+		if (sb->cap > 0 && mark < sb->cap)
+			sb->buf[mark] = '\0';
+		sb->truncated = 0;
+		*any_trunc = 1;
+		return 0;
+	}
+	return 1;
+}
+
 static void emit_band_channels_locked(struct sw_airspace *a, struct sw_sb *sb,
-				      uint8_t band, uint64_t now_ms)
+				      uint8_t band, uint64_t now_ms,
+				      size_t tail_reserve, int *any_trunc)
 {
 	uint16_t idxs[SW_AIR_MAX_CHANNELS];
 	int n = 0;
@@ -726,6 +742,7 @@ static void emit_band_channels_locked(struct sw_airspace *a, struct sw_sb *sb,
 
 	sw_sb_puts(sb, "[");
 	for (int k = 0; k < n; k++) {
+		size_t mark = sb->len;
 		struct sw_air_chan *c = &a->channels[idxs[k]];
 
 		if (now_sec > c->hist_sec)
@@ -794,6 +811,8 @@ static void emit_band_channels_locked(struct sw_airspace *a, struct sw_sb *sb,
 			sw_sb_printf(sb, "%u", (unsigned)c->hist_total[b]);
 		}
 		sw_sb_puts(sb, "]}");
+		if (!sb_try_commit(sb, mark, tail_reserve, any_trunc))
+			break;
 	}
 	sw_sb_puts(sb, "]");
 }
@@ -808,6 +827,7 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 
 	sw_airspace_summary_locked(e, &sum);
 	int wc = atomic_load(&e->wifi_connected);
+	int any_trunc = 0;
 
 	sw_sb_printf(sb,
 		     "{\"wifi_connected\":%s,\"stale_timeout_s\":%llu,"
@@ -833,15 +853,16 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 		     (unsigned long long)sum.evicted_clients,
 		     (unsigned long long)sum.evicted_links);
 
-	emit_band_channels_locked(a, sb, SW_BAND_2G, now_ms);
+	emit_band_channels_locked(a, sb, SW_BAND_2G, now_ms, 160u, &any_trunc);
 	sw_sb_puts(sb, ",\"5g\":");
-	emit_band_channels_locked(a, sb, SW_BAND_5G, now_ms);
+	emit_band_channels_locked(a, sb, SW_BAND_5G, now_ms, 144u, &any_trunc);
 	sw_sb_puts(sb, ",\"6g\":");
-	emit_band_channels_locked(a, sb, SW_BAND_6G, now_ms);
+	emit_band_channels_locked(a, sb, SW_BAND_6G, now_ms, 128u, &any_trunc);
 
 	/* Probes ticker ring (newest first) */
 	sw_sb_puts(sb, "},\"probes\":[");
 	for (int k = 0; k < a->probe_count; k++) {
+		size_t mark = sb->len;
 		int idx = (a->probe_head - 1 - k + SW_AIR_MAX_PROBES) % SW_AIR_MAX_PROBES;
 		const struct sw_air_probe *p = &a->probes[idx];
 		char mac[18];
@@ -863,6 +884,8 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 		sw_sb_put_json_str(sb, p->ssid);
 		sw_sb_printf(sb, ",\"wildcard\":%s,\"rssi\":%d,\"count\":%u}",
 			     p->wildcard ? "true" : "false", (int)p->rssi_dbm, p->count);
+		if (!sb_try_commit(sb, mark, 112u, &any_trunc))
+			break;
 	}
 
 	/* APs sorted by frame count descending */
@@ -886,6 +909,7 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 
 	sw_sb_puts(sb, "],\"aps\":[");
 	for (int k = 0; k < n_aps; k++) {
+		size_t mark = sb->len;
 		const struct sw_air_ap *ap = &a->aps[ap_idx[k]];
 		char bssid_s[18];
 		int cl_cnt = 0;
@@ -913,6 +937,8 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 			     (unsigned long long)ap->beacons,
 			     (unsigned long long)ap->data_frames,
 			     cl_cnt, age_s);
+		if (!sb_try_commit(sb, mark, 96u, &any_trunc))
+			break;
 	}
 
 	/* Clients sorted by frame count descending */
@@ -936,6 +962,7 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 
 	sw_sb_puts(sb, "],\"clients\":[");
 	for (int k = 0; k < n_cls; k++) {
+		size_t mark = sb->len;
 		const struct sw_air_client *cl = &a->clients[cl_idx[k]];
 		char mac_s[18], bssid_s[18];
 
@@ -960,6 +987,8 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 			     (unsigned long long)cl->frames,
 			     (unsigned long long)cl->probe_frames,
 			     (unsigned long long)cl->data_frames, age_s);
+		if (!sb_try_commit(sb, mark, 80u, &any_trunc))
+			break;
 	}
 
 	/* Client <-> AP links sorted by total_frames descending */
@@ -983,6 +1012,7 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 
 	sw_sb_puts(sb, "],\"links\":[");
 	for (int k = 0; k < n_lks; k++) {
+		size_t mark = sb->len;
 		const struct sw_air_link *lk = &a->links[lk_idx[k]];
 		const struct sw_air_ap *ap = lookup_ap_locked(a, lk->ap_bssid);
 		char cmac[18], amac[18];
@@ -1011,8 +1041,12 @@ void sw_json_airspace_at(struct sw_engine *e, struct sw_sb *sb, uint64_t now_ms)
 			     lk->assoc_seen ? "true" : "false",
 			     lk->data_seen ? "true" : "false",
 			     (int)lk->rssi_last, (int)lk->rssi_client, (int)lk->rssi_ap, age_s);
+		if (!sb_try_commit(sb, mark, 48u, &any_trunc))
+			break;
 	}
-	sw_sb_puts(sb, "]}");
+	sw_sb_printf(sb, "],\"truncated\":%s}", any_trunc ? "true" : "false");
+	if (any_trunc)
+		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
 }
 

@@ -23,7 +23,7 @@ extern const size_t sigwatch_web_index_html_len;
 
 #define HTTP_MAX_CLIENTS 24
 #define REQ_BUF_SZ 8192
-#define RESP_BUF_SZ (256 * 1024)
+#define RESP_BUF_SZ (384 * 1024)
 
 struct sw_client {
 	int fd;

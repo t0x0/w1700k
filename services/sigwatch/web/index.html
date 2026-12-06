@@ -894,18 +894,21 @@ function drawAirspaceHeatmap(d, hoverIdx) {
     return;
   }
 
-  const padL = 42, padR = 12, padT = 10, heatH = 66, gapY = 8, barH = 88;
+  const padL = 46, padR = 12, padT = 10, heatH = 66, gapY = 8, barH = 88;
   const barTop = padT + heatH + gapY;
   const plotW = Math.max(80, cssW - padL - padR);
-  const colW = Math.max(24, Math.min(56, plotW / chans.length));
+  const colW = Math.min(56, plotW / chans.length);
   const totalW = colW * chans.length;
   const startX = padL + Math.max(0, (plotW - totalW) / 2);
+  const gapX = colW >= 14 ? 4 : (colW >= 8 ? 2 : 1);
+  const labelStep = colW >= 22 ? 1 : Math.ceil(22 / Math.max(4, colW));
 
+  const useFps = chans.some(c => c.fps > 0);
   let maxHist = 1;
   let maxMetric = 1;
   chans.forEach(c => {
     (c.history || []).forEach(v => { if (v > maxHist) maxHist = v; });
-    const m = (c.fps > 0) ? c.fps : c.frames;
+    const m = useFps ? c.fps : c.frames;
     if (m > maxMetric) maxMetric = m;
   });
 
@@ -914,7 +917,8 @@ function drawAirspaceHeatmap(d, hoverIdx) {
   ctx.textAlign = 'right';
   ctx.fillText('16s', padL - 6, padT + 12);
   ctx.fillText('now', padL - 6, padT + heatH - 2);
-  ctx.fillText(maxMetric.toFixed(0), padL - 6, barTop + 9);
+  ctx.fillText((useFps ? maxMetric.toFixed(1) : maxMetric.toFixed(0)), padL - 6, barTop + 9);
+  ctx.fillText(useFps ? 'fps' : 'frm', padL - 6, barTop + 21);
   ctx.fillText('0', padL - 6, barTop + barH);
 
   ctx.strokeStyle = '#21262d';
@@ -925,12 +929,12 @@ function drawAirspaceHeatmap(d, hoverIdx) {
 
   chans.forEach((c, idx) => {
     const x = startX + idx * colW;
-    const innerX = x + 3;
-    const innerW = Math.max(8, colW - 6);
+    const innerW = Math.max(2, colW - gapX);
+    const innerX = x + (colW - innerW) / 2;
     airHeatHits.push({ x, y: padT, w: colW, h: cssH - padT, chan: c, idx });
 
     if (hoverIdx === idx) {
-      ctx.fillStyle = 'rgba(88,166,255,0.12)';
+      ctx.fillStyle = 'rgba(88,166,255,0.14)';
       ctx.fillRect(x, padT - 2, colW, cssH - padT - 2);
     }
 
@@ -944,12 +948,11 @@ function drawAirspaceHeatmap(d, hoverIdx) {
       ctx.fillRect(innerX, padT + b * cellH, innerW, Math.max(1, cellH - 1));
     }
 
-    const useFps = c.fps > 0;
     const tot = useFps ? c.fps : c.frames;
     const mVal = useFps ? c.mgmt_fps : c.mgmt;
     const dVal = useFps ? c.data_fps : c.data;
     const kVal = useFps ? c.ctrl_fps : c.ctrl;
-    const hTot = tot > 0 ? Math.max(3, (tot / maxMetric) * barH) : 0;
+    const hTot = tot > 0 ? Math.max(2, (tot / maxMetric) * barH) : 0;
     const sumParts = Math.max(1e-6, mVal + dVal + kVal);
     const hM = hTot * (mVal / sumParts);
     const hD = hTot * (dVal / sumParts);
@@ -960,17 +963,25 @@ function drawAirspaceHeatmap(d, hoverIdx) {
     if (hD > 0) { ctx.fillStyle = '#3fb950'; ctx.fillRect(innerX, yCur - hD, innerW, hD); yCur -= hD; }
     if (hK > 0) { ctx.fillStyle = '#d29922'; ctx.fillRect(innerX, yCur - hK, innerW, hK); }
 
+    /* Band color accent tick under every column so 2.4/5/6G stay clear even at 53+ channels */
+    const bandClr = c.band === '6G' ? '#bc8cff' : (c.band === '5G' ? '#58a6ff' : '#3fb950');
+    ctx.fillStyle = bandClr;
+    ctx.fillRect(innerX, barTop + barH + 2, innerW, 2);
+
+    const showLabel = (idx % labelStep === 0) || (idx === hoverIdx);
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#e6edf3';
-    ctx.font = '10.5px ui-monospace,monospace';
-    ctx.fillText(String(c.channel), x + colW / 2, barTop + barH + 14);
-
-    ctx.fillStyle = c.band === '6G' ? '#bc8cff' : (c.band === '5G' ? '#58a6ff' : '#3fb950');
-    ctx.font = '9.5px ui-monospace,monospace';
-    ctx.fillText(c.band, x + colW / 2, barTop + barH + 26);
-
-    ctx.fillStyle = '#8b949e';
-    ctx.fillText(c.ap_count + 'A/' + c.client_count + 'C', x + colW / 2, barTop + barH + 38);
+    if (showLabel) {
+      ctx.fillStyle = '#e6edf3';
+      ctx.font = (colW >= 22 ? '10.5px' : '9px') + ' ui-monospace,monospace';
+      ctx.fillText(String(c.channel), x + colW / 2, barTop + barH + 15);
+    }
+    if (colW >= 22) {
+      ctx.fillStyle = bandClr;
+      ctx.font = '9.5px ui-monospace,monospace';
+      ctx.fillText(c.band, x + colW / 2, barTop + barH + 27);
+      ctx.fillStyle = '#8b949e';
+      ctx.fillText(c.ap_count + 'A/' + c.client_count + 'C', x + colW / 2, barTop + barH + 39);
+    }
   });
 }
 

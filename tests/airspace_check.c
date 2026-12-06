@@ -136,6 +136,50 @@ static void assert_no_raw_ctrl_chars(const char *json)
 	}
 }
 
+/* Verify balanced braces/brackets, properly closed strings, and clean root object termination. */
+static void assert_balanced_json_object(const char *json)
+{
+	char stack[32];
+	int depth = 0;
+	int in_str = 0;
+	int esc = 0;
+	size_t len = strlen(json);
+
+	assert(len >= 2);
+	assert(json[0] == '{');
+	assert(json[len - 1] == '}');
+	assert_no_raw_ctrl_chars(json);
+
+	for (size_t i = 0; i < len; i++) {
+		char c = json[i];
+
+		if (in_str) {
+			if (esc) {
+				esc = 0;
+			} else if (c == '\\') {
+				esc = 1;
+			} else if (c == '"') {
+				in_str = 0;
+			}
+			continue;
+		}
+		if (c == '"') {
+			in_str = 1;
+		} else if (c == '{' || c == '[') {
+			assert(depth < (int)sizeof(stack));
+			stack[depth++] = c;
+		} else if (c == '}' || c == ']') {
+			assert(depth > 0);
+			char open = stack[--depth];
+
+			assert((open == '{' && c == '}') || (open == '[' && c == ']'));
+			if (depth == 0)
+				assert(i + 1 == len);
+		}
+	}
+	assert(!in_str && !esc && depth == 0);
+}
+
 static void test_triband_channels_and_links(void)
 {
 	struct sw_engine *e = calloc(1, sizeof(*e));
@@ -441,11 +485,120 @@ static void test_stale_eviction_and_assoc_and_clear(void)
 	free(e);
 }
 
+static void test_json_truncation_and_stress_valid_json(void)
+{
+	struct sw_engine *e = calloc(1, sizeof(*e));
+
+	assert(e != NULL);
+	sw_engine_init(e, NULL);
+
+	/* Fill every table to capacity with worst-case 32-byte escaped SSIDs (quotes/backslashes/high bytes) */
+	char worst_ssid[33];
+
+	for (int i = 0; i < 32; i++)
+		worst_ssid[i] = (i % 3 == 0) ? '"' : ((i % 3 == 1) ? '\\' : (char)0x81);
+	worst_ssid[32] = '\0';
+
+	/* 53+ channels across 2.4 / 5 / 6 GHz + 128 APs */
+	for (int i = 0; i < SW_AIR_MAX_APS; i++) {
+		struct sw_wifi_frame f;
+
+		memset(&f, 0, sizeof(f));
+		f.ts_ms = 50000u + (uint64_t)i * 10u;
+		if (i < 13) {
+			f.band = SW_BAND_2G;
+			f.channel = (uint8_t)(i + 1);
+			f.freq_mhz = (uint16_t)(2407u + 5u * f.channel);
+		} else if (i < 38) {
+			f.band = SW_BAND_5G;
+			f.channel = (uint8_t)(36 + (i - 13) * 4);
+			f.freq_mhz = (uint16_t)(5000u + 5u * f.channel);
+		} else {
+			f.band = SW_BAND_6G;
+			f.channel = (uint8_t)(1 + ((i - 38) % 58) * 4);
+			f.freq_mhz = (uint16_t)(5950u + 5u * f.channel);
+		}
+		f.rssi_dbm = -55;
+		f.frame_type = 0;
+		f.subtype = 0x08;
+		f.sa[0] = 0x02; f.sa[4] = (uint8_t)(i >> 8); f.sa[5] = (uint8_t)(i & 0xff);
+		memcpy(f.bssid, f.sa, 6);
+		memcpy(f.ssid, worst_ssid, 33);
+		f.ssid_len = 32;
+		sw_engine_on_wifi(e, &f);
+	}
+
+	/* 256 clients + 256 links + 64 worst-case probes */
+	for (int i = 0; i < SW_AIR_MAX_LINKS; i++) {
+		struct sw_wifi_frame f;
+
+		memset(&f, 0, sizeof(f));
+		f.ts_ms = 52000u + (uint64_t)i * 5u;
+		f.band = SW_BAND_5G;
+		f.channel = 36;
+		f.freq_mhz = 5180;
+		f.rssi_dbm = -64;
+		f.frame_type = 2;
+		f.subtype = 0x08;
+		f.ds_flags = 0x01; /* Client -> AP */
+		int ap_i = i % SW_AIR_MAX_APS;
+		f.da[0] = 0x02; f.da[4] = (uint8_t)(ap_i >> 8); f.da[5] = (uint8_t)(ap_i & 0xff);
+		f.sa[0] = 0x02; f.sa[3] = 0xee; f.sa[4] = (uint8_t)(i >> 8); f.sa[5] = (uint8_t)(i & 0xff);
+		sw_engine_on_wifi(e, &f);
+
+		if (i < SW_AIR_MAX_PROBES) {
+			memset(&f, 0, sizeof(f));
+			f.ts_ms = 53000u + (uint64_t)i * 5u;
+			f.band = SW_BAND_2G;
+			f.channel = 6;
+			f.freq_mhz = 2437;
+			f.rssi_dbm = -60;
+			f.frame_type = 0;
+			f.subtype = 0x04;
+			f.sa[0] = 0x02; f.sa[3] = 0xee; f.sa[4] = (uint8_t)(i >> 8); f.sa[5] = (uint8_t)(i & 0xff);
+			memcpy(f.ssid, worst_ssid, 33);
+			f.ssid_len = 32;
+			sw_engine_on_wifi(e, &f);
+		}
+	}
+
+	/* Test tight 512 B, 4096 B, 256 KiB, and 384 KiB buffers: ALL must produce valid closed JSON! */
+	const size_t caps[] = { 512u, 4096u, 262144u, 393216u };
+
+	for (size_t ci = 0; ci < sizeof(caps) / sizeof(caps[0]); ci++) {
+		char *buf = malloc(caps[ci]);
+
+		assert(buf != NULL);
+		struct sw_sb sb;
+
+		sw_sb_init(&sb, buf, caps[ci]);
+		sw_json_airspace_at(e, &sb, 54000u);
+		assert(sb.len < caps[ci]);
+		assert_balanced_json_object(sb.buf);
+		assert(strstr(sb.buf, "\"channels\":{\"2g4\":[") != NULL);
+		assert(strstr(sb.buf, "\"probes\":[") != NULL);
+		assert(strstr(sb.buf, "\"aps\":[") != NULL);
+		assert(strstr(sb.buf, "\"clients\":[") != NULL);
+		assert(strstr(sb.buf, "\"links\":[") != NULL);
+		if (caps[ci] <= 4096u) {
+			assert(sb.truncated == 1);
+			assert(strstr(sb.buf, "\"truncated\":true}") != NULL);
+		} else {
+			assert(strstr(sb.buf, "\"truncated\":") != NULL);
+		}
+		free(buf);
+	}
+
+	sw_engine_destroy(e);
+	free(e);
+}
+
 int main(void)
 {
 	test_triband_channels_and_links();
 	test_probes_escaping_dedup_and_ring_wrap();
 	test_stale_eviction_and_assoc_and_clear();
+	test_json_truncation_and_stress_valid_json();
 	puts("airspace_check: ALL TESTS PASSED");
 	return 0;
 }

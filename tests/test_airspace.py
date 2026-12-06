@@ -313,10 +313,13 @@ class AirspaceExplorerTest(unittest.TestCase):
         m = re.search(r'<script>([\s\S]*?)</script>', htxt)
         self.assertIsNotNone(m)
         js_src = m.group(1)
-        # Verify Airspace rendering functions never use innerHTML
+        # Verify Airspace rendering functions never use innerHTML, never clip at 24px, and unify Y-axis metric
         air_start = js_src.index('function drawAirspaceHeatmap')
         air_end = js_src.index('function setTab')
-        self.assertNotIn('innerHTML', js_src[air_start:air_end])
+        air_js = js_src[air_start:air_end]
+        self.assertNotIn('innerHTML', air_js)
+        self.assertNotIn('Math.max(24,', air_js)
+        self.assertIn('chans.some(c => c.fps > 0)', air_js)
         with tempfile.NamedTemporaryFile('w', suffix='.js') as jf:
             jf.write(js_src)
             jf.flush()
