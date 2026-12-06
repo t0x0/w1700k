@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -337,7 +338,7 @@ class RadarTests(unittest.TestCase):
                 self.assertIn('Micro-Doppler', html)
             req = urllib.request.Request(
                 url + '/api/control',
-                data=json.dumps({'band': 0, 'channel': 6, 'doppler_span_hz': 50}).encode(),
+                data=json.dumps({'band': 0, 'channel': 6, 'doppler_span_hz': 50, 'sense_mode': 1}).encode(),
                 headers={'Content-Type': 'application/json'},
                 method='POST',
             )
@@ -345,11 +346,87 @@ class RadarTests(unittest.TestCase):
                 st2 = json.loads(r.read().decode())
                 self.assertEqual(st2['config']['band'], 0)
                 self.assertEqual(st2['config']['channel'], 6)
+                self.assertEqual(st2['config']['sense_mode'], 1)
                 self.assertAlmostEqual(st2['config']['freq_mhz'], 2437.0)
                 self.assertAlmostEqual(st2['config']['doppler_span_hz'], 50.0)
+            req2 = urllib.request.Request(
+                url + '/api/control',
+                data=json.dumps({'sense_mode': 0}).encode(),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req2, timeout=2) as r:
+                st3 = json.loads(r.read().decode())
+                self.assertEqual(st3['config']['sense_mode'], 0)
+
+            # Reject out-of-band channel (band=0 2.4 GHz does not allow channel 36)
+            bad_ch = urllib.request.Request(
+                url + '/api/control',
+                data=json.dumps({'band': 0, 'channel': 36}).encode(),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_ch, timeout=2)
+            self.assertEqual(ctx.exception.code, 400)
+
+            # Reject oversized POST body with 413 instead of truncating
+            huge = urllib.request.Request(
+                url + '/api/control',
+                data=(b'{"pad":"' + b'x' * 5000 + b'"}'),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx413:
+                urllib.request.urlopen(huge, timeout=2)
+            self.assertEqual(ctx413.exception.code, 413)
+
+            # Verify live SSE /events stream delivers frame events in Range mode (with multi-AP demo)
+            req_rng = urllib.request.Request(
+                url + '/api/control',
+                data=json.dumps({'sense_mode': 1}).encode(),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req_rng, timeout=2) as r:
+                self.assertEqual(json.loads(r.read().decode())['config']['sense_mode'], 1)
+
+            sse_frame = None
+            with urllib.request.urlopen(url + '/events', timeout=4) as r:
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    line = r.readline().decode(errors='replace').strip()
+                    if line.startswith('data: '):
+                        fr = json.loads(line[6:])
+                        if fr.get('sense_mode') == 'range':
+                            sse_frame = fr
+                            break
+            self.assertIsNotNone(sse_frame, 'no SSE range frame received from /events')
+            self.assertEqual(sse_frame['breath_bpm'], 0.0)
+            self.assertEqual(sse_frame['heart_bpm'], 0.0)
+            self.assertGreaterEqual(sse_frame['monitored_count'], 1)
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+    def test_radar_script_args_and_cli_validation(self):
+        script = ROOT / 'platform' / 'rootfs' / 'overlay' / 'usr' / 'sbin' / 'w1700k-radar'
+        with tempfile.TemporaryDirectory() as td:
+            conf = Path(td) / 'radar.conf'
+            net = Path(td) / 'network.conf'
+            conf.write_text('RADAR_BAND=5g\nRADAR_CHANNEL=36\nRADAR_MODE=range\n')
+            net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
+            env = os.environ.copy()
+            env['W1700K_RADAR_CONF'] = str(conf)
+            env['W1700K_NETWORK_CONF'] = str(net)
+            out = subprocess.check_output(['sh', str(script), 'args'], text=True, env=env).splitlines()
+            self.assertIn('--mode', out)
+            self.assertEqual(out[out.index('--mode') + 1], 'range')
+        bad = subprocess.run([str(BIN), '--band', '2g4', '--channel', '36', '--demo'],
+                             capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        help_out = subprocess.check_output([str(BIN), '--help'], text=True)
+        self.assertIn('--mode', help_out)
 
 
 if __name__ == '__main__':

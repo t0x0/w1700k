@@ -29,6 +29,7 @@ extern const size_t radar_web_index_html_len;
 #define HTTP_FRAME_MSG_CAP 16384
 #define HTTP_JSON_BUF_CAP  24576
 #define HTTP_PING_MS       15000
+#define HTTP_REQ_TIMEOUT_MS 5000
 
 struct http_client {
 	int fd;
@@ -42,6 +43,7 @@ struct http_client {
 	char *sse_buf;
 	size_t sse_len;
 	uint64_t last_tx_ms;
+	uint64_t req_start_ms;
 };
 
 struct radar_http {
@@ -84,96 +86,164 @@ static const char *state_name(int st)
 	}
 }
 
+static inline double finite_d(double v)
+{
+	return isfinite(v) ? v : 0.0;
+}
+
+static void json_escape(const char *src, char *dst, size_t cap)
+{
+	size_t o = 0;
+
+	if (!cap)
+		return;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	for (size_t i = 0; src[i] && o + 2 < cap; i++) {
+		unsigned char ch = (unsigned char)src[i];
+
+		if (ch == '"' || ch == '\\') {
+			dst[o++] = '\\';
+			dst[o++] = (char)ch;
+		} else if (ch >= 0x20) {
+			dst[o++] = (char)ch;
+		} else {
+			dst[o++] = ' ';
+		}
+	}
+	dst[o] = '\0';
+}
+
 int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 {
 	if (!f || !buf || cap < 512)
 		return 0;
+	char src_lbl[64], zone_lbl[80];
+
+	json_escape(f->source_label, src_lbl, sizeof(src_lbl));
+	json_escape(f->zone_label, zone_lbl, sizeof(zone_lbl));
+
 	int n = snprintf(buf, cap,
 			 "{\"seq\":%llu,\"t_ms\":%llu,\"band\":%d,\"channel\":%d,\"freq_mhz\":%.1f,"
-			 "\"dual_rx\":%s,\"csi_mode\":\"%s\",\"doppler_span_hz\":%.1f,\"max_vel_ms\":%.3f,"
-			 "\"locked_source_id\":%d,\"active_source_id\":%d,\"source_label\":\"%.23s\","
+			 "\"dual_rx\":%s,\"csi_mode\":\"%s\",\"sense_mode\":\"%s\","
+			 "\"doppler_span_hz\":%.1f,\"max_vel_ms\":%.3f,"
+			 "\"locked_source_id\":%d,\"active_source_id\":%d,\"source_label\":\"%s\","
 			 "\"source_fps\":%.1f,\"source_snr_db\":%.1f,\"source_rssi_dbfs\":%.1f,"
 			 "\"motion_score\":%.1f,\"motion_raw\":%.4f,\"state\":\"%s\","
+			 "\"monitored_count\":%d,\"monitored_active\":%d,\"zone_label\":\"%s\","
 			 "\"peak_doppler_hz\":%.2f,\"peak_vel_ms\":%.3f,"
 			 "\"breath_bpm\":%.1f,\"breath_conf\":%.2f,"
 			 "\"heart_bpm\":%.1f,\"heart_conf\":%.2f,"
 			 "\"phase_deg\":%.1f,\"coherence\":%.3f,\"doppler_db\":[",
 			 (unsigned long long)f->seq, (unsigned long long)f->wall_ms,
-			 f->band, f->channel, f->freq_mhz,
+			 f->band, f->channel, finite_d(f->freq_mhz),
 			 f->dual_rx ? "true" : "false",
 			 f->csi_mode == RADAR_CSI_RATIO ? "ratio" : "amp",
-			 (double)f->doppler_span_hz, (double)f->max_vel_ms,
-			 f->locked_source_id, f->active_source_id, f->source_label,
-			 (double)f->source_fps, (double)f->source_snr_db, (double)f->source_rssi_dbfs,
-			 (double)f->motion_score, (double)f->motion_raw, state_name(f->state),
-			 (double)f->peak_doppler_hz, (double)f->peak_vel_ms,
-			 (double)f->breath_bpm, (double)f->breath_conf,
-			 (double)f->heart_bpm, (double)f->heart_conf,
-			 (double)f->phase_deg, (double)f->coherence);
+			 f->sense_mode == RADAR_MODE_RANGE ? "range" : "detail",
+			 finite_d((double)f->doppler_span_hz), finite_d((double)f->max_vel_ms),
+			 f->locked_source_id, f->active_source_id, src_lbl,
+			 finite_d((double)f->source_fps), finite_d((double)f->source_snr_db),
+			 finite_d((double)f->source_rssi_dbfs),
+			 finite_d((double)f->motion_score), finite_d((double)f->motion_raw),
+			 state_name(f->state),
+			 f->monitored_count, f->monitored_active, zone_lbl,
+			 finite_d((double)f->peak_doppler_hz), finite_d((double)f->peak_vel_ms),
+			 finite_d((double)f->breath_bpm), finite_d((double)f->breath_conf),
+			 finite_d((double)f->heart_bpm), finite_d((double)f->heart_conf),
+			 finite_d((double)f->phase_deg), finite_d((double)f->coherence));
 	if (n < 0 || (size_t)n >= cap)
 		return 0;
 
-	for (int i = 0; i < RADAR_DOPPLER_BINS && (size_t)n + 16 < cap; i++) {
-		int a = snprintf(buf + n, cap - (size_t)n, "%s%.1f", i ? "," : "", (double)f->doppler_db[i]);
+	for (int i = 0; i < RADAR_DOPPLER_BINS; i++) {
+		int a = snprintf(buf + n, cap - (size_t)n, "%s%.1f", i ? "," : "",
+				 finite_d((double)f->doppler_db[i]));
 
-		if (a < 0)
+		if (a < 0 || (size_t)a >= cap - (size_t)n)
 			return 0;
 		n += a;
 	}
 	int a = snprintf(buf + n, cap - (size_t)n, "],\"csi_amp\":[");
 
-	if (a < 0 || (size_t)(n + a) >= cap)
+	if (a < 0 || (size_t)a >= cap - (size_t)n)
 		return 0;
 	n += a;
-	for (int i = 0; i < RADAR_SUBCARRIERS && (size_t)n + 16 < cap; i++) {
-		a = snprintf(buf + n, cap - (size_t)n, "%s%.2f", i ? "," : "", (double)f->csi_amp[i]);
-		if (a < 0)
+	for (int i = 0; i < RADAR_SUBCARRIERS; i++) {
+		a = snprintf(buf + n, cap - (size_t)n, "%s%.2f", i ? "," : "",
+			     finite_d((double)f->csi_amp[i]));
+		if (a < 0 || (size_t)a >= cap - (size_t)n)
 			return 0;
 		n += a;
 	}
 	a = snprintf(buf + n, cap - (size_t)n, "],\"csi_phase_deg\":[");
-	if (a < 0 || (size_t)(n + a) >= cap)
+	if (a < 0 || (size_t)a >= cap - (size_t)n)
 		return 0;
 	n += a;
-	for (int i = 0; i < RADAR_SUBCARRIERS && (size_t)n + 16 < cap; i++) {
-		a = snprintf(buf + n, cap - (size_t)n, "%s%.0f", i ? "," : "", (double)f->csi_phase_deg[i]);
-		if (a < 0)
+	for (int i = 0; i < RADAR_SUBCARRIERS; i++) {
+		a = snprintf(buf + n, cap - (size_t)n, "%s%.0f", i ? "," : "",
+			     finite_d((double)f->csi_phase_deg[i]));
+		if (a < 0 || (size_t)a >= cap - (size_t)n)
 			return 0;
 		n += a;
 	}
 	a = snprintf(buf + n, cap - (size_t)n, "],\"motion_hist\":[");
-	if (a < 0 || (size_t)(n + a) >= cap)
+	if (a < 0 || (size_t)a >= cap - (size_t)n)
 		return 0;
 	n += a;
-	for (int i = 0; i < f->hist_n && (size_t)n + 16 < cap; i++) {
-		a = snprintf(buf + n, cap - (size_t)n, "%s%.1f", i ? "," : "", (double)f->motion_hist[i]);
-		if (a < 0)
+	int hist_n = f->hist_n;
+
+	if (hist_n < 0)
+		hist_n = 0;
+	if (hist_n > RADAR_HIST_LEN)
+		hist_n = RADAR_HIST_LEN;
+	for (int i = 0; i < hist_n; i++) {
+		a = snprintf(buf + n, cap - (size_t)n, "%s%.1f", i ? "," : "",
+			     finite_d((double)f->motion_hist[i]));
+		if (a < 0 || (size_t)a >= cap - (size_t)n)
 			return 0;
 		n += a;
 	}
 	a = snprintf(buf + n, cap - (size_t)n, "],\"sources\":[");
-	if (a < 0 || (size_t)(n + a) >= cap)
+	if (a < 0 || (size_t)a >= cap - (size_t)n)
 		return 0;
 	n += a;
-	for (int i = 0; i < f->n_sources && (size_t)n + 240 < cap; i++) {
-		const struct radar_source_info *s = &f->sources[i];
+	int n_src = f->n_sources;
 
-		a = snprintf(buf + n, cap - (size_t)n,
-			     "%s{\"id\":%d,\"label\":\"%.23s\",\"have_ta\":%s,\"frames\":%llu,"
+	if (n_src < 0)
+		n_src = 0;
+	if (n_src > RADAR_MAX_SOURCES)
+		n_src = RADAR_MAX_SOURCES;
+	for (int i = 0; i < n_src; i++) {
+		const struct radar_source_info *s = &f->sources[i];
+		char slbl[64];
+		char item[512];
+
+		json_escape(s->label, slbl, sizeof(slbl));
+		a = snprintf(item, sizeof(item),
+			     "%s{\"id\":%d,\"label\":\"%s\",\"have_ta\":%s,\"frames\":%llu,"
 			     "\"fps\":%.1f,\"snr_db\":%.1f,\"rssi_dbfs\":%.1f,\"cfo_hz\":%.0f,"
 			     "\"motion_score\":%.1f,\"state\":\"%s\",\"peak_doppler_hz\":%.1f,"
-			     "\"breath_bpm\":%.1f,\"phase_deg\":%.0f,\"coherence\":%.2f,\"age_s\":%.1f}",
-			     i ? "," : "", s->id, s->label, s->have_ta ? "true" : "false",
-			     (unsigned long long)s->frames, (double)s->fps, (double)s->snr_db,
-			     (double)s->rssi_dbfs, (double)s->cfo_hz, (double)s->motion_score,
-			     state_name(s->state), (double)s->peak_doppler_hz, (double)s->breath_bpm,
-			     (double)s->phase_deg, (double)s->coherence, s->age_s);
-		if (a < 0)
-			return 0;
+			     "\"breath_bpm\":%.1f,\"phase_deg\":%.0f,\"coherence\":%.2f,\"age_s\":%.1f,"
+			     "\"monitored\":%s}",
+			     i ? "," : "", s->id, slbl, s->have_ta ? "true" : "false",
+			     (unsigned long long)s->frames, finite_d((double)s->fps),
+			     finite_d((double)s->snr_db), finite_d((double)s->rssi_dbfs),
+			     finite_d((double)s->cfo_hz), finite_d((double)s->motion_score),
+			     state_name(s->state), finite_d((double)s->peak_doppler_hz),
+			     finite_d((double)s->breath_bpm), finite_d((double)s->phase_deg),
+			     finite_d((double)s->coherence), finite_d(s->age_s),
+			     s->monitored ? "true" : "false");
+		if (a < 0 || (size_t)a >= sizeof(item))
+			continue;
+		/* Reserve 4 bytes for closing "]}\0". */
+		if ((size_t)a + 4u >= cap - (size_t)n)
+			break;
+		memcpy(buf + n, item, (size_t)a);
 		n += a;
 	}
 	a = snprintf(buf + n, cap - (size_t)n, "]}");
-	if (a < 0 || (size_t)(n + a) >= cap)
+	if (a < 0 || (size_t)a >= cap - (size_t)n)
 		return 0;
 	return n + a;
 }
@@ -416,16 +486,26 @@ static void handle_request(struct radar_http *h, int idx)
 			"Access-Control-Allow-Origin: *\r\n"
 			"X-Accel-Buffering: no\r\n\r\n"
 			"retry: 1000\n\n";
-		c->sse_buf = malloc(HTTP_SSE_BUF_CAP);
-		if (!c->sse_buf) {
-			queue_resp(c, 500, "Internal Server Error", "text/plain", "oom\n", 4);
+		char *sse_buf = malloc(HTTP_SSE_BUF_CAP);
+
+		pthread_mutex_lock(&h->lock);
+		if (!sse_buf) {
+			close_client_locked(h, idx);
+			pthread_mutex_unlock(&h->lock);
 			return;
 		}
-		c->is_sse = 1;
+		if (c->fd < 0) {
+			free(sse_buf);
+			pthread_mutex_unlock(&h->lock);
+			return;
+		}
+		c->sse_buf = sse_buf;
 		c->sse_len = 0;
 		c->last_tx_ms = mono_ms();
 		sse_append_locked(c, sse_hdr, sizeof(sse_hdr) - 1, c->last_tx_ms);
-		__atomic_add_fetch(&h->sse_count, 1, __ATOMIC_RELAXED);
+		c->is_sse = 1;
+		__atomic_add_fetch(&h->sse_count, 1, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&h->lock);
 		return;
 	}
 	if (!strcmp(method, "POST") && !strcmp(path, "/api/control")) {
@@ -444,9 +524,10 @@ static void handle_request(struct radar_http *h, int idx)
 				queue_resp(c, 200, "OK", "application/json", "{\"ok\":true}\n", 12);
 			free(jbuf);
 		} else {
-			char resp[320];
-			int rlen = snprintf(resp, sizeof(resp), "{\"error\":\"%.240s\"}\n",
-					    err[0] ? err : "invalid control request");
+			char err_esc[280], resp[320];
+
+			json_escape(err[0] ? err : "invalid control request", err_esc, sizeof(err_esc));
+			int rlen = snprintf(resp, sizeof(resp), "{\"error\":\"%.240s\"}\n", err_esc);
 
 			queue_resp(c, 400, "Bad Request", "application/json", resp, (size_t)(rlen > 0 ? rlen : 0));
 		}
@@ -455,16 +536,37 @@ static void handle_request(struct radar_http *h, int idx)
 	queue_resp(c, 404, "Not Found", "text/plain", "not found\n", 10);
 }
 
-static size_t parse_content_length(const char *hdr)
+static int parse_content_length(const char *hdr, const char *hdr_end, size_t *out)
 {
 	const char *p = hdr;
 
-	while (p && *p) {
-		if (!strncasecmp(p, "Content-Length:", 15))
-			return (size_t)strtoul(p + 15, NULL, 10);
-		p = strstr(p, "\r\n");
-		if (p)
-			p += 2;
+	*out = 0;
+	while (p < hdr_end) {
+		const char *eol = strstr(p, "\r\n");
+
+		if (!eol || eol > hdr_end)
+			break;
+		if (!strncasecmp(p, "Content-Length:", 15)) {
+			const char *v = p + 15;
+
+			while (v < eol && (*v == ' ' || *v == '\t'))
+				v++;
+			if (v == eol || *v < '0' || *v > '9')
+				return -1;
+			errno = 0;
+			char *end = NULL;
+			unsigned long cl = strtoul(v, &end, 10);
+
+			if (errno == ERANGE || !end || end > eol)
+				return -1;
+			while (end < eol && (*end == ' ' || *end == '\t'))
+				end++;
+			if (end != eol)
+				return -1;
+			*out = (size_t)cl;
+			return 0;
+		}
+		p = eol + 2;
 	}
 	return 0;
 }
@@ -493,6 +595,10 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 
 		if (c->fd < 0)
 			continue;
+		if (!c->is_sse && c->req_start_ms && now - c->req_start_ms >= HTTP_REQ_TIMEOUT_MS) {
+			close_client_locked(h, i);
+			continue;
+		}
 		if (c->is_sse && c->sse_len == 0 && now - c->last_tx_ms >= HTTP_PING_MS)
 			sse_append_locked(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
@@ -545,6 +651,7 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 				setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 				set_nonblock(cfd);
 				h->cli[slot].fd = cfd;
+				h->cli[slot].req_start_ms = mono_ms();
 			}
 			continue;
 		}
@@ -578,10 +685,15 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 				char *hdr_end = strstr(c->req, "\r\n\r\n");
 
 				if (hdr_end) {
-					size_t cl = parse_content_length(c->req);
-					size_t have_body = c->req_len - (size_t)((hdr_end + 4) - c->req);
+					size_t cl = 0;
+					size_t hlen = (size_t)((hdr_end + 4) - c->req);
 
-					if (have_body >= cl || c->req_len >= sizeof(c->req) - 1) {
+					if (parse_content_length(c->req, hdr_end, &cl) < 0) {
+						queue_resp(c, 400, "Bad Request", "text/plain", "bad content-length\n", 19);
+					} else if (cl > sizeof(c->req) - 1 - hlen) {
+						queue_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10);
+					} else if (c->req_len >= hlen + cl) {
+						c->req[hlen + cl] = '\0';
 						pthread_mutex_unlock(&h->lock);
 						handle_request(h, id);
 						pthread_mutex_lock(&h->lock);
@@ -593,7 +705,8 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 				}
 			}
 		}
-		if (c->fd >= 0 && (pfds[p].revents & POLLOUT || (!c->is_sse && c->out_len > 0))) {
+		if (c->fd >= 0 && ((pfds[p].revents & POLLOUT) || (!c->is_sse && c->out_len > 0) ||
+				   (c->is_sse && c->sse_len > 0))) {
 			if (c->is_sse && c->sse_len > 0) {
 				ssize_t w = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
