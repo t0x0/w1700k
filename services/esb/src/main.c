@@ -1037,6 +1037,22 @@ static int json_get_double(const char *body, const char *key, double *out)
 	return 1;
 }
 
+static int json_get_flag(const char *body, const char *key, int *out)
+{
+	int bv = 0;
+	long iv = 0;
+
+	if (json_get_bool(body, key, &bv)) {
+		*out = bv ? 1 : 0;
+		return 1;
+	}
+	if (json_get_int(body, key, &iv)) {
+		*out = iv ? 1 : 0;
+		return 1;
+	}
+	return 0;
+}
+
 static int on_http_aoa(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
 {
 	struct app_ctx *app = ctx;
@@ -1079,34 +1095,50 @@ static int on_http_aoa(void *ctx, const char *method, const char *body, char *re
 
 	double dv = 0.0;
 	int bv = 0;
-	int do_reset = 0, reset_sp = 0, do_cal = 0, has_d = 0, has_ph = 0;
+	int do_reset = 0, reset_sp = 0, do_cal = 0, has_d = 0, has_ph = 0, any_key = 0;
 	double new_d_mm = 0.0, cal_phi_rad = 0.0;
 	char target_addr[32] = "";
 
-	if (json_get_bool(body, "reset", &bv) && bv)
-		do_reset = 1;
-	if (json_get_bool(body, "reset_spacing", &bv) && bv)
-		reset_sp = 1;
+	if (json_get_flag(body, "reset", &bv)) {
+		any_key = 1;
+		if (bv)
+			do_reset = 1;
+	}
+	if (json_get_flag(body, "reset_spacing", &bv)) {
+		any_key = 1;
+		if (bv)
+			reset_sp = 1;
+	}
 	if (json_get_double(body, "d_mm", &dv)) {
+		any_key = 1;
 		has_d = 1;
 		new_d_mm = dv;
 	}
 	if (json_get_double(body, "phase_rad", &dv)) {
+		any_key = 1;
 		has_ph = 1;
 		cal_phi_rad = dv;
 	} else if (json_get_double(body, "phase_deg", &dv)) {
+		any_key = 1;
 		has_ph = 1;
 		cal_phi_rad = dv * (M_PI / 180.0);
 	}
-	json_get_str(body, "addr", target_addr, sizeof(target_addr));
-	if (json_get_bool(body, "calibrate", &bv) && bv)
-		do_cal = 1;
+	if (json_get_str(body, "addr", target_addr, sizeof(target_addr)))
+		any_key = 1;
+	if (json_get_flag(body, "calibrate", &bv)) {
+		any_key = 1;
+		if (bv)
+			do_cal = 1;
+	}
 	if (target_addr[0] && !has_ph)
 		do_cal = 1;
-	/* Empty POST {} or {"boresight":true} triggers 0-deg boresight calibration from current phase. */
-	if (json_get_bool(body, "boresight", &bv) && bv)
-		do_cal = 1;
-	if (!do_reset && !has_d && !has_ph && !do_cal)
+	/* Empty POST {} or {"boresight":true/1} triggers 0-deg boresight calibration from current phase. */
+	if (json_get_flag(body, "boresight", &bv)) {
+		any_key = 1;
+		if (bv)
+			do_cal = 1;
+	}
+	if (!any_key)
 		do_cal = 1;
 
 	pthread_mutex_lock(&app->lock);

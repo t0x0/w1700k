@@ -776,7 +776,7 @@ static int http_on_aoa(void *ctx, const char *method, const char *body, char *re
 
 	int iv = 0;
 	double dv = 0.0;
-	int do_reset = 0, reset_sp = 0, do_cal = 0, has_d = 0, has_ph = 0, has_src = 0;
+	int do_reset = 0, reset_sp = 0, do_cal = 0, has_d = 0, has_ph = 0, has_src = 0, any_key = 0;
 	int req_band = -1, src_id = -1;
 	double new_d_mm = 0.0, cal_phi_rad = 0.0;
 
@@ -787,32 +787,48 @@ static int http_on_aoa(void *ctx, const char *method, const char *body, char *re
 		}
 		req_band = iv;
 	}
-	if (json_get_int(body, "reset", &iv) && iv)
-		do_reset = 1;
-	if (json_get_int(body, "reset_spacing", &iv) && iv)
-		reset_sp = 1;
+	if (json_get_int(body, "reset", &iv)) {
+		any_key = 1;
+		if (iv)
+			do_reset = 1;
+	}
+	if (json_get_int(body, "reset_spacing", &iv)) {
+		any_key = 1;
+		if (iv)
+			reset_sp = 1;
+	}
 	if (json_get_double(body, "d_mm", &dv)) {
+		any_key = 1;
 		has_d = 1;
 		new_d_mm = dv;
 	}
 	if (json_get_double(body, "phase_rad", &dv)) {
+		any_key = 1;
 		has_ph = 1;
 		cal_phi_rad = dv;
 	} else if (json_get_double(body, "phase_deg", &dv)) {
+		any_key = 1;
 		has_ph = 1;
 		cal_phi_rad = dv * (M_PI / 180.0);
 	}
 	if (json_get_int(body, "source_id", &iv)) {
+		any_key = 1;
 		has_src = 1;
 		src_id = iv;
 	}
-	if (json_get_int(body, "calibrate", &iv) && iv)
-		do_cal = 1;
-	if (json_get_int(body, "boresight", &iv) && iv)
-		do_cal = 1;
+	if (json_get_int(body, "calibrate", &iv)) {
+		any_key = 1;
+		if (iv)
+			do_cal = 1;
+	}
+	if (json_get_int(body, "boresight", &iv)) {
+		any_key = 1;
+		if (iv)
+			do_cal = 1;
+	}
 	if (has_src && !has_ph)
 		do_cal = 1;
-	if (!do_reset && !has_d && !has_ph && !do_cal)
+	if (!any_key)
 		do_cal = 1;
 
 	pthread_mutex_lock(&app->lock);

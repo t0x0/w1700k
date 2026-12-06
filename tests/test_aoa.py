@@ -266,6 +266,29 @@ class EsbAoaIntegrationTest(unittest.TestCase):
             self.assertAlmostEqual(cal_resp['aoa']['phi0_deg'], 40.0, delta=0.2)
             self.assertTrue(live_cal.is_file())
 
+            # Integer flag {"reset": 1, "reset_spacing": 1} resets calibration cleanly (consistent with Radar)
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('POST', '/api/aoa/calibrate',
+                      body=json.dumps({'reset': 1, 'reset_spacing': 1}),
+                      headers={'Content-Type': 'application/json'})
+            r = c.getresponse()
+            rst_resp = json.loads(r.read())
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertTrue(rst_resp['ok'])
+            self.assertFalse(rst_resp['aoa']['calibrated'])
+            self.assertAlmostEqual(rst_resp['aoa']['phi0_deg'], 0.0, delta=0.1)
+
+            # Re-apply calibration before streaming replay so SSE verifies calibrated bearings
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('POST', '/api/aoa/calibrate',
+                      body=json.dumps({'d_mm': d_mm, 'phase_deg': 40.0}),
+                      headers={'Content-Type': 'application/json'})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertEqual(r.status, 200)
+
             # Invalid d_mm rejected with 400
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
             c.request('POST', '/api/aoa/calibrate',
@@ -348,14 +371,16 @@ class RadarAoaIntegrationTest(unittest.TestCase):
         try:
             url = f'http://127.0.0.1:{port}'
             st = None
-            for _ in range(40):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
                 try:
                     with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
                         st = json.loads(r.read().decode())
                         if st.get('frame', {}).get('aoa_valid'):
                             break
                 except Exception:
-                    time.sleep(0.1)
+                    pass
+                time.sleep(0.05)
             self.assertIsNotNone(st)
             self.assertTrue(st['frame']['aoa_valid'])
             self.assertTrue(st['frame']['mirror_ambiguous'])
@@ -385,10 +410,16 @@ class RadarAoaIntegrationTest(unittest.TestCase):
             self.assertTrue(cresp['aoa']['calibrated'])
             self.assertTrue(cal_path.is_file())
 
-            # Wait 1 frame tick (100 ms) and confirm frame bearing is now ~0 deg
-            time.sleep(0.25)
-            with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
-                st2 = json.loads(r.read().decode())
+            # Poll until next demo frame tick reflects aoa_calibrated=True (avoids load race)
+            st2 = None
+            cal_deadline = time.monotonic() + 3.0
+            while time.monotonic() < cal_deadline:
+                with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
+                    st2 = json.loads(r.read().decode())
+                if st2.get('frame', {}).get('aoa_calibrated'):
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(st2)
             self.assertTrue(st2['frame']['aoa_calibrated'])
             self.assertLess(abs(st2['frame']['bearing_deg']), 12.0)
 
