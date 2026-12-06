@@ -442,7 +442,8 @@ void sw_audit_on_wifi_locked(struct sw_engine *e, const struct sw_wifi_frame *f,
 
 	/* Trigger SW_CAT_EVIL_TWIN alert with per-BSSID cooldown */
 	if (ap->et_flagged &&
-	    (ap->et_last_alert_ms == 0 || f->ts_ms - ap->et_last_alert_ms >= ET_ALERT_COOLDOWN_MS)) {
+	    (ap->et_last_alert_ms == 0 ||
+	     (f->ts_ms >= ap->et_last_alert_ms && f->ts_ms - ap->et_last_alert_ms >= ET_ALERT_COOLDOWN_MS))) {
 		ap->et_last_alert_ms = f->ts_ms;
 		char det[128];
 		char ev_s[80];
@@ -617,7 +618,7 @@ void sw_audit_poll_esb_status(struct sw_engine *e, uint64_t now_ms)
 		return;
 	pthread_mutex_lock(&e->lock);
 	if (!e->esb_status_path[0] ||
-	    (e->esb_audit.updated_ms > 0 && now_ms > e->esb_audit.updated_ms &&
+	    (e->esb_audit.updated_ms > 0 && now_ms >= e->esb_audit.updated_ms &&
 	     now_ms - e->esb_audit.updated_ms < ESB_POLL_INTERVAL_MS)) {
 		pthread_mutex_unlock(&e->lock);
 		return;
@@ -627,13 +628,29 @@ void sw_audit_poll_esb_status(struct sw_engine *e, uint64_t now_ms)
 
 	struct stat st;
 
-	if (stat(path, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > ESB_MAX_FILE_BYTES)
+	if (stat(path, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > ESB_MAX_FILE_BYTES) {
+		pthread_mutex_lock(&e->lock);
+		e->esb_audit.available = 0;
+		e->esb_audit.hid_devices = 0;
+		e->esb_audit.unencrypted_devices = 0;
+		e->esb_audit.mousejack_exposed = 0;
+		e->esb_audit.updated_ms = now_ms;
+		pthread_mutex_unlock(&e->lock);
 		return;
+	}
 
 	FILE *f = fopen(path, "rb");
 
-	if (!f)
+	if (!f) {
+		pthread_mutex_lock(&e->lock);
+		e->esb_audit.available = 0;
+		e->esb_audit.hid_devices = 0;
+		e->esb_audit.unencrypted_devices = 0;
+		e->esb_audit.mousejack_exposed = 0;
+		e->esb_audit.updated_ms = now_ms;
+		pthread_mutex_unlock(&e->lock);
 		return;
+	}
 	size_t sz = (size_t)st.st_size;
 	char *buf = malloc(sz + 1u);
 
@@ -645,7 +662,11 @@ void sw_audit_poll_esb_status(struct sw_engine *e, uint64_t now_ms)
 
 	fclose(f);
 	buf[n] = '\0';
-	sw_audit_ingest_esb_json(e, buf, now_ms);
+	if (sw_audit_ingest_esb_json(e, buf, now_ms) != 0) {
+		pthread_mutex_lock(&e->lock);
+		e->esb_audit.updated_ms = now_ms;
+		pthread_mutex_unlock(&e->lock);
+	}
 	free(buf);
 }
 

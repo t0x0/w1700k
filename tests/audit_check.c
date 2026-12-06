@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "sigwatch.h"
 #include "esb.h"
@@ -331,6 +332,10 @@ static void test_evil_twin_detection(void)
 	sw_engine_on_wifi(e, &f);
 
 	assert(e->st.cat_hits[SW_CAT_EVIL_TWIN] == 1);
+	/* Out-of-order earlier timestamp must NOT bypass 120 s cooldown via unsigned underflow */
+	f.ts_ms = 30100u;
+	sw_engine_on_wifi(e, &f);
+	assert(e->st.cat_hits[SW_CAT_EVIL_TWIN] == 1);
 	int found_spoof = 0;
 
 	for (int i = 0; i < SW_MAX_AUDIT_APS; i++) {
@@ -431,6 +436,33 @@ static void test_evil_twin_detection(void)
 	assert(strstr(sb.buf, "\"status\":{") != NULL);
 	assert(strstr(sb.buf, "\"audit\":{") != NULL);
 	free(jbuf);
+
+	/* 7. Polling configured ESB status file clears stale state once file is removed */
+	char tmp_path[] = "/tmp/w1700k-audit-esb-XXXXXX";
+	int fd = mkstemp(tmp_path);
+
+	assert(fd >= 0);
+	FILE *tf = fdopen(fd, "w");
+
+	assert(tf != NULL);
+	fputs(esb_json, tf);
+	fclose(tf);
+
+	sw_audit_set_esb_status_path(e, tmp_path);
+	sw_audit_poll_esb_status(e, 50000u);
+	assert(e->esb_audit.available == 1);
+	assert(e->esb_audit.mousejack_exposed == 1);
+	/* Same-ms poll must be throttled even after unlink */
+	assert(unlink(tmp_path) == 0);
+	sw_audit_poll_esb_status(e, 50000u);
+	assert(e->esb_audit.available == 1);
+	/* After poll interval (>= 2000 ms), missing ESB status file resets available & counts to 0 */
+	sw_audit_poll_esb_status(e, 53000u);
+	assert(e->esb_audit.available == 0);
+	assert(e->esb_audit.hid_devices == 0);
+	assert(e->esb_audit.unencrypted_devices == 0);
+	assert(e->esb_audit.mousejack_exposed == 0);
+	assert(e->esb_audit.updated_ms == 53000u);
 
 	sw_engine_destroy(e);
 	free(e);
