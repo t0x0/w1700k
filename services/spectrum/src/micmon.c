@@ -372,16 +372,16 @@ int micmon_is_enabled(const struct micmon *m)
 
 static void evaluate_track_health(const struct micmon_config *cfg, struct micmon_track *t)
 {
-	float snr_crit = fmaxf(6.0f, cfg->snr_warn_db - 6.0f);
+	float snr_crit = fmaxf(0.0f, cfg->snr_warn_db - fminf(6.0f, 0.5f * cfg->snr_warn_db));
 	float fade_crit = cfg->fade_warn_db + 8.0f;
 	float coll_crit = fminf(95.0f, cfg->collision_warn_pct * 2.0f);
 
-	int crit_snr = (t->snr_db <= snr_crit);
 	int warn_snr = (t->snr_db < cfg->snr_warn_db);
-	int crit_fade = (t->snr_len >= 2u && t->fade_depth_db >= fade_crit);
+	int crit_snr = warn_snr && (t->snr_db <= snr_crit);
 	int warn_fade = (t->snr_len >= 2u && t->fade_depth_db >= cfg->fade_warn_db);
-	int crit_coll = (t->wifi_collision_pct >= coll_crit);
+	int crit_fade = warn_fade && (t->fade_depth_db >= fade_crit);
 	int warn_coll = (t->wifi_collision_pct >= cfg->collision_warn_pct);
+	int crit_coll = warn_coll && (t->wifi_collision_pct >= coll_crit);
 
 	int n_warn = (warn_snr ? 1 : 0) + (warn_fade ? 1 : 0) + (warn_coll ? 1 : 0);
 
@@ -558,6 +558,8 @@ static void update_channels_for_band(struct micmon *m, uint32_t band,
 		double lo = def->freq_mhz - 0.5 * def->bw_mhz;
 		double hi = def->freq_mhz + 0.5 * def->bw_mhz;
 
+		if (hi <= f->start_mhz || lo >= f->stop_mhz)
+			continue;
 		int i0 = (int)floor((lo - f->start_mhz) / bin_bw);
 		int i1 = (int)ceil((hi - f->start_mhz) / bin_bw) - 1;
 
@@ -648,6 +650,9 @@ static void update_grid_for_band(struct micmon *m, uint32_t band,
 	for (uint32_t c = 0; c < n_cells; c++) {
 		double c_lo = base_mhz + (double)c;
 		double c_hi = c_lo + 1.0;
+
+		if (c_hi <= f->start_mhz || c_lo >= f->stop_mhz)
+			continue;
 		int i0 = (int)floor((c_lo - f->start_mhz) / bin_bw);
 		int i1 = (int)ceil((c_hi - f->start_mhz) / bin_bw) - 1;
 
@@ -919,13 +924,12 @@ void micmon_ingest_frame(struct micmon *m, const struct spec_frame *f)
 			t->win_sweeps++;
 		update_track_rates(t);
 
-		if (wb_hit) {
-			/* Keep track alive while stepped on by co-channel Wi-Fi burst! */
-			t->missed_sweeps = 0u;
-			t->last_seen_ms = f->ts_ms;
-		} else {
-			t->missed_sweeps++;
-		}
+		/* Always advance missed_sweeps and never refresh last_seen_ms when no actual
+		 * narrowband mic energy was detected — prevents immortal zombies and unconfirmed
+		 * slot leaks under sustained co-channel Wi-Fi. Confirmed tracks still tolerate up
+		 * to MICMON_MIC_EXPIRE_SW sweeps / MICMON_MIC_EXPIRE_MS of Wi-Fi overlap so
+		 * pre-dropout collision alerts fire reliably before aging out dead tracks. */
+		t->missed_sweeps++;
 
 		if (t->confirmed) {
 			enum micmon_health prev = t->health;
@@ -935,13 +939,16 @@ void micmon_ingest_frame(struct micmon *m, const struct spec_frame *f)
 				m->alerts_total++;
 		}
 
-		/* Age out stale unconfirmed spikes quickly, confirmed mics after timeout. */
+		/* Age out stale unconfirmed spikes quickly, confirmed mics after timeout or
+		 * empty rolling detection window. */
 		int expired = 0;
 
 		if (!t->confirmed && t->missed_sweeps >= MICMON_CAND_EXPIRE_SW) {
 			expired = 1;
 			m->ble_spikes_rejected++;
-		} else if (t->confirmed && t->missed_sweeps >= MICMON_MIC_EXPIRE_SW) {
+		} else if (t->confirmed &&
+			   (t->missed_sweeps >= MICMON_MIC_EXPIRE_SW ||
+			    (t->win_sweeps >= MICMON_WIN_SWEEPS && t->seen_bits == 0u))) {
 			expired = 1;
 		} else if (t->confirmed && f->ts_ms > t->last_seen_ms &&
 			   (f->ts_ms - t->last_seen_ms) >= MICMON_MIC_EXPIRE_MS &&
@@ -1245,7 +1252,7 @@ int micmon_build_json(struct micmon *m, char *buf, size_t cap)
 	int b5 = (m->cfg.band == MICMON_BAND_5G8 || m->cfg.band == MICMON_BAND_BOTH);
 
 	/* Format stats footer into small stack buffer so we know exact reserve needed. */
-	char tail_buf[256];
+	char tail_buf[384];
 	int tail_len = snprintf(tail_buf, sizeof(tail_buf),
 				"\"stats\":{\"sweeps_2g4\":%llu,\"sweeps_5g8\":%llu,"
 				"\"mics_active\":%u,\"mics_warn\":%u,\"mics_critical\":%u,"

@@ -153,6 +153,7 @@ class MicmonCoordinatorTest(unittest.TestCase):
                 '{"reset":"true"}',
                 '{"enabled":true,"band":"bogus"}',
                 '{"enabled":true} trailing',
+                '{"enabled":true,"x":[1,2}',
             ):
                 code, err = http_json(base + '/api/micmon', 'POST', raw_body=bad_body)
                 self.assertEqual(code, 400, f'expected 400 for {bad_body}, got {code}: {err}')

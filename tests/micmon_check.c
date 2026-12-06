@@ -363,6 +363,77 @@ static void test_pre_dropout_alerts_fade_collision_and_low_snr(void)
 	assert(strstr(g_buf, "\"code\":\"low_snr\"") != NULL);
 	assert(strstr(g_buf, "\"severity\":\"warn\"") != NULL);
 
+	/* 4. Regression: snr_warn_db = 4.0 must keep snr_db = 6.0 dB as "good" (never inverted crit) */
+	cfg.snr_warn_db = 4.0f;
+	assert(micmon_configure(m, &cfg, 1) == 0);
+	for (uint32_t sw = 0; sw < 5u; sw++) {
+		init_frame(&f, 0u, 308u, 52000ull + sw * 100ull, -95.0f);
+		add_signal(&f, 2468.0, 1.5, -89.0f, 0); /* 6.0 dB SNR > 4.0 dB warn */
+		micmon_ingest_frame(m, &f);
+	}
+	n = micmon_build_json(m, g_buf, sizeof(g_buf));
+	assert(n > 0);
+	assert_balanced_json(g_buf, n);
+	assert(strstr(g_buf, "\"mics_active\":1") != NULL);
+	assert(strstr(g_buf, "\"health\":\"good\"") != NULL);
+	assert(strstr(g_buf, "\"alerts\":[]") != NULL);
+
+	/* 5. Regression: confirmed mic turned OFF under sustained Wi-Fi must expire (no zombie) */
+	cfg.snr_warn_db = 15.0f;
+	assert(micmon_configure(m, &cfg, 1) == 0);
+	for (uint32_t sw = 0; sw < 5u; sw++) {
+		init_frame(&f, 0u, 308u, 60000ull + sw * 200ull, -95.0f);
+		add_signal(&f, 2437.0, 1.5, -48.0f, 0);
+		micmon_ingest_frame(m, &f);
+	}
+	/* 6 sweeps of Wi-Fi -> pre-dropout collision alert active while track still alive */
+	for (uint32_t sw = 0; sw < 6u; sw++) {
+		init_frame(&f, 0u, 308u, 61000ull + sw * 200ull, -95.0f);
+		add_signal(&f, 2437.0, 20.0, -44.0f, 1);
+		micmon_ingest_frame(m, &f);
+	}
+	n = micmon_build_json(m, g_buf, sizeof(g_buf));
+	assert(n > 0 && strstr(g_buf, "\"mics_active\":1") != NULL);
+	assert(strstr(g_buf, "\"code\":\"wifi_collision\"") != NULL);
+
+	/* 100 more sweeps (200 s) of sustained Wi-Fi with mic OFF -> zombie must expire cleanly */
+	for (uint32_t sw = 0; sw < 100u; sw++) {
+		init_frame(&f, 0u, 308u, 63000ull + sw * 2000ull, -95.0f);
+		add_signal(&f, 2437.0, 20.0, -44.0f, 1);
+		micmon_ingest_frame(m, &f);
+	}
+	n = micmon_build_json(m, g_buf, sizeof(g_buf));
+	assert(n > 0);
+	assert_balanced_json(g_buf, n);
+	assert(strstr(g_buf, "\"mics_active\":0") != NULL);
+	assert(strstr(g_buf, "\"alerts\":[]") != NULL);
+
+	/* 6. Regression: unconfirmed spikes under sustained Wi-Fi must expire & not leak slots */
+	micmon_reset(m);
+	for (uint32_t k = 0; k < 40u; k++) {
+		/* Single-sweep spike inside Ch 6, then 8 sweeps of Ch 6 Wi-Fi */
+		init_frame(&f, 0u, 308u, 300000ull + k * 2000ull, -95.0f);
+		add_signal(&f, 2429.0 + (double)(k % 15u), 1.5, -50.0f, 0);
+		micmon_ingest_frame(m, &f);
+		for (uint32_t w = 0; w < 8u; w++) {
+			init_frame(&f, 0u, 308u, 300000ull + k * 2000ull + (w + 1u) * 200ull, -95.0f);
+			add_signal(&f, 2437.0, 20.0, -44.0f, 1);
+			micmon_ingest_frame(m, &f);
+		}
+	}
+	/* Real mic at 2474 MHz must still acquire a slot cleanly (zero starvation). */
+	for (uint32_t sw = 0; sw < 5u; sw++) {
+		init_frame(&f, 0u, 308u, 400000ull + sw * 200ull, -95.0f);
+		add_signal(&f, 2437.0, 20.0, -44.0f, 1);
+		add_signal(&f, 2474.0, 1.5, -48.0f, 0);
+		micmon_ingest_frame(m, &f);
+	}
+	n = micmon_build_json(m, g_buf, sizeof(g_buf));
+	assert(n > 0);
+	assert_balanced_json(g_buf, n);
+	assert(strstr(g_buf, "\"mics_active\":1") != NULL);
+	assert(strstr(g_buf, "\"ble_spikes_rejected\":40") != NULL);
+
 	micmon_free(m);
 }
 

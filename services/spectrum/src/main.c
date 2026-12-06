@@ -1016,7 +1016,8 @@ static int json_object_balanced(const char *p)
 {
 	if (!p || *p != '{')
 		return 0;
-	int depth = 0, in_str = 0, done = 0;
+	char stk[32];
+	int sp = 0, in_str = 0, done = 0;
 	const char *scan = p;
 
 	while (*scan) {
@@ -1039,18 +1040,22 @@ static int json_object_balanced(const char *p)
 		}
 		if (*scan == '"') {
 			in_str = 1;
-		} else if (*scan == '{') {
-			depth++;
-		} else if (*scan == '}') {
-			depth--;
-			if (depth < 0)
+		} else if (*scan == '{' || *scan == '[') {
+			if (sp >= (int)sizeof(stk))
 				return 0;
-			if (depth == 0)
+			stk[sp++] = *scan;
+		} else if (*scan == '}' || *scan == ']') {
+			char want = (*scan == '}') ? '{' : '[';
+
+			if (sp <= 0 || stk[sp - 1] != want)
+				return 0;
+			sp--;
+			if (sp == 0)
 				done = 1;
 		}
 		scan++;
 	}
-	return !in_str && depth == 0 && done;
+	return !in_str && sp == 0 && done;
 }
 
 static int on_micmon_get(void *ctx, char *buf, size_t cap)
