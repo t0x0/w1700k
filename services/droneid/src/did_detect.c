@@ -66,6 +66,7 @@ struct did_detect {
 	float pbuf[2][N_MAX];
 	float fpv_pavg[N_MAX];
 	double fpv_papr_sum;
+	int fpv_papr_cnt;
 	int fpv_avg_cnt;
 	int pcur;
 	int have_prev;
@@ -395,6 +396,7 @@ void did_detect_reset(struct did_detect *d)
 	d->has_last_look = 0;
 	memset(d->fpv_pavg, 0, sizeof(d->fpv_pavg));
 	d->fpv_papr_sum = 0.0;
+	d->fpv_papr_cnt = 0;
 	d->fpv_avg_cnt = 0;
 	for (int i = 0; i < MAX_OPEN; i++) {
 		if (d->open[i].used)
@@ -568,8 +570,10 @@ static void look(struct did_detect *d, uint64_t idx, const uint32_t *words)
 				if (sq > max_sq)
 					max_sq = sq;
 			}
-			if (sum_sq > 1e-6)
+			if (sum_sq > 1e-6) {
 				d->fpv_papr_sum += 10.0 * log10(max_sq / (sum_sq / (double)n));
+				d->fpv_papr_cnt++;
+			}
 		}
 		d->fpv_avg_cnt++;
 		if (d->fpv_avg_cnt >= 8) {
@@ -577,7 +581,9 @@ static void look(struct did_detect *d, uint64_t idx, const uint32_t *words)
 
 			for (int b = 0; b < n; b++)
 				d->fpv_pavg[b] *= inv;
-			float papr_db = d->fpv_papr_sum > 0.0 ? (float)(d->fpv_papr_sum * 0.5) : -1.0f;
+			float papr_db = d->fpv_papr_cnt > 0
+					    ? (float)(d->fpv_papr_sum / (double)d->fpv_papr_cnt)
+					    : -1.0f;
 
 			d->spec_cb(d->spec_ctx, d->fpv_pavg, n,
 				   (int64_t)(idx * (uint64_t)d->look_samples),
@@ -585,6 +591,7 @@ static void look(struct did_detect *d, uint64_t idx, const uint32_t *words)
 				   d->scale, papr_db);
 			memset(d->fpv_pavg, 0, (size_t)n * sizeof(d->fpv_pavg[0]));
 			d->fpv_papr_sum = 0.0;
+			d->fpv_papr_cnt = 0;
 			d->fpv_avg_cnt = 0;
 		}
 	}

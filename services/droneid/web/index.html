@@ -414,7 +414,8 @@ function drawFpvScope(links){
   });
 
   const colors = { dji_o3_o4:'#a371f7', walksnail:'#58a6ff', hdzero:'#3fb950', analog_fpv:'#d29922', unknown_digital:'#8b949e' };
-  links.forEach(l => {
+  const vis = links.filter(l => (l.band === 1) === band1);
+  vis.forEach(l => {
     const bw = Math.max(l.bw_mhz || 10, 4);
     const x0 = toX(l.freq_mhz - bw / 2);
     const x1 = toX(l.freq_mhz + bw / 2);
@@ -433,7 +434,7 @@ function drawFpvScope(links){
       ctx.beginPath(); ctx.moveTo(cx, h - 22); ctx.lineTo(cx, 16); ctx.stroke();
     }
   });
-  if(!links.length){
+  if(!vis.length){
     ctx.fillStyle = '#8b949e';
     ctx.fillText(band1 ? '5.8 GHz FPV Airspace Scope — listening (5150–5950 MHz)' : '2.4 GHz FPV Airspace Scope — listening (2390–2490 MHz)', 18, 26);
   }

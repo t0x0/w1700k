@@ -1026,11 +1026,15 @@ int fpv_links_feed_aoa_iq(struct fpv_links *fl, double freq_mhz,
 		return -1;
 	double freq_hz = freq_mhz * 1e6;
 	int band = aoa_band_from_freq_hz(freq_hz);
+	struct aoa_cal cal;
 	struct aoa_estimate est;
 
 	if (band < 0)
 		return -1;
-	if (aoa_estimate_iq(x0, x1, n, &fl->aoa_cal, band, freq_hz, &est) != 0 || !est.valid)
+	pthread_mutex_lock(&fl->lock);
+	cal = fl->aoa_cal;
+	pthread_mutex_unlock(&fl->lock);
+	if (aoa_estimate_iq(x0, x1, n, &cal, band, freq_hz, &est) != 0 || !est.valid)
 		return -1;
 	return fpv_links_feed_aoa_phase(fl, freq_mhz, est.raw_phase_rad, est.coherence);
 }

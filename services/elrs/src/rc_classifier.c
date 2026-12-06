@@ -740,9 +740,13 @@ int rc_clf_feed_aoa_iq(struct rc_classifier *rc, int channel,
 	if (!rc || channel < 0 || channel >= 80 || !x0 || !x1 || n == 0)
 		return -1;
 	double freq_hz = (RC_BASE_MHZ + RC_STEP_MHZ * (double)channel) * 1e6;
+	struct aoa_cal cal;
 	struct aoa_estimate est;
 
-	if (aoa_estimate_iq(x0, x1, n, &rc->aoa_cal, AOA_BAND_2G4, freq_hz, &est) != 0 || !est.valid)
+	pthread_mutex_lock(&rc->lock);
+	cal = rc->aoa_cal;
+	pthread_mutex_unlock(&rc->lock);
+	if (aoa_estimate_iq(x0, x1, n, &cal, AOA_BAND_2G4, freq_hz, &est) != 0 || !est.valid)
 		return -1;
 	return rc_clf_feed_aoa_phase(rc, channel, est.raw_phase_rad, est.coherence);
 }
@@ -825,7 +829,6 @@ size_t rc_clf_json(struct rc_classifier *rc, char *dst, size_t cap)
 	struct rc_sb tsb;
 
 	pthread_mutex_lock(&rc->lock);
-	flush_reorder_locked(rc, 0);
 	collect_stats_locked(rc, &st);
 
 	sb_init(&tsb, tail, sizeof(tail));
