@@ -7,6 +7,7 @@
 #   w1700k-mesh args              print the command line `run` would use
 #   w1700k-mesh apply-role ROLE   switch local RF service (respects single /dev/w1700k-sdr owner)
 #   w1700k-mesh save-key          persist /run/w1700k-mesh/mesh.key to /durable/w1700k/mesh.key
+#   w1700k-mesh load-key          explicitly restore /durable/w1700k/mesh.key into /run/w1700k-mesh/mesh.key
 set -u
 CONF=${W1700K_MESH_CONF:-/etc/w1700k/mesh.conf}
 HUB_CONF=${W1700K_HUB_CONF:-/etc/w1700k/hub.conf}
@@ -14,8 +15,11 @@ NET_CONF=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
 RUN=${W1700K_MESH_RUN:-/run/w1700k-mesh}
 NET_STATE=${W1700K_NET_STATE:-/run/w1700k-net/state.json}
 RADIO_STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
+DURABLE_RUN=${W1700K_MESH_DURABLE_RUN:-/usr/sbin/durable-run}
+DURABLE_KEY=${W1700K_MESH_DURABLE_KEY:-/durable/w1700k/mesh.key}
+STATIC_KEY=${W1700K_MESH_STATIC_KEY:-/etc/w1700k/mesh.key}
 HOLD=$RUN/hold
-DAEMON=w1700k-meshd
+DAEMON=${W1700K_MESH_DAEMON:-w1700k-meshd}
 SELF=${W1700K_MESH_SCRIPT:-/usr/sbin/w1700k-mesh}
 
 say() { echo "w1700k-mesh: $*" >&2; }
@@ -83,23 +87,47 @@ arguments() {
 
 running() { pidof "$DAEMON" >/dev/null 2>&1; }
 
-load_durable_key() {
+# Boot-time key seeding MUST NOT mount /durable or invoke durable-run/ubiattach
+# (verify-storage requires erase_completed=0 and durable detached after boot).
+# Only tmpfs ($RUN) and the read-only rootfs ($STATIC_KEY) are checked here;
+# restoring a saved key from /durable is an explicit post-boot `load-key` action.
+seed_boot_key() {
 	[ -r "$RUN/mesh.key" ] && return 0
-	if [ -r /durable/w1700k/mesh.key ]; then
-		umask 077
-		cp /durable/w1700k/mesh.key "$RUN/mesh.key" 2>/dev/null || true
-		return 0
+	if [ -r "$STATIC_KEY" ]; then
+		(
+			umask 077
+			if cp "$STATIC_KEY" "$RUN/mesh.key.part" 2>/dev/null; then
+				chmod 600 "$RUN/mesh.key.part" 2>/dev/null || true
+				mv -f "$RUN/mesh.key.part" "$RUN/mesh.key" 2>/dev/null || rm -f "$RUN/mesh.key.part"
+			fi
+		)
 	fi
-	if [ -x /usr/sbin/durable-run ] && [ -d /sys/class/mtd ]; then
+}
+
+load_key() {
+	mkdir -p "$RUN"
+	[ -x "$DURABLE_RUN" ] || die "durable-run not available"
+	"$DURABLE_RUN" sh -eu -c '
+		[ -r "$1" ] || { echo "w1700k-mesh: no saved key at $1" >&2; exit 1; }
 		umask 077
-		/usr/sbin/durable-run sh -c '[ -r /durable/w1700k/mesh.key ] && cp /durable/w1700k/mesh.key "$1"' _ "$RUN/mesh.key" >/dev/null 2>&1 || true
-	fi
+		trap '\''rm -f "$2.part"'\'' EXIT
+		cp "$1" "$2.part"
+		chmod 600 "$2.part"
+		mv -f "$2.part" "$2"
+	' _ "$DURABLE_KEY" "$RUN/mesh.key"
 }
 
 save_key() {
 	[ -r "$RUN/mesh.key" ] || die "no runtime key at $RUN/mesh.key"
-	[ -x /usr/sbin/durable-run ] || die "durable-run not available"
-	/usr/sbin/durable-run sh -c 'umask 077; mkdir -p /durable/w1700k && cp "$1" /durable/w1700k/mesh.key && chmod 600 /durable/w1700k/mesh.key' _ "$RUN/mesh.key"
+	[ -x "$DURABLE_RUN" ] || die "durable-run not available"
+	"$DURABLE_RUN" sh -eu -c '
+		umask 077
+		mkdir -p "$(dirname "$2")"
+		trap '\''rm -f "$2.part"'\'' EXIT
+		cp "$1" "$2.part"
+		chmod 600 "$2.part"
+		mv -f "$2.part" "$2"
+	' _ "$RUN/mesh.key" "$DURABLE_KEY"
 }
 
 run_ctl() {
@@ -136,7 +164,7 @@ run() {
 	if [ -e "$HOLD" ] || { [ "$MESH_ENABLE" != 1 ] && [ ! -e "$RUN/wanted" ]; }; then
 		exec sleep 5
 	fi
-	load_durable_key
+	seed_boot_key
 	set --
 	while IFS= read -r argument; do
 		set -- "$@" "$argument"
@@ -192,8 +220,9 @@ status) status ;;
 args) arguments ;;
 apply-role) apply_role "${2:-}" ;;
 save-key) save_key ;;
+load-key) load_key ;;
 *)
-	echo "usage: w1700k-mesh run|start|stop|status|args|apply-role|save-key" >&2
+	echo "usage: w1700k-mesh run|start|stop|status|args|apply-role|save-key|load-key" >&2
 	exit 2
 	;;
 esac
