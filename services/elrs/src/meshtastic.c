@@ -642,7 +642,7 @@ static void deinterleave_block(const uint16_t *syms, int sf, int reduced, int cr
 {
 	int ppm = reduced ? (sf - 2) : sf;
 	int cw_len = 4 + cr;
-	uint16_t g[8];
+	uint16_t g[8] = { 0 };
 
 	for (int s = 0; s < cw_len; s++)
 		g[s] = gray_demap(syms[s], sf, reduced);
@@ -693,7 +693,7 @@ static int decode_lora_symbols(const uint16_t *syms, int n_syms, int sf, int ldr
 {
 	if (n_syms < 8)
 		return 0;
-	uint8_t hdr_nibs[16];
+	uint8_t hdr_nibs[16] = { 0 };
 	int hdr_ppm = sf - 2;
 	int uncorr = 0;
 
@@ -723,7 +723,7 @@ static int decode_lora_symbols(const uint16_t *syms, int n_syms, int sf, int ldr
 		nibs[nib_pos++] = hdr_nibs[k];
 
 	for (int b = 0; b < n_blocks; b++) {
-		uint8_t bnib[16];
+		uint8_t bnib[16] = { 0 };
 		int b_uncorr = 0;
 
 		deinterleave_block(syms + 8 + b * pay_rdd, sf, ldro, cr, bnib, &b_uncorr);
@@ -1467,15 +1467,17 @@ int mesh_decrypt_and_decode(const uint8_t *frame, size_t len,
 			    const uint8_t *custom_key, int custom_key_len, int has_custom,
 			    struct mesh_decoded_pkt *out)
 {
-	struct mesh_ota_hdr hdr;
+	struct mesh_ota_hdr hdr = { 0 };
 
 	if (!out || mesh_parse_ota_hdr(frame, len, &hdr) != 0)
+		return -1;
+	if (len < MESH_HDR_BYTES + 2 || len > MESH_MAX_PAYLOAD)
 		return -1;
 
 	const uint8_t *ct = frame + MESH_HDR_BYTES;
 	size_t ct_len = len - MESH_HDR_BYTES;
-	uint8_t nonce[16];
-	uint8_t pt[MESH_MAX_DATA];
+	uint8_t nonce[16] = { 0 };
+	uint8_t pt[MESH_MAX_DATA] = { 0 };
 
 	mesh_build_nonce(hdr.id, hdr.from, nonce);
 
@@ -1651,13 +1653,15 @@ int mesh_state_set_psk_b64(struct mesh_state *st, const char *b64, int *key_bits
 			*key_bits_out = 128;
 		return 0;
 	}
-	uint8_t raw[32];
-	uint8_t key[32];
+	uint8_t raw[32] = { 0 };
+	uint8_t key[32] = { 0 };
 	size_t raw_len = 0;
 	int klen = 0;
 
-	if (mesh_base64_decode(b64, raw, sizeof(raw), &raw_len) != 0)
+	if (mesh_base64_decode(b64, raw, sizeof(raw), &raw_len) != 0) {
+		secure_zero(raw, sizeof(raw));
 		return -1;
+	}
 	if (mesh_expand_psk(raw, raw_len, key, &klen) != 0) {
 		secure_zero(raw, sizeof(raw));
 		return -1;
@@ -1764,7 +1768,7 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 	if (!st || !phy)
 		return 0;
 
-	uint8_t custom_key[32];
+	uint8_t custom_key[32] = { 0 };
 	int custom_klen = 0, has_custom = 0;
 
 	pthread_mutex_lock(&st->lock);
@@ -1776,9 +1780,9 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 	}
 	pthread_mutex_unlock(&st->lock);
 
-	struct mesh_decoded_pkt dec;
+	struct mesh_decoded_pkt dec = { 0 };
 	int ok = mesh_decrypt_and_decode(phy->bytes, (size_t)phy->len,
-					 custom_key, custom_klen, has_custom, &dec);
+					 has_custom ? custom_key : NULL, custom_klen, has_custom, &dec);
 	secure_zero(custom_key, sizeof(custom_key));
 
 	if (ok != 0) {
