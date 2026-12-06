@@ -161,6 +161,11 @@ static uint16_t gfsk_crc14_recover(const uint8_t pkt[8])
 struct elrs_flrc_rx {
 	struct elrs_li_table li;
 	struct viterbi *vit;
+	float disc[FLRC_MAX_BITS * FLRC_SPS];
+	float pwr[FLRC_MAX_BITS * FLRC_SPS];
+	float sm[FLRC_MAX_BITS * FLRC_SPS];
+	float bits[FLRC_MAX_BITS];
+	uint32_t hard_win[FLRC_MAX_BITS];
 };
 
 /* Hardware CRC-16 (poly 0x3D65, MSB-first, 16-bit seed). */
@@ -408,14 +413,14 @@ static int flrc_decode_window(struct elrs_flrc_rx *rx, const float *raw_bits, in
 int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, const uint32_t *known_syncs,
 		    int n_known_syncs, struct elrs_flrc_pkt *out, int max_out)
 {
-	float disc[FLRC_MAX_BITS * FLRC_SPS];
-	float pwr[FLRC_MAX_BITS * FLRC_SPS];
-	float bits[FLRC_MAX_BITS];
-	uint32_t hard_win[FLRC_MAX_BITS];
 	int total = 0;
 
 	if (!rx || !samples || n_samples < (FLRC_PREAMBLE_BITS + FLRC_SYNC_BITS) * FLRC_SPS || max_out <= 0)
 		return 0;
+	float *disc = rx->disc;
+	float *pwr = rx->pwr;
+	float *bits = rx->bits;
+	uint32_t *hard_win = rx->hard_win;
 	int max_s = n_samples;
 	if (max_s > FLRC_MAX_BITS * FLRC_SPS)
 		max_s = FLRC_MAX_BITS * FLRC_SPS;
@@ -704,7 +709,7 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 			return 0;
 
 		/* O(N) 5-sample centered moving average of disc[]. */
-		float sm[FLRC_MAX_BITS * FLRC_SPS];
+		float *sm = rx->sm;
 		float rsum = 0.0f;
 
 		for (int k = 0; k < max_s; k++) {

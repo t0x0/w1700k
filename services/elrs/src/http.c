@@ -72,6 +72,7 @@ struct elrs_http {
 	atomic_int listening, stopping, bound_port, flush_ms;
 	elrs_status_fn on_status;
 	elrs_control_fn on_control;
+	elrs_route_fn on_route;
 	void *ctx;
 	struct http_client clients[HTTP_CLIENTS_MAX];
 	_Atomic uint64_t requests, sse_accepted, sse_dropped, bytes_sent;
@@ -113,6 +114,12 @@ struct elrs_http *elrs_http_new(const char *address, int port, size_t ring_bytes
 fail:
 	free(h);
 	return NULL;
+}
+
+void elrs_http_set_route_cb(struct elrs_http *h, elrs_route_fn on_route)
+{
+	if (h)
+		h->on_route = on_route;
 }
 
 void elrs_http_emit(struct elrs_http *h, const char *json, size_t len)
@@ -297,6 +304,29 @@ static void handle_request(struct elrs_http *h, struct http_client *c)
 			code = h->on_control(h->ctx, method, body_in, resp, sizeof(resp));
 		set_response(c, code, code == 200 ? "OK" : "Bad Request", "application/json",
 			     (const uint8_t *)resp, strlen(resp));
+		return;
+	}
+
+	if (h->on_route &&
+	    ((!strcmp(method, "GET") && !strcmp(path, "/api/meshtastic")) ||
+	     (!strcmp(method, "POST") && !strcmp(path, "/api/meshtastic/psk")))) {
+		const char *body_in = !strcmp(method, "POST") ? (hdr_end + 4) : "";
+		char *resp = malloc(RESP_BUF_MAX);
+		int code = 500;
+
+		if (resp) {
+			resp[0] = '\0';
+			code = h->on_route(h->ctx, method, path, body_in, resp, RESP_BUF_MAX);
+			if (!strcmp(path, "/api/meshtastic/psk"))
+				memset(c->req, 0, sizeof(c->req));
+			set_response(c, code, code == 200 ? "OK" : "Bad Request", "application/json",
+				     (const uint8_t *)resp, strlen(resp));
+			free(resp);
+		} else {
+			const char *oom = "{\"ok\":false,\"error\":\"out of memory\"}\n";
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)oom, strlen(oom));
+		}
 		return;
 	}
 

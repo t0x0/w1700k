@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include "elrs.h"
+#include "meshtastic.h"
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
@@ -123,7 +124,25 @@ struct app_ctx {
 	int req_gain_mode, req_lna, req_lpf;
 	int pending_filter;
 	int req_filter_mhz;
+	int has_pending_psk;
+	char pending_psk_b64[68];	/* runtime-only, zeroed on clear/exit, never echoed/logged */
+	char *last_mesh_json;		/* final replay snapshot for GET /api/meshtastic */
 };
+
+static const char *proto_mode_str(int pm)
+{
+	return pm == ELRS_PROTO_MESHTASTIC ? "meshtastic"
+	     : pm == ELRS_PROTO_BOTH       ? "both"
+					   : "elrs";
+}
+
+static void zero_buf(void *p, size_t n)
+{
+	volatile uint8_t *v = (volatile uint8_t *)p;
+
+	while (n--)
+		*v++ = 0;
+}
 
 static volatile sig_atomic_t stopping;
 static struct locator locator = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -226,7 +245,8 @@ static int usage(void)
 {
 	fprintf(stderr,
 		"usage: w1700k-elrsd [--device DEV] [--listen ADDRESS] [--port N] [--rate 40|80|160] [--lo HZ]\n"
-		"       [--filter MHZ] [--gain auto|agc|LNA,LPF] [--mode all|tlm] [--workers N]\n"
+		"       [--filter MHZ] [--gain auto|agc|LNA,LPF] [--mode all|tlm|elrs|meshtastic|both]\n"
+		"       [--mesh-preset LONG_FAST|SHORT_FAST|SHORT_TURBO|LONG_MODERATE|MEDIUM_FAST] [--workers N]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--shed-ms MS] [--drop-ms MS]\n"
 		"       [--li-table FILE] [--pump-cpu N] [--gps PORT] [--gps-baud 115200|230400|460800|921600]\n"
 		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
@@ -332,14 +352,31 @@ static int parse(int argc, char **argv, struct options *o)
 				return -1;
 			o->gps_baud = lv, i++;
 		} else if (!strcmp(a, "--mode")) {
-			if (!strcmp(v, "all"))
+			if (!strcmp(v, "all")) {
 				o->pipe.mode = ELRS_MODE_ALL;
-			else if (!strcmp(v, "tlm"))
+				o->pipe.proto_mode = ELRS_PROTO_ELRS;
+			} else if (!strcmp(v, "tlm")) {
 				o->pipe.mode = ELRS_MODE_TLM;
-			else {
-				say("--mode: all or tlm");
+				o->pipe.proto_mode = ELRS_PROTO_ELRS;
+			} else if (!strcmp(v, "elrs")) {
+				o->pipe.proto_mode = ELRS_PROTO_ELRS;
+			} else if (!strcmp(v, "meshtastic")) {
+				o->pipe.proto_mode = ELRS_PROTO_MESHTASTIC;
+			} else if (!strcmp(v, "both")) {
+				o->pipe.proto_mode = ELRS_PROTO_BOTH;
+			} else {
+				say("--mode: all, tlm, elrs, meshtastic, or both");
 				return -1;
 			}
+			i++;
+		} else if (!strcmp(a, "--mesh-preset")) {
+			enum mesh_preset_id mp;
+
+			if (mesh_preset_from_name(v, &mp) != 0) {
+				say("--mesh-preset: LONG_FAST, SHORT_FAST, SHORT_TURBO, LONG_MODERATE, or MEDIUM_FAST");
+				return -1;
+			}
+			o->pipe.mesh_preset = (int)mp;
 			i++;
 		} else if (!strcmp(a, "--rate")) {
 			if (parse_double(a, v, 40.0, 160.0, &dv))
@@ -638,6 +675,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	int eff_lna = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? ladder[rung][0] : lna;
 	int eff_lpf = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? ladder[rung][1] : lpf;
 	const char *mode_s = (p ? st.mode : app->o->pipe.mode) == ELRS_MODE_TLM ? "tlm" : "all";
+	int pm = p ? st.proto_mode : app->o->pipe.proto_mode;
+	int mp = p ? st.mesh_preset : app->o->pipe.mesh_preset;
 
 	snprintf(listen_buf, sizeof(listen_buf), "%s:%d", app->o->listen,
 		 app->sink->http ? elrs_http_port(app->sink->http) : app->o->port);
@@ -656,17 +695,20 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	elrs_sb_printf(&sb,
 		       ",\"listening\":%s,"
 		       "\"sse_clients\":%d,\"http_requests\":%llu,\"bytes_sent\":%llu,"
-		       "\"mode\":\"%s\",\"rate_msps\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
+		       "\"mode\":\"%s\",\"proto_mode\":\"%s\",\"mesh_preset\":\"%s\","
+		       "\"rate_msps\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
 		       "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
 		       "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_shed\":%llu,"
 		       "\"bursts_dropped\":%llu,\"bursts_lapped\":%llu,\"images\":%llu,\"lora_pkts\":%llu,\"flrc_pkts\":%llu,"
 		       "\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,\"links_locked\":%llu,\"active_links\":%d,"
 		       "\"tlm_frames\":%llu,\"crsf_frames\":%llu,\"mavlink_frames\":%llu,"
+		       "\"mesh_packets\":%llu,\"mesh_nodes\":%d,\"mesh_messages\":%d,"
 		       "\"events\":%llu,\"converted\":%llu,\"queued\":%d,"
 		       "\"gps\":%s,\"links\":%s}\n",
 		       hs.listening ? "true" : "false", hs.sse_clients,
 		       (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
-		       mode_s, (int)(app->o->pipe.fs / 1e6), app->o->pipe.lo_hz, filter_mhz,
+		       mode_s, proto_mode_str(pm), mesh_preset_name((enum mesh_preset_id)mp),
+		       (int)(app->o->pipe.fs / 1e6), app->o->pipe.lo_hz, filter_mhz,
 		       gain_mode == GAIN_AGC ? "agc" : gain_mode == GAIN_AUTO ? "auto" : "fixed",
 		       eff_lna, eff_lpf, (double)app->o->pipe.noise_dbm,
 		       (unsigned long long)st.slices, (unsigned long long)st.slices_lost,
@@ -679,6 +721,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       (unsigned long long)st.links_locked, st.active_links,
 		       (unsigned long long)st.tlm_frames, (unsigned long long)st.crsf_frames,
 		       (unsigned long long)st.mavlink_frames,
+		       (unsigned long long)st.mesh_packets, st.mesh_nodes, st.mesh_msgs,
 		       (unsigned long long)atomic_load(&app->sink->events),
 		       (unsigned long long)st.converted, st.queued, gps_buf, links);
 	free(links);
@@ -777,31 +820,75 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (!strcmp(method, "GET")) {
 		pthread_mutex_lock(&app->lock);
 		int mode = app->o->pipe.mode;
+		int pm = app->o->pipe.proto_mode;
+		int mp = app->o->pipe.mesh_preset;
 		int gm = app->o->gain_mode;
 		int f = app->o->filter_mhz;
 		double lo = app->o->pipe.lo_hz;
 		pthread_mutex_unlock(&app->lock);
-		snprintf(resp, resp_cap, "{\"ok\":true,\"mode\":\"%s\",\"gain\":\"%s\",\"lo_hz\":%.0f,\"filter_mhz\":%d}\n",
-			 mode == ELRS_MODE_TLM ? "tlm" : "all",
+		snprintf(resp, resp_cap,
+			 "{\"ok\":true,\"mode\":\"%s\",\"proto_mode\":\"%s\",\"mesh_preset\":\"%s\","
+			 "\"gain\":\"%s\",\"lo_hz\":%.0f,\"filter_mhz\":%d}\n",
+			 mode == ELRS_MODE_TLM ? "tlm" : "all", proto_mode_str(pm),
+			 mesh_preset_name((enum mesh_preset_id)mp),
 			 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", lo, f);
 		return 200;
 	}
 
-	pthread_mutex_lock(&app->lock);
+	int mode_is_proto = 0;
+	int have_mode = 0, new_mode = 0, set_elrs_mode = 0, new_pm = 0;
+	int have_mp = 0;
+	enum mesh_preset_id new_mp = MESH_PRESET_LONG_FAST;
+
 	if (json_get_str(body, "mode", val, sizeof(val))) {
+		have_mode = 1;
 		if (!strcmp(val, "all")) {
-			app->o->pipe.mode = ELRS_MODE_ALL;
-			if (app->pipe)
-				elrs_pipe_set_mode(app->pipe, ELRS_MODE_ALL);
+			set_elrs_mode = 1;
+			new_mode = ELRS_MODE_ALL;
+			new_pm = ELRS_PROTO_ELRS;
 		} else if (!strcmp(val, "tlm")) {
-			app->o->pipe.mode = ELRS_MODE_TLM;
-			if (app->pipe)
-				elrs_pipe_set_mode(app->pipe, ELRS_MODE_TLM);
+			set_elrs_mode = 1;
+			new_mode = ELRS_MODE_TLM;
+			new_pm = ELRS_PROTO_ELRS;
+		} else if (!strcmp(val, "elrs")) {
+			new_pm = ELRS_PROTO_ELRS;
+			mode_is_proto = 1;
+		} else if (!strcmp(val, "meshtastic")) {
+			new_pm = ELRS_PROTO_MESHTASTIC;
+			mode_is_proto = 1;
+		} else if (!strcmp(val, "both")) {
+			new_pm = ELRS_PROTO_BOTH;
+			mode_is_proto = 1;
 		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"mode must be all or tlm\"}\n");
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"mode must be all, tlm, elrs, meshtastic, or both\"}\n");
 			return 400;
 		}
+	}
+	if (json_get_str(body, "mesh_preset", val, sizeof(val))) {
+		if (mesh_preset_from_name(val, &new_mp) != 0) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"invalid mesh_preset\"}\n");
+			return 400;
+		}
+		have_mp = 1;
+	}
+
+	pthread_mutex_lock(&app->lock);
+	if (have_mode) {
+		if (set_elrs_mode) {
+			app->o->pipe.mode = new_mode;
+			if (app->pipe)
+				elrs_pipe_set_mode(app->pipe, new_mode);
+		}
+		app->o->pipe.proto_mode = new_pm;
+		if (app->pipe)
+			elrs_pipe_set_proto_mode(app->pipe, new_pm);
+	}
+	if (have_mp) {
+		app->o->pipe.mesh_preset = (int)new_mp;
+		if (app->pipe)
+			elrs_pipe_set_mesh_preset(app->pipe, (int)new_mp);
 	}
 	if (json_get_str(body, "gain", val, sizeof(val))) {
 		int lna = 0, lpf = 0;
@@ -854,15 +941,126 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		if (app->pipe)
 			elrs_pipe_clear_links(app->pipe);
 	}
+	int clear_mesh = 0;
+
+	if (json_get_bool(body, "clear_meshtastic", &clear_mesh) && clear_mesh) {
+		if (app->pipe)
+			elrs_pipe_clear_mesh(app->pipe);
+	}
 	int mode = app->o->pipe.mode;
+	int pm = app->o->pipe.proto_mode;
+	int mp = app->o->pipe.mesh_preset;
 	int gm = app->o->gain_mode;
 	int f = app->o->filter_mhz;
 	pthread_mutex_unlock(&app->lock);
 
-	snprintf(resp, resp_cap, "{\"ok\":true,\"mode\":\"%s\",\"gain\":\"%s\",\"filter_mhz\":%d}\n",
-		 mode == ELRS_MODE_TLM ? "tlm" : "all",
+	snprintf(resp, resp_cap,
+		 "{\"ok\":true,\"mode\":\"%s\",\"proto_mode\":\"%s\",\"mesh_preset\":\"%s\","
+		 "\"gain\":\"%s\",\"filter_mhz\":%d}\n",
+		 mode_is_proto ? proto_mode_str(pm) : (mode == ELRS_MODE_TLM ? "tlm" : "all"),
+		 proto_mode_str(pm), mesh_preset_name((enum mesh_preset_id)mp),
 		 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f);
 	return 200;
+}
+
+static int on_http_route(void *ctx, const char *method, const char *path,
+			 const char *body, char *resp, size_t resp_cap)
+{
+	struct app_ctx *app = ctx;
+
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/meshtastic")) {
+		pthread_mutex_lock(&app->lock);
+		if (app->pipe) {
+			elrs_pipe_mesh_json(app->pipe, resp, resp_cap);
+		} else if (app->last_mesh_json) {
+			snprintf(resp, resp_cap, "%s", app->last_mesh_json);
+		} else {
+			const struct mesh_preset_spec *sp =
+				mesh_preset_get((enum mesh_preset_id)app->o->pipe.mesh_preset);
+
+			snprintf(resp, resp_cap,
+				 "{\"mode\":\"%s\",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,"
+				 "\"cr\":\"4/%d\",\"psk_custom\":%s,"
+				 "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
+				 "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
+				 "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
+				 "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
+				 proto_mode_str(app->o->pipe.proto_mode), sp->name, sp->sf,
+				 sp->bw_hz / 1e3, 4 + sp->cr,
+				 app->has_pending_psk ? "true" : "false");
+		}
+		pthread_mutex_unlock(&app->lock);
+		return 200;
+	}
+
+	if (!strcmp(method, "POST") && !strcmp(path, "/api/meshtastic/psk")) {
+		int do_clear = 0;
+		char psk_b64[68];
+		int key_bits = 128;
+
+		memset(psk_b64, 0, sizeof(psk_b64));
+		if (json_get_bool(body, "clear", &do_clear) && do_clear) {
+			pthread_mutex_lock(&app->lock);
+			zero_buf(app->pending_psk_b64, sizeof(app->pending_psk_b64));
+			app->has_pending_psk = 0;
+			if (app->pipe)
+				elrs_pipe_clear_mesh_psk(app->pipe);
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":true,\"psk_custom\":false,\"key_bits\":128}\n");
+			return 200;
+		}
+		if (!json_get_str(body, "psk", psk_b64, sizeof(psk_b64))) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"missing psk string\"}\n");
+			return 400;
+		}
+		if (psk_b64[0] == '\0') {
+			pthread_mutex_lock(&app->lock);
+			zero_buf(app->pending_psk_b64, sizeof(app->pending_psk_b64));
+			app->has_pending_psk = 0;
+			if (app->pipe)
+				elrs_pipe_clear_mesh_psk(app->pipe);
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":true,\"psk_custom\":false,\"key_bits\":128}\n");
+			return 200;
+		}
+
+		/* Validate base64 and key expansion before accepting. */
+		uint8_t raw[32], exp_key[32];
+		size_t raw_len = 0;
+		int klen = 0;
+
+		if (mesh_base64_decode(psk_b64, raw, sizeof(raw), &raw_len) != 0 ||
+		    mesh_expand_psk(raw, raw_len, exp_key, &klen) != 0) {
+			zero_buf(raw, sizeof(raw));
+			zero_buf(exp_key, sizeof(exp_key));
+			zero_buf(psk_b64, sizeof(psk_b64));
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid base64 PSK\"}\n");
+			return 400;
+		}
+		zero_buf(raw, sizeof(raw));
+		zero_buf(exp_key, sizeof(exp_key));
+		key_bits = klen * 8;
+
+		pthread_mutex_lock(&app->lock);
+		if (app->pipe) {
+			if (elrs_pipe_set_mesh_psk(app->pipe, psk_b64, &key_bits) != 0) {
+				pthread_mutex_unlock(&app->lock);
+				zero_buf(psk_b64, sizeof(psk_b64));
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid PSK\"}\n");
+				return 400;
+			}
+		}
+		zero_buf(app->pending_psk_b64, sizeof(app->pending_psk_b64));
+		snprintf(app->pending_psk_b64, sizeof(app->pending_psk_b64), "%s", psk_b64);
+		app->has_pending_psk = 1;
+		pthread_mutex_unlock(&app->lock);
+		zero_buf(psk_b64, sizeof(psk_b64));
+		snprintf(resp, resp_cap, "{\"ok\":true,\"psk_custom\":true,\"key_bits\":%d}\n", key_bits);
+		return 200;
+	}
+
+	snprintf(resp, resp_cap, "{\"error\":\"not found\"}\n");
+	return 404;
 }
 
 /* ---- replay mode ------------------------------------------------------------------------------ */
@@ -944,7 +1142,7 @@ static int replay(struct app_ctx *app)
 {
 	const struct options *o = app->o;
 	const uint32_t slots = 1536;
-	struct elrs_pipe_cfg cfg = o->pipe;
+	static struct elrs_pipe_cfg cfg;
 	struct elrs_pipe_stats st;
 	struct elrs_ring_view view = { 0 };
 	struct stat sb;
@@ -958,7 +1156,10 @@ static int replay(struct app_ctx *app)
 	uint32_t *ctrl = NULL;
 	void *mapped = MAP_FAILED;
 	size_t map_len = 0;
-	int fd = open(o->replay, O_RDONLY | O_CLOEXEC);
+	int fd;
+
+	cfg = o->pipe;
+	fd = open(o->replay, O_RDONLY | O_CLOEXEC);
 
 	if (fd < 0 || fstat(fd, &sb)) {
 		say("%s: %s", o->replay, strerror(errno));
@@ -1021,6 +1222,8 @@ static int replay(struct app_ctx *app)
 		goto out;
 	}
 	pthread_mutex_lock(&app->lock);
+	if (app->has_pending_psk)
+		elrs_pipe_set_mesh_psk(p, app->pending_psk_b64, NULL);
 	app->pipe = p;
 	snprintf(app->state, sizeof(app->state), "replaying");
 	pthread_mutex_unlock(&app->lock);
@@ -1047,7 +1250,9 @@ static int replay(struct app_ctx *app)
 	       "\"bursts_lapped\":%llu,\"images\":%llu,"
 	       "\"lora_pkts\":%llu,\"flrc_pkts\":%llu,\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,"
 	       "\"links_locked\":%llu,\"active_links\":%d,\"tlm_frames\":%llu,\"crsf_frames\":%llu,"
-	       "\"mavlink_frames\":%llu,\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
+	       "\"mavlink_frames\":%llu,\"mesh_packets\":%llu,\"mesh_text_msgs\":%llu,"
+	       "\"mesh_positions\":%llu,\"mesh_nodeinfos\":%llu,\"mesh_telemetries\":%llu,"
+	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
 	       (unsigned long long)st.slices, (unsigned long long)st.bursts,
 	       (unsigned long long)st.bursts_shed, (unsigned long long)st.bursts_dropped,
@@ -1056,7 +1261,10 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.sync_scans,
 	       (unsigned long long)st.packets, (unsigned long long)st.links_locked, st.active_links,
 	       (unsigned long long)st.tlm_frames, (unsigned long long)st.crsf_frames,
-	       (unsigned long long)st.mavlink_frames, (unsigned long long)atomic_load(&app->sink->events),
+	       (unsigned long long)st.mavlink_frames, (unsigned long long)st.mesh_packets,
+	       (unsigned long long)st.mesh_text_msgs, (unsigned long long)st.mesh_positions,
+	       (unsigned long long)st.mesh_nodeinfos, (unsigned long long)st.mesh_telemetries,
+	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,
 	       (double)n * ELRS_SLICE_SAMPLES / cfg.fs,
 	       (double)(ended.tv_sec - began.tv_sec) + (double)(ended.tv_nsec - began.tv_nsec) / 1e9,
@@ -1065,6 +1273,15 @@ static int replay(struct app_ctx *app)
 	rc = 0;
 out:
 	pthread_mutex_lock(&app->lock);
+	if (p) {
+		char *snap = malloc(65536);
+
+		if (snap) {
+			elrs_pipe_mesh_json(p, snap, 65536);
+			free(app->last_mesh_json);
+			app->last_mesh_json = snap;
+		}
+	}
 	app->pipe = NULL;
 	snprintf(app->state, sizeof(app->state), "done");
 	pthread_mutex_unlock(&app->lock);
@@ -1314,18 +1531,23 @@ static void publish_state(const struct options *o, int up)
 
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
-	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	uint8_t *file = malloc(16384);
+	FILE *f = file ? fopen(path, "rb") : NULL;
+	size_t n = f ? fread(file, 1, 16384, f) : 0;
 
 	if (f)
 		fclose(f);
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+	if (!file || (n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79) {
+		free(file);
 		return -1;
+	}
 	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
-		if (file[i] != 0x00 && file[i] != 0xff)
+		if (file[i] != 0x00 && file[i] != 0xff) {
+			free(file);
 			return -1;
+		}
 	memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
 	return 0;
 }
 
@@ -1340,11 +1562,13 @@ static int session(struct app_ctx *app)
 		.filter_mhz = (uint32_t)o->filter_mhz,
 	};
 	struct radio_err err = { "" };
-	struct elrs_pipe_cfg cfg = o->pipe;
+	static struct elrs_pipe_cfg cfg;
 	struct elrs_pipe *p = NULL;
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	static uint8_t eeprom[RADIO_EEPROM_BYTES];
 	uint32_t req = 0;
 	int rung = 0, quiet = 0, streaming = 0, again = 1;
+
+	cfg = o->pipe;
 
 	plan.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? ladder[0][0] : o->lna;
 	plan.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf;
@@ -1388,6 +1612,8 @@ static int session(struct app_ctx *app)
 		return 1;
 	}
 	pthread_mutex_lock(&app->lock);
+	if (app->has_pending_psk)
+		elrs_pipe_set_mesh_psk(p, app->pending_psk_b64, NULL);
 	app->pipe = p;
 	app->io = &io;
 	pthread_mutex_unlock(&app->lock);
@@ -1534,7 +1760,7 @@ static int session(struct app_ctx *app)
 
 int main(int argc, char **argv)
 {
-	struct options o = {
+	static struct options o = {
 		.device = "/dev/w1700k-sdr",
 		.listen = "10.77.0.1",
 		.port = ELRS_DEFAULT_PORT,
@@ -1607,6 +1833,7 @@ int main(int argc, char **argv)
 
 			sink.http = elrs_http_new(o.listen, o.port, HTTP_RING_BYTES,
 						  on_http_status, on_http_control, &app);
+			elrs_http_set_route_cb(sink.http, on_http_route);
 			if (!sink.http || elrs_http_start(sink.http)) {
 				say("cannot serve HTTP on %s:%d", o.listen, o.port);
 				elrs_http_stop(sink.http, 0);
@@ -1621,12 +1848,15 @@ int main(int argc, char **argv)
 		rc = replay(&app);
 		if (sink.http)
 			elrs_http_stop(sink.http, 2000);
+		zero_buf(app.pending_psk_b64, sizeof(app.pending_psk_b64));
+		free(app.last_mesh_json);
 		if (file_close(&sink))
 			rc = 1;
 		return rc;
 	}
 
 	sink.http = elrs_http_new(o.listen, o.port, HTTP_RING_BYTES, on_http_status, on_http_control, &app);
+	elrs_http_set_route_cb(sink.http, on_http_route);
 	if (!sink.http || elrs_http_start(sink.http)) {
 		say("cannot serve HTTP on %s:%d", o.listen, o.port);
 		elrs_http_stop(sink.http, 0);
@@ -1664,6 +1894,8 @@ int main(int argc, char **argv)
 	pthread_mutex_unlock(&app.lock);
 	write_status(&app);
 	elrs_http_stop(sink.http, 500);
+	zero_buf(app.pending_psk_b64, sizeof(app.pending_psk_b64));
+	free(app.last_mesh_json);
 	file_close(&sink);
 	close(dev.fd);
 	return 0;

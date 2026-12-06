@@ -791,6 +791,7 @@ int main(void)
                 str(src),
                 str(ELRS / 'src/elrs_pipe.c'), str(ELRS / 'src/detect.c'), str(ELRS / 'src/ddc.c'),
                 str(ELRS / 'src/lora.c'), str(ELRS / 'src/flrc.c'), str(ELRS / 'src/proto.c'),
+                str(ELRS / 'src/meshtastic.c'),
                 str(ROOT / 'services/common/src/viterbi.c'), str(ROOT / 'services/common/src/gps.c'),
                 str(ROOT / 'services/common/third_party/minmea/minmea.c'),
                 '-lm', '-pthread', '-o', str(exe),
@@ -1553,7 +1554,7 @@ class HttpSseTest(unittest.TestCase):
                 # 1. Verify embedded SPA on GET /
                 self.assertEqual(code, 200)
                 self.assertIn('text/html', hdr)
-                self.assertIn("EventSource('/events')", body)
+                self.assertIn("EventSource('./events')", body)
 
                 # 2. Verify GET /api/status
                 code, hdr, body = self.http_request(port, 'GET', '/api/status')

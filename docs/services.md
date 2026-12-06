@@ -203,9 +203,9 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 ---
 
-## 6. ExpressLRS 2.4 GHz Sniffer (`services/elrs/`)
+## 6. ExpressLRS & Meshtastic 2.4 GHz Sniffer (`services/elrs/`)
 
-`w1700k-elrsd` passively monitors all **80 ExpressLRS 2.4 GHz ISM channels** (`2400.4–2479.4 MHz`, 1 MHz spacing, sync channel 40) simultaneously at **160 Msps** (`LO = 2437.9 MHz`) without requiring a binding phrase, serving a live Web SPA and SSE JSON stream on `http://10.77.0.1:57013/`.
+`w1700k-elrsd` passively monitors all **80 ExpressLRS 2.4 GHz ISM channels** (`2400.4–2479.4 MHz`, 1 MHz spacing, sync channel 40) simultaneously at **160 Msps** (`LO = 2437.9 MHz`) without requiring a binding phrase, and also decodes **2.4 GHz Meshtastic LoRa** (`meshtastic.{h,c}`) in `meshtastic` or `both` mode, serving a live dual-tab Web SPA and SSE JSON stream on `http://10.77.0.1:57013/`.
 
 ### Protocol & DSP Capabilities
 
@@ -214,15 +214,21 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
   - **FLRC (`650 kbps` GMSK, DDC to `2.600 Msps`):** `F1000`, `F500`, `D500`, `D250` (32-bit sync word + shared K=7 Viterbi decoder).
   - **Gemini Dual-Band Offset:** Aware of `(ch + 40) % 80` simultaneous diversity channels.
 - **Blind Link Discovery & FHSS Locking (`proto.c`):** Recovers CRC-14 initial state via affine GF(2) inversion and runs a 32k/128k FHSS LCG seed search across observed hop deltas to lock active transmitters automatically, then reassembles StubbornReceiver **CRSF** and **MAVLink** telemetry frames.
+- **2.4 GHz Meshtastic LoRa Decoder (`meshtastic.{h,c}`, `T2-09`):**
+  - **Presets (`--mesh-preset`):** `LONG_FAST` (SF11 / 812.5 kHz), `SHORT_FAST` (SF7 / 812.5 kHz), `SHORT_TURBO` (SF7 / 1625 kHz), `MEDIUM_FAST` (SF9 / 812.5 kHz), and `LONG_MODERATE` (SF11 / 406.25 kHz), with automatic passband centering for off-grid `LORA_24` channels (e.g. `2406.90625 MHz`), sync word `0x2B` verification, explicit header checksum, diagonal deinterleaving, standard LoRa whitening, and LoRa CRC-16.
+  - **Zero-Dep AES-128/256-CTR & Protobuf:** Expands the default public channel key `AQ==` (`d4f1bb3a20290759f0bcffabcf4e6901`) and accepts optional RAM-only base64 custom channel PSKs via `POST /api/meshtastic/psk` (never echoed in JSON or logged). Decodes `TEXT_MESSAGE_APP` (1, strict UTF-8 sanitized), `POSITION_APP` (3), `NODEINFO_APP` (4), and `TELEMETRY_APP` (67: device & environment metrics) into bounded 128-node / 128-message rings.
+  - **Backpressure-Gated Modes (`--mode all|tlm|elrs|meshtastic|both`):** Defaults to `ELRS_MODE=tlm` (ELRS-only, zero Meshtastic overhead); `both` coexists ELRS + Meshtastic without shedding locked ELRS links.
 - **Custom Interleaver/Whitening Tables:** `--li-table FILE` (`ELRS_LI_TABLE`) accepts empirical SX1280 CR/LI bit-permutation and whitening tables.
-- **Load Shedding (`--mode all|tlm`, `--shed-ms 400`):** Automatically sheds high-rate RC packets to telemetry + sync + ~3 RC/s trickle on locked links when queue lag exceeds `ELRS_SHED_MS`.
+- **Load Shedding (`--mode all|tlm|elrs|meshtastic|both`, `--shed-ms 400`):** Automatically sheds high-rate RC packets to telemetry + sync + ~3 RC/s trickle on locked links when queue lag exceeds `ELRS_SHED_MS`.
 
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/elrs.conf`)
 
-- `GET /` — Embedded ExpressLRS live tracker SPA (link table, hop spectrum, telemetry & RC channels, back-link to Control Hub).
-- `GET /api/status` — Daemon state, RF/gain state, GPS status, burst/packet counters, and active links.
-- `GET /events` — SSE JSON stream of decoded packets and link updates.
-- `POST /api/control` — Runtime gain, filter, and mode controls.
+- `GET /` — Embedded dual-tab ExpressLRS & Meshtastic 2.4 GHz SPA (ELRS link table & CRSF/MAVLink telemetry; Meshtastic live chat room, node telemetry table, RAM-only PSK input, and offline node map via inlined `w1700k_geo.js` with GeoJSON/KML export; strictly relative URLs and zero `innerHTML`).
+- `GET /api/status` — Daemon state, RF/gain state, `proto_mode`, `mesh_preset`, GPS status, burst/packet counters, and active links.
+- `GET /api/meshtastic` — Bounded JSON snapshot (`mode`, `preset`, `psk_custom`, `stats`, `nodes[]`, `messages[]`, `truncated`).
+- `POST /api/meshtastic/psk` — Set (`{"psk":"<base64>"}`) or reset (`{"clear":true}` / `{"psk":""}`) runtime channel PSK in RAM without echoing secret bytes.
+- `GET /events` — SSE JSON stream of decoded ELRS (`packet`, `lock`, `crsf`, `mavlink`) and Meshtastic (`meshtastic`) events.
+- `POST /api/control` — Runtime `mode` (`all|tlm|elrs|meshtastic|both`), `mesh_preset`, `gain`, `filter_mhz`, `clear_links`, and `clear_meshtastic` controls (HTTP `400` on invalid values).
 - Config keys (`elrs.conf`): `ELRS_ENABLE=0`, `ELRS_PORT=57013`, `ELRS_RATE=160`, `ELRS_LO=2437.9e6`, `ELRS_GAIN=auto`, `ELRS_NOISE_DBM=-95`, `ELRS_MODE=tlm`, `ELRS_SHED_MS=400`, `ELRS_WORKERS=3`, `ELRS_PUMP_CPU=1`, `ELRS_GPS=1`, `ELRS_GPS_CLOCK=1`, `ELRS_GPS_BAUD=921600`, `ELRS_LI_TABLE=""`, `ELRS_EXTRA=""`.
 
 ---

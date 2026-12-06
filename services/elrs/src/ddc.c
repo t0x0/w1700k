@@ -66,6 +66,8 @@ struct elrs_ddc {
 	int nco_n, last_channel;
 	float *mid_re, *mid_im;
 	int mid_cap;
+	float *shift_re, *shift_im;
+	int shift_cap;
 	/* Single-entry 5.0 Msps mid buffer cache for LoRa -> FLRC fallback on the same burst. */
 	int cache_valid;
 	int cache_channel;
@@ -74,6 +76,8 @@ struct elrs_ddc {
 	int cache_mid_n;
 	float resamp_lora[RESAMP_PHASES][RESAMP_TAPS];
 	float resamp_flrc[RESAMP_PHASES][RESAMP_TAPS];
+	float resamp_mesh_wide[RESAMP_PHASES][RESAMP_TAPS];
+	float resamp_mesh_narrow[RESAMP_PHASES][RESAMP_TAPS];
 	_Atomic int lapped;
 	_Atomic int64_t converted;
 };
@@ -139,6 +143,8 @@ void elrs_ddc_free(struct elrs_ddc *d)
 	}
 	free(d->mid_re);
 	free(d->mid_im);
+	free(d->shift_re);
+	free(d->shift_im);
 	free(d);
 }
 
@@ -199,6 +205,8 @@ struct elrs_ddc *elrs_ddc_new(const struct elrs_ring_view *v, double fs, double 
 	 * FLRC BW = 600 kHz   -> ±300 kHz, passband 420 kHz (0.084 of 5 Msps). */
 	build_resamp_bank(d->resamp_lora, 0.096);
 	build_resamp_bank(d->resamp_flrc, 0.084);
+	build_resamp_bank(d->resamp_mesh_wide, 0.185);
+	build_resamp_bank(d->resamp_mesh_narrow, 0.050);
 	return d;
 }
 
@@ -610,19 +618,26 @@ int64_t elrs_ddc_converted(const struct elrs_ddc *d)
 	return atomic_load_explicit(&d->converted, memory_order_relaxed);
 }
 
-int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
-		     double out_fs, cf *out, int max_out, int64_t *out_start_sample)
+static int ddc_extract_common(struct elrs_ddc *d, int channel, int64_t first, int64_t last,
+			      float dc_i, float dc_q, double out_fs, double max_span_s,
+			      int auto_center, cf *out, int max_out,
+			      int64_t *out_start_sample, double *out_freq_hz)
 {
 	int64_t in_first, in_pos, in_last;
 	int mid_n = 0;
-	const float (*bank)[RESAMP_TAPS] = (out_fs > 2.0e6) ? d->resamp_flrc : d->resamp_lora;
+	const float (*bank)[RESAMP_TAPS] = (out_fs > 2.9e6)   ? d->resamp_mesh_wide
+					 : (out_fs > 2.0e6)   ? d->resamp_flrc
+					 : (out_fs > 1.2e6)   ? d->resamp_lora
+							      : d->resamp_mesh_narrow;
 	double step = MID_FS / out_fs;
 	int out_n = 0;
 
+	if (out_freq_hz)
+		*out_freq_hz = elrs_channel_hz(channel);
 	if (channel < 0 || channel >= ELRS_CHANNELS || max_out <= 0 || last <= first)
 		return 0;
 	{
-		int64_t max_span = (int64_t)llround(0.06 * d->fs);
+		int64_t max_span = (int64_t)llround(max_span_s * d->fs);
 
 		if (last - first > max_span)
 			last = first + max_span;
@@ -768,6 +783,77 @@ int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t las
 	if (out_start_sample)
 		*out_start_sample = in_first + (int64_t)llround(start_mid * (double)d->decim) - d->delay;
 
+	const float *src_re = d->mid_re;
+	const float *src_im = d->mid_im;
+
+	/* Optional coarse frequency centering for Meshtastic channels that fall between 1 MHz ELRS grid centers.
+	 * Sample uniformly across the entire burst so multi-ms SF9/SF11 chirps average cleanly to true center freq. */
+	if (auto_center && mid_n > RESAMP_TAPS + 64) {
+		int s0 = (int)start_mid;
+		int s1 = mid_n - 2;
+
+		if (s0 < 0)
+			s0 = 0;
+		int span = s1 - s0;
+		int stride = span > 8192 ? (span / 8192) : 1;
+		double ar = 0.0, ai = 0.0;
+		int cnt = 0;
+
+		for (int k = s0; k < s1; k += stride) {
+			float r0 = d->mid_re[k], i0 = d->mid_im[k];
+			float r1 = d->mid_re[k + 1], i1 = d->mid_im[k + 1];
+
+			ar += (double)(r0 * r1 + i0 * i1);
+			ai += (double)(r0 * i1 - i0 * r1);
+			cnt++;
+		}
+		if (cnt >= 128 && (ar * ar + ai * ai) > 1e-6) {
+			double fine_hz = atan2(ai, ar) * (MID_FS / 6.28318530717958647692);
+
+			if (fabs(fine_hz) > 15000.0 && fabs(fine_hz) <= 1.25e6) {
+				if (mid_n > d->shift_cap) {
+					float *nre = realloc(d->shift_re, (size_t)mid_n * sizeof(float));
+					float *nim = realloc(d->shift_im, (size_t)mid_n * sizeof(float));
+
+					if (nre)
+						d->shift_re = nre;
+					if (nim)
+						d->shift_im = nim;
+					if (nre && nim)
+						d->shift_cap = mid_n;
+				}
+				if (d->shift_re && d->shift_im && d->shift_cap >= mid_n) {
+					double wstep = -6.28318530717958647692 * fine_hz / MID_FS;
+					double sr = cos(wstep), si = sin(wstep);
+					double cr = 1.0, ci = 0.0;
+
+					for (int k = 0; k < mid_n; k++) {
+						if ((k & 255) == 0 && k > 0) {
+							double ang = wstep * (double)k;
+
+							cr = cos(ang);
+							ci = sin(ang);
+						}
+						float mr = d->mid_re[k], mi = d->mid_im[k];
+						float cfr = (float)cr, cfi = (float)ci;
+
+						d->shift_re[k] = mr * cfr - mi * cfi;
+						d->shift_im[k] = mr * cfi + mi * cfr;
+						double nr = cr * sr - ci * si;
+						double ni = cr * si + ci * sr;
+
+						cr = nr;
+						ci = ni;
+					}
+					src_re = d->shift_re;
+					src_im = d->shift_im;
+					if (out_freq_hz)
+						*out_freq_hz = elrs_channel_hz(channel) + fine_hz;
+				}
+			}
+		}
+	}
+
 	double pos = start_mid;
 	double end_mid = (double)(mid_n - RESAMP_HALF - 1);
 
@@ -783,8 +869,8 @@ int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t las
 		if (idx - RESAMP_HALF + 1 < 0 || idx + RESAMP_HALF >= mid_n)
 			break;
 		const float *restrict h = bank[phase];
-		const float *restrict re = d->mid_re + (idx - RESAMP_HALF + 1);
-		const float *restrict im = d->mid_im + (idx - RESAMP_HALF + 1);
+		const float *restrict re = src_re + (idx - RESAMP_HALF + 1);
+		const float *restrict im = src_im + (idx - RESAMP_HALF + 1);
 		float acc_re, acc_im;
 
 #if defined(__ARM_NEON)
@@ -811,4 +897,23 @@ int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t las
 		pos += step;
 	}
 	return out_n;
+}
+
+int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
+		     double out_fs, cf *out, int max_out, int64_t *out_start_sample)
+{
+	return ddc_extract_common(d, channel, first, last, dc_i, dc_q, out_fs, 0.06, 0,
+				  out, max_out, out_start_sample, NULL);
+}
+
+int elrs_ddc_extract_mesh(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
+			  double out_fs, double max_span_s, cf *out, int max_out,
+			  int64_t *out_start_sample, double *out_freq_hz)
+{
+	if (max_span_s < 0.06)
+		max_span_s = 0.06;
+	if (max_span_s > 0.50)
+		max_span_s = 0.50;
+	return ddc_extract_common(d, channel, first, last, dc_i, dc_q, out_fs, max_span_s, 1,
+				  out, max_out, out_start_sample, out_freq_hz);
 }

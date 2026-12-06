@@ -42,6 +42,11 @@ typedef float _Complex cf;
 #define ELRS_MODE_ALL 0			/* decode all ELRS bursts, shed to TLM when behind */
 #define ELRS_MODE_TLM 1			/* telemetry + sync + ~3 RC/s trickle for locked links */
 
+/* Protocol modes (T2-09: coexist ELRS 2.4G + Meshtastic 2.4G LoRa). */
+#define ELRS_PROTO_ELRS 0		/* ELRS only (default) */
+#define ELRS_PROTO_MESHTASTIC 1		/* Meshtastic 2.4 GHz LoRa only */
+#define ELRS_PROTO_BOTH 2		/* ELRS + Meshtastic simultaneously */
+
 /* Modem families. */
 #define ELRS_MODEM_FLRC 0
 #define ELRS_MODEM_LORA 1
@@ -191,6 +196,7 @@ int elrs_detect_stride(const struct elrs_detect *d);
 void elrs_detect_reset(struct elrs_detect *d);
 float elrs_detect_floor(const struct elrs_detect *d, int ch);
 uint64_t elrs_detect_images(const struct elrs_detect *d);
+void elrs_detect_set_burst_limits(struct elrs_detect *d, int max_looks, int quiet_looks);
 
 /* ---- on-demand DDC (ddc.c) -------------------------------------------------------------------- */
 
@@ -203,6 +209,10 @@ void elrs_ddc_free(struct elrs_ddc *d);
  * sample corresponding to out[0]. */
 int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
 		     double out_fs, cf *out, int max_out, int64_t *out_start_sample);
+/* Extract a Meshtastic 2.4 GHz burst with auto-centering in the 5 Msps passband and long-burst span. */
+int elrs_ddc_extract_mesh(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
+			  double out_fs, double max_span_s, cf *out, int max_out,
+			  int64_t *out_start_sample, double *out_freq_hz);
 int elrs_ddc_lapped(const struct elrs_ddc *d);
 int64_t elrs_ddc_converted(const struct elrs_ddc *d);
 
@@ -337,6 +347,8 @@ struct elrs_pipe_cfg {
 	double fs, lo_hz;
 	int workers;
 	int mode;			/* ELRS_MODE_ALL or ELRS_MODE_TLM */
+	int proto_mode;			/* ELRS_PROTO_ELRS / MESHTASTIC / BOTH */
+	int mesh_preset;		/* enum mesh_preset_id */
 	int have_cal;
 	float cal_db;
 	int have_noise;
@@ -352,8 +364,9 @@ struct elrs_pipe_stats {
 	uint64_t bursts, bursts_shed, bursts_dropped, bursts_lapped, images;
 	uint64_t lora_pkts, flrc_pkts, tlm_windows, sync_scans;
 	uint64_t packets, links_locked, tlm_frames, crsf_frames, mavlink_frames;
+	uint64_t mesh_packets, mesh_text_msgs, mesh_positions, mesh_nodeinfos, mesh_telemetries;
 	uint64_t converted, located, clock_sets;
-	int active_links, queued, mode;
+	int active_links, queued, mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
 	float floor_dbfs[ELRS_CHANNELS];
 };
 
@@ -373,6 +386,12 @@ int64_t elrs_pipe_newest(struct elrs_pipe *p);
 void elrs_pipe_gain(struct elrs_pipe *p, int64_t at, float less_db);
 uint64_t elrs_pipe_time_ns(struct elrs_pipe *p, int64_t sample);
 void elrs_pipe_set_mode(struct elrs_pipe *p, int mode);
+void elrs_pipe_set_proto_mode(struct elrs_pipe *p, int proto_mode);
+void elrs_pipe_set_mesh_preset(struct elrs_pipe *p, int preset);
+int elrs_pipe_set_mesh_psk(struct elrs_pipe *p, const char *b64, int *key_bits_out);
+void elrs_pipe_clear_mesh_psk(struct elrs_pipe *p);
+void elrs_pipe_clear_mesh(struct elrs_pipe *p);
+size_t elrs_pipe_mesh_json(struct elrs_pipe *p, char *dst, size_t cap);
 void elrs_pipe_set_priority(struct elrs_pipe *p, uint32_t uid45, int priority);
 void elrs_pipe_clear_links(struct elrs_pipe *p);
 int elrs_pipe_links_json(struct elrs_pipe *p, char *dst, size_t cap);
@@ -391,11 +410,15 @@ typedef int (*elrs_status_fn)(void *ctx, char *buf, size_t cap);
 /* Callback to handle POST/GET /api/control; body is NUL-terminated (empty for GET).
  * Returns HTTP status code (200 or 400) and writes JSON response into resp. */
 typedef int (*elrs_control_fn)(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap);
+/* Optional callback for /api/meshtastic and /api/meshtastic/psk routes. */
+typedef int (*elrs_route_fn)(void *ctx, const char *method, const char *path,
+			     const char *body, char *resp, size_t resp_cap);
 
 struct elrs_http;
 
 struct elrs_http *elrs_http_new(const char *address, int port, size_t ring_bytes,
 				elrs_status_fn on_status, elrs_control_fn on_control, void *ctx);
+void elrs_http_set_route_cb(struct elrs_http *h, elrs_route_fn on_route);
 int elrs_http_start(struct elrs_http *h);
 void elrs_http_stop(struct elrs_http *h, int flush_ms);
 void elrs_http_emit(struct elrs_http *h, const char *json, size_t len);

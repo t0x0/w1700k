@@ -70,6 +70,8 @@ struct elrs_detect {
 	float dc_i, dc_q;
 	_Atomic int peak;
 	_Atomic int clip_looks;
+	_Atomic int max_looks;
+	_Atomic int quiet_looks;
 	_Atomic uint64_t images;
 	int primed;
 	int has_last_look;
@@ -291,6 +293,8 @@ struct elrs_detect *elrs_detect_new(const struct elrs_detect_cfg *cfg, elrs_burs
 		d->keep = d->cfg.open_db;
 	d->fn = fn;
 	d->ctx = ctx;
+	atomic_store_explicit(&d->max_looks, MAX_LOOKS, memory_order_relaxed);
+	atomic_store_explicit(&d->quiet_looks, QUIET_LOOKS, memory_order_relaxed);
 
 	/* Target 312.5 kHz bin spacing at any supported rate (512 @ 160, 256 @ 80, 128 @ 40). */
 	d->n = (int)lrint(cfg->fs / 312500.0);
@@ -401,6 +405,22 @@ int elrs_detect_take_clips(struct elrs_detect *d)
 uint64_t elrs_detect_images(const struct elrs_detect *d)
 {
 	return atomic_load_explicit(&d->images, memory_order_relaxed);
+}
+
+void elrs_detect_set_burst_limits(struct elrs_detect *d, int max_looks, int quiet_looks)
+{
+	if (!d)
+		return;
+	if (max_looks < MAX_LOOKS)
+		max_looks = MAX_LOOKS;
+	if (max_looks > 16000)
+		max_looks = 16000;
+	if (quiet_looks < QUIET_LOOKS)
+		quiet_looks = QUIET_LOOKS;
+	if (quiet_looks > 120)
+		quiet_looks = 120;
+	atomic_store_explicit(&d->max_looks, max_looks, memory_order_relaxed);
+	atomic_store_explicit(&d->quiet_looks, quiet_looks, memory_order_relaxed);
 }
 
 float elrs_detect_floor(const struct elrs_detect *d, int ch)
@@ -798,11 +818,14 @@ static void look(struct elrs_detect *d, uint64_t idx, const uint32_t *words)
 		}
 	}
 
+	uint64_t max_l = (uint64_t)atomic_load_explicit(&d->max_looks, memory_order_relaxed);
+	uint64_t quiet_l = (uint64_t)atomic_load_explicit(&d->quiet_looks, memory_order_relaxed);
+
 	for (int oi = d->n_open - 1; oi >= 0; oi--) {
 		int ch = d->open_ch[oi];
 		struct elrs_open *o = &d->at[ch];
 
-		if (idx - o->last >= QUIET_LOOKS || idx - o->first >= MAX_LOOKS)
+		if (idx - o->last >= quiet_l || idx - o->first >= max_l)
 			close_burst(d, ch);
 	}
 
