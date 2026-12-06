@@ -279,8 +279,8 @@ class ContainerTest(unittest.TestCase):
         # as main() decides it: a target goes to the container when it, or anything it needs,
         # builds on Linux only
         handed = {t for t in build.TARGETS if set(build.order([t])) & build.LINUX_ONLY}
-        self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'droneid', 'spectrum', 'radar', 'hub', 'tx', 'all'})
-        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'esb-video', 'check', 'sweep', 'bench', 'clean', 'distclean'})
+        self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub', 'tx', 'all'})
+        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'check', 'sweep', 'bench', 'clean', 'distclean'})
 
     def test_no_container_program_is_said_plainly(self):
         env = dict(os.environ, PATH=str(self.tmp), W1700K_CONTAINER_ENGINE='')
@@ -614,21 +614,16 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
             self.assertEqual(host_build_script._prefix(), Path('/stage/usr/local'))
             self.assertEqual(host_build_script.soapy_module_dir(), Path('/stage/opt/soapy'))
 
-    def test_esb_video_digest_and_upx_failure(self):
-        from unittest import mock
+    def test_esb_video_c11_web_assets_and_flags(self):
         esb_video = load('esb_video_build_script', ROOT / 'services/esb-video/build.py')
-        d_no_upx = esb_video._input_digest('unit', '/usr/bin/go', None)
-        d_with_upx = esb_video._input_digest('unit', '/usr/bin/go', '/usr/bin/upx')
-        self.assertNotEqual(d_no_upx, d_with_upx)
-        with mock.patch.object(esb_video.shutil, 'which', side_effect=lambda x: f'/fake/{x}'), \
-                mock.patch.object(esb_video.subprocess, 'run', side_effect=[
-                    mock.Mock(returncode=0),
-                    mock.Mock(returncode=1, stdout='', stderr='upx error'),
-                ]), \
-                mock.patch.object(esb_video, 'HERE', self.tmp):
-            (self.tmp / 'go.mod').write_text('module example.com/test\n', encoding='utf-8')
-            with self.assertRaisesRegex(RuntimeError, 'upx failed'):
-                esb_video.build('unit')
+        html = self.tmp / 'index.html'
+        html.write_text('<!doctype html><html>ok</html>\n', encoding='utf-8')
+        generated = esb_video.web_assets(html)
+        self.assertIn('const unsigned char esbv_web_index_html[]', generated)
+        self.assertIn(f'const size_t esbv_web_index_html_len = {len(html.read_bytes())};', generated)
+        self.assertIn('-Os', esb_video.CFLAGS)
+        self.assertIn('-Werror', esb_video.CFLAGS)
+        self.assertEqual(esb_video.UNIT_CFLAGS, ('-mcpu=cortex-a53',))
 
     def test_toolchain_falls_back_to_zig_when_system_clang_cannot_compile_rv32(self):
         from unittest import mock
