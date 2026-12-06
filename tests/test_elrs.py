@@ -791,8 +791,9 @@ int main(void)
                 str(src),
                 str(ELRS / 'src/elrs_pipe.c'), str(ELRS / 'src/detect.c'), str(ELRS / 'src/ddc.c'),
                 str(ELRS / 'src/lora.c'), str(ELRS / 'src/flrc.c'), str(ELRS / 'src/proto.c'),
-                str(ELRS / 'src/meshtastic.c'),
+                str(ELRS / 'src/meshtastic.c'), str(ELRS / 'src/rc_classifier.c'),
                 str(ROOT / 'services/common/src/viterbi.c'), str(ROOT / 'services/common/src/gps.c'),
+                str(ROOT / 'services/common/src/aoa.c'),
                 str(ROOT / 'services/common/third_party/minmea/minmea.c'),
                 '-lm', '-pthread', '-o', str(exe),
             ]

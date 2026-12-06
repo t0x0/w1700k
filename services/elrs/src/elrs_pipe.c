@@ -22,6 +22,7 @@
 
 #include "elrs.h"
 #include "meshtastic.h"
+#include "rc_classifier.h"
 
 #define QUEUE_CAP 4096
 #define FIXES_CAP 64
@@ -83,6 +84,7 @@ struct elrs_pipe {
 	struct elrs_detect *det;
 	struct elrs_proto *proto;
 	struct mesh_state *mesh;
+	struct rc_classifier *rc;
 	pthread_t detector;
 	struct elrs_worker *workers;
 	struct elrs_job queue[QUEUE_CAP];
@@ -350,6 +352,9 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	}
 
 	int got_any = 0;
+	int got_lora_chirp = 0;
+	int got_flrc_valid = 0;
+	int got_mesh = 0;
 
 	if (try_lora) {
 		int64_t out_start = 0;
@@ -381,6 +386,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 				if (treq.valid && i + 1 == np && treq.last_sample > job->b.last)
 					maybe_schedule_tlm(p, job, &treq);
 				got_any = 1;
+				got_lora_chirp = 1;
 			}
 		}
 	}
@@ -417,6 +423,8 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 				if (treq.valid && i + 1 == np && treq.last_sample > job->b.last)
 					maybe_schedule_tlm(p, job, &treq);
 				got_any = 1;
+				if (pkts[i].crc_ok)
+					got_flrc_valid = 1;
 			}
 		}
 	}
@@ -483,9 +491,43 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 								freq_hz + (double)mpkts[i].cfo_hz,
 								m.have_dbm ? m.rssi_dbm : m.rssi_dbfs,
 								m.t_ns);
+						got_mesh = 1;
 					}
 				}
 			}
+		}
+	}
+
+	/* Modern 2.4 GHz SX1280 RC hop-cadence classifier (T2-16):
+	 * Feed non-ELRS, non-Meshtastic bursts (Tracer, Ghost, FrSky ACCESS/Twin, FlySky AFHDS 3). */
+	if (p->rc && !job->is_tlm_win && !job->is_sync_scan && !on_locked &&
+	    !got_flrc_valid && !got_mesh) {
+		int now_locked = elrs_proto_match_locked(p->proto, job->b.channel, job->b.first,
+							 NULL, NULL, NULL, NULL);
+
+		if (!now_locked) {
+			struct elrs_rx_meta m;
+			double dur_us = (double)(job->b.last - job->b.first) / p->cfg.fs * 1e6;
+			double t_us = (double)job->b.first / p->cfg.fs * 1e6;
+			float snr_db = (job->b.floor > 0.0f && job->b.power > 0.0f)
+					   ? 10.0f * log10f(job->b.power / job->b.floor)
+					   : 0.0f;
+
+			fill_meta(p, &job->b, job->b.first, job->b.last, 0, job->b.power,
+				  snr_db, 0.0f, &m);
+			struct rc_burst_obs robs = {
+				.t_us = t_us,
+				.time_ns = m.t_ns,
+				.dur_us = dur_us,
+				.channel = job->b.channel,
+				.bw_khz = job->b.bw_khz > 0.0f ? job->b.bw_khz : 812.5f,
+				.rssi_db = m.have_dbm ? m.rssi_dbm : m.rssi_dbfs,
+				.snr_db = snr_db,
+				.mod = got_lora_chirp ? RC_MOD_LORA
+						      : (job->b.bw_khz >= 950.0f ? RC_MOD_FLRC : RC_MOD_UNKNOWN),
+			};
+
+			rc_clf_feed_mt(p->rc, &robs);
 		}
 	}
 }
@@ -646,6 +688,8 @@ static void *detector_main(void *arg)
 			/* Duty-cycled coherent LoRa scan on sync channels 40 (v4) & 41 (v3) to catch
 			 * distant below-noise-floor (-5 to -10 dB SNR) transmitters invisible to FFT power. */
 			if (sync_win_slices > 0 && seq >= next_sync_seq) {
+				if (!p->view.final && p->rc)
+					rc_clf_expire(p->rc, (double)seq * (double)ELRS_SLICE_SAMPLES / p->cfg.fs * 1e6);
 				int ch = (sync_toggle++ & 1) ? ELRS_SYNC_CH_V3 : ELRS_SYNC_CH;
 
 				next_sync_seq = seq + sync_step_slices;
@@ -789,8 +833,9 @@ struct elrs_pipe *elrs_pipe_new(const struct elrs_pipe_cfg *cfg, const struct el
 	p->det = elrs_detect_new(&dcfg, on_burst, p);
 	p->proto = elrs_proto_new(cfg->fs, emit, ctx);
 	p->mesh = mesh_state_new((enum mesh_preset_id)cfg->mesh_preset, emit, ctx);
+	p->rc = rc_clf_new(10000.0);
 	p->workers = calloc((size_t)cfg->workers, sizeof(*p->workers));
-	if (!p->det || !p->proto || !p->mesh || !p->workers) {
+	if (!p->det || !p->proto || !p->mesh || !p->rc || !p->workers) {
 		elrs_pipe_free(p);
 		return NULL;
 	}
@@ -830,6 +875,7 @@ void elrs_pipe_free(struct elrs_pipe *p)
 		}
 		free(p->workers);
 	}
+	rc_clf_free(p->rc);
 	mesh_state_free(p->mesh);
 	elrs_proto_free(p->proto);
 	elrs_detect_free(p->det);
@@ -928,6 +974,7 @@ void elrs_pipe_drain(struct elrs_pipe *p, uint64_t upto_seq)
 	pthread_mutex_unlock(&p->lock);
 	for (int i = 0; i < p->cfg.workers; i++)
 		pthread_join(p->workers[i].thread, NULL);
+	rc_clf_flush(p->rc);
 	p->running = 0;
 }
 
@@ -966,6 +1013,7 @@ void elrs_pipe_stats(struct elrs_pipe *p, struct elrs_pipe_stats *out)
 	}
 	elrs_proto_counts(p->proto, &out->packets, &out->links_locked, &out->tlm_frames,
 			  &out->crsf_frames, &out->mavlink_frames, &out->active_links);
+	out->rc_classified_links = p->rc ? rc_clf_active_count(p->rc) : 0;
 	pthread_mutex_lock(&p->lock);
 	out->queued = (int)(p->tail - p->head);
 	pthread_mutex_unlock(&p->lock);
@@ -1099,9 +1147,18 @@ void elrs_pipe_set_priority(struct elrs_pipe *p, uint32_t uid45, int priority)
 void elrs_pipe_clear_links(struct elrs_pipe *p)
 {
 	elrs_proto_clear(p->proto);
+	if (p->rc)
+		rc_clf_clear(p->rc);
 }
 
 int elrs_pipe_links_json(struct elrs_pipe *p, char *dst, size_t cap)
 {
 	return elrs_proto_links_json(p->proto, dst, cap);
+}
+
+size_t elrs_pipe_rc_links_json(struct elrs_pipe *p, char *dst, size_t cap)
+{
+	if (!p || !p->rc)
+		return rc_clf_json(NULL, dst, cap);
+	return rc_clf_json(p->rc, dst, cap);
 }

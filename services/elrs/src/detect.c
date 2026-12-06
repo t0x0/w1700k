@@ -41,6 +41,7 @@ struct elrs_open {
 	int open, n_active, strong;
 	uint64_t first, last;
 	double power;
+	double bw_khz_sum;
 	double own, mirror;
 	double dot_re, dot_im;
 };
@@ -450,6 +451,7 @@ static void close_burst(struct elrs_detect *d, int ch)
 	b.last = (int64_t)(o->last + 2) * d->look_samples;
 	b.power = (float)(o->power / (double)(o->n_active > 0 ? o->n_active : 1)) * d->scale;
 	b.floor = d->ch_qsum[ch] * INV_QUARTER * d->scale;
+	b.bw_khz = (float)(o->bw_khz_sum / (double)(o->n_active > 0 ? o->n_active : 1));
 
 	double dur_us = (double)(b.last - b.first) / d->cfg.fs * 1e6;
 	if (dur_us <= 750.0)
@@ -710,7 +712,7 @@ static void look(struct elrs_detect *d, uint64_t idx, const uint32_t *words)
 			}
 		}
 
-		if (n_active >= 4) {
+		if (n_active >= 5) {
 			uint8_t bb_sup[ELRS_CHANNELS] = { 0 };
 
 			for (int ai = 0; ai < n_active; ai++) {
@@ -733,7 +735,7 @@ static void look(struct elrs_detect *d, uint64_t idx, const uint32_t *words)
 						nbr[j] = v;
 					}
 				}
-				if (cnt >= 4 && ratio[ch] <= 4.0f * nbr[cnt / 2])
+				if (cnt >= 5 && ratio[ch] <= 4.0f * nbr[cnt / 2])
 					bb_sup[ch] = 1;
 			}
 			for (int ai = 0; ai < n_active; ai++) {
@@ -798,6 +800,46 @@ static void look(struct elrs_detect *d, uint64_t idx, const uint32_t *words)
 			o->n_active++;
 			o->strong |= ratio[best] > d->cfg.strong_db;
 			o->power += sig[best];
+			{
+				int c = d->centre[best];
+				int pk = c;
+				float pkp = p[c];
+
+				if (p[c - 1] > pkp) {
+					pkp = p[c - 1];
+					pk = c - 1;
+				}
+				if (p[c + 1] > pkp) {
+					pkp = p[c + 1];
+					pk = c + 1;
+				}
+				float thr = 0.25f * pkp;
+				int lo_lim = pk > 4 ? pk - 4 : 1;
+				int hi_lim = pk + 4 < n - 1 ? pk + 4 : n - 2;
+				int lb = pk, rb = pk;
+
+				while (lb > lo_lim && p[lb - 1] >= thr)
+					lb--;
+				while (rb < hi_lim && p[rb + 1] >= thr)
+					rb++;
+				float dl = 0.0f, dr = 0.0f;
+
+				if (lb > 1 && p[lb] > p[lb - 1] && p[lb] >= thr)
+					dl = (p[lb] - thr) / (p[lb] - p[lb - 1]);
+				if (rb < n - 2 && p[rb] > p[rb + 1] && p[rb] >= thr)
+					dr = (p[rb] - thr) / (p[rb] - p[rb + 1]);
+				if (dl < 0.0f)
+					dl = 0.0f;
+				else if (dl > 1.0f)
+					dl = 1.0f;
+				if (dr < 0.0f)
+					dr = 0.0f;
+				else if (dr > 1.0f)
+					dr = 1.0f;
+				float wbins = (float)(rb - lb) + dl + dr;
+
+				o->bw_khz_sum += (double)wbins * (d->cfg.fs / (double)d->n) * 1e-3;
+			}
 			for (int b = d->centre[best] - HALF_BINS; b <= d->centre[best] + HALF_BINS; b++) {
 				int m = n - b;
 

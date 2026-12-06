@@ -127,6 +127,7 @@ struct app_ctx {
 	int has_pending_psk;
 	char pending_psk_b64[68];	/* runtime-only, zeroed on clear/exit, never echoed/logged */
 	char *last_mesh_json;		/* final replay snapshot for GET /api/meshtastic */
+	char *last_rc_links_json;	/* final replay snapshot for GET /api/links */
 };
 
 static const char *proto_mode_str(int pm)
@@ -700,7 +701,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
 		       "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_shed\":%llu,"
 		       "\"bursts_dropped\":%llu,\"bursts_lapped\":%llu,\"images\":%llu,\"lora_pkts\":%llu,\"flrc_pkts\":%llu,"
-		       "\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,\"links_locked\":%llu,\"active_links\":%d,"
+		       "\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,\"links_locked\":%llu,\"active_links\":%d,\"rc_classified_links\":%d,"
 		       "\"tlm_frames\":%llu,\"crsf_frames\":%llu,\"mavlink_frames\":%llu,"
 		       "\"mesh_packets\":%llu,\"mesh_nodes\":%d,\"mesh_messages\":%d,"
 		       "\"events\":%llu,\"converted\":%llu,\"queued\":%d,"
@@ -718,7 +719,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       (unsigned long long)st.lora_pkts, (unsigned long long)st.flrc_pkts,
 		       (unsigned long long)st.tlm_windows, (unsigned long long)st.sync_scans,
 		       (unsigned long long)st.packets,
-		       (unsigned long long)st.links_locked, st.active_links,
+		       (unsigned long long)st.links_locked, st.active_links, st.rc_classified_links,
 		       (unsigned long long)st.tlm_frames, (unsigned long long)st.crsf_frames,
 		       (unsigned long long)st.mavlink_frames,
 		       (unsigned long long)st.mesh_packets, st.mesh_nodes, st.mesh_msgs,
@@ -940,6 +941,8 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (json_get_bool(body, "clear_links", &clear) && clear) {
 		if (app->pipe)
 			elrs_pipe_clear_links(app->pipe);
+		free(app->last_rc_links_json);
+		app->last_rc_links_json = NULL;
 	}
 	int clear_mesh = 0;
 
@@ -967,6 +970,19 @@ static int on_http_route(void *ctx, const char *method, const char *path,
 			 const char *body, char *resp, size_t resp_cap)
 {
 	struct app_ctx *app = ctx;
+
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/links")) {
+		pthread_mutex_lock(&app->lock);
+		if (app->pipe) {
+			elrs_pipe_rc_links_json(app->pipe, resp, resp_cap);
+		} else if (app->last_rc_links_json) {
+			snprintf(resp, resp_cap, "%s", app->last_rc_links_json);
+		} else {
+			elrs_pipe_rc_links_json(NULL, resp, resp_cap);
+		}
+		pthread_mutex_unlock(&app->lock);
+		return 200;
+	}
 
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/meshtastic")) {
 		pthread_mutex_lock(&app->lock);
@@ -1249,7 +1265,7 @@ static int replay(struct app_ctx *app)
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_shed\":%llu,\"bursts_dropped\":%llu,"
 	       "\"bursts_lapped\":%llu,\"images\":%llu,"
 	       "\"lora_pkts\":%llu,\"flrc_pkts\":%llu,\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,"
-	       "\"links_locked\":%llu,\"active_links\":%d,\"tlm_frames\":%llu,\"crsf_frames\":%llu,"
+	       "\"links_locked\":%llu,\"active_links\":%d,\"rc_classified_links\":%d,\"tlm_frames\":%llu,\"crsf_frames\":%llu,"
 	       "\"mavlink_frames\":%llu,\"mesh_packets\":%llu,\"mesh_text_msgs\":%llu,"
 	       "\"mesh_positions\":%llu,\"mesh_nodeinfos\":%llu,\"mesh_telemetries\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
@@ -1259,7 +1275,8 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.bursts_lapped, (unsigned long long)st.images, (unsigned long long)st.lora_pkts,
 	       (unsigned long long)st.flrc_pkts, (unsigned long long)st.tlm_windows,
 	       (unsigned long long)st.sync_scans,
-	       (unsigned long long)st.packets, (unsigned long long)st.links_locked, st.active_links,
+	       (unsigned long long)st.packets, (unsigned long long)st.links_locked,
+	       st.active_links, st.rc_classified_links,
 	       (unsigned long long)st.tlm_frames, (unsigned long long)st.crsf_frames,
 	       (unsigned long long)st.mavlink_frames, (unsigned long long)st.mesh_packets,
 	       (unsigned long long)st.mesh_text_msgs, (unsigned long long)st.mesh_positions,
@@ -1280,6 +1297,13 @@ out:
 			elrs_pipe_mesh_json(p, snap, 65536);
 			free(app->last_mesh_json);
 			app->last_mesh_json = snap;
+		}
+		char *rc_snap = malloc(65536);
+
+		if (rc_snap) {
+			elrs_pipe_rc_links_json(p, rc_snap, 65536);
+			free(app->last_rc_links_json);
+			app->last_rc_links_json = rc_snap;
 		}
 	}
 	app->pipe = NULL;
@@ -1850,6 +1874,7 @@ int main(int argc, char **argv)
 			elrs_http_stop(sink.http, 2000);
 		zero_buf(app.pending_psk_b64, sizeof(app.pending_psk_b64));
 		free(app.last_mesh_json);
+		free(app.last_rc_links_json);
 		if (file_close(&sink))
 			rc = 1;
 		return rc;
@@ -1896,6 +1921,7 @@ int main(int argc, char **argv)
 	elrs_http_stop(sink.http, 500);
 	zero_buf(app.pending_psk_b64, sizeof(app.pending_psk_b64));
 	free(app.last_mesh_json);
+	free(app.last_rc_links_json);
 	file_close(&sink);
 	close(dev.fd);
 	return 0;

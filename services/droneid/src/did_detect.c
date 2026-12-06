@@ -51,6 +51,8 @@ struct did_detect {
 	struct did_detect_cfg cfg;
 	did_burst_fn cb;
 	void *ctx;
+	did_spec_fn spec_cb;
+	void *spec_ctx;
 	int n, log2n;			/* FFT size (32..256) */
 	int slice_stride;		/* slices between looks (>= 1; 2 @ 160 Msps) */
 	int looks;			/* looks per strided slice (>= 1) */
@@ -62,6 +64,9 @@ struct did_detect {
 	float open_lin, keep_lin;
 	float quarter[N_MAX], inv_quarter[N_MAX];
 	float pbuf[2][N_MAX];
+	float fpv_pavg[N_MAX];
+	double fpv_papr_sum;
+	int fpv_avg_cnt;
 	int pcur;
 	int have_prev;
 	float (*prime)[N_MAX];
@@ -298,6 +303,14 @@ struct did_detect *did_detect_new(const struct did_detect_cfg *cfg, did_burst_fn
 	return d;
 }
 
+void did_detect_set_spec_cb(struct did_detect *d, did_spec_fn cb, void *ctx)
+{
+	if (!d)
+		return;
+	d->spec_cb = cb;
+	d->spec_ctx = ctx;
+}
+
 void did_detect_free(struct did_detect *d)
 {
 	if (!d)
@@ -331,7 +344,7 @@ static void close_cluster(struct did_detect *d, struct open_cluster *c)
 		atomic_store_explicit(&d->last_nb_sample, end_sample, memory_order_relaxed);
 		return;
 	}
-	if (bw_hz >= 5.5e6 && bw_hz <= 26.0e6 && dur_us >= 250.0) {
+	if (bw_hz >= 5.5e6 && bw_hz <= 46.0e6 && dur_us >= 250.0) {
 		atomic_fetch_add_explicit(&d->wb_bursts, 1, memory_order_relaxed);
 		atomic_store_explicit(&d->last_wb_sample, end_sample, memory_order_relaxed);
 	}
@@ -380,6 +393,9 @@ void did_detect_reset(struct did_detect *d)
 	d->have_prev = 0;
 	d->has_last_seq = 0;
 	d->has_last_look = 0;
+	memset(d->fpv_pavg, 0, sizeof(d->fpv_pavg));
+	d->fpv_papr_sum = 0.0;
+	d->fpv_avg_cnt = 0;
 	for (int i = 0; i < MAX_OPEN; i++) {
 		if (d->open[i].used)
 			close_cluster(d, &d->open[i]);
@@ -536,6 +552,42 @@ static void look(struct did_detect *d, uint64_t idx, const uint32_t *words)
 		p[b + half] = r1 * r1 + i1 * i1;
 	}
 #endif
+	if (d->spec_cb) {
+		for (int b = 0; b < n; b++)
+			d->fpv_pavg[b] += p[b];
+		if ((idx & 3u) == 0) {
+			double sum_sq = 0.0, max_sq = 0.0;
+
+			for (int i = 0; i < n; i++) {
+				uint32_t w = words[i];
+				float vi = (float)((int32_t)(w << 2) >> 18) - dc_i;
+				float vq = (float)((int32_t)(w << 18) >> 18) - dc_q;
+				double sq = (double)vi * (double)vi + (double)vq * (double)vq;
+
+				sum_sq += sq;
+				if (sq > max_sq)
+					max_sq = sq;
+			}
+			if (sum_sq > 1e-6)
+				d->fpv_papr_sum += 10.0 * log10(max_sq / (sum_sq / (double)n));
+		}
+		d->fpv_avg_cnt++;
+		if (d->fpv_avg_cnt >= 8) {
+			float inv = 1.0f / (float)d->fpv_avg_cnt;
+
+			for (int b = 0; b < n; b++)
+				d->fpv_pavg[b] *= inv;
+			float papr_db = d->fpv_papr_sum > 0.0 ? (float)(d->fpv_papr_sum * 0.5) : -1.0f;
+
+			d->spec_cb(d->spec_ctx, d->fpv_pavg, n,
+				   (int64_t)(idx * (uint64_t)d->look_samples),
+				   (int64_t)d->look_samples * (int64_t)d->fpv_avg_cnt,
+				   d->scale, papr_db);
+			memset(d->fpv_pavg, 0, (size_t)n * sizeof(d->fpv_pavg[0]));
+			d->fpv_papr_sum = 0.0;
+			d->fpv_avg_cnt = 0;
+		}
+	}
 	if (d->primed < PRIME_LOOKS) {
 		for (int b = 0; b < n; b++)
 			d->prime[d->primed][b] = p[b];

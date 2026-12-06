@@ -141,6 +141,7 @@ struct app_ctx {
 	int req_filter_mhz;
 	int pending_band_mode;
 	int req_band_mode;
+	char *last_links_json;
 };
 
 static volatile sig_atomic_t stopping;
@@ -237,6 +238,16 @@ static void emit_event(void *ctx, const char *json, size_t len)
 			file_failed_locked(k, errno);
 	}
 	pthread_mutex_unlock(&k->lock);
+}
+
+static void emit_links_sse(void *ctx, const char *json, size_t len)
+{
+	struct sink *k = ctx;
+
+	if (!len || !k)
+		return;
+	if (k->http && did_http_has_clients(k->http))
+		did_http_emit(k->http, json, len);
 }
 
 static void set_error(struct app_ctx *app, const char *fmt, ...)
@@ -735,7 +746,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
 		      "\"bursts_lapped\":%llu,\"images\":%llu,\"bw_rejected\":%llu,\"zc_missed\":%llu,\"crc_failed\":%llu,"
 		      "\"packets\":%llu,\"fast_decodes\":%llu,\"turbo_decodes\":%llu,\"duplicates\":%llu,"
-		      "\"drones_active\":%d,\"events\":%llu,\"converted\":%llu,\"queued\":%d,"
+		      "\"drones_active\":%d,\"fpv_links_active\":%d,\"events\":%llu,\"converted\":%llu,\"queued\":%d,"
 		      "\"gps\":%s,\"drones\":%s}\n",
 		      hs.listening ? "true" : "false", hs.sse_clients,
 		      (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
@@ -752,7 +763,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)st.zc_missed, (unsigned long long)st.crc_failed,
 		      (unsigned long long)st.packets,
 		      (unsigned long long)st.fast_decodes, (unsigned long long)st.turbo_decodes,
-		      (unsigned long long)st.duplicates, st.drones_active,
+		      (unsigned long long)st.duplicates, st.drones_active, st.fpv_links_active,
 		      (unsigned long long)atomic_load(&app->sink->events),
 		      (unsigned long long)st.converted, st.queued, gps_buf, drones);
 	free(drones);
@@ -767,6 +778,27 @@ static int on_http_status(void *ctx, char *buf, size_t cap)
 static int on_http_drones(void *ctx, char *buf, size_t cap)
 {
 	return build_drones_json((struct app_ctx *)ctx, buf, cap);
+}
+
+static int on_http_links(void *ctx, char *buf, size_t cap)
+{
+	struct app_ctx *app = ctx;
+	size_t n = 0;
+
+	pthread_mutex_lock(&app->lock);
+	if (app->pipe) {
+		n = did_pipe_links_json(app->pipe, buf, cap);
+	} else if (app->last_links_json) {
+		struct did_sb sb;
+
+		did_sb_init(&sb, buf, cap);
+		did_sb_puts(&sb, app->last_links_json);
+		n = sb.len;
+	} else {
+		n = did_pipe_links_json(NULL, buf, cap);
+	}
+	pthread_mutex_unlock(&app->lock);
+	return (int)n;
 }
 
 static const char *json_find_val(const char *body, const char *key)
@@ -947,6 +979,12 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (json_get_bool(body, "clear_drones", &bv) && bv) {
 		if (app->pipe)
 			did_pipe_clear_drones(app->pipe);
+	}
+	if (json_get_bool(body, "clear_links", &bv) && bv) {
+		if (app->pipe)
+			did_pipe_clear_links(app->pipe);
+		free(app->last_links_json);
+		app->last_links_json = NULL;
 	}
 	int gm = app->o->gain_mode;
 	int f = app->o->filter_mhz;
@@ -1165,6 +1203,7 @@ static int replay(struct app_ctx *app)
 		say("cannot create pipeline");
 		goto out;
 	}
+	did_pipe_set_links_event_cb(p, emit_links_sse, app->sink);
 	pthread_mutex_lock(&app->lock);
 	app->pipe = p;
 	snprintf(app->state, sizeof(app->state), "replaying");
@@ -1201,7 +1240,7 @@ static int replay(struct app_ctx *app)
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,\"bursts_lapped\":%llu,\"images\":%llu,"
 	       "\"bw_rejected\":%llu,\"zc_missed\":%llu,\"crc_failed\":%llu,\"packets\":%llu,"
 	       "\"fast_decodes\":%llu,\"turbo_decodes\":%llu,\"duplicates\":%llu,"
-	       "\"drones_active\":%d,\"rf_state\":\"%s\",\"nb_c2_bursts\":%llu,\"wb_ofdm_bursts\":%llu,"
+	       "\"drones_active\":%d,\"fpv_links_active\":%d,\"rf_state\":\"%s\",\"nb_c2_bursts\":%llu,\"wb_ofdm_bursts\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
 	       (unsigned long long)st.slices, (unsigned long long)st.bursts,
@@ -1211,7 +1250,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.crc_failed,
 	       (unsigned long long)st.packets, (unsigned long long)st.fast_decodes,
 	       (unsigned long long)st.turbo_decodes, (unsigned long long)st.duplicates,
-	       st.drones_active, rf_state_name(st.rf_state),
+	       st.drones_active, st.fpv_links_active, rf_state_name(st.rf_state),
 	       (unsigned long long)st.nb_c2_bursts, (unsigned long long)st.wb_ofdm_bursts,
 	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,
@@ -1222,6 +1261,15 @@ static int replay(struct app_ctx *app)
 	rc = 0;
 out:
 	pthread_mutex_lock(&app->lock);
+	if (p) {
+		char *snap = malloc(65536);
+
+		if (snap) {
+			did_pipe_links_json(p, snap, 65536);
+			free(app->last_links_json);
+			app->last_links_json = snap;
+		}
+	}
 	app->pipe = NULL;
 	snprintf(app->state, sizeof(app->state), "done");
 	pthread_mutex_unlock(&app->lock);
@@ -1613,6 +1661,7 @@ static int session(struct app_ctx *app)
 		set_error(app, "no memory for pipeline");
 		return 1;
 	}
+	did_pipe_set_links_event_cb(p, emit_links_sse, app->sink);
 	if (init_gm == GAIN_AGC)
 		did_pipe_gain(p, 0, DID_GAIN_UNKNOWN);
 	else if (init_gm == GAIN_FIXED)
@@ -1892,6 +1941,7 @@ int main(int argc, char **argv)
 
 			sink.http = did_http_new(o.listen, o.port, HTTP_RING_BYTES,
 						 on_http_status, on_http_drones, on_http_control, &app);
+			did_http_set_links_cb(sink.http, on_http_links);
 			if (!sink.http || did_http_start(sink.http)) {
 				say("cannot serve HTTP on %s:%d", o.listen, o.port);
 				did_http_stop(sink.http, 0);
@@ -1908,11 +1958,13 @@ int main(int argc, char **argv)
 			did_http_stop(sink.http, 2000);
 		if (file_close(&sink))
 			rc = 1;
+		free(app.last_links_json);
 		return rc;
 	}
 
 	sink.http = did_http_new(o.listen, o.port, HTTP_RING_BYTES,
 				 on_http_status, on_http_drones, on_http_control, &app);
+	did_http_set_links_cb(sink.http, on_http_links);
 	if (!sink.http || did_http_start(sink.http)) {
 		say("cannot serve HTTP on %s:%d", o.listen, o.port);
 		did_http_stop(sink.http, 0);
@@ -1951,6 +2003,7 @@ int main(int argc, char **argv)
 	write_status(&app);
 	did_http_stop(sink.http, 500);
 	file_close(&sink);
+	free(app.last_links_json);
 	close(dev.fd);
 	return 0;
 }

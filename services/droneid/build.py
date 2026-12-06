@@ -26,8 +26,8 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-droneidd'
 SOURCES = ('main.c', 'did_pipe.c', 'did_detect.c', 'did_ddc.c', 'did_ofdm.c',
-           'did_turbo.c', 'did_duml.c', 'did_http.c')
-SHARED_COMMON = ('services/common/src/radio.c', 'services/common/src/gps.c')
+           'did_turbo.c', 'did_duml.c', 'did_http.c', 'fpv_links.c')
+SHARED_COMMON = ('services/common/src/radio.c', 'services/common/src/gps.c', 'services/common/src/aoa.c')
 VENDORED = ('services/common/third_party/minmea/minmea.c',)
 INCLUDES = ('services/droneid/src', 'services/common/src',
             'services/common/third_party/minmea', 'include', 'include/uapi', 'firmware')

@@ -229,8 +229,11 @@ struct did_detect_cfg {
 
 struct did_detect;
 typedef void (*did_burst_fn)(void *ctx, const struct did_burst *b);
+typedef void (*did_spec_fn)(void *ctx, const float *p, int n, int64_t sample_idx,
+			    int64_t step_samples, float scale, float papr_db);
 
 struct did_detect *did_detect_new(const struct did_detect_cfg *cfg, did_burst_fn cb, void *ctx);
+void did_detect_set_spec_cb(struct did_detect *d, did_spec_fn cb, void *ctx);
 void did_detect_free(struct did_detect *d);
 void did_detect_slice(struct did_detect *d, uint64_t seq, const uint32_t *words);
 void did_detect_reset(struct did_detect *d);
@@ -284,7 +287,7 @@ struct did_pipe_stats {
 	uint64_t packets, fast_decodes, turbo_decodes, duplicates;
 	uint64_t nb_c2_bursts, wb_ofdm_bursts;
 	uint64_t converted, located, clock_sets;
-	int drones_active, queued;
+	int drones_active, fpv_links_active, queued;
 	enum did_rf_state rf_state;
 };
 
@@ -307,6 +310,9 @@ void did_pipe_gain(struct did_pipe *p, int64_t at, float less_db);
 uint64_t did_pipe_time_ns(struct did_pipe *p, int64_t sample);
 int did_pipe_drones_json(struct did_pipe *p, char *dst, size_t cap);
 void did_pipe_clear_drones(struct did_pipe *p);
+size_t did_pipe_links_json(struct did_pipe *p, char *dst, size_t cap);
+void did_pipe_clear_links(struct did_pipe *p);
+void did_pipe_set_links_event_cb(struct did_pipe *p, did_event_fn on_links, void *ctx);
 void did_pipe_set_turbo_iters(struct did_pipe *p, int iters);
 
 /* ---- HTTP/1.1 + SSE server (did_http.c) ------------------------------------------------------- */
@@ -326,6 +332,7 @@ struct did_http;
 struct did_http *did_http_new(const char *address, int port, size_t ring_bytes,
 			      did_json_fn on_status, did_json_fn on_drones,
 			      did_control_fn on_control, void *ctx);
+void did_http_set_links_cb(struct did_http *h, did_json_fn on_links);
 int did_http_start(struct did_http *h);
 void did_http_stop(struct did_http *h, int flush_ms);
 void did_http_emit(struct did_http *h, const char *json, size_t len);

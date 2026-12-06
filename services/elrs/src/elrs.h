@@ -176,6 +176,7 @@ struct elrs_burst {
 	int hint;			/* ELRS_HINT_BOTH / FLRC / LORA */
 	int64_t first, last;		/* capture sample indices */
 	float power, floor;		/* channel mean burst power and noise floor (ADC^2 units) */
+	float bw_khz;			/* estimated occupied -6 dB bandwidth in kHz */
 };
 
 struct elrs_detect_cfg {
@@ -366,7 +367,7 @@ struct elrs_pipe_stats {
 	uint64_t packets, links_locked, tlm_frames, crsf_frames, mavlink_frames;
 	uint64_t mesh_packets, mesh_text_msgs, mesh_positions, mesh_nodeinfos, mesh_telemetries;
 	uint64_t converted, located, clock_sets;
-	int active_links, queued, mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
+	int active_links, rc_classified_links, queued, mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
 	float floor_dbfs[ELRS_CHANNELS];
 };
 
@@ -395,6 +396,7 @@ size_t elrs_pipe_mesh_json(struct elrs_pipe *p, char *dst, size_t cap);
 void elrs_pipe_set_priority(struct elrs_pipe *p, uint32_t uid45, int priority);
 void elrs_pipe_clear_links(struct elrs_pipe *p);
 int elrs_pipe_links_json(struct elrs_pipe *p, char *dst, size_t cap);
+size_t elrs_pipe_rc_links_json(struct elrs_pipe *p, char *dst, size_t cap);
 
 /* ---- HTTP/1.1 + SSE server (http.c) ----------------------------------------------------------- */
 

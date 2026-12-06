@@ -25,8 +25,10 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-elrsd'
-SOURCES = ('main.c', 'elrs_pipe.c', 'detect.c', 'ddc.c', 'lora.c', 'flrc.c', 'proto.c', 'meshtastic.c', 'http.c')
-SHARED_COMMON = ('services/common/src/radio.c', 'services/common/src/gps.c', 'services/common/src/viterbi.c')
+SOURCES = ('main.c', 'elrs_pipe.c', 'detect.c', 'ddc.c', 'lora.c', 'flrc.c', 'proto.c', 'meshtastic.c',
+           'rc_classifier.c', 'http.c')
+SHARED_COMMON = ('services/common/src/radio.c', 'services/common/src/gps.c', 'services/common/src/viterbi.c',
+                 'services/common/src/aoa.c')
 VENDORED = ('services/common/third_party/minmea/minmea.c',)
 INCLUDES = ('services/elrs/src', 'services/common/src',
             'services/common/third_party/minmea', 'include', 'include/uapi', 'firmware')

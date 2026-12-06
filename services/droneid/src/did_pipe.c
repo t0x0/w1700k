@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "droneid.h"
+#include "fpv_links.h"
 
 #define THREAD_STACK_BYTES (1u << 20)	/* explicit 1 MiB stack for musl safety */
 
@@ -67,9 +68,14 @@ struct did_pipe {
 	struct did_ring_view view;
 	did_event_fn on_event;
 	void *cb_ctx;
+	did_event_fn on_links_event;
+	void *links_cb_ctx;
 
 	struct did_detect *det;
 	struct did_tracker *trk;
+	struct fpv_links *fpv;
+	char *links_sse_buf;
+	double last_links_sse_us;
 	atomic_int turbo_iters;
 
 	pthread_mutex_t q_lock;
@@ -97,6 +103,8 @@ struct did_pipe {
 	struct gain_entry gains[DID_GAINS];
 	int n_gains;
 	float top_floor;		/* full-gain per-burst noise floor reference (less_db == 0) */
+	_Atomic float cur_less_db;
+	_Atomic float cur_top_floor;
 
 	_Atomic uint64_t slices, slices_lost;
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
@@ -280,6 +288,8 @@ static void process_job(struct worker *w, const struct job *j)
 	}
 
 	did_track_add(p->trk, &pkt, &meta);
+	if (p->fpv)
+		fpv_links_note_droneid(p->fpv, meta.center_hz, (double)pkt_sample / p->cfg.fs * 1e6);
 
 	if (p->on_event) {
 		char json[2048];
@@ -324,6 +334,50 @@ static void *worker_main(void *arg)
 		process_job(w, &j);
 	}
 	return NULL;
+}
+
+static void emit_links_if_due(struct did_pipe *p, double t_us, int force)
+{
+	if (!p || !p->fpv || !p->on_links_event || !p->links_sse_buf)
+		return;
+	int active = fpv_links_active_count(p->fpv);
+
+	if (active <= 0 && !force)
+		return;
+	if (!force && p->last_links_sse_us > 0.0 && t_us >= p->last_links_sse_us &&
+	    t_us - p->last_links_sse_us < 500000.0)
+		return;
+	if (active <= 0)
+		return;
+	size_t n = fpv_links_sse_json(p->fpv, p->links_sse_buf, 16384);
+
+	if (n > 0) {
+		p->on_links_event(p->links_cb_ctx, p->links_sse_buf, n);
+		p->last_links_sse_us = t_us;
+	}
+}
+
+static void on_spectrum(void *ctx, const float *p_arr, int n, int64_t sample_idx,
+			int64_t step_samples, float scale, float papr_db)
+{
+	struct did_pipe *p = ctx;
+
+	if (!p || !p->fpv)
+		return;
+	double t_us = (double)sample_idx / p->cfg.fs * 1e6;
+	double step_us = (double)step_samples / p->cfg.fs * 1e6;
+	uint64_t time_ns = did_pipe_time_ns(p, sample_idx);
+	float less_db = atomic_load_explicit(&p->cur_less_db, memory_order_relaxed);
+	float top_floor = atomic_load_explicit(&p->cur_top_floor, memory_order_relaxed);
+
+	int changed = fpv_links_feed_spectrum(p->fpv, p_arr, n, p->cfg.lo_hz, p->cfg.fs,
+					      t_us, time_ns, step_us, scale, papr_db,
+					      p->cfg.have_cal, p->cfg.cal_db,
+					      p->cfg.have_noise, p->cfg.noise_dbm,
+					      less_db, top_floor);
+
+	if (!p->view.final)
+		emit_links_if_due(p, t_us, changed);
 }
 
 static void on_burst(void *ctx, const struct did_burst *b)
@@ -428,8 +482,10 @@ static void *detector_main(void *arg)
 
 				if (fl > 0.0f) {
 					pthread_mutex_lock(&p->meta_lock);
-					if (gain_at_locked(p, newest) == 0.0f)
+					if (gain_at_locked(p, newest) == 0.0f) {
 						p->top_floor = fl;
+						atomic_store_explicit(&p->cur_top_floor, fl, memory_order_relaxed);
+					}
 					pthread_mutex_unlock(&p->meta_lock);
 				}
 			}
@@ -440,6 +496,8 @@ static void *detector_main(void *arg)
 
 				if (t_ns < last_expire || t_ns > last_expire + 1000000000ull) {
 					did_track_expire(p->trk, t_ns);
+					if (p->fpv)
+						fpv_links_expire(p->fpv, (double)newest / p->cfg.fs * 1e6);
 					last_expire = t_ns;
 				}
 			}
@@ -508,8 +566,11 @@ struct did_pipe *did_pipe_new(const struct did_pipe_cfg *cfg, const struct did_r
 
 	p->det = did_detect_new(&dcfg, on_burst, p);
 	p->trk = did_track_new(cfg->expire_ms > 0.0 ? cfg->expire_ms : 60000.0);
-	if (!p->det || !p->trk)
+	p->fpv = fpv_links_new(cfg->expire_ms > 0.0 ? cfg->expire_ms : 15000.0);
+	p->links_sse_buf = malloc(16384);
+	if (!p->det || !p->trk || !p->fpv || !p->links_sse_buf)
 		goto fail;
+	did_detect_set_spec_cb(p->det, on_spectrum, p);
 
 	for (int i = 0; i < p->cfg.workers; i++) {
 		struct worker *w = &p->workers[i];
@@ -541,6 +602,8 @@ void did_pipe_free(struct did_pipe *p)
 	}
 	did_detect_free(p->det);
 	did_track_free(p->trk);
+	fpv_links_free(p->fpv);
+	free(p->links_sse_buf);
 	pthread_mutex_destroy(&p->q_lock);
 	pthread_cond_destroy(&p->q_cv);
 	pthread_mutex_destroy(&p->dedup_lock);
@@ -639,6 +702,8 @@ void did_pipe_drain(struct did_pipe *p, uint64_t upto_seq)
 		}
 	}
 	p->running = 0;
+	if (p->view.final && p->fpv && fpv_links_active_count(p->fpv) > 0)
+		emit_links_if_due(p, (double)did_pipe_newest(p) / p->cfg.fs * 1e6, 1);
 }
 
 void did_pipe_stats(struct did_pipe *p, struct did_pipe_stats *out)
@@ -693,6 +758,7 @@ void did_pipe_stats(struct did_pipe *p, struct did_pipe_stats *out)
 	pthread_mutex_unlock(&p->q_lock);
 
 	out->drones_active = did_track_count(p->trk);
+	out->fpv_links_active = p->fpv ? fpv_links_active_count(p->fpv) : 0;
 }
 
 int did_pipe_take_peak(struct did_pipe *p)
@@ -769,6 +835,8 @@ void did_pipe_gain(struct did_pipe *p, int64_t at, float less_db)
 		memmove(&p->gains[0], &p->gains[1], (DID_GAINS - 1) * sizeof(p->gains[0]));
 		p->gains[DID_GAINS - 1] = (struct gain_entry){ .at = at, .less_db = less_db };
 	}
+	atomic_store_explicit(&p->cur_less_db, less_db, memory_order_relaxed);
+	atomic_store_explicit(&p->cur_top_floor, p->top_floor, memory_order_relaxed);
 	pthread_mutex_unlock(&p->meta_lock);
 }
 
@@ -790,6 +858,27 @@ void did_pipe_clear_drones(struct did_pipe *p)
 {
 	if (p && p->trk)
 		did_track_clear(p->trk);
+}
+
+size_t did_pipe_links_json(struct did_pipe *p, char *dst, size_t cap)
+{
+	if (!p || !p->fpv)
+		return fpv_links_json(NULL, dst, cap);
+	return fpv_links_json(p->fpv, dst, cap);
+}
+
+void did_pipe_clear_links(struct did_pipe *p)
+{
+	if (p && p->fpv)
+		fpv_links_clear(p->fpv);
+}
+
+void did_pipe_set_links_event_cb(struct did_pipe *p, did_event_fn on_links, void *ctx)
+{
+	if (!p)
+		return;
+	p->on_links_event = on_links;
+	p->links_cb_ctx = ctx;
 }
 
 void did_pipe_set_turbo_iters(struct did_pipe *p, int iters)

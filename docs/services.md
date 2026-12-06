@@ -219,13 +219,15 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
   - **Presets (`--mesh-preset`):** `LONG_FAST` (SF11 / 812.5 kHz), `SHORT_FAST` (SF7 / 812.5 kHz), `SHORT_TURBO` (SF7 / 1625 kHz), `MEDIUM_FAST` (SF9 / 812.5 kHz), and `LONG_MODERATE` (SF11 / 406.25 kHz), with automatic passband centering for off-grid `LORA_24` channels (e.g. `2406.90625 MHz`), sync word `0x2B` verification, explicit header checksum, diagonal deinterleaving, standard LoRa whitening, and LoRa CRC-16.
   - **Zero-Dep AES-128/256-CTR & Protobuf:** Expands the default public channel key `AQ==` (`d4f1bb3a20290759f0bcffabcf4e6901`) and accepts optional RAM-only base64 custom channel PSKs via `POST /api/meshtastic/psk` (never echoed in JSON or logged). Decodes `TEXT_MESSAGE_APP` (1, strict UTF-8 sanitized), `POSITION_APP` (3), `NODEINFO_APP` (4), and `TELEMETRY_APP` (67: device & environment metrics) into bounded 128-node / 128-message rings.
   - **Backpressure-Gated Modes (`--mode all|tlm|elrs|meshtastic|both`):** Defaults to `ELRS_MODE=tlm` (ELRS-only, zero Meshtastic overhead); `both` coexists ELRS + Meshtastic without shedding locked ELRS links.
+- **Modern SX1280 RC Hop-Cadence Classifier (`rc_classifier.{h,c}`, `T2-16`):** Passively analyzes non-ELRS/non-Meshtastic 2.4 GHz SX1280-band bursts (`0.42–1.85 MHz` BW across 80 ch) by hop-rate cadence (`100–500 Hz`), burst duration (`0.35–2.65 ms`), occupied bandwidth (`detect.c` interpolated `-6 dB` width), modulation hint (`FLRC`/`GFSK` vs `LoRa`), and UL/DL slot symmetry to classify **TBS Tracer 2.4G** (`250 Hz` FLRC ~`1.3 MHz`), **ImmersionRC Ghost 2.4G** (`250/500 Hz` ~`812 kHz`), **FrSky ACCESS / Twin** (`100–200 Hz` ~`500–800 kHz`), and **FlySky AFHDS 3** (`200–400 Hz` ~`800–1200 kHz` duplex). Enforces a strict `>= 8` consistent cadence hops across `>= 4` distinct channels confirmation gate (plus simultaneous broadband-splash & adjacent-skirt filtering) for zero false positives on Wi-Fi/BLE/noise, and reuses `services/common/src/aoa.c` when dual-RX phase/IQ is available.
 - **Custom Interleaver/Whitening Tables:** `--li-table FILE` (`ELRS_LI_TABLE`) accepts empirical SX1280 CR/LI bit-permutation and whitening tables.
 - **Load Shedding (`--mode all|tlm|elrs|meshtastic|both`, `--shed-ms 400`):** Automatically sheds high-rate RC packets to telemetry + sync + ~3 RC/s trickle on locked links when queue lag exceeds `ELRS_SHED_MS`.
 
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/elrs.conf`)
 
 - `GET /` — Embedded dual-tab ExpressLRS & Meshtastic 2.4 GHz SPA (ELRS link table & CRSF/MAVLink telemetry; Meshtastic live chat room, node telemetry table, RAM-only PSK input, and offline node map via inlined `w1700k_geo.js` with GeoJSON/KML export; strictly relative URLs and zero `innerHTML`).
-- `GET /api/status` — Daemon state, RF/gain state, `proto_mode`, `mesh_preset`, GPS status, burst/packet counters, and active links.
+- `GET /api/status` — Daemon state, RF/gain state, `proto_mode`, `mesh_preset`, GPS status, burst/packet counters, `rc_classified_links`, and active links.
+- `GET /api/links` — Rollback-safe valid closed JSON snapshot of passively classified modern SX1280 RC links (`links[]`, `stats`, `truncated`), rendered in the SPA's **Classified RC Links (Encrypted / RF-Tracked)** table (`T2-16`).
 - `GET /api/meshtastic` — Bounded JSON snapshot (`mode`, `preset`, `psk_custom`, `stats`, `nodes[]`, `messages[]`, `truncated`).
 - `POST /api/meshtastic/psk` — Set (`{"psk":"<base64>"}`) or reset (`{"clear":true}` / `{"psk":""}`) runtime channel PSK in RAM without echoing secret bytes.
 - `GET /events` — SSE JSON stream of decoded ELRS (`packet`, `lock`, `crsf`, `mavlink`) and Meshtastic (`meshtastic`) events.
@@ -321,11 +323,18 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 - **DDC & OFDM Receiver (`did_ddc.c`, `did_ofdm.c`):** Extracts 10 MHz bursts to `15.36 Msps` baseband (`1024`-pt FFT, `15 kHz` subcarrier spacing, 600 active data subcarriers, 8- or 9-symbol frames), performs Zadoff-Chu timing/CFO synchronization (`ZC600` on symbol 4, `ZC147` on symbol 6), MRC channel equalization, and Gold descrambling (`c_init = 0x12345678`).
 - **3GPP LTE Turbo Decoder (`did_turbo.c`):** Fast hard-decision systematic check followed by iterative max-log-MAP Turbo decoding (`K = 1408` bits, `f1 = 43`, `f2 = 88`, configurable `--turbo-iters 8`) per 3GPP TS 36.212.
 - **DUML Parser (`did_duml.c`):** Validates CRC-16/KERMIT (`poly 0x1021`, init `0x3692`) over the 91-byte FlightRegInfo payload and extracts aircraft serial, product type, UUID, GPS lat/lon, MSL altitude, height above takeoff, N/E/U velocities, heading/yaw, motor/in-air/private-mode state flags, pilot/app coordinates, and takeoff/home coordinates.
+- **Digital & Analog FPV RF Airspace Classifier (`fpv_links.{h,c}`, `T2-16`):** Passively fingerprints wideband FPV waveforms on Band 1 (`5.15–5.95 GHz`) and Band 0 (`2.40–2.484 GHz`) using 8-look averaged FFT spectra, spectral flatness/crest, time-domain PAPR, Raceband/5.8G channel alignment, and `1.4 MHz` FHSS C2 uplink pairing — honestly reporting `encrypted: true|false` without claiming decryption of encrypted video:
+  - **DJI OcuSync O3 / O4** (`dji_o3_o4`, `encrypted: true`, `10/20/40 MHz` dynamic OFDM downlink + `1.4 MHz` FHSS C2 `duplex` pairing & live BW-adaptation tracking),
+  - **Walksnail Avatar** (`walksnail`, `encrypted: true`, `10/20 MHz` digital FPV on Raceband/5.8G channels),
+  - **HDZero** (`hdzero`, `encrypted: false`, continuous low-PAPR ~`18–20 MHz` / `27 MHz` carrier),
+  - **Analog FPV** (`analog_fpv`, `encrypted: false`, continuous narrowband-core FM carrier),
+  - **Unknown Digital** (`unknown_digital`, `encrypted: true`).
+  - Reuses `services/common/src/aoa.c` (`aoa_deg`, `aoa_coherence`) when dual-RX is available and maintains a bounded rolling RSSI timeline (`<= 32` points per link).
 
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/droneid.conf`)
 
-- `GET /` — Embedded interactive **Offline Geospatial Map** (aircraft/pilot/home markers, live flight trails, client-side `.geojson`/image basemap loader, one-click **GeoJSON** & Google Earth/ATAK **KML** export) & aircraft telemetry SPA.
-- `GET /api/status`, `GET /api/drones`, `GET /events` (SSE), `POST /api/control` (live band/gain/filter controls).
+- `GET /` — Embedded interactive **Offline Geospatial Map** (aircraft/pilot/home markers, live flight trails, client-side `.geojson`/image basemap loader, one-click **GeoJSON** & Google Earth/ATAK **KML** export), **FPV Airspace Scope** (digital vs analog occupancy bar scope, BW-adaptation badges, uplink/downlink/duplex tags, RSSI sparklines, AoA compass arrow; zero `innerHTML`, zero CDNs), & aircraft telemetry SPA.
+- `GET /api/status`, `GET /api/drones`, `GET /api/links` (rollback-safe valid closed JSON: `links[]`, `stats`, `truncated`), `GET /events` (SSE DroneID packets + `rf_links` updates), `POST /api/control` (live band/gain/filter/`clear_drones`/`clear_links` controls).
 - Config keys (`droneid.conf`): `DRONEID_ENABLE=0`, `DRONEID_PORT=57016`, `DRONEID_BAND=auto` (auto-hops 2.4 & 5.8 GHz; set `0` for 2.4 GHz or `1` for 5.8 GHz), `DRONEID_RATE=160`, `DRONEID_LO` (blank = band default), `DRONEID_FILTER=320`, `DRONEID_GAIN=auto`, `DRONEID_NOISE_DBM=-95`, `DRONEID_ICFO_BINS=10`, `DRONEID_TURBO_ITERS=8`, `DRONEID_WORKERS=3`, `DRONEID_PUMP_CPU=1`, `DRONEID_GPS=1`, `DRONEID_GPS_BAUD=921600`, `DRONEID_GPS_CLOCK=1`.
 
 ---

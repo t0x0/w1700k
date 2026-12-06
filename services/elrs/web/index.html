@@ -132,6 +132,21 @@ th{color:var(--soft);font-size:11px;text-transform:uppercase;border-top:none}
     </section>
 
     <section>
+      <h2>Classified RC Links (Encrypted / RF-Tracked) <span id="rcLinksMeta" class="pill">0 links</span></h2>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Protocol</th><th>Mod</th><th>Hop Rate</th><th>Dur</th><th>BW</th>
+              <th>Duplex</th><th>Ch Seen</th><th>Hops</th><th>Last Ch</th><th>RSSI / SNR</th><th>Conf</th><th>AoA</th>
+            </tr>
+          </thead>
+          <tbody id="rcLinksBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
       <h2>Latest Telemetry (CRSF / MAVLink)</h2>
       <div id="tlmCards" class="tlm-grid"><div style="color:var(--soft)">Waiting for downlink telemetry...</div></div>
     </section>
@@ -352,6 +367,52 @@ async function pollStatus(){
   }catch(_){}finally{
     polling = false;
   }
+}
+
+async function pollRcLinks(){
+  try{
+    const r = await fetch('./api/links');
+    if(!r.ok) return;
+    const d = await r.json();
+    renderRcLinks(d);
+  }catch(_){}
+}
+
+function renderRcLinks(data){
+  const links = (data && Array.isArray(data.links)) ? data.links : [];
+  const st = (data && data.stats) ? data.stats : {};
+  $('rcLinksMeta').textContent = `${links.length} links · ${st.bursts_analyzed ?? 0} bursts`;
+  const tb = $('rcLinksBody');
+  clearNode(tb);
+  if(!links.length){
+    const tr = document.createElement('tr');
+    const td = el('td', 'No encrypted/RF-tracked SX1280 RC links confirmed yet (requires >=8 hops across >=4 ch)');
+    td.colSpan = 12;
+    td.style.color = 'var(--soft)';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  links.forEach(l => {
+    const tr = document.createElement('tr');
+    const tdFam = document.createElement('td');
+    tdFam.appendChild(el('b', l.label || l.family));
+    tdFam.appendChild(document.createTextNode(' '));
+    tdFam.appendChild(el('span', 'ENC', 'pill warn'));
+    tr.appendChild(tdFam);
+    tr.appendChild(el('td', (l.modulation || 'auto').toUpperCase()));
+    tr.appendChild(el('td', `${Number(l.hop_hz || 0).toFixed(0)} Hz (${Number(l.hop_interval_ms || 0).toFixed(1)} ms)`));
+    tr.appendChild(el('td', `${Number(l.burst_dur_ms || 0).toFixed(2)} ms`));
+    tr.appendChild(el('td', `${Number(l.bw_khz || 0).toFixed(0)} kHz`));
+    tr.appendChild(el('td', l.duplex ? `duplex (${Math.round((l.ul_dl_ratio || 0) * 100)}%)` : 'uplink'));
+    tr.appendChild(el('td', `${l.channels_seen ?? 0}`));
+    tr.appendChild(el('td', `${l.hops_confirmed ?? 0}`));
+    tr.appendChild(el('td', `ch ${l.last_channel ?? 0} (${Number(l.last_freq_mhz || 0).toFixed(1)}M)`));
+    tr.appendChild(el('td', `${Number(l.rssi_db || 0).toFixed(1)} dB / ${Number(l.snr_db || 0).toFixed(1)} dB`));
+    tr.appendChild(el('td', `${l.confidence ?? 0}%`));
+    tr.appendChild(el('td', (l.aoa_valid && l.aoa_deg != null) ? `${l.aoa_deg >= 0 ? '+' : ''}${Number(l.aoa_deg).toFixed(1)}°` : '--'));
+    tb.appendChild(tr);
+  });
 }
 
 async function pollMeshtastic(){
@@ -672,7 +733,8 @@ function connectSse(){
 }
 connectSse();
 pollStatus();
-setInterval(() => { pollStatus(); if(activeTab === 'mesh') pollMeshtastic(); }, 1000);
+pollRcLinks();
+setInterval(() => { pollStatus(); pollRcLinks(); if(activeTab === 'mesh') pollMeshtastic(); }, 1000);
 </script>
 </body>
 </html>

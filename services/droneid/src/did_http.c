@@ -7,7 +7,8 @@
  *   GET  /events       text/event-stream JSON DroneID telemetry events
  *   GET  /api/status   JSON status snapshot (RF link state, stats, GPS, drones)
  *   GET  /api/drones   JSON tracked aircraft summary
- *   GET|POST /api/control  runtime controls (gain, filter_mhz, clear_drones)
+ *   GET  /api/links    JSON classified FPV RF airspace links (T2-16)
+ *   GET|POST /api/control  runtime controls (gain, filter_mhz, clear_drones, clear_links)
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -69,7 +70,7 @@ struct did_http {
 	pthread_t thread;
 	int listener, started;
 	atomic_int listening, stopping, bound_port, flush_ms;
-	did_json_fn on_status, on_drones;
+	did_json_fn on_status, on_drones, on_links;
 	did_control_fn on_control;
 	void *ctx;
 	struct http_client clients[HTTP_CLIENTS_MAX];
@@ -114,6 +115,12 @@ struct did_http *did_http_new(const char *address, int port, size_t ring_bytes,
 fail:
 	free(h);
 	return NULL;
+}
+
+void did_http_set_links_cb(struct did_http *h, did_json_fn on_links)
+{
+	if (h)
+		h->on_links = on_links;
 }
 
 void did_http_emit(struct did_http *h, const char *json, size_t len)
@@ -296,6 +303,11 @@ static void handle_request(struct did_http *h, struct http_client *c)
 
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/drones")) {
 		serve_json_cb(c, h->on_drones, h->ctx);
+		return;
+	}
+
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/links")) {
+		serve_json_cb(c, h->on_links, h->ctx);
 		return;
 	}
 

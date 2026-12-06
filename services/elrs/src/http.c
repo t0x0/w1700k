@@ -309,6 +309,7 @@ static void handle_request(struct elrs_http *h, struct http_client *c)
 
 	if (h->on_route &&
 	    ((!strcmp(method, "GET") && !strcmp(path, "/api/meshtastic")) ||
+	     (!strcmp(method, "GET") && !strcmp(path, "/api/links")) ||
 	     (!strcmp(method, "POST") && !strcmp(path, "/api/meshtastic/psk")))) {
 		const char *body_in = !strcmp(method, "POST") ? (hdr_end + 4) : "";
 		char *resp = malloc(RESP_BUF_MAX);

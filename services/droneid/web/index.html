@@ -26,6 +26,12 @@ th{color:var(--dim);font-weight:600}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}}
 canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);border-radius:4px;display:block}
+.badge{display:inline-block;padding:1px 6px;border-radius:10px;border:1px solid var(--bd);font-size:11px;margin-right:3px}
+.b-enc{border-color:#a371f7;color:#d2a8ff}.b-open{border-color:var(--ok);color:var(--ok)}.b-bw{border-color:var(--acc);color:var(--acc)}.b-adp{border-color:var(--warn);color:var(--warn)}.b-dir{border-color:#38bdf8;color:#38bdf8}
+.fpv-top{display:grid;grid-template-columns:1fr 150px;gap:10px;align-items:center;margin-bottom:8px}
+@media(max-width:700px){.fpv-top{grid-template-columns:1fr}}
+.aoa-box{display:flex;flex-direction:column;align-items:center;justify-content:center;background:#090c10;border:1px solid var(--bd);border-radius:4px;padding:6px;height:130px}
+.spark{width:108px;height:24px;display:inline-block;vertical-align:middle;background:#090c10;border:1px solid var(--bd);border-radius:3px}
 </style>
 </head>
 <body>
@@ -69,8 +75,36 @@ canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);bor
         </select>
       </label>
       <button id="b-clear">Clear Drones</button>
+      <button id="b-clear-links">Clear FPV Links</button>
       <button id="b-pause">Pause Feed</button>
       <span id="st-link-detail" class="dim">C2 NB: 0 · OFDM WB: 0 · Fast/Turbo: 0/0</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>FPV Airspace Scope (Encrypted Digital &amp; Analog RF Classifier) <span id="fpv-summary" class="dim" style="float:right;text-transform:none">digital: 0 · analog: 0 · C2 paired: 0</span></h2>
+    <div class="fpv-top">
+      <canvas id="fpv-scope" width="840" height="130" style="height:130px"></canvas>
+      <div class="aoa-box">
+        <svg id="fpv-aoa-svg" viewBox="-50 -50 100 100" width="84" height="84" aria-label="AoA Compass">
+          <circle cx="0" cy="0" r="42" fill="none" stroke="#30363d" stroke-width="1.5"/>
+          <line x1="0" y1="-44" x2="0" y2="-36" stroke="#8b949e" stroke-width="1.5"/>
+          <line x1="44" y1="0" x2="36" y2="0" stroke="#30363d" stroke-width="1"/>
+          <line x1="-44" y1="0" x2="-36" y2="0" stroke="#30363d" stroke-width="1"/>
+          <line id="fpv-aoa-mirror" x1="0" y1="0" x2="0" y2="30" stroke="#8b949e" stroke-width="1.5" stroke-dasharray="3 3" visibility="hidden"/>
+          <line id="fpv-aoa-needle" x1="0" y1="0" x2="0" y2="-34" stroke="#58a6ff" stroke-width="2.5" stroke-linecap="round" visibility="hidden"/>
+          <circle cx="0" cy="0" r="3" fill="#e6edf3"/>
+        </svg>
+        <div id="fpv-aoa-txt" class="dim" style="font-size:11px">AoA: single-RX</div>
+      </div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>Family</th><th>Enc</th><th>Freq MHz</th><th>BW / Adapt</th><th>Direction</th><th>RSSI</th><th>Duty</th><th>Conf</th><th>AoA</th><th>RSSI Timeline</th></tr>
+        </thead>
+        <tbody id="fpv-links-body"><tr><td colspan="10" class="dim">No classified FPV RF links yet (passive wideband fingerprint).</td></tr></tbody>
+      </table>
     </div>
   </section>
 
@@ -298,6 +332,7 @@ $('c-band').onchange = e => postControl({band: e.target.value});
 $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-filt').onchange = e => postControl({filter_mhz: Number(e.target.value)});
 $('b-clear').onclick = () => { flightTrails.clear(); postControl({clear_drones: true}); };
+$('b-clear-links').onclick = () => postControl({clear_links: true});
 $('b-pause').onclick = e => { paused = !paused; e.target.textContent = paused ? 'Resume Feed' : 'Pause Feed'; };
 if(geoMap){
   $('m-zin').onclick = () => geoMap.setZoom(geoMap.zoom + 1);
@@ -320,19 +355,181 @@ if(geoMap){
   };
 }
 
+function mkBadge(text, cls){
+  const sp = document.createElement('span');
+  sp.className = 'badge ' + cls;
+  sp.textContent = text;
+  return sp;
+}
+
+function drawSparkline(pts){
+  const cv = document.createElement('canvas');
+  cv.width = 108;
+  cv.height = 24;
+  cv.className = 'spark';
+  const ctx = cv.getContext('2d');
+  if(!ctx || !pts || !pts.length) return cv;
+  const mn = Math.min(...pts, -100), mx = Math.max(...pts, mn + 10);
+  const span = Math.max(mx - mn, 1);
+  ctx.strokeStyle = '#58a6ff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  pts.forEach((v, idx) => {
+    const x = pts.length === 1 ? 54 : (idx / (pts.length - 1)) * 102 + 3;
+    const y = 21 - ((v - mn) / span) * 18;
+    if(idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  return cv;
+}
+
+function drawFpvScope(links){
+  const cv = $('fpv-scope');
+  if(!cv) return;
+  const ctx = cv.getContext('2d');
+  const w = cv.width, h = cv.height;
+  ctx.fillStyle = '#090c10';
+  ctx.fillRect(0, 0, w, h);
+
+  const band1 = links.some(l => l.band === 1) || (lastStatus && lastStatus.band === 1);
+  const fMin = band1 ? 5150 : 2390;
+  const fMax = band1 ? 5950 : 2490;
+  const toX = f => ((f - fMin) / (fMax - fMin)) * (w - 24) + 12;
+
+  ctx.strokeStyle = '#21262d';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(12, h - 22);
+  ctx.lineTo(w - 12, h - 22);
+  ctx.stroke();
+
+  ctx.fillStyle = '#8b949e';
+  ctx.font = '10px ui-monospace,monospace';
+  const ticks = band1 ? [5200, 5400, 5658, 5732, 5806, 5880, 5917] : [2400, 2420, 2440, 2460, 2480];
+  ticks.forEach(f => {
+    const x = toX(f);
+    ctx.strokeStyle = '#21262d';
+    ctx.beginPath(); ctx.moveTo(x, 12); ctx.lineTo(x, h - 22); ctx.stroke();
+    ctx.fillText(String(f), x - 14, h - 8);
+  });
+
+  const colors = { dji_o3_o4:'#a371f7', walksnail:'#58a6ff', hdzero:'#3fb950', analog_fpv:'#d29922', unknown_digital:'#8b949e' };
+  links.forEach(l => {
+    const bw = Math.max(l.bw_mhz || 10, 4);
+    const x0 = toX(l.freq_mhz - bw / 2);
+    const x1 = toX(l.freq_mhz + bw / 2);
+    const col = colors[l.family] || '#58a6ff';
+    const barH = Math.max(16, Math.min(h - 36, ((l.rssi_db + 110) / 70) * (h - 38)));
+    ctx.fillStyle = col + '33';
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(x0, h - 22 - barH, Math.max(4, x1 - x0), barH);
+    ctx.strokeRect(x0, h - 22 - barH, Math.max(4, x1 - x0), barH);
+    ctx.fillStyle = '#e6edf3';
+    ctx.fillText(`${l.family} ${l.bw_mhz}M`, Math.max(14, x0 + 2), Math.max(12, h - 26 - barH));
+    if(l.c2_freq_mhz){
+      const cx = toX(l.c2_freq_mhz);
+      ctx.strokeStyle = '#f85149';
+      ctx.beginPath(); ctx.moveTo(cx, h - 22); ctx.lineTo(cx, 16); ctx.stroke();
+    }
+  });
+  if(!links.length){
+    ctx.fillStyle = '#8b949e';
+    ctx.fillText(band1 ? '5.8 GHz FPV Airspace Scope — listening (5150–5950 MHz)' : '2.4 GHz FPV Airspace Scope — listening (2390–2490 MHz)', 18, 26);
+  }
+}
+
+function updateFpvAoa(links){
+  const needle = $('fpv-aoa-needle'), mirror = $('fpv-aoa-mirror'), txt = $('fpv-aoa-txt');
+  const best = (links || []).find(l => l.aoa_valid && l.aoa_deg !== null && l.aoa_deg !== undefined);
+  if(!best){
+    needle.setAttribute('visibility', 'hidden');
+    mirror.setAttribute('visibility', 'hidden');
+    txt.textContent = 'AoA: single-RX';
+    return;
+  }
+  const rad = (best.aoa_deg * Math.PI) / 180;
+  needle.setAttribute('x2', (34 * Math.sin(rad)).toFixed(1));
+  needle.setAttribute('y2', (-34 * Math.cos(rad)).toFixed(1));
+  needle.setAttribute('visibility', 'visible');
+  if(best.aoa_mirror_deg !== undefined){
+    const mrad = (best.aoa_mirror_deg * Math.PI) / 180;
+    mirror.setAttribute('x2', (30 * Math.sin(mrad)).toFixed(1));
+    mirror.setAttribute('y2', (-30 * Math.cos(mrad)).toFixed(1));
+    mirror.setAttribute('visibility', 'visible');
+  }
+  txt.textContent = `${best.aoa_deg >= 0 ? '+' : ''}${best.aoa_deg.toFixed(1)}° (coh ${Math.round((best.aoa_coherence || 0) * 100)}%)`;
+}
+
+function renderFpvLinks(data){
+  const links = (data && Array.isArray(data.links)) ? data.links : [];
+  const st = (data && data.stats) ? data.stats : {};
+  $('fpv-summary').textContent = `digital: ${st.digital_links || 0} · analog: ${st.analog_links || 0} · C2 paired: ${st.c2_paired || 0}`;
+  drawFpvScope(links);
+  updateFpvAoa(links);
+  const tb = $('fpv-links-body');
+  tb.replaceChildren();
+  if(!links.length){
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 10;
+    td.className = 'dim';
+    td.textContent = 'No classified FPV RF links yet (passive wideband fingerprint).';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  links.forEach(l => {
+    const tr = document.createElement('tr');
+    const tdFam = document.createElement('td');
+    tdFam.textContent = l.label || l.family;
+    const tdEnc = document.createElement('td');
+    tdEnc.appendChild(mkBadge(l.encrypted ? 'ENC' : 'OPEN', l.encrypted ? 'b-enc' : 'b-open'));
+    const tdFreq = document.createElement('td');
+    tdFreq.textContent = `${Number(l.freq_mhz || 0).toFixed(1)} MHz`;
+    const tdBw = document.createElement('td');
+    const bwTxt = l.bw_adapted && l.bw_prev_mhz ? `${l.bw_prev_mhz}→${l.bw_mhz} MHz` : `${l.bw_mhz} MHz`;
+    tdBw.appendChild(mkBadge(bwTxt, l.bw_adapted ? 'b-adp' : 'b-bw'));
+    const tdDir = document.createElement('td');
+    tdDir.appendChild(mkBadge(l.direction || 'downlink', 'b-dir'));
+    if(l.c2_freq_mhz) tdDir.appendChild(document.createTextNode(` C2 ${Number(l.c2_freq_mhz).toFixed(1)}M`));
+    const tdRssi = document.createElement('td');
+    tdRssi.textContent = `${Number(l.rssi_db || 0).toFixed(1)} dB`;
+    const tdDuty = document.createElement('td');
+    tdDuty.textContent = `${Number(l.duty_pct || 0).toFixed(0)}%`;
+    const tdConf = document.createElement('td');
+    tdConf.textContent = `${l.confidence || 0}%`;
+    const tdAoa = document.createElement('td');
+    tdAoa.textContent = (l.aoa_valid && l.aoa_deg !== null) ? `${l.aoa_deg >= 0 ? '+' : ''}${Number(l.aoa_deg).toFixed(1)}°` : '--';
+    const tdSpark = document.createElement('td');
+    tdSpark.appendChild(drawSparkline(l.rssi_timeline || []));
+    tr.append(tdFam, tdEnc, tdFreq, tdBw, tdDir, tdRssi, tdDuty, tdConf, tdAoa, tdSpark);
+    tb.appendChild(tr);
+  });
+}
+
+async function pollLinks(){
+  try{ const r = await fetch('./api/links'); if(r.ok) renderFpvLinks(await r.json()); }catch(_){}
+}
+
 async function pollStatus(){
   if(polling) return;
   polling = true;
   try{ const r = await fetch('./api/status'); if(r.ok) renderStatus(await r.json()); }catch(_){}finally{ polling = false; }
 }
 pollStatus();
-setInterval(pollStatus, 1000);
+pollLinks();
+setInterval(() => { pollStatus(); pollLinks(); }, 1000);
 
 const es = new EventSource('./events');
 es.onmessage = ev => {
   if(paused) return;
   try{
     const p = JSON.parse(ev.data);
+    if(p && p.event === 'rf_links'){
+      renderFpvLinks(p);
+      return;
+    }
     const tb = $('pkt-body'), tr = document.createElement('tr');
     [p.seq, p.serial, p.product, p.lat.toFixed(5), p.lon.toFixed(5), p.alt_m.toFixed(0), p.height_m.toFixed(1),
      p.freq_mhz.toFixed(2), p.symbols, p.fec, `${p.zc_snr_db.toFixed(1)} dB`, fmtRssi(p)].forEach(v => {
