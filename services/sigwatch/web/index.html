@@ -100,6 +100,7 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
       <button class="tab" id="tab-sensors">BLE Sensors</button>
       <button class="tab" id="tab-audit">Posture Audit</button>
       <button class="tab" id="tab-dfs">DFS / RDD</button>
+      <button class="tab" id="tab-map">Map &amp; Export</button>
       <button class="tab" id="tab-rules">Rules &amp; Allowlist</button>
     </div>
     <button id="btn-clear" class="danger">Clear Scope</button>
@@ -424,8 +425,38 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
       </div>
     </div>
   </section>
+
+  <section id="view-map" class="hidden">
+    <div class="audit-bar">
+      <div class="row">
+        <button id="sw-map-zin" title="Zoom in">+</button>
+        <button id="sw-map-zout" title="Zoom out">-</button>
+        <button id="sw-map-fit">Fit</button>
+        <button id="sw-map-proj">Merc</button>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;background:#21262d;border:1px solid var(--bd);border-radius:6px;padding:5px 10px;font-size:12px">
+          <span>Load Local Basemap</span>
+          <input id="sw-map-file" type="file" accept=".geojson,.json,image/png,image/jpeg,image/webp" style="display:none">
+        </label>
+        <button id="sw-map-clear-bm">Clear Basemap</button>
+        <button id="sw-map-clear-trk">Clear Trail</button>
+      </div>
+      <div class="row">
+        <button id="sw-exp-geojson" class="primary">Export GeoJSON</button>
+        <button id="sw-exp-kml" class="primary">Export KML</button>
+        <button id="sw-exp-wigle" class="primary">Export WigleCSV</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Offline Geospatial Map (Receiver GPS, RemoteID UAS, Wi-Fi APs &amp; BLE Sightings)</h2>
+        <span id="sw-map-info" class="dim">Drag to pan · Wheel to zoom · 0 B NAND basemap storage</span>
+      </div>
+      <canvas id="sw-map-canvas" width="900" height="360" style="width:100%;height:360px;background:#090c10;display:block"></canvas>
+    </div>
+  </section>
 </main>
 <script>
+/*__W1700K_GEO_JS__*/
 const $ = id => document.getElementById(id);
 const CATS = ['ALL','ALPR','LE_GEAR','GLASSES_CAM','TRACKER','DRONE_RID','SKIMMER','RF_ATTACK','DFS_RADAR','EVIL_TWIN','WATCHLIST'];
 let curCat = 'ALL';
@@ -495,6 +526,7 @@ function renderStatus(st) {
   if (st.gps && st.gps.valid) {
     gp.textContent = 'GPS: ' + st.gps.lat.toFixed(4) + ', ' + st.gps.lon.toFixed(4);
     gp.className = 'pill ok';
+    if (typeof recordSwGps === 'function') recordSwGps(st.gps);
   } else {
     gp.textContent = 'GPS: No Fix';
     gp.className = 'pill dim';
@@ -1434,7 +1466,7 @@ async function refreshSensors() {
 }
 
 function setTab(which) {
-  ['scope','airspace','sensors','audit','dfs','rules'].forEach(k => {
+  ['scope','airspace','sensors','audit','dfs','map','rules'].forEach(k => {
     $('tab-' + k).classList.toggle('active', k === which);
     $('view-' + k).classList.toggle('hidden', k !== which);
   });
@@ -1442,6 +1474,7 @@ function setTab(which) {
   if (which === 'sensors') refreshSensors();
   if (which === 'audit') refreshAudit();
   if (which === 'dfs') refreshDfs();
+  if (which === 'map') refreshMapData();
   if (which === 'rules') refreshRules();
 }
 $('tab-scope').onclick = () => setTab('scope');
@@ -1449,7 +1482,192 @@ $('tab-airspace').onclick = () => setTab('airspace');
 $('tab-sensors').onclick = () => setTab('sensors');
 $('tab-audit').onclick = () => setTab('audit');
 $('tab-dfs').onclick = () => setTab('dfs');
+$('tab-map').onclick = () => setTab('map');
 $('tab-rules').onclick = () => setTab('rules');
+
+/* ---- Offline Geospatial Map & GIS Exports (GeoJSON / KML / WigleCSV) ---- */
+const swGpsTrail = [];
+let swAllSightings = [];
+let swLastValidGps = null;
+const swGeoMap = (typeof W1700KGeo !== 'undefined') ? new W1700KGeo.OfflineMap($('sw-map-canvas'), {
+  emptyText: 'Waiting for GPS fix or RemoteID coordinates (load local .geojson / image basemap anytime)...',
+  onHover: (ll) => {
+    if (ll) $('sw-map-info').textContent = ll.lat.toFixed(5) + ', ' + ll.lon.toFixed(5);
+  }
+}) : null;
+
+function recordSwGps(gps) {
+  if (!gps || !gps.valid || typeof W1700KGeo === 'undefined') return;
+  if (!W1700KGeo.proj.validCoord(gps.lat, gps.lon, false)) return;
+  swLastValidGps = { lat: gps.lat, lon: gps.lon, alt: Number.isFinite(gps.alt_m) ? gps.alt_m : 0 };
+  const last = swGpsTrail.length ? swGpsTrail[swGpsTrail.length - 1] : null;
+  if (!last || Math.abs(last[0] - gps.lat) > 1e-6 || Math.abs(last[1] - gps.lon) > 1e-6) {
+    swGpsTrail.push([gps.lat, gps.lon, swLastValidGps.alt]);
+    if (swGpsTrail.length > 1024) swGpsTrail.shift();
+  }
+  if (!$('view-map').classList.contains('hidden')) renderSwMap();
+}
+
+async function refreshMapData() {
+  try {
+    const [rS, rA, rB] = await Promise.all([
+      fetch('./api/sightings?matches=0', { cache: 'no-store' }),
+      fetch('./api/audit', { cache: 'no-store' }),
+      fetch('./api/sensors', { cache: 'no-store' })
+    ]);
+    if (rS.ok) { const j = await rS.json(); swAllSightings = j.sightings || []; }
+    if (rA.ok) lastAudit = await rA.json();
+    if (rB.ok) lastSensors = await rB.json();
+  } catch (_) {}
+  renderSwMap();
+}
+
+function buildSigwatchGeoFeatures() {
+  const feats = [];
+  const gps = (lastStatus && lastStatus.gps && lastStatus.gps.valid) ? lastStatus.gps : swLastValidGps;
+  const hasGps = !!(gps && W1700KGeo.proj.validCoord(gps.lat, gps.lon, false));
+  if (hasGps) {
+    feats.push({
+      type: 'point', kind: 'rx', name: 'W1700K Receiver',
+      lat: gps.lat, lon: gps.lon, alt: Number.isFinite(gps.alt_m) ? gps.alt_m : gps.alt,
+      properties: { role: 'receiver' }
+    });
+  }
+  if (swGpsTrail.length >= 2) {
+    feats.push({ type: 'track', kind: 'rx', name: 'Receiver Track', points: swGpsTrail, properties: { points: swGpsTrail.length } });
+  }
+  (swAllSightings || []).forEach(s => {
+    if (s.rid && W1700KGeo.proj.validCoord(s.rid.lat, s.rid.lon, false)) {
+      feats.push({
+        type: 'point', kind: 'drone', name: s.rid.uas_id || s.mac || 'RID UAS',
+        lat: s.rid.lat, lon: s.rid.lon, alt: s.rid.alt_m,
+        properties: { mac: s.mac || '', transport: s.rid.transport || '', rssi: s.rssi, category: s.category || '' }
+      });
+      if (W1700KGeo.proj.validCoord(s.rid.pilot_lat, s.rid.pilot_lon, false)) {
+        feats.push({
+          type: 'point', kind: 'pilot', name: (s.rid.uas_id || s.mac || 'RID') + ' Pilot',
+          lat: s.rid.pilot_lat, lon: s.rid.pilot_lon, properties: { mac: s.mac || '', role: 'pilot' }
+        });
+      }
+    } else if (hasGps) {
+      const isAlert = s.category && s.category !== 'AMBIENT' && !s.allowlisted;
+      const isBle = s.band === 'BLE';
+      feats.push({
+        type: 'point', kind: isAlert ? 'alert' : (isBle ? 'ble' : 'wifi'),
+        name: s.label || s.rule_name || s.mac || 'Device',
+        lat: gps.lat, lon: gps.lon, alt: Number.isFinite(gps.alt_m) ? gps.alt_m : gps.alt,
+        properties: { mac: s.mac || '', band: s.band || '', channel: s.channel || 0, rssi: s.rssi, category: s.category || 'AMBIENT', tier: s.tier || '' }
+      });
+    }
+  });
+  return feats;
+}
+
+function buildWigleRows() {
+  const gps = (lastStatus && lastStatus.gps && lastStatus.gps.valid) ? lastStatus.gps : swLastValidGps;
+  const hasGps = !!(gps && W1700KGeo.proj.validCoord(gps.lat, gps.lon, false));
+  const lat = hasGps ? gps.lat : 0;
+  const lon = hasGps ? gps.lon : 0;
+  const alt = hasGps && Number.isFinite(gps.alt_m != null ? gps.alt_m : gps.alt) ? (gps.alt_m != null ? gps.alt_m : gps.alt) : 0;
+  const seen = new Map();
+  const nowIso = W1700KGeo.fmtIsoTime(Date.now());
+
+  ((lastAudit && lastAudit.aps) || []).forEach(ap => {
+    const key = 'WIFI:' + String(ap.bssid || '').toLowerCase();
+    seen.set(key, {
+      mac: ap.bssid || '', ssid: ap.ssid || '', security: ap.security || 'OPEN',
+      firstSeen: nowIso, channel: ap.channel || 0,
+      rssi: (ap.rssi_max != null && ap.rssi_max > -128) ? ap.rssi_max : ((ap.rssi_last != null && ap.rssi_last > -128) ? ap.rssi_last : -100),
+      lat, lon, alt, accuracy: 0, type: 'WIFI'
+    });
+  });
+  (swAllSightings || []).forEach(s => {
+    const isBle = s.band === 'BLE';
+    if (!isBle && s.band !== '2.4G' && s.band !== '5G' && s.band !== '6G') return;
+    const key = (isBle ? 'BLE:' : 'WIFI:') + String(s.mac || '').toLowerCase();
+    if (seen.has(key)) return;
+    seen.set(key, {
+      mac: s.mac || '', ssid: s.label || '', security: isBle ? 'BLE' : 'OPEN',
+      firstSeen: nowIso, channel: s.channel || 0,
+      rssi: (s.rssi != null && s.rssi > -128) ? s.rssi : -100,
+      lat, lon, alt, accuracy: 0, type: isBle ? 'BLE' : 'WIFI'
+    });
+  });
+  ((lastSensors && lastSensors.sensors) || []).forEach(sn => {
+    const key = 'BLE:' + String(sn.mac || '').toLowerCase();
+    if (seen.has(key)) return;
+    seen.set(key, {
+      mac: sn.mac || '', ssid: sn.name || sn.protocol || '', security: 'BLE',
+      firstSeen: nowIso, channel: 0,
+      rssi: (sn.rssi != null && sn.rssi > -128) ? sn.rssi : -100,
+      lat, lon, alt, accuracy: 0, type: 'BLE'
+    });
+  });
+  return Array.from(seen.values());
+}
+
+function renderSwMap() {
+  if (!swGeoMap) return;
+  const gps = (lastStatus && lastStatus.gps && lastStatus.gps.valid) ? lastStatus.gps : swLastValidGps;
+  const rx = (gps && W1700KGeo.proj.validCoord(gps.lat, gps.lon, false))
+    ? { lat: gps.lat, lon: gps.lon, label: 'RX' } : null;
+  const markers = [];
+  let localIdx = 0;
+  (swAllSightings || []).slice(0, 120).forEach(s => {
+    if (s.rid && W1700KGeo.proj.validCoord(s.rid.lat, s.rid.lon, false)) {
+      markers.push({ lat: s.rid.lat, lon: s.rid.lon, label: s.rid.uas_id || s.mac, color: '#58a6ff', shape: 'triangle', radius: 6 });
+      if (W1700KGeo.proj.validCoord(s.rid.pilot_lat, s.rid.pilot_lon, false)) {
+        markers.push({ lat: s.rid.pilot_lat, lon: s.rid.pilot_lon, label: 'PILOT', color: '#d29922', shape: 'diamond', radius: 5 });
+      }
+    } else if (rx) {
+      const isAlert = s.category && s.category !== 'AMBIENT' && !s.allowlisted;
+      const isBle = s.band === 'BLE';
+      const ang = (localIdx * 2.39996);
+      const radDeg = 0.00018 + (localIdx % 12) * 0.00004;
+      localIdx++;
+      markers.push({
+        lat: rx.lat + Math.sin(ang) * radDeg,
+        lon: rx.lon + Math.cos(ang) * radDeg / Math.max(0.2, Math.cos(rx.lat * Math.PI / 180)),
+        label: isAlert ? (s.rule_name || s.category) : (s.label || ''),
+        color: isAlert ? '#f85149' : (isBle ? '#bc8cff' : '#58a6ff'),
+        shape: isAlert ? 'diamond' : 'circle',
+        radius: isAlert ? 5 : 3.5
+      });
+    }
+  });
+  const tracks = swGpsTrail.length >= 2 ? [{ points: swGpsTrail, color: '#3fb950', width: 2 }] : [];
+  swGeoMap.setData({ rx, markers, tracks });
+  $('sw-map-info').textContent = markers.length + ' plotted · ' + swGpsTrail.length + ' trail pts · ' + (rx ? 'GPS locked' : 'No GPS fix');
+}
+
+if (swGeoMap) {
+  $('sw-map-zin').onclick = () => swGeoMap.setZoom(swGeoMap.zoom + 1);
+  $('sw-map-zout').onclick = () => swGeoMap.setZoom(swGeoMap.zoom - 1);
+  $('sw-map-fit').onclick = () => swGeoMap.fitData();
+  $('sw-map-proj').onclick = e => { e.target.textContent = swGeoMap.toggleProjection() === 'mercator' ? 'Merc' : 'Eq'; };
+  $('sw-map-file').onchange = async e => {
+    const f = e.target.files && e.target.files[0];
+    if (f) $('sw-map-info').textContent = await swGeoMap.loadFile(f);
+    e.target.value = '';
+  };
+  $('sw-map-clear-bm').onclick = async () => { await swGeoMap.clearBasemap(); $('sw-map-info').textContent = 'Basemap cleared (Grid)'; };
+  $('sw-map-clear-trk').onclick = () => { swGpsTrail.length = 0; renderSwMap(); };
+  $('sw-exp-geojson').onclick = async () => {
+    await refreshMapData();
+    const txt = W1700KGeo.toGeoJSON(buildSigwatchGeoFeatures(), { source: 'w1700k-sigwatchd', exported_utc: new Date().toISOString() });
+    W1700KGeo.downloadText('w1700k-sigwatch.geojson', 'application/geo+json', txt);
+  };
+  $('sw-exp-kml').onclick = async () => {
+    await refreshMapData();
+    const txt = W1700KGeo.toKML(buildSigwatchGeoFeatures(), 'W1700K SigWatch Sightings');
+    W1700KGeo.downloadText('w1700k-sigwatch.kml', 'application/vnd.google-earth.kml+xml', txt);
+  };
+  $('sw-exp-wigle').onclick = async () => {
+    await refreshMapData();
+    const txt = W1700KGeo.toWigleCSV(buildWigleRows(), { appRelease: 'w1700k-sigwatch' });
+    W1700KGeo.downloadText('w1700k-sigwatch-wigle.csv', 'text/csv;charset=utf-8', txt);
+  };
+}
 $('btn-sen-refresh').onclick = refreshSensors;
 $('sen-q').oninput = () => { if (lastSensors) renderSensors(lastSensors); };
 $('sen-proto-bar').querySelectorAll('button[data-sproto]').forEach(b => {
@@ -1535,12 +1753,15 @@ $('btn-clear').onclick = async () => {
   await fetch('./api/clear', {method:'POST'});
   alertsBuf = [];
   airSelectedNode = null;
+  swAllSightings = [];
+  swGpsTrail.length = 0;
   renderAlerts();
   refreshSightings();
   refreshAirspace();
   refreshSensors();
   refreshAudit();
   refreshDfs();
+  renderSwMap();
 };
 $('btn-add-rule').onclick = async () => {
   const payload = {
@@ -1584,6 +1805,7 @@ $('f-q').oninput = refreshSightings;
     if (!$('view-sensors').classList.contains('hidden')) refreshSensors();
     if (!$('view-audit').classList.contains('hidden')) refreshAudit();
     if (!$('view-dfs').classList.contains('hidden')) refreshDfs();
+    if (!$('view-map').classList.contains('hidden')) refreshMapData();
   }, 2000);
 })();
 </script>

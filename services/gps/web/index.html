@@ -222,6 +222,30 @@ tr:hover td{background:#1b222c}
     </div>
   </section>
 
+  <!-- Offline Geospatial Map & GIS Export (T2-14) -->
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Offline Geospatial Map &amp; Track Export</span>
+      <span id="gps-map-pill" class="pill dim">0 track pts</span>
+    </div>
+    <div class="ctrl-row" style="background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:7px 10px;gap:6px">
+      <button id="btn-map-zin" class="sm" title="Zoom in">+</button>
+      <button id="btn-map-zout" class="sm" title="Zoom out">-</button>
+      <button id="btn-map-fit" class="sm">Fit</button>
+      <button id="btn-map-proj" class="sm">Merc</button>
+      <label class="sm" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;background:#21262d;border:1px solid var(--bd);border-radius:5px;padding:4px 8px;font-size:11.5px">
+        <span>Load Basemap</span>
+        <input id="inp-gps-basemap" type="file" accept=".geojson,.json,image/png,image/jpeg,image/webp" style="display:none">
+      </label>
+      <button id="btn-map-clear" class="sm">Clear Map</button>
+      <button id="btn-trk-clear" class="sm">Clear Track</button>
+      <button id="btn-exp-geojson" class="sm primary">Export GeoJSON</button>
+      <button id="btn-exp-kml" class="sm primary">Export KML</button>
+      <span id="gps-map-cursor" class="dim" style="margin-left:auto;font-size:11px">Drag to pan · Wheel to zoom</span>
+    </div>
+    <canvas id="gps-map" width="900" height="260" style="width:100%;height:260px;background:#090c10;border:1px solid var(--bd);border-radius:6px;display:block"></canvas>
+  </section>
+
   <!-- RF Interference & L1 Jamming Monitor -->
   <section class="card">
     <div class="card-head">
@@ -341,6 +365,7 @@ tr:hover td{background:#1b222c}
 </main>
 
 <script>
+/*__W1700K_GEO_JS__*/
 const $ = id => document.getElementById(id);
 const CONST_COLOR = {GP:'#58a6ff', GL:'#f0883e', GA:'#a371f7', GB:'#3fb950', BD:'#3fb950', GQ:'#f778ba'};
 const CONST_NAME = {GP:'GPS', GL:'GLONASS', GA:'Galileo', GB:'BeiDou', BD:'BeiDou', GQ:'QZSS'};
@@ -828,6 +853,7 @@ function render(d) {
   $('v-srv-alt').textContent = srv.count ? `Mean Alt MSL: ${srv.alt.toFixed(2)} m` : 'Alt: —';
   $('v-srv-span').textContent = srv.count > 1 ? `${srv.span_n_m.toFixed(2)} × ${srv.span_e_m.toFixed(2)} m` : '—';
   renderScatter(srv);
+  updateGpsMap(f, srv);
 
   /* RF Interference & Jamming */
   const rf = d.rf || {};
@@ -954,6 +980,95 @@ function startStream() {
     setInterval(pollOnce, 1000);
   }
 }
+const gpsTrail = [];
+const gpsGeoMap = (typeof W1700KGeo !== 'undefined') ? new W1700KGeo.OfflineMap($('gps-map'), {
+  emptyText: 'Waiting for GNSS fix (load local .geojson / image basemap anytime)...',
+  onHover: (ll) => {
+    $('gps-map-cursor').textContent = ll
+      ? (ll.lat.toFixed(6) + ', ' + ll.lon.toFixed(6))
+      : 'Drag to pan · Wheel to zoom';
+  }
+}) : null;
+
+function updateGpsMap(f, srv) {
+  if (!gpsGeoMap) return;
+  let rx = null;
+  if (f && f.valid && W1700KGeo.proj.validCoord(f.lat, f.lon, false)) {
+    rx = { lat: f.lat, lon: f.lon, label: 'GNSS' };
+    const last = gpsTrail.length ? gpsTrail[gpsTrail.length - 1] : null;
+    if (!last || Math.abs(last[0] - f.lat) > 1e-7 || Math.abs(last[1] - f.lon) > 1e-7) {
+      gpsTrail.push([f.lat, f.lon, f.have_alt ? f.alt_msl : 0]);
+      if (gpsTrail.length > 2048) gpsTrail.shift();
+    }
+  }
+  const markers = [];
+  if (srv && srv.count > 0 && W1700KGeo.proj.validCoord(srv.lat, srv.lon, false)) {
+    markers.push({ lat: srv.lat, lon: srv.lon, label: 'Survey (' + srv.count + ')', color: '#58a6ff', shape: 'diamond', radius: 5 });
+  }
+  const tracks = gpsTrail.length >= 2 ? [{ points: gpsTrail, color: '#3fb950', width: 2 }] : [];
+  $('gps-map-pill').textContent = gpsTrail.length + ' track pts';
+  gpsGeoMap.setData({ rx, markers, tracks });
+}
+
+function buildGpsFeatures() {
+  const feats = [];
+  const d = lastData || {};
+  const f = d.fix || {};
+  const srv = d.survey || {};
+  if (f.valid && W1700KGeo.proj.validCoord(f.lat, f.lon, false)) {
+    feats.push({
+      type: 'point', kind: 'rx', name: 'W1700K GNSS Fix',
+      lat: f.lat, lon: f.lon, alt: f.have_alt ? f.alt_msl : undefined,
+      properties: { quality: f.quality_label || '', dims: f.dims || 0, utc: (f.utc_date || '') + ' ' + (f.utc_time || '') }
+    });
+  }
+  if (srv.count > 0 && W1700KGeo.proj.validCoord(srv.lat, srv.lon, false)) {
+    feats.push({
+      type: 'point', kind: 'home', name: 'Static Survey Mean',
+      lat: srv.lat, lon: srv.lon, alt: srv.alt,
+      properties: { samples: srv.count, span_n_m: srv.span_n_m, span_e_m: srv.span_e_m }
+    });
+  }
+  if (gpsTrail.length >= 2) {
+    feats.push({
+      type: 'track', kind: 'rx', name: 'W1700K GNSS Breadcrumb Track',
+      points: gpsTrail, properties: { points: gpsTrail.length }
+    });
+  }
+  return feats;
+}
+
+if (gpsGeoMap) {
+  $('btn-map-zin').addEventListener('click', () => gpsGeoMap.setZoom(gpsGeoMap.zoom + 1));
+  $('btn-map-zout').addEventListener('click', () => gpsGeoMap.setZoom(gpsGeoMap.zoom - 1));
+  $('btn-map-fit').addEventListener('click', () => gpsGeoMap.fitData());
+  $('btn-map-proj').addEventListener('click', (e) => {
+    e.target.textContent = gpsGeoMap.toggleProjection() === 'mercator' ? 'Merc' : 'Eq';
+  });
+  $('inp-gps-basemap').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) toast(await gpsGeoMap.loadFile(f), true);
+    e.target.value = '';
+  });
+  $('btn-map-clear').addEventListener('click', async () => {
+    await gpsGeoMap.clearBasemap();
+    toast('Offline basemap cleared', true);
+  });
+  $('btn-trk-clear').addEventListener('click', () => {
+    gpsTrail.length = 0;
+    $('gps-map-pill').textContent = '0 track pts';
+    if (lastData) updateGpsMap(lastData.fix, lastData.survey);
+  });
+  $('btn-exp-geojson').addEventListener('click', () => {
+    const txt = W1700KGeo.toGeoJSON(buildGpsFeatures(), { source: 'w1700k-gpsd', exported_utc: new Date().toISOString() });
+    W1700KGeo.downloadText('w1700k-gps-track.geojson', 'application/geo+json', txt);
+  });
+  $('btn-exp-kml').addEventListener('click', () => {
+    const txt = W1700KGeo.toKML(buildGpsFeatures(), 'W1700K GNSS Track');
+    W1700KGeo.downloadText('w1700k-gps-track.kml', 'application/vnd.google-earth.kml+xml', txt);
+  });
+}
+
 startStream();
 </script>
 </body>

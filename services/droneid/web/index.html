@@ -76,8 +76,22 @@ canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);bor
 
   <div class="grid2">
     <section class="card">
-      <h2>Relative Position Plot (Aircraft / Home / Pilot)</h2>
-      <canvas id="radar" width="600" height="260"></canvas>
+      <h2>Offline Geospatial Map (Aircraft / Home / Pilot / Tracks)</h2>
+      <div class="controls" style="margin-bottom:8px;gap:6px">
+        <button id="m-zin" title="Zoom in">+</button>
+        <button id="m-zout" title="Zoom out">-</button>
+        <button id="m-fit">Fit</button>
+        <button id="m-proj">Merc</button>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;background:#21262d;border:1px solid var(--bd);border-radius:4px;padding:4px 8px">
+          <span>Load Basemap</span>
+          <input id="m-file" type="file" accept=".geojson,.json,image/png,image/jpeg,image/webp" style="display:none">
+        </label>
+        <button id="m-clear-map">Clear Map</button>
+        <button id="b-exp-geojson">GeoJSON</button>
+        <button id="b-exp-kml">KML</button>
+        <span id="m-cursor" class="dim" style="margin-left:auto">Drag to pan · Wheel to zoom</span>
+      </div>
+      <canvas id="radar" width="600" height="280" style="height:280px"></canvas>
     </section>
     <section class="card">
       <h2>Decoder Telemetry</h2>
@@ -112,44 +126,90 @@ canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);bor
   </section>
 </main>
 <script>
+/*__W1700K_GEO_JS__*/
 const $ = id => document.getElementById(id);
 let paused = false, syncing = false, polling = false;
+let lastStatus = null;
+const flightTrails = new Map();
+
+const geoMap = (typeof W1700KGeo !== 'undefined') ? new W1700KGeo.OfflineMap($('radar'), {
+  emptyText: 'Waiting for DroneID GPS coordinates (or load local .geojson / image basemap)...',
+  onHover: (ll) => {
+    $('m-cursor').textContent = ll
+      ? (ll.lat.toFixed(5) + ', ' + ll.lon.toFixed(5))
+      : 'Drag to pan · Wheel to zoom';
+  }
+}) : null;
 
 function fmtRssi(o){ return o.rssi_dbm !== undefined ? `${o.rssi_dbm.toFixed(1)} dBm` : `${o.rssi_dbfs.toFixed(1)} dBFS`; }
 
-function drawRadar(drones){
-  const cv = $('radar'), ctx = cv.getContext('2d');
-  const w = cv.width, h = cv.height;
-  ctx.clearRect(0,0,w,h);
-  ctx.strokeStyle = '#21262d';
-  for(let r=40;r<=120;r+=40){ ctx.beginPath(); ctx.arc(w/2,h/2,r,0,Math.PI*2); ctx.stroke(); }
-  ctx.beginPath(); ctx.moveTo(w/2,0); ctx.lineTo(w/2,h); ctx.moveTo(0,h/2); ctx.lineTo(w,h/2); ctx.stroke();
-  if(!drones.length){
-    ctx.fillStyle='#8b949e'; ctx.font='12px monospace'; ctx.fillText('Waiting for DroneID GPS coordinates...', 16, 24);
-    return;
+function recordTrail(d){
+  if(!d || !d.serial || typeof W1700KGeo === 'undefined') return;
+  if(!W1700KGeo.proj.validCoord(d.lat, d.lon, false)) return;
+  let pts = flightTrails.get(d.serial);
+  if(!pts){ pts = []; flightTrails.set(d.serial, pts); }
+  const last = pts.length ? pts[pts.length - 1] : null;
+  if(!last || Math.abs(last[0] - d.lat) > 1e-6 || Math.abs(last[1] - d.lon) > 1e-6){
+    pts.push([d.lat, d.lon, Number.isFinite(d.alt_m) ? d.alt_m : 0]);
+    if(pts.length > 256) pts.shift();
   }
-  const ref = drones[0];
-  const refLat = ref.home_lat || ref.lat, refLon = ref.home_lon || ref.lon;
-  const cosLat = Math.cos(refLat * Math.PI / 180);
-  const toXY = (lat, lon) => [w/2 + (lon - refLon) * 111320 * cosLat * 0.15, h/2 - (lat - refLat) * 111320 * 0.15];
-  drones.forEach(d => {
-    const [dx,dy] = toXY(d.lat, d.lon);
-    if(d.home_lat || d.home_lon){
-      const [hx,hy] = toXY(d.home_lat, d.home_lon);
-      ctx.fillStyle = '#3fb950'; ctx.fillRect(hx-4,hy-4,8,8);
-      ctx.fillText('H', hx+6, hy+4);
+}
+
+function drawRadar(drones, gps){
+  if(!geoMap) return;
+  const markers = [];
+  const tracks = [];
+  (drones || []).forEach(d => {
+    recordTrail(d);
+    if(W1700KGeo.proj.validCoord(d.home_lat, d.home_lon, false)){
+      markers.push({lat: d.home_lat, lon: d.home_lon, label: 'H ' + (d.serial || ''), color: '#3fb950', shape: 'square', radius: 4});
     }
-    if(d.app_lat || d.app_lon){
-      const [px,py] = toXY(d.app_lat, d.app_lon);
-      ctx.fillStyle = '#d29922'; ctx.beginPath(); ctx.arc(px,py,5,0,Math.PI*2); ctx.fill();
-      ctx.fillText('PILOT', px+7, py+4);
+    if(W1700KGeo.proj.validCoord(d.app_lat, d.app_lon, false)){
+      markers.push({lat: d.app_lat, lon: d.app_lon, label: 'PILOT', color: '#d29922', shape: 'diamond', radius: 5});
     }
-    ctx.fillStyle = '#58a6ff'; ctx.beginPath(); ctx.arc(dx,dy,6,0,Math.PI*2); ctx.fill();
-    ctx.fillStyle = '#e6edf3'; ctx.fillText(d.serial || d.product, dx+8, dy+4);
+    if(W1700KGeo.proj.validCoord(d.lat, d.lon, false)){
+      markers.push({lat: d.lat, lon: d.lon, label: d.serial || d.product || 'UAS', color: '#58a6ff', shape: 'triangle', radius: 6});
+    }
+    const tr = flightTrails.get(d.serial);
+    if(tr && tr.length >= 2){
+      tracks.push({points: tr, color: '#58a6ff', width: 2});
+    }
   });
+  const rx = (gps && gps.valid && W1700KGeo.proj.validCoord(gps.lat, gps.lon, false))
+    ? {lat: gps.lat, lon: gps.lon, label: 'RX'} : null;
+  geoMap.setData({rx, markers, tracks});
+}
+
+function buildDroneFeatures(){
+  const feats = [];
+  const s = lastStatus || {};
+  if(s.gps && s.gps.valid && W1700KGeo.proj.validCoord(s.gps.lat, s.gps.lon, false)){
+    feats.push({type:'point', kind:'rx', name:'W1700K Receiver', lat:s.gps.lat, lon:s.gps.lon, alt:s.gps.alt_m, properties:{role:'receiver'}});
+  }
+  (s.drones || []).forEach(d => {
+    const id = d.serial || d.product || 'UAS';
+    if(W1700KGeo.proj.validCoord(d.lat, d.lon, false)){
+      feats.push({
+        type:'point', kind:'drone', name:id, lat:d.lat, lon:d.lon, alt:d.alt_m,
+        properties:{serial:d.serial||'', product:d.product||'', alt_m:d.alt_m, height_m:d.height_m, yaw_deg:d.yaw_deg, freq_mhz:d.freq_mhz, hits:d.hits}
+      });
+    }
+    if(W1700KGeo.proj.validCoord(d.app_lat, d.app_lon, false)){
+      feats.push({type:'point', kind:'pilot', name:id + ' Pilot', lat:d.app_lat, lon:d.app_lon, properties:{serial:d.serial||'', role:'pilot'}});
+    }
+    if(W1700KGeo.proj.validCoord(d.home_lat, d.home_lon, false)){
+      feats.push({type:'point', kind:'home', name:id + ' Home', lat:d.home_lat, lon:d.home_lon, properties:{serial:d.serial||'', role:'home'}});
+    }
+    const tr = flightTrails.get(d.serial);
+    if(tr && tr.length >= 2){
+      feats.push({type:'track', kind:'drone', name:id + ' Track', points:tr, properties:{serial:d.serial||'', points:tr.length}});
+    }
+  });
+  return feats;
 }
 
 function renderStatus(s){
+  lastStatus = s;
   const st = $('st-state');
   st.textContent = s.state || 'unknown';
   st.className = 'pill ' + (s.state === 'sniffing' ? 'ok' : s.state === 'waiting' ? 'warn' : 'bad');
@@ -181,18 +241,35 @@ function renderStatus(s){
     ['Slices / Lost', `${s.slices||0} / ${s.slices_lost||0}`],
     ['SSE Clients / Queue', `${s.sse_clients||0} / ${s.queued||0}`],
   ];
-  $('stats-body').innerHTML = rows.map(([k,v]) => `<tr><th style="width:55%">${k}</th><td>${v}</td></tr>`).join('');
+  const sb = $('stats-body');
+  sb.replaceChildren();
+  rows.forEach(([k, v]) => {
+    const tr = document.createElement('tr');
+    const th = document.createElement('th');
+    th.style.width = '55%';
+    th.textContent = k;
+    const td = document.createElement('td');
+    td.textContent = v;
+    tr.append(th, td);
+    sb.appendChild(tr);
+  });
   renderDrones(s.drones || []);
-  drawRadar(s.drones || []);
+  drawRadar(s.drones || [], s.gps);
 }
 
 function renderDrones(drones){
   const tb = $('drone-body');
+  tb.replaceChildren();
   if(!drones.length){
-    tb.innerHTML = '<tr><td colspan="12" class="dim">No DroneID broadcasts decoded yet.</td></tr>';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 12;
+    td.className = 'dim';
+    td.textContent = 'No DroneID broadcasts decoded yet.';
+    tr.appendChild(td);
+    tb.appendChild(tr);
     return;
   }
-  tb.innerHTML = '';
   drones.forEach(d => {
     const tr = document.createElement('tr');
     [
@@ -220,8 +297,28 @@ async function postControl(obj){
 $('c-band').onchange = e => postControl({band: e.target.value});
 $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-filt').onchange = e => postControl({filter_mhz: Number(e.target.value)});
-$('b-clear').onclick = () => postControl({clear_drones: true});
+$('b-clear').onclick = () => { flightTrails.clear(); postControl({clear_drones: true}); };
 $('b-pause').onclick = e => { paused = !paused; e.target.textContent = paused ? 'Resume Feed' : 'Pause Feed'; };
+if(geoMap){
+  $('m-zin').onclick = () => geoMap.setZoom(geoMap.zoom + 1);
+  $('m-zout').onclick = () => geoMap.setZoom(geoMap.zoom - 1);
+  $('m-fit').onclick = () => geoMap.fitData();
+  $('m-proj').onclick = e => { e.target.textContent = geoMap.toggleProjection() === 'mercator' ? 'Merc' : 'Eq'; };
+  $('m-file').onchange = async e => {
+    const f = e.target.files && e.target.files[0];
+    if(f) $('m-cursor').textContent = await geoMap.loadFile(f);
+    e.target.value = '';
+  };
+  $('m-clear-map').onclick = async () => { await geoMap.clearBasemap(); $('m-cursor').textContent = 'Basemap cleared (Grid)'; };
+  $('b-exp-geojson').onclick = () => {
+    const txt = W1700KGeo.toGeoJSON(buildDroneFeatures(), {source:'w1700k-droneidd', exported_utc: new Date().toISOString()});
+    W1700KGeo.downloadText('w1700k-droneid.geojson', 'application/geo+json', txt);
+  };
+  $('b-exp-kml').onclick = () => {
+    const txt = W1700KGeo.toKML(buildDroneFeatures(), 'W1700K DroneID Tracks');
+    W1700KGeo.downloadText('w1700k-droneid.kml', 'application/vnd.google-earth.kml+xml', txt);
+  };
+}
 
 async function pollStatus(){
   if(polling) return;
