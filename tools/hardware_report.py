@@ -27,7 +27,10 @@ import re
 import shutil
 import sys
 import tempfile
-import paramiko
+try:
+    import paramiko
+except ImportError:
+    paramiko = None
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -187,17 +190,18 @@ def default_key_path():
 
 
 def ssh_connect(host, user, port, key_path, timeout):
+    if paramiko is None:
+        raise SystemExit('paramiko is required for SSH operations (run via `uv run tools/hardware_report.py`)')
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     if key_path:
         with tempfile.TemporaryDirectory(prefix='w1700k-hwrep-') as td:
             os.chmod(td, 0o700)
             tmp_key = Path(td) / 'id'
-            fd = os.open(tmp_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, Path(key_path).read_bytes())
-            finally:
-                os.close(fd)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+            fd = os.open(tmp_key, flags, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(Path(key_path).read_bytes())
             client.connect(host, port=port, username=user, key_filename=str(tmp_key), timeout=timeout)
     else:
         client.connect(host, port=port, username=user, timeout=timeout)
@@ -536,7 +540,7 @@ def main(argv=None):
     output = json.dumps(data, indent=2) + '\n' if args.json else render_markdown(data)
 
     if args.out:
-        args.out.write_text(output)
+        args.out.write_text(output, encoding='utf-8', newline='\n')
         print(f'Wrote hardware report to {args.out}')
     else:
         print(output)

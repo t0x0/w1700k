@@ -64,18 +64,7 @@ def module():
 
 
 def clients():
-    compiler = [cross() + 'gcc']
-    if not cbuild.have(compiler):
-        import importlib.util
-        import shutil
-        zig = shutil.which('zig')
-        if zig:
-            compiler = [zig, 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-        elif importlib.util.find_spec('ziglang') is not None:
-            compiler = [sys.executable, '-m', 'ziglang', 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-        else:
-            raise cbuild.BuildFailed(f'{compiler[0]} is not there: build the toolchain first (uv run build.py toolchain) '
-                                     'or set CROSS_COMPILE')
+    compiler, _ = cbuild.cross_compiler(HOST_BIN / 'aarch64-buildroot-linux-musl-', unit_cflags=())
     flags = [*CFLAGS, f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}']
     built = []
     for source, name in {**SDR_CLIENTS, **UNIT_PROGRAMS}.items():

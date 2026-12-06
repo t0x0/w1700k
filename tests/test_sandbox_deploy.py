@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: MIT
+"""Unit tests for tools/sandbox_deploy.py and tools/hardware_report.py safety gates and cross-platform fixes."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sd = _load('sandbox_deploy_mod', 'tools/sandbox_deploy.py')
+hw = _load('hardware_report_mod', 'tools/hardware_report.py')
+
+
+class SandboxDeploySafetyGatesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-sd-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.scratch = self.tmp / 'scratch'
+        self.unit_dir = self.scratch / 'rootfs_new_unit'
+        self.prov = self.scratch / 'provision'
+        self.sqtools = self.scratch / 'sqtools'
+        for rel in ('root/.ssh', 'etc/w1700k', 'usr/sbin'):
+            (self.unit_dir / rel).mkdir(parents=True)
+        self.prov.mkdir(parents=True)
+        self.sqtools.mkdir(parents=True)
+        self.auth_bytes = b'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnly test@example\n'
+        self.net_bytes = b'EXPORT_ADDRESS=10.77.0.1/24\n'
+        (self.prov / 'authorized_keys').write_bytes(self.auth_bytes)
+        (self.prov / 'network.conf').write_bytes(self.net_bytes)
+        (self.unit_dir / 'root/.ssh/authorized_keys').write_bytes(self.auth_bytes)
+        (self.unit_dir / 'etc/w1700k/network.conf').write_bytes(self.net_bytes)
+
+    def _make_fake_sqtools(self, listing, image_bytes=b'hsqsFAKE', extract_auth=None, extract_net=None):
+        """Create fake mksquashfs and unsquashfs shell scripts (POSIX)."""
+        mk = self.sqtools / 'mksquashfs'
+        un = self.sqtools / 'unsquashfs'
+        mk_payload = self.tmp / 'mk_payload.bin'
+        mk_payload.write_bytes(image_bytes)
+        mk_args = self.tmp / 'mk_args.txt'
+        mk.write_text(
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$@" > "{mk_args}"\n'
+            f'cp "{mk_payload}" "$2"\n',
+            encoding='utf-8',
+            newline='\n',
+        )
+        mk.chmod(0o755)
+
+        listing_file = self.tmp / 'listing.txt'
+        listing_file.write_text(listing, encoding='utf-8', newline='\n')
+        ex_auth_file = self.tmp / 'ex_auth'
+        ex_net_file = self.tmp / 'ex_net'
+        ex_auth_file.write_bytes(self.auth_bytes if extract_auth is None else extract_auth)
+        ex_net_file.write_bytes(self.net_bytes if extract_net is None else extract_net)
+        un.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-ll" ]; then\n'
+            f'  cat "{listing_file}"\n'
+            '  exit 0\n'
+            'fi\n'
+            'dest=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  if [ "$1" = "-d" ]; then dest="$2"; shift 2; continue; fi\n'
+            '  shift\n'
+            'done\n'
+            'mkdir -p "$dest/root/.ssh" "$dest/etc/w1700k"\n'
+            f'cp "{ex_auth_file}" "$dest/root/.ssh/authorized_keys"\n'
+            f'cp "{ex_net_file}" "$dest/etc/w1700k/network.conf"\n'
+            'exit 0\n',
+            encoding='utf-8',
+            newline='\n',
+        )
+        un.chmod(0o755)
+        return mk_args
+
+    def test_default_scratch_uses_tempdir(self):
+        self.assertEqual(
+            Path(tempfile.gettempdir()) / 'w1700k-sandbox-scratch',
+            Path(os.environ.get('W1700K_SANDBOX_SCRATCH') or (Path(tempfile.gettempdir()) / 'w1700k-sandbox-scratch')),
+        )
+
+    def test_find_squashfs_tool_discovery_order(self):
+        # 1. scratch/sqtools first
+        sq_local = self.sqtools / 'mksquashfs'
+        sq_local.write_text('#!/bin/sh\n', encoding='utf-8')
+        self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), sq_local)
+        sq_local.unlink()
+
+        # 2. PATH fallback
+        with mock.patch.object(sd.shutil, 'which', return_value='/usr/bin/mksquashfs'):
+            self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), Path('/usr/bin/mksquashfs'))
+
+        # 3. Missing raises SystemExit
+        with mock.patch.object(sd.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(SystemExit, 'Missing required SquashFS tool'):
+                sd.find_squashfs_tool(self.scratch, 'mksquashfs')
+
+    def test_verify_ownership_strict_mode_and_owner_column(self):
+        good = (
+            'Parallel unsquashfs: Using 4 processors\n'
+            'drwxr-xr-x root/root   128 2026-01-01 00:00 squashfs-root\n'
+            '-rw------- root/root   104 2026-01-01 00:00 squashfs-root/root/.ssh/authorized_keys\n'
+            'prw-r--r-- root/root     0 2026-01-01 00:00 squashfs-root/tmp/fifo\n'
+            'srwxr-xr-x root/root     0 2026-01-01 00:00 squashfs-root/tmp/sock\n'
+            'created 4 files\n'
+        )
+        with mock.patch.object(sd.subprocess, 'check_output', return_value=good):
+            self.assertEqual(sd.verify_squashfs_ownership(Path('unsquashfs'), Path('img')), 4)
+
+        # Reject empty listing
+        with mock.patch.object(sd.subprocess, 'check_output', return_value='Parallel unsquashfs: 0 inodes\n'):
+            with self.assertRaisesRegex(SystemExit, 'zero parseable entries'):
+                sd.verify_squashfs_ownership(Path('unsquashfs'), Path('img'))
+
+        # Reject non-root owner even if filename contains " root/root "
+        sneaky = '-rw-r--r-- node/node   10 2026-01-01 00:00 squashfs-root/tmp/ root/root /evil\n'
+        with mock.patch.object(sd.subprocess, 'check_output', return_value=sneaky):
+            with self.assertRaisesRegex(SystemExit, 'non-root files'):
+                sd.verify_squashfs_ownership(Path('unsquashfs'), Path('img'))
+
+        # Reject non-root fifo/socket ('p'/'s' types)
+        bad_fifo = 'prw-r--r-- 1000/1000   0 2026-01-01 00:00 squashfs-root/tmp/pipe\n'
+        with mock.patch.object(sd.subprocess, 'check_output', return_value=bad_fifo):
+            with self.assertRaisesRegex(SystemExit, 'non-root files'):
+                sd.verify_squashfs_ownership(Path('unsquashfs'), Path('img'))
+
+    @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
+    def test_pack_atomic_and_preserves_previous_on_gate_failure(self):
+        prev_out = self.prov / 'rootfs-10.77.0.1.squashfs'
+        prev_out.write_bytes(b'PREVIOUS_GOOD_IMAGE')
+        good_listing = 'drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n'
+
+        # Oversized image must abort and leave previous valid image intact
+        self._make_fake_sqtools(good_listing, image_bytes=b'x' * (sd.ROOTFS_LIMIT + 1))
+        with self.assertRaisesRegex(SystemExit, 'exceeds'):
+            sd.cmd_pack(self.scratch, with_tx=False)
+        self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
+
+        # Non-root image must abort and leave previous valid image intact
+        self._make_fake_sqtools('drwxr-xr-x 1000/1000 1 2026-01-01 00:00 squashfs-root\n', image_bytes=b'hsqsOK')
+        with self.assertRaisesRegex(SystemExit, 'non-root'):
+            sd.cmd_pack(self.scratch, with_tx=False)
+        self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
+
+        # Provisioned mismatch inside SquashFS must abort and leave previous valid image intact
+        self._make_fake_sqtools(good_listing, image_bytes=b'hsqsOK', extract_auth=b'tampered\n')
+        with self.assertRaisesRegex(SystemExit, 'inside SquashFS differs'):
+            sd.cmd_pack(self.scratch, with_tx=False)
+        self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
+
+        # Valid pack replaces output, passes -all-root, and writes LF-only inittab
+        mk_args = self._make_fake_sqtools(good_listing, image_bytes=b'hsqsNEW')
+        out, sha = sd.cmd_pack(self.scratch, with_tx=False)
+        self.assertEqual(out, prev_out)
+        self.assertEqual(prev_out.read_bytes(), b'hsqsNEW')
+        self.assertEqual(sha, hashlib.sha256(b'hsqsNEW').hexdigest())
+        self.assertIn('-all-root', mk_args.read_text(encoding='utf-8').splitlines())
+        inittab_bytes = (self.unit_dir / 'etc/inittab').read_bytes()
+        self.assertNotIn(b'\r\n', inittab_bytes)
+        self.assertNotIn(b'w1700k-tx', inittab_bytes)
+
+    def test_pack_firmware_writes_lf_manifest(self):
+        fake_root = self.tmp / 'repo'
+        fw_dir = fake_root / 'firmware/build'
+        fw_dir.mkdir(parents=True)
+        payload = b'TESTBIN'
+        sha = hashlib.sha256(payload).hexdigest()
+        (fw_dir / 'test.bin').write_bytes(payload)
+        meta = {
+            'schema': 4,
+            'rom': {'base': 0x00800000, 'size': 65536, 'sha256': ['0' * 64]},
+            'containers': [{'role': 'patch', 'file': 'test.bin', 'size': len(payload), 'sha256': sha, 'flags': []}],
+        }
+        (fw_dir / 'firmware.json').write_text(json.dumps(meta), encoding='utf-8')
+        with mock.patch.object(sd, 'ROOT', fake_root):
+            sd.pack_firmware(self.unit_dir)
+        raw = (self.unit_dir / 'usr/share/w1700k/firmware/manifest').read_bytes()
+        self.assertNotIn(b'\r\n', raw)
+        self.assertIn(b'SCHEMA=4\n', raw)
+
+    def test_build_firmware_propagates_tx_flag(self):
+        with mock.patch.object(sd.subprocess, 'check_call') as call:
+            sd.cmd_build(['firmware'], with_tx=False)
+            self.assertIn('--without-tx', call.call_args[0][0])
+            sd.cmd_build(['firmware'], with_tx=True)
+            self.assertIn('--with-tx', call.call_args[0][0])
+
+    @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
+    def test_cmd_push_rechecks_provisioned_and_drains_split_sha_chunks(self):
+        img_bytes = b'hsqsPUSHED'
+        sha = hashlib.sha256(img_bytes).hexdigest()
+        img = self.prov / 'rootfs-10.77.0.1.squashfs'
+        img.write_bytes(img_bytes)
+        good_listing = 'drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n'
+
+        # Standalone push must abort if provisioned file inside SquashFS differs from backup
+        self._make_fake_sqtools(good_listing, image_bytes=img_bytes, extract_net=b'WRONG=1\n')
+        with self.assertRaisesRegex(SystemExit, 'inside SquashFS differs'):
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+
+        # Valid standalone push must drain split ch.recv() chunks until EOF and verify exact sha token
+        self._make_fake_sqtools(good_listing, image_bytes=img_bytes)
+        recv_chunks = [sha[:20].encode(), sha[20:].encode(), b'  /work/system-update.squashfs\n', b'']
+        fake_ch = mock.MagicMock()
+        fake_ch.recv.side_effect = recv_chunks
+        fake_ch.recv_exit_status.return_value = 0
+        fake_client = mock.MagicMock()
+        fake_client.get_transport.return_value.open_session.return_value = fake_ch
+        with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
+                mock.patch.object(sd, 'ssh_run', side_effect=[
+                    (0, 'running=old\nstaged=\n', ''),
+                    (0, 'staged ok\n', ''),
+                ]):
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+        self.assertEqual(fake_ch.recv.call_count, 4)
+
+    def test_ssh_connect_uses_o_binary_and_fdopen(self):
+        key_file = self.tmp / 'test_key'
+        key_file.write_bytes(b'line1\nline2\n')
+        real_open = os.open
+        seen_flags = []
+
+        def spy_open(path, flags, mode=0o777, **kwargs):
+            if Path(path).name == 'id':
+                seen_flags.append(flags)
+            return real_open(path, flags & ~0x8000, mode, **kwargs)
+
+        fake_paramiko = mock.MagicMock()
+        for mod, fn in ((sd, lambda: sd.ssh_connect('10.77.0.1', key_file)),
+                        (hw, lambda: hw.ssh_connect('10.77.0.1', 'root', 22, key_file, 5))):
+            seen_flags.clear()
+            with mock.patch.object(mod, 'paramiko', fake_paramiko), \
+                    mock.patch.object(mod.os, 'O_BINARY', 0x8000, create=True), \
+                    mock.patch.object(mod.os, 'open', side_effect=spy_open):
+                fn()
+            self.assertTrue(seen_flags and (seen_flags[0] & 0x8000), mod.__name__)
+
+    def test_hardware_report_writes_utf8_lf_output(self):
+        sections = {
+            'cmdline': 'w1700k.board=w1700k',
+            'hwmon': 'nct7802\ttemp1_input\t42500\n',
+            'firmware_json': json.dumps({'schema': 4, 'images': [{'role': 'wm', 'file': 'w1700k_wm.bin', 'sha256': 'a' * 64}]}),
+        }
+        data = hw.build_report_data(sections, '10.77.0.1', redact=True)
+        md = hw.render_markdown(data)
+        self.assertIn('°C', md)
+        self.assertIn('…', md)
+        out_path = self.tmp / 'hw-report.md'
+        fake_stdout = mock.MagicMock()
+        fake_stdout.read.return_value = b'<<<SECTION:hwmon>>>\nnct7802\ttemp1_input\t42500\n<<<SECTION:firmware_json>>>\n' + sections['firmware_json'].encode() + b'\n'
+        fake_stdout.channel.recv_exit_status.return_value = 0
+        fake_stderr = mock.MagicMock()
+        fake_stderr.read.return_value = b''
+        fake_client = mock.MagicMock()
+        fake_client.exec_command.return_value = (None, fake_stdout, fake_stderr)
+        with mock.patch.object(hw, 'ssh_connect', return_value=fake_client), \
+                mock.patch('builtins.print'):
+            rc = hw.main(['--out', str(out_path)])
+        self.assertEqual(rc, 0)
+        raw = out_path.read_bytes()
+        self.assertIn('°C'.encode('utf-8'), raw)
+        self.assertIn('…'.encode('utf-8'), raw)
+        self.assertNotIn(b'\r\n', raw)
+
+
+if __name__ == '__main__':
+    unittest.main()

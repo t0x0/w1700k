@@ -6,15 +6,22 @@ Prefers system clang / ld.lld / llvm-objcopy when installed; falls back to
 so the firmware can be rebuilt in environments without a standalone LLVM package.
 """
 import importlib.util
+import os
+from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 _ZIG_MCPU = {
     'rv32ima_zicsr': 'generic_rv32+m+a+zicsr',
+    'rv32im_zicsr_zifencei': 'generic_rv32+m+zicsr+zifencei',
     'rv32imaf_zicsr_zifencei': 'generic_rv32+m+a+f+zicsr+zifencei',
     'rv32imc': 'generic_rv32+m+c',
 }
+DEFAULT_ARCHITECTURES = (('rv32ima_zicsr', 'ilp32'), ('rv32imaf_zicsr_zifencei', 'ilp32f'))
+_PROBE_CACHE = {}
 
 
 def _zig_prefix():
@@ -26,25 +33,79 @@ def _zig_prefix():
     return None
 
 
-def find_tools(need=('clang', 'ld.lld', 'llvm-objcopy')):
-    """Return {'clang': [...], 'ld.lld': [...], 'llvm-objcopy': [...], 'zig': bool}."""
+def probe_clang(clang_cmd, is_zig, architectures=DEFAULT_ARCHITECTURES):
+    """Return None if `clang_cmd` compiles all `architectures`, else (march, version, stderr)."""
+    exe = Path(clang_cmd[0])
+    try:
+        mtime = exe.stat().st_mtime_ns
+    except OSError:
+        mtime = None
+    key = (tuple(clang_cmd), mtime, bool(is_zig), tuple(architectures))
+    if key in _PROBE_CACHE:
+        return _PROBE_CACHE[key]
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp, 'probe.c')
+        obj = Path(tmp, 'probe.o')
+        src.write_text('int _probe(void) { return 0; }\n', encoding='utf-8', newline='\n')
+        for march, mabi in architectures:
+            flags = adapt_cflags(['--target=riscv32', f'-march={march}', f'-mabi={mabi}'], is_zig)
+            probe = subprocess.run([*clang_cmd, *flags, '-c', str(src), '-o', str(obj)],
+                                   capture_output=True, text=True, encoding='utf-8', errors='replace')
+            if probe.returncode:
+                ver = subprocess.run([*clang_cmd, '--version'], capture_output=True, text=True,
+                                     encoding='utf-8', errors='replace').stdout.splitlines()[:1]
+                result = (march, ''.join(ver), probe.stderr.strip())
+                _PROBE_CACHE[key] = result
+                return result
+    _PROBE_CACHE[key] = None
+    return None
+
+
+def _clang_error(clang_cmd, failure):
+    march, version, stderr = failure
+    return (f'firmware/build.py: the firmware needs clang 17 or newer, with its RISC-V target, and '
+            f'{" ".join(clang_cmd)} ({version or "which does not say its version"}) '
+            f'does not compile for {march}:\n{stderr}')
+
+
+def find_tools(need=('clang', 'ld.lld', 'llvm-objcopy'), architectures=DEFAULT_ARCHITECTURES):
+    """Return {'clang': [...], 'ld.lld': [...], 'llvm-objcopy': [...], 'zig': bool}.
+
+    Falls back to `zig` / `ziglang` both when system LLVM tools are missing AND when system
+    `clang` cannot compile the required RV32 architectures (e.g. Apple clang or Debian clang-14).
+    """
     sys_tools = {t: shutil.which(t) for t in need}
     if all(sys_tools.values()):
+        if 'clang' in need and architectures:
+            failure = probe_clang([sys_tools['clang']], False, architectures)
+            if failure is not None:
+                zig = _zig_prefix()
+                if zig:
+                    return _zig_tools(zig, need)
+                raise SystemExit(_clang_error([sys_tools['clang']], failure))
         res = {t: [p] for t, p in sys_tools.items()}
         res['zig'] = False
         return res
     zig = _zig_prefix()
     if zig:
-        mapping = {
-            'clang': [*zig, 'cc'],
-            'ld.lld': [*zig, 'ld.lld'],
-            'llvm-objcopy': [*zig, 'objcopy'],
-        }
-        res = {t: mapping[t] for t in need}
-        res['zig'] = True
-        return res
+        return _zig_tools(zig, need)
+    if 'clang' in need and sys_tools.get('clang') and architectures:
+        failure = probe_clang([sys_tools['clang']], False, architectures)
+        if failure is not None:
+            raise SystemExit(_clang_error([sys_tools['clang']], failure))
     missing = [t for t, p in sys_tools.items() if not p]
     raise SystemExit('the firmware build needs ' + ', '.join(missing) + ' (or zig / ziglang)')
+
+
+def _zig_tools(zig, need):
+    mapping = {
+        'clang': [*zig, 'cc'],
+        'ld.lld': [*zig, 'ld.lld'],
+        'llvm-objcopy': [*zig, 'objcopy'],
+    }
+    res = {t: mapping[t] for t in need}
+    res['zig'] = True
+    return res
 
 
 def adapt_cflags(flags, is_zig):

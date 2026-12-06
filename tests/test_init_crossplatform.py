@@ -340,6 +340,23 @@ class ProvisionCrossPlatformTest(unittest.TestCase):
                 provision.build(self.unit, self.pub_key, self.dropbear_key,
                                 generic=self.generic, tools=self.tmp / 'no-tools')
 
+    def test_macos_prefers_container_and_guards_case_insensitive_apfs(self):
+        with mock.patch.object(provision.sys, 'platform', 'darwin'):
+            self.assertIsNone(provision._find_native_tools(self.tmp / 'no-tools'))
+            with mock.patch.object(provision, '_container_engine', return_value=None), \
+                    mock.patch.object(provision.shutil, 'which', side_effect=lambda x: f'/opt/homebrew/bin/{x}'), \
+                    mock.patch.object(provision, '_supports_zstd', return_value=True), \
+                    mock.patch.object(provision, '_is_case_sensitive', return_value=False):
+                with self.assertRaisesRegex(provision.ProvisionError, 'case-insensitive macOS APFS'):
+                    provision.build(self.unit, self.pub_key, self.dropbear_key,
+                                    generic=self.generic, tools=self.tmp / 'no-tools')
+
+    def test_known_hosts_written_with_lf_only(self):
+        provision.write_known_hosts(self.unit, 'ssh-ed25519 AAAA', ('192.168.1.1', '10.77.0.1'))
+        raw = (self.unit / provision.KNOWN_HOSTS).read_bytes()
+        self.assertNotIn(b'\r\n', raw)
+        self.assertEqual(raw, b'192.168.1.1 ssh-ed25519 AAAA\n10.77.0.1 ssh-ed25519 AAAA\n')
+
 
 class InstallPyCliTest(unittest.TestCase):
     def test_install_py_has_pep723_and_list_ports(self):

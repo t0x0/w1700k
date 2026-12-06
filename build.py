@@ -46,12 +46,14 @@ built there, and what was built is copied back to where a Linux build leaves it.
 --docker runs every target in the container, also on Linux; --native never uses one.
 """
 import argparse
+import errno
 import filecmp
 import hashlib
 import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -157,9 +159,28 @@ def run(command, env=None):
         raise Failed(f'{script} {" ".join(args)}'.strip() + f' failed ({result.returncode})')
 
 
+def _rmtree(path):
+    """Remove a directory tree (or file/symlink), clearing read-only bits on Windows."""
+    path = Path(path)
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+
+    def _on_error(func, target, _exc):
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0))
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_error)
+    else:
+        shutil.rmtree(path, onerror=_on_error)
+
+
 def remove(paths):
     for path in paths:
-        shutil.rmtree(ROOT / path, ignore_errors=True)
+        _rmtree(ROOT / path)
 
 
 def build(targets, env, with_tx=False):
@@ -186,17 +207,25 @@ def mirror(source, target, skip=OUTPUT_DIRS):
     for folder, folders, files in os.walk(source):
         folders[:] = sorted(name for name in folders if name not in skip)
         relative = Path(folder).relative_to(source)
-        (target / relative).mkdir(parents=True, exist_ok=True)
+        dest_dir = target / relative
+        if dest_dir.is_symlink() or (dest_dir.exists() and not dest_dir.is_dir()):
+            dest_dir.unlink()
+        dest_dir.mkdir(parents=True, exist_ok=True)
         for name in files:
-            here, there = Path(folder) / name, target / relative / name
+            here, there = Path(folder) / name, dest_dir / name
             wanted.add(relative / name)
             if here.is_symlink():
                 link = os.readlink(here)
                 if not there.is_symlink() or os.readlink(there) != link:
-                    there.unlink(missing_ok=True)
+                    if there.is_dir() and not there.is_symlink():
+                        _rmtree(there)
+                    else:
+                        there.unlink(missing_ok=True)
                     os.symlink(link, there)
                     copied += 1
                 continue
+            if there.is_dir() and not there.is_symlink():
+                _rmtree(there)
             before, after = here.stat(), there.stat() if there.is_file() and not there.is_symlink() else None
             # times to two seconds: what a FAT or a network share keeps; when size and
             # mtime both match, fall back to content comparison so same-size edits (e.g.
@@ -217,6 +246,11 @@ def mirror(source, target, skip=OUTPUT_DIRS):
         relative = Path(folder).relative_to(target)
         if any(part in skip for part in relative.parts):
             continue
+        for name in folders:
+            candidate = Path(folder) / name
+            if candidate.is_symlink() and (relative / name) not in wanted:
+                candidate.unlink()
+                removed += 1
         for name in files:
             if relative / name not in wanted:
                 (Path(folder) / name).unlink()
@@ -240,20 +274,35 @@ def export(built, checkout, artifacts=ARTIFACTS):
                 there = checkout / path.relative_to(built)
                 there.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, there)
-                shutil.copymode(path, there)
+                try:
+                    shutil.copymode(path, there)
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.EACCES, getattr(errno, 'ENOTSUP', errno.EPERM)):
+                        raise
                 out.append(path.relative_to(built))
     return out
 
 
 # ---- outside: start the container ------------------------------------------------------------
 
-def engine():
-    """The container program: W1700K_CONTAINER_ENGINE, else docker, else podman."""
+def _find_engine():
     for name in filter(None, (os.environ.get('W1700K_CONTAINER_ENGINE'), 'docker', 'podman')):
         if shutil.which(name):
             return name
+    return None
+
+
+def engine():
+    """The container program: W1700K_CONTAINER_ENGINE, else docker, else podman."""
+    found = _find_engine()
+    if found:
+        return found
     raise Failed('these targets build on Linux only, and neither docker nor podman is here to give them one: '
                  'install Docker Desktop (or Podman), or run this under WSL')
+
+
+def _is_podman(tool):
+    return 'podman' in Path(tool).name.lower()
 
 
 def image_tag():
@@ -261,15 +310,21 @@ def image_tag():
     return f'{IMAGE}:{hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:12]}'
 
 
-def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False):
+def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False, userns=None):
     """The command that runs `targets` in the container."""
     command = [tool, 'run', '--rm', '--init', '-v', f'{ROOT}:{INSIDE_SOURCE}', '-v', f'{VOLUME}:{INSIDE_WORK}',
                '-e', f'HOME={INSIDE_WORK}/home']
     if interactive:
         command.append('-t')
-    if posix_user is not None:                  # what it writes back is then the user's, not root's
+    if userns:
+        command += [f'--userns={userns}']
+    elif posix_user is not None:                # what it writes back is then the user's, not root's
         command += ['--user', posix_user]
-    for name in ('JOBS', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'WARNINGS', 'W1700K_UNIT', 'SOURCE_DATE_EPOCH'):
+    forward = ['JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
+               'W1700K_UNIT', 'W1700K_OPENWRT_GIT', 'SOURCE_DATE_EPOCH']
+    if platform.system() == 'Linux':
+        forward += ['CC', 'CXX']
+    for name in forward:
         if name in os.environ:
             command += ['-e', name]
     command += [image_tag(), 'python3', f'{INSIDE_SOURCE}/build.py', '--inside']
@@ -291,8 +346,14 @@ def in_container(targets, jobs, with_tx=False):
         print(f'build.py: making the build image {tag} (once per Dockerfile)', flush=True)
         if subprocess.run([tool, 'build', '-t', tag, '-f', str(DOCKERFILE), str(DOCKERFILE.parent)]).returncode:
             raise Failed('the build image could not be made')
-    user = f'{os.getuid()}:{os.getgid()}' if hasattr(os, 'getuid') and platform.system() == 'Linux' else None
-    command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx)
+    user = None
+    userns = None
+    if hasattr(os, 'getuid') and platform.system() == 'Linux':
+        if _is_podman(tool) and os.getuid() != 0:
+            userns = 'keep-id'
+        else:
+            user = f'{os.getuid()}:{os.getgid()}'
+    command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx, userns=userns)
     if subprocess.run(command).returncode:
         raise Failed('the build in the container failed')
 
@@ -359,10 +420,13 @@ def main(argv=None):
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:
             # the container's tree is build output too
-            tool = engine() if args.docker else next(filter(shutil.which, ('docker', 'podman')), None)
+            tool = engine() if args.docker else _find_engine()
             if tool and volume_exists(tool):
                 if 'distclean' in cleaning:
-                    subprocess.run([tool, 'volume', 'rm', '-f', VOLUME], capture_output=True)
+                    rm = subprocess.run([tool, 'volume', 'rm', '-f', VOLUME], capture_output=True, text=True,
+                                        encoding='utf-8', errors='replace')
+                    if rm.returncode:
+                        raise Failed(f'could not remove container volume {VOLUME}: {(rm.stderr or rm.stdout).strip()}')
                 else:
                     in_container(['clean'], args.jobs, with_tx=with_tx)
             contained = [t for t in contained if t not in cleaning]

@@ -40,21 +40,10 @@ ARCHITECTURES = (('rv32ima_zicsr', 'ilp32'), ('rv32imaf_zicsr_zifencei', 'ilp32f
 def check_clang():
     """Say what is wrong with a clang that cannot build the firmware, before it fails on the
     first file with a message that does not."""
-    import tempfile
-    tools = toolchain.find_tools(('clang',))
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp, 'probe.c')
-        obj = Path(tmp, 'probe.o')
-        src.write_text('int _probe(void) { return 0; }\n')
-        for march, mabi in ARCHITECTURES:
-            flags = toolchain.adapt_cflags(['--target=riscv32', f'-march={march}', f'-mabi={mabi}'], tools['zig'])
-            probe = subprocess.run([*tools['clang'], *flags, '-c', str(src), '-o', str(obj)],
-                                   capture_output=True, text=True)
-            if probe.returncode:
-                version = subprocess.run([*tools['clang'], '--version'], capture_output=True, text=True).stdout.splitlines()[:1]
-                raise SystemExit(f'firmware/build.py: the firmware needs clang 17 or newer, with its RISC-V target, and '
-                                 f'{" ".join(tools["clang"])} ({"".join(version) or "which does not say its version"}) '
-                                 f'does not compile for {march}:\n{probe.stderr.strip()}')
+    tools = toolchain.find_tools(('clang', 'ld.lld', 'llvm-objcopy'), ARCHITECTURES)
+    failure = toolchain.probe_clang(tools['clang'], tools['zig'], ARCHITECTURES)
+    if failure is not None:
+        raise SystemExit(toolchain._clang_error(tools['clang'], failure))
 
 
 def _entry(role, name, data, flags=()):
@@ -66,10 +55,10 @@ def build(out, with_tx=False):
     # The ROM the set is for: the host loads it onto no other (rom_patch/patch.py).
     manifest = {'schema': SCHEMA, 'rom': {'base': patch.ROM_BASE, 'size': patch.ROM_BYTES, 'sha256': list(patch.ROM_SHA256)},
                 'containers': []}
-    for role, name, data, flags in [('patch', 'w1700k_rom_patch.bin', patch.build_own(), ())] + own.build(with_tx=with_tx):
+    for role, name, data, flags in [('patch', 'w1700k_rom_patch.bin', patch.build_own(), ())] + own.build(with_tx=with_tx, out_dir=out):
         (out / name).write_bytes(data)
         manifest['containers'].append(_entry(role, name, data, flags))
-    (out / 'firmware.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (out / 'firmware.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8', newline='\n')
     return manifest
 
 
