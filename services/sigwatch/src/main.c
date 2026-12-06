@@ -39,22 +39,31 @@ static int run_pcap_replay(struct sw_engine *e, const char *path)
 		fprintf(stderr, "w1700k-sigwatchd: cannot open %s\n", path);
 		return 1;
 	}
+	uint8_t *buf = malloc(16384);
+	char *out = malloc(65536);
+
+	if (!buf || !out) {
+		free(buf);
+		free(out);
+		fclose(f);
+		return 1;
+	}
 	struct sw_wifi_parser parser;
-	uint8_t buf[16384];
 	size_t n;
 
 	sw_wifi_parser_init(&parser);
-	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+	while ((n = fread(buf, 1, 16384, f)) > 0)
 		sw_wifi_parser_feed(&parser, e, buf, n);
 	sw_wifi_parser_free(&parser);
 	fclose(f);
 
-	char out[65536];
 	struct sw_sb sb;
 
-	sw_sb_init(&sb, out, sizeof(out));
+	sw_sb_init(&sb, out, 65536);
 	sw_json_status(e, &sb, "replay", path, "none", "none", 0);
 	puts(sb.buf);
+	free(buf);
+	free(out);
 	return 0;
 }
 
@@ -71,6 +80,7 @@ int main(int argc, char **argv)
 	int dfs_dwell = 500;
 	const char *rules_path = "/durable/sigwatch/rules.jsonl";
 	const char *status_path = "/run/w1700k-sigwatch/status.json";
+	const char *esb_status_path = SW_DEFAULT_ESB_STATUS;
 	const char *pcap_replay = NULL;
 	int enable_wifi = 1, enable_ble = 1, enable_dfs = 1;
 
@@ -105,6 +115,8 @@ int main(int argc, char **argv)
 			rules_path = argv[++i];
 		} else if (!strcmp(a, "--status") && i + 1 < argc) {
 			status_path = argv[++i];
+		} else if (!strcmp(a, "--esb-status") && i + 1 < argc) {
+			esb_status_path = argv[++i];
 		} else if (!strcmp(a, "--pcap-replay") && i + 1 < argc) {
 			pcap_replay = argv[++i];
 		} else {
@@ -122,6 +134,7 @@ int main(int argc, char **argv)
 	if (!engine)
 		return 1;
 	sw_engine_init(engine, rules_path);
+	sw_audit_set_esb_status_path(engine, esb_status_path);
 
 	if (pcap_replay) {
 		int rc = run_pcap_replay(engine, pcap_replay);

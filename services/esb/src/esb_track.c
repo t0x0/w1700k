@@ -43,6 +43,10 @@ struct esb_device {
 	int last_payload_len;
 	uint8_t last_payload[ESB_PAYLOAD_MAX];
 	uint16_t plen_hits[ESB_PAYLOAD_MAX + 1];
+	int hid_detected;
+	int hid_unencrypted;
+	int mousejack_exposure;
+	char hid_vendor[24];
 };
 
 #define TRACK_HTAB_SIZE 2048
@@ -133,6 +137,80 @@ static int popcount64(uint64_t x)
 		c++;
 	}
 	return c;
+}
+
+/* 100% passive wireless HID / MouseJack exposure classifier (receive-only; zero TX).
+ * Requires strict vendor frame length + checksum validation so non-HID telemetry never false-triggers. */
+void esb_classify_hid(const struct esb_packet *p, int rate_bps, struct esb_hid_info *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->vendor = "";
+	if (!p || p->kind != ESB_ENHANCED || p->addr_len != 5 || p->payload_len < 5 ||
+	    p->payload_len > ESB_PAYLOAD_MAX)
+		return;
+
+	const uint8_t *b = p->payload;
+	int len = p->payload_len;
+
+	/* Two's-complement checksum (Logitech Unifying / compatible nRF24 HID): sum(all bytes) & 0xFF == 0 */
+	uint8_t sum = 0;
+
+	for (int i = 0; i < len; i++)
+		sum = (uint8_t)(sum + b[i]);
+
+	if (sum == 0) {
+		uint8_t ftype = b[1];
+
+		if (rate_bps == 2000000) {
+			if ((len == 10 && (ftype == 0xC1 || ftype == 0xC2)) || (len == 22 && ftype == 0xC3)) {
+				out->detected = 1;
+				out->unencrypted = 1;
+				out->mousejack_exposure = 1;
+				out->vendor = "Logitech-Unifying";
+				return;
+			}
+			if (len == 22 && ftype == 0xD3) {
+				/* AES-128 encrypted Logitech Unifying keyboard report */
+				out->detected = 1;
+				out->unencrypted = 0;
+				out->mousejack_exposure = 0;
+				out->vendor = "Logitech-Unifying";
+				return;
+			}
+			if ((len == 5 && ftype == 0x40) || (len == 10 && ftype == 0x4F)) {
+				/* Logitech Unifying keep-alive / link control frame */
+				out->detected = 1;
+				out->unencrypted = 0;
+				out->mousejack_exposure = 0;
+				out->vendor = "Logitech-Unifying";
+				return;
+			}
+		} else if (rate_bps == 1000000 && (len == 10 || len == 11) &&
+			   b[0] == 0x00 && (ftype == 0xC1 || ftype == 0xC2)) {
+			out->detected = 1;
+			out->unencrypted = 1;
+			out->mousejack_exposure = 1;
+			out->vendor = "nRF24-HID";
+			return;
+		}
+	}
+
+	/* Microsoft 2.4 GHz unencrypted wireless HID (2 Mbps, 16..19 bytes, XOR-0xFF checksum) */
+	if (rate_bps == 2000000 && len >= 16 && len <= 19 &&
+	    (b[0] == 0x0A || b[0] == 0x08) && (b[1] == 0x78 || b[1] == 0x38 || b[1] == 0x90)) {
+		uint8_t x = 0;
+
+		for (int i = 0; i < len; i++)
+			x ^= b[i];
+		if (x == 0xFF) {
+			out->detected = 1;
+			out->unencrypted = 1;
+			out->mousejack_exposure = 1;
+			out->vendor = "Microsoft-HID";
+		}
+	}
 }
 
 /* Detect 1..7 bit preamble-shifted shadows of an active confirmed device's [preamble || addr]
@@ -374,6 +452,23 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 	    d->plen_hits[p->payload_len] < UINT16_MAX)
 		d->plen_hits[p->payload_len]++;
 
+	struct esb_hid_info hi;
+
+	esb_classify_hid(p, m->rate_bps, &hi);
+	if (hi.detected) {
+		d->hid_detected = 1;
+		if (hi.vendor && hi.vendor[0]) {
+			struct esb_sb vsb;
+
+			esb_sb_init(&vsb, d->hid_vendor, sizeof(d->hid_vendor));
+			esb_sb_puts(&vsb, hi.vendor);
+		}
+		if (hi.unencrypted)
+			d->hid_unencrypted = 1;
+		if (hi.mousejack_exposure)
+			d->mousejack_exposure = 1;
+	}
+
 	int need = ((p->kind == ESB_ENHANCED || p->kind == ESB_EXT9) && p->crc_len == 2 && p->addr_len >= 4)
 			   ? t->cfg.confirm_crc16
 			   : t->cfg.confirm_other;
@@ -453,6 +548,34 @@ void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_dev
 		*total_devs = tot;
 	if (confirmed_devs)
 		*confirmed_devs = conf;
+}
+
+void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs, int *mousejack_devs)
+{
+	int hid = 0, unenc = 0, mj = 0;
+
+	if (t) {
+		pthread_mutex_lock(&t->lock);
+		for (int i = 0; i < ESB_TRACK_MAX; i++) {
+			const struct esb_device *d = &t->devs[i];
+
+			if (!d->used || !d->confirmed)
+				continue;
+			if (d->hid_detected)
+				hid++;
+			if (d->hid_unencrypted)
+				unenc++;
+			if (d->mousejack_exposure)
+				mj++;
+		}
+		pthread_mutex_unlock(&t->lock);
+	}
+	if (hid_devs)
+		*hid_devs = hid;
+	if (unenc_devs)
+		*unenc_devs = unenc;
+	if (mousejack_devs)
+		*mousejack_devs = mj;
 }
 
 static void sb_put_hex(struct esb_sb *sb, const uint8_t *bytes, int len)
@@ -590,6 +713,13 @@ int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *b
 		if (d->has_fix)
 			esb_sb_printf(&isb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
 				      d->fix.lat, d->fix.lon, d->fix.alt_m);
+		esb_sb_printf(&isb, ",\"hid_unencrypted\":%s,\"mousejack_exposure\":%s",
+			      d->hid_unencrypted ? "true" : "false",
+			      d->mousejack_exposure ? "true" : "false");
+		if (d->hid_detected && d->hid_vendor[0]) {
+			esb_sb_puts(&isb, ",\"hid_vendor\":");
+			esb_sb_put_json_str(&isb, d->hid_vendor);
+		}
 		if (keep_payload && d->last_payload_len > 0) {
 			esb_sb_puts(&isb, ",\"last_payload\":");
 			sb_put_hex(&isb, d->last_payload, d->last_payload_len);
@@ -652,6 +782,18 @@ int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int
 	if (m->has_fix)
 		esb_sb_printf(&sb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
 			      m->fix.lat, m->fix.lon, m->fix.alt_m);
+	{
+		struct esb_hid_info hi;
+
+		esb_classify_hid(p, m->rate_bps, &hi);
+		esb_sb_printf(&sb, ",\"hid_unencrypted\":%s,\"mousejack_exposure\":%s",
+			      hi.unencrypted ? "true" : "false",
+			      hi.mousejack_exposure ? "true" : "false");
+		if (hi.detected && hi.vendor && hi.vendor[0]) {
+			esb_sb_puts(&sb, ",\"hid_vendor\":");
+			esb_sb_put_json_str(&sb, hi.vendor);
+		}
+	}
 	if (include_payload && p->payload_len > 0) {
 		esb_sb_puts(&sb, ",\"payload\":");
 		sb_put_hex(&sb, p->payload, p->payload_len);

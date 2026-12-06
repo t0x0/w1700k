@@ -280,6 +280,15 @@ struct esb_rx_meta {
 	int aoa_mirror_ambiguous;
 };
 
+struct esb_hid_info {
+	int detected;			/* 1 if packet matches known wireless HID signature */
+	int unencrypted;		/* 1 if unencrypted HID report (plain keystroke / mouse) */
+	int mousejack_exposure;		/* 1 if passive MouseJack exposure indicator (receive-only) */
+	const char *vendor;		/* "Logitech-Unifying", "Microsoft-HID", "nRF24-HID", or "" */
+};
+
+void esb_classify_hid(const struct esb_packet *p, int rate_bps, struct esb_hid_info *out);
+
 struct esb_tracker;
 
 void esb_track_cfg_default(struct esb_track_cfg *cfg);
@@ -292,6 +301,7 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps);
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
+void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs, int *mousejack_devs);
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
@@ -344,6 +354,7 @@ struct esb_pipe_stats {
 	uint64_t packets, packets_confirmed, duplicates;
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
+	int hid_devices, hid_unencrypted, mousejack_exposed;
 	int tracking, tracked_channels;
 	uint64_t ddc_fast, ddc_mrc, ddc_batched;
 	float floor_dbfs[ESB_NCHAN];

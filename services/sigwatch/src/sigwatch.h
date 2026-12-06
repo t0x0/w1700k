@@ -19,6 +19,8 @@
 #define SW_MAX_SPAM_MACS 64
 #define SW_MAX_DFS_EVENTS 128
 #define SW_DFS_PRI_WIN 32
+#define SW_MAX_AUDIT_APS 256
+#define SW_DEFAULT_ESB_STATUS "/run/w1700k-esb/status.json"
 
 enum sw_band {
 	SW_BAND_2G = 0,
@@ -45,8 +47,63 @@ enum sw_cat {
 	SW_CAT_RF_ATTACK = 7,
 	SW_CAT_WATCHLIST = 8,
 	SW_CAT_DFS_RADAR = 9,
-	SW_CAT_COUNT = 10,
+	SW_CAT_EVIL_TWIN = 10,
+	SW_CAT_COUNT = 11,
 };
+
+/* Passive 802.11 Wi-Fi security posture classification */
+enum sw_sec_class {
+	SW_SEC_UNKNOWN = 0,
+	SW_SEC_OPEN = 1,
+	SW_SEC_WEP = 2,
+	SW_SEC_WPA1_TKIP = 3,
+	SW_SEC_WPA2_PSK = 4,
+	SW_SEC_WPA2_ENT = 5,
+	SW_SEC_WPA3_TRANS = 6,
+	SW_SEC_WPA3_SAE = 7,
+	SW_SEC_OWE = 8,
+};
+
+/* 802.11w Protected Management Frames (PMF) capability */
+enum sw_pmf_mode {
+	SW_PMF_DISABLED = 0,
+	SW_PMF_CAPABLE = 1,
+	SW_PMF_REQUIRED = 2,
+};
+
+/* Cipher & AKM suite bitmasks */
+#define SW_CIPH_WEP   (1u << 0)
+#define SW_CIPH_TKIP  (1u << 1)
+#define SW_CIPH_CCMP  (1u << 2)
+#define SW_CIPH_GCMP  (1u << 3)
+
+#define SW_AKM_EAP    (1u << 0)
+#define SW_AKM_PSK    (1u << 1)
+#define SW_AKM_SAE    (1u << 2)
+#define SW_AKM_OWE    (1u << 3)
+#define SW_AKM_SUITEB (1u << 4)
+
+/* Security posture flags */
+#define SW_AUDIT_FLAG_PRIVACY          (1u << 0)
+#define SW_AUDIT_FLAG_RSN              (1u << 1)
+#define SW_AUDIT_FLAG_WPA1             (1u << 2)
+#define SW_AUDIT_FLAG_WPS              (1u << 3)
+#define SW_AUDIT_FLAG_WPS_LOCKED       (1u << 4)
+#define SW_AUDIT_FLAG_TKIP             (1u << 5)
+#define SW_AUDIT_FLAG_LEGACY_DOWNGRADE (1u << 6)
+#define SW_AUDIT_FLAG_WEP              (1u << 7)
+#define SW_AUDIT_FLAG_OPEN             (1u << 8)
+#define SW_AUDIT_FLAG_NO_PMF           (1u << 9)
+
+/* Evil-Twin / Spoofed-MAC physical-layer anomaly evidence flags */
+#define SW_ET_EVID_TSF_RESET    (1u << 0)
+#define SW_ET_EVID_TSF_JUMP     (1u << 1)
+#define SW_ET_EVID_SEC_MISMATCH (1u << 2)
+#define SW_ET_EVID_CHAN_JUMP    (1u << 3)
+#define SW_ET_EVID_RSSI_SPLIT   (1u << 4)
+#define SW_ET_EVID_BI_MISMATCH  (1u << 5)
+#define SW_ET_EVID_SEQ_ANOMALY  (1u << 6)
+#define SW_ET_EVID_RF_CSI_DELTA (1u << 7)
 
 enum sw_threat_level {
 	SW_THREAT_CLEAR = 0,
@@ -119,6 +176,20 @@ struct sw_wifi_frame {
 	uint8_t channel;
 	int8_t rssi_dbm;
 	uint8_t subtype;		/* 802.11 mgmt subtype: 0x04 probe req, 0x05 resp, 0x08 beacon, 0x0a disassoc, 0x0c deauth, 0x0d action */
+	uint8_t has_seq;
+	uint16_t seq_num;		/* 12-bit 802.11 MAC sequence number */
+	uint8_t has_ap_meta;		/* 1 for Beacon (0x08) / ProbeResp (0x05) with fixed params */
+	uint64_t tsf_us;		/* 802.11 TSF timestamp in microseconds */
+	uint16_t beacon_int;		/* Beacon interval in TU (1024 us) */
+	uint16_t cap_info;		/* 802.11 Capability Information bitfield */
+	enum sw_sec_class sec_class;
+	enum sw_pmf_mode pmf;
+	uint16_t cipher_mask;
+	uint16_t akm_mask;
+	uint16_t sec_flags;
+	uint8_t has_rf_fp;		/* Optional physical RF/CSI/CFO fingerprint metadata */
+	float cfo_hz;
+	float csi_delta;		/* Normalized CSI vector distance in [0, 1] */
 	uint8_t sa[6];			/* source address */
 	uint8_t bssid[6];
 	char ssid[36];
@@ -252,6 +323,84 @@ struct sw_probe_state {
 	uint64_t last_alert_ms;
 };
 
+/* Per-BSSID passive Wi-Fi security posture & Evil-Twin physical baseline */
+struct sw_audit_ap {
+	int used;
+	uint8_t bssid[6];
+	char ssid[36];
+	enum sw_band band;
+	uint16_t freq_mhz;
+	uint8_t channel;
+	enum sw_band base_band;
+	uint8_t base_channel;
+	uint16_t base_beacon_int;
+	uint16_t last_beacon_int;
+	enum sw_sec_class sec_class;
+	enum sw_sec_class base_sec_class;
+	enum sw_pmf_mode pmf;
+	uint16_t cipher_mask;
+	uint16_t akm_mask;
+	uint16_t sec_flags;
+	int score;			/* 0..100 per-AP posture score */
+	uint64_t first_seen_ms;
+	uint64_t last_seen_ms;
+	uint32_t frames;
+	uint32_t beacons;
+	/* Physical-layer Evil-Twin baseline */
+	uint8_t has_tsf;
+	uint64_t last_tsf_us;
+	uint64_t last_tsf_ms;
+	uint32_t tsf_resets;
+	uint8_t has_seq;
+	uint16_t last_seq;
+	uint64_t last_seq_ms;
+	int8_t rssi_last;
+	int8_t rssi_min;
+	int8_t rssi_max;
+	float rssi_ema;
+	uint32_t rssi_samples;
+	uint8_t has_cfo;
+	float base_cfo_hz;
+	float max_cfo_delta_hz;
+	float max_csi_delta;
+	uint32_t et_evidence;		/* SW_ET_EVID_* bitmask */
+	int et_confidence;		/* 0..100 */
+	int et_flagged;
+	uint64_t et_last_alert_ms;
+};
+
+/* Passive ESB HID / MouseJack summary ingested from local ESB status JSON */
+struct sw_esb_audit {
+	int available;
+	uint64_t updated_ms;
+	int hid_devices;
+	int unencrypted_devices;
+	int mousejack_exposed;
+};
+
+/* Aggregated environment posture summary */
+struct sw_audit_summary {
+	int score;			/* 0..100 */
+	char grade[4];			/* "A", "B", "C", "D", "F", or "N/A" */
+	int audited_aps;
+	int open_aps;
+	int wep_aps;
+	int wpa1_tkip_aps;
+	int wpa2_psk_aps;
+	int wpa2_ent_aps;
+	int wpa3_trans_aps;
+	int wpa3_sae_aps;
+	int owe_aps;
+	int pmf_required_aps;
+	int pmf_capable_aps;
+	int pmf_disabled_aps;
+	int wps_aps;
+	int tkip_aps;
+	int weak_aps;
+	int evil_twin_aps;
+	struct sw_esb_audit esb;
+};
+
 struct sw_engine_stats {
 	uint64_t wifi_frames;
 	uint64_t wifi_2g;
@@ -359,6 +508,11 @@ struct sw_engine {
 	int dfs_hist_count;
 	uint64_t dfs_last_radar_ms;
 	uint16_t dfs_last_radar_freq;
+
+	/* Passive wireless security posture & Evil-Twin audit state (audit.c) */
+	struct sw_audit_ap audit_aps[SW_MAX_AUDIT_APS];
+	struct sw_esb_audit esb_audit;
+	char esb_status_path[256];
 };
 
 /* Helpers */
@@ -400,6 +554,26 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only);
 void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq);
 void sw_json_rules(struct sw_engine *e, struct sw_sb *sb);
 void sw_json_dfs(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq);
+void sw_json_audit(struct sw_engine *e, struct sw_sb *sb);
+void sw_json_snapshot(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
+		      const char *wifi_src, const char *ble_dev, const char *dfs_dev, int sse_clients);
+
+/* Passive Security Posture & Evil-Twin Auditor (audit.c) */
+const char *sw_sec_name(enum sw_sec_class c);
+const char *sw_pmf_name(enum sw_pmf_mode p);
+const char *sw_risk_name(int score);
+void sw_audit_classify_wifi_frame(struct sw_wifi_frame *f);
+int sw_audit_score_ap(const struct sw_audit_ap *ap);
+void sw_audit_clear_locked(struct sw_engine *e);
+void sw_audit_on_wifi_locked(struct sw_engine *e, const struct sw_wifi_frame *f, struct sw_sighting *s);
+void sw_audit_compute_summary_locked(const struct sw_engine *e, struct sw_audit_summary *out);
+void sw_audit_set_esb_status_path(struct sw_engine *e, const char *path);
+int sw_audit_ingest_esb_json(struct sw_engine *e, const char *json, uint64_t now_ms);
+void sw_audit_poll_esb_status(struct sw_engine *e, uint64_t now_ms);
+void sw_engine_record_audit_alert_locked(struct sw_engine *e, struct sw_sighting *s,
+					 const struct sw_wifi_frame *f, enum sw_cat cat,
+					 enum sw_tier tier, int weight, const char *rule_id,
+					 const char *rule_name, const char *detail);
 
 /* ASTM F3411 / OpenDroneID decoder (rid.c) */
 int sw_rid_parse_msg(const uint8_t *msg, size_t len, struct sw_remote_id *out, const char *transport);

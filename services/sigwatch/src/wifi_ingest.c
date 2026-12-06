@@ -27,6 +27,174 @@ static uint32_t rd_le32(const uint8_t *p)
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint64_t rd_le64(const uint8_t *p)
+{
+	return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+
+static uint16_t cipher_suite_bit(const uint8_t s[4])
+{
+	/* Standard 802.11i OUI 00:0F:AC or WPA1 OUI 00:50:F2 */
+	int std_oui = (s[0] == 0x00 && s[1] == 0x0f && s[2] == 0xac);
+	int wpa_oui = (s[0] == 0x00 && s[1] == 0x50 && s[2] == 0xf2);
+
+	if (!std_oui && !wpa_oui)
+		return 0;
+	switch (s[3]) {
+	case 1:
+	case 5:
+		return SW_CIPH_WEP;
+	case 2:
+		return SW_CIPH_TKIP;
+	case 4:
+	case 10:
+		return SW_CIPH_CCMP;
+	case 8:
+	case 9:
+		return SW_CIPH_GCMP;
+	default:
+		return 0;
+	}
+}
+
+static uint16_t akm_suite_bit(const uint8_t s[4])
+{
+	int std_oui = (s[0] == 0x00 && s[1] == 0x0f && s[2] == 0xac);
+	int wpa_oui = (s[0] == 0x00 && s[1] == 0x50 && s[2] == 0xf2);
+
+	if (!std_oui && !wpa_oui)
+		return 0;
+	switch (s[3]) {
+	case 1:
+	case 3:
+	case 5:
+		return SW_AKM_EAP;
+	case 2:
+	case 4:
+	case 6:
+		return SW_AKM_PSK;
+	case 8:
+	case 9:
+	case 24:
+		return SW_AKM_SAE;
+	case 18:
+		return SW_AKM_OWE;
+	case 11:
+	case 12:
+	case 13:
+		return SW_AKM_SUITEB | SW_AKM_EAP;
+	default:
+		return 0;
+	}
+}
+
+/* Strictly bounds-checked 802.11i RSN IE (ID 48) parser */
+static void parse_rsn_ie(const uint8_t *d, size_t len, struct sw_wifi_frame *out)
+{
+	if (len < 2 || rd_le16(d) != 1u)
+		return;
+	out->sec_flags |= SW_AUDIT_FLAG_RSN;
+	size_t pos = 2;
+
+	if (pos + 4 > len)
+		return;
+	out->cipher_mask |= cipher_suite_bit(d + pos);
+	pos += 4;
+
+	if (pos + 2 > len)
+		return;
+	uint16_t pw_cnt = rd_le16(d + pos);
+
+	pos += 2;
+	if ((size_t)pw_cnt > (len - pos) / 4u)
+		return;
+	for (uint16_t i = 0; i < pw_cnt; i++) {
+		out->cipher_mask |= cipher_suite_bit(d + pos);
+		pos += 4;
+	}
+
+	if (pos + 2 > len)
+		return;
+	uint16_t akm_cnt = rd_le16(d + pos);
+
+	pos += 2;
+	if ((size_t)akm_cnt > (len - pos) / 4u)
+		return;
+	for (uint16_t i = 0; i < akm_cnt; i++) {
+		out->akm_mask |= akm_suite_bit(d + pos);
+		pos += 4;
+	}
+
+	if (pos + 2 <= len) {
+		uint16_t caps = rd_le16(d + pos);
+		int mfpr = (caps & 0x0040u) != 0;
+		int mfpc = (caps & 0x0080u) != 0;
+
+		if (mfpr)
+			out->pmf = SW_PMF_REQUIRED;
+		else if (mfpc && out->pmf < SW_PMF_CAPABLE)
+			out->pmf = SW_PMF_CAPABLE;
+	}
+}
+
+/* Strictly bounds-checked WPA1 Vendor IE (ID 221, OUI 00:50:F2, type 1) parser */
+static void parse_wpa1_ie(const uint8_t *d, size_t len, struct sw_wifi_frame *out)
+{
+	/* d points after 4-byte OUI+type (starts at 2-byte version) */
+	if (len < 2 || rd_le16(d) != 1u)
+		return;
+	out->sec_flags |= SW_AUDIT_FLAG_WPA1;
+	size_t pos = 2;
+
+	if (pos + 4 > len)
+		return;
+	out->cipher_mask |= cipher_suite_bit(d + pos);
+	pos += 4;
+
+	if (pos + 2 > len)
+		return;
+	uint16_t uc_cnt = rd_le16(d + pos);
+
+	pos += 2;
+	if ((size_t)uc_cnt > (len - pos) / 4u)
+		return;
+	for (uint16_t i = 0; i < uc_cnt; i++) {
+		out->cipher_mask |= cipher_suite_bit(d + pos);
+		pos += 4;
+	}
+
+	if (pos + 2 > len)
+		return;
+	uint16_t akm_cnt = rd_le16(d + pos);
+
+	pos += 2;
+	if ((size_t)akm_cnt > (len - pos) / 4u)
+		return;
+	for (uint16_t i = 0; i < akm_cnt; i++) {
+		out->akm_mask |= akm_suite_bit(d + pos);
+		pos += 4;
+	}
+}
+
+/* Strictly bounds-checked WPS Vendor IE (ID 221, OUI 00:50:F2, type 4) parser */
+static void parse_wps_ie(const uint8_t *d, size_t len, struct sw_wifi_frame *out)
+{
+	out->sec_flags |= SW_AUDIT_FLAG_WPS;
+	size_t pos = 0;
+
+	while (pos + 4 <= len) {
+		uint16_t attr = ((uint16_t)d[pos] << 8) | d[pos + 1];
+		uint16_t alen = ((uint16_t)d[pos + 2] << 8) | d[pos + 3];
+
+		pos += 4;
+		if (pos + alen > len)
+			break;
+		if (attr == 0x1057u && alen >= 1 && d[pos] != 0)
+			out->sec_flags |= SW_AUDIT_FLAG_WPS_LOCKED;
+		pos += alen;
+	}
+}
+
 static enum sw_band freq_to_band(uint16_t freq)
 {
 	if (freq >= 5925)
@@ -243,6 +411,8 @@ int sw_wifi_parse_packet(const uint8_t *pkt, size_t len, uint32_t linktype,
 	out->subtype = subtype;
 	out->band = freq_to_band(out->freq_mhz);
 	out->channel = freq_to_chan(out->freq_mhz);
+	out->seq_num = (uint16_t)(rd_le16(f + 22) >> 4);
+	out->has_seq = 1;
 	memcpy(out->sa, f + 10, 6);
 	memcpy(out->bssid, f + 16, 6);
 
@@ -258,14 +428,23 @@ int sw_wifi_parse_packet(const uint8_t *pkt, size_t len, uint32_t linktype,
 
 	size_t ie_off = 0;
 
-	if (subtype == 0x08 || subtype == 0x05)
+	if (subtype == 0x08 || subtype == 0x05) {
 		ie_off = 24 + 12; /* Beacon / Probe Response: 12-byte fixed params */
-	else if (subtype == 0x04)
+		if (body_end >= ie_off) {
+			out->has_ap_meta = 1;
+			out->tsf_us = rd_le64(f + 24);
+			out->beacon_int = rd_le16(f + 32);
+			out->cap_info = rd_le16(f + 34);
+			if (out->cap_info & 0x0010u)
+				out->sec_flags |= SW_AUDIT_FLAG_PRIVACY;
+		}
+	} else if (subtype == 0x04) {
 		ie_off = 24; /* Probe Request */
-	else if (subtype == 0x0c || subtype == 0x0a)
+	} else if (subtype == 0x0c || subtype == 0x0a) {
 		return 1; /* Deauth / Disassoc */
-	else
+	} else {
 		return 1;
+	}
 
 	size_t pos = ie_off;
 
@@ -291,14 +470,25 @@ int sw_wifi_parse_packet(const uint8_t *pkt, size_t len, uint32_t linktype,
 			out->ssid[o] = '\0';
 		} else if (id == 3 && ilen == 1 && out->channel == 0) {
 			out->channel = f[pos];
-		} else if (id == 221 && ilen >= 5) {
-			/* Vendor Specific IE: check ASTM F3411 OpenDroneID (FA:0B:BC, type 0x0D) */
-			if (f[pos] == 0xfa && f[pos + 1] == 0x0b && f[pos + 2] == 0xbc && f[pos + 3] == 0x0d)
+		} else if (id == 48 && out->has_ap_meta) {
+			/* 802.11i RSN IE */
+			parse_rsn_ie(f + pos, ilen, out);
+		} else if (id == 221 && ilen >= 4) {
+			/* Vendor Specific IEs: OpenDroneID, WPA1, WPS */
+			if (ilen >= 5 && f[pos] == 0xfa && f[pos + 1] == 0x0b && f[pos + 2] == 0xbc && f[pos + 3] == 0x0d) {
 				sw_rid_parse_wifi_ie(f + pos + 4, ilen - 4, &out->rid,
 						     subtype == 0x08 ? "Beacon" : "Probe");
+			} else if (out->has_ap_meta && f[pos] == 0x00 && f[pos + 1] == 0x50 && f[pos + 2] == 0xf2) {
+				if (f[pos + 3] == 0x01 && ilen >= 6)
+					parse_wpa1_ie(f + pos + 4, ilen - 4, out);
+				else if (f[pos + 3] == 0x04)
+					parse_wps_ie(f + pos + 4, ilen - 4, out);
+			}
 		}
 		pos += ilen;
 	}
+	if (out->has_ap_meta)
+		sw_audit_classify_wifi_frame(out);
 	return 1;
 }
 
@@ -489,8 +679,10 @@ static void *wifi_thread_fn(void *arg)
 {
 	struct sw_wifi_thread *wt = arg;
 	struct sw_wifi_parser parser;
-	uint8_t buf[16384];
+	uint8_t *buf = malloc(16384);
 
+	if (!buf)
+		return NULL;
 	sw_wifi_parser_init(&parser);
 	while (!atomic_load(wt->stopping)) {
 		int fd = tcp_connect(wt->host, wt->port);
@@ -516,7 +708,7 @@ static void *wifi_thread_fn(void *arg)
 			}
 			if (r == 0)
 				continue;
-			ssize_t got = recv(fd, buf, sizeof(buf), 0);
+			ssize_t got = recv(fd, buf, 16384, 0);
 
 			if (got <= 0)
 				break;
@@ -528,6 +720,7 @@ static void *wifi_thread_fn(void *arg)
 			usleep(100000);
 	}
 	sw_wifi_parser_free(&parser);
+	free(buf);
 	return NULL;
 }
 

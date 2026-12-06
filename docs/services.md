@@ -143,12 +143,16 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 - **Drone Remote ID (`DRONE_RID`):** ASTM F3411 Wi-Fi NAN / Beacon and BLE Legacy/Extended Remote ID broadcasts.
 - **DFS / Radar Pulses (`DFS_RADAR`):** Independent Band-0 WF4 hardware radar pulse descriptors (`0.4 µs` timestamps, width, power, CSD RSSI) with automatic 5 GHz UNII-2A/2C channel sweep (`5260–5700 MHz`, or pinned frequency), constant-PRI radar burst classification (FCC Types 0–4 / ETSI Types 1–3, `150–5000 µs`, `≥ 4` pulses), and on-demand hardware self-test pulse injection (`RDD1_TOP_5`).
 - **Skimmers, RF Attacks & Custom Rules (`SKIMMER`, `RF_ATTACK`, `WATCHLIST`):** HC-05/06 BLE skimmer patterns, deauth/disassoc floods, Pwnagotchi/Flipper/Marauder anomalies, plus live user-defined watchlist and allowlist rules persisted to `/tmp/w1700k-sigwatch-rules.jsonl`.
+- **100% Passive Wireless Security Posture & Evil-Twin Auditor (`EVIL_TWIN`, `audit.c`):** Strictly receive-only (zero RF transmission / zero probing):
+  - Parses 802.11 Beacon & Probe-Response Capability Info, RSN (IE 48), WPA1 (`00:50:F2:01`), and WPS (`00:50:F2:04`) IEs to classify every observed AP as `OPEN`, `WEP`, `WPA1/TKIP`, `WPA2-PSK`, `WPA2-Enterprise`, `WPA3-Transition`, `WPA3-SAE`, or `OWE`, along with 802.11w PMF (`required` / `capable` / `disabled`), TKIP/legacy downgrade, and WPS flags, computing per-AP and environment posture scores (`0–100`) and letter grades (`A`–`F` / `N/A`).
+  - Tracks per-BSSID physical-layer baselines (TSF monotonicity/resets, beacon interval, channel/band jumps, RSSI distribution, MAC sequence-number interleaving, security IE flips, cross-BSSID SSID security downgrades, and optional RF/CSI/CFO fingerprint deltas) to flag probable spoofed-MAC Evil-Twin APs via `EVIL_TWIN` alerts with concrete evidence arrays and multi-factor confidence scoring.
+  - Passively ingests local `w1700k-esbd` HID exposure summaries (`/run/w1700k-esb/status.json`, configurable via `--esb-status FILE`) to report unencrypted Logitech Unifying / Microsoft / nRF24 HID (`mousejack_exposure`) alongside Wi-Fi posture.
 - **Decaying Threat Score:** Composite Eye Spy threat level with automatic decay (`-1/60 s`) and per-target alert cooldown (`120 s`) to keep the live SSE feed signal-focused.
 
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/sigwatch.conf`)
 
-- `GET /` — Embedded Live Scope, Active Sightings, DFS/RDD Monitor tab, Live Alert Feed, and Rules/Allowlist SPA.
-- `GET /api/status`, `GET /api/sightings`, `GET /api/alerts`, `GET /api/dfs[?since=SEQ]`, `POST /api/dfs` (`{"action":"tune","freq_mhz":0|5260..}` / `{"action":"test_pulse"}`), `GET /api/events` (SSE), `GET /api/rules`, `POST /api/rules`, `POST /api/clear`.
+- `GET /` — Embedded Live Scope, **Posture Audit** tab (with safe DOM rendering and one-click redacted JSON/CSV export), Active Sightings, DFS/RDD Monitor tab, Live Alert Feed, and Rules/Allowlist SPA.
+- `GET /api/status`, `GET /api/audit`, `GET /api/snapshot`, `GET /api/sightings`, `GET /api/alerts`, `GET /api/dfs[?since=SEQ]`, `POST /api/dfs` (`{"action":"tune","freq_mhz":0|5260..}` / `{"action":"test_pulse"}`), `GET /api/events` (SSE), `GET /api/rules`, `POST /api/rules`, `POST /api/clear`.
 - Config keys (`sigwatch.conf`): `SIGWATCH_ENABLE=0`, `SIGWATCH_LISTEN=""`, `SIGWATCH_PORT=57018`, `SIGWATCH_WIFI_HOST=""`, `SIGWATCH_WIFI_PORT=""`, `SIGWATCH_BLE=1`, `SIGWATCH_BLE_DEV=/dev/ttyS1`, `SIGWATCH_BLE_BAUD=115200`, `SIGWATCH_DFS=1`, `SIGWATCH_DFS_DEV=/dev/w1700k-sdr`, `SIGWATCH_DFS_FREQ=0` (`0` = auto-sweep 5 GHz UNII-2A/2C DFS channels), `SIGWATCH_DFS_DWELL=500`, `SIGWATCH_RULES=/tmp/w1700k-sigwatch-rules.jsonl`, `SIGWATCH_EXTRA=""`.
 
 ---
@@ -232,7 +236,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 | --- | --- |
 | `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, live 2-ch AoA Polar Bearing Rose with 0° boresight calibration, confirmed device table (with bearing & coherence), live toggles (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `Gain`, `Filter`), pipeline counters |
 | `TCP@10.77.0.1:57014` & `unix:///tmp/esb.sock` | Classic PCAP stream (`DLT_USER0 = 147`) with 18-byte ESB pseudo-header (`version`, `channel`, `addr_len`, `flags`, `pid`, `rssi`, `noise`, `rate_code`, `crc`, `payload_len`, `addr[5]`, `ext9`) + payload |
-| `GET /api/status`, `GET /api/devices`, `POST /api/control`, `GET\|POST /api/aoa/calibrate`, `GET /events` | JSON status (including `aoa` calibration/estimate block), device list & SSE packet stream (annotated with `bearing_deg`, `mirror_deg`, `phase_deg`, `coherence`, `mirror_ambiguous`), runtime toggles, and 0° boresight / antenna spacing (`d_mm`) calibration |
+| `GET /api/status`, `GET /api/devices`, `POST /api/control`, `GET\|POST /api/aoa/calibrate`, `GET /events` | JSON status (including `aoa` calibration/estimate block and passive `hid_audit` summary), device list & SSE packet stream (annotated with `bearing_deg`, `mirror_deg`, `phase_deg`, `coherence`, `mirror_ambiguous`, plus passive `hid_unencrypted` / `mousejack_exposure` / `hid_vendor` flags), runtime toggles, and 0° boresight / antenna spacing (`d_mm`) calibration |
 
 Load the bundled Wireshark dissector [`services/esb/tools/esb.lua`](../services/esb/tools/esb.lua):
 

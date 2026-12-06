@@ -1584,6 +1584,7 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->ddc_batched = atomic_load_explicit(&p->ddc_batched, memory_order_relaxed);
 
 	esb_track_counts(p->trk, &out->devices_total, &out->devices_confirmed);
+	esb_track_hid_counts(p->trk, &out->hid_devices, &out->hid_unencrypted, &out->mousejack_exposed);
 	for (int c = 0; c < ESB_NCHAN; c++) {
 		out->floor_dbfs[c] = (float)pwr_to_dbfs((double)esb_detect_floor(p->det, c));
 		out->ch_bursts[c] = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);

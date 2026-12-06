@@ -50,6 +50,7 @@ const char *sw_cat_name(enum sw_cat c)
 	case SW_CAT_RF_ATTACK: return "RF_ATTACK";
 	case SW_CAT_WATCHLIST: return "WATCHLIST";
 	case SW_CAT_DFS_RADAR: return "DFS_RADAR";
+	case SW_CAT_EVIL_TWIN: return "EVIL_TWIN";
 	default: return "AMBIENT";
 	}
 }
@@ -66,6 +67,7 @@ enum sw_cat sw_cat_parse(const char *s)
 	if (!strcmp(s, "SKIMMER")) return SW_CAT_SKIMMER;
 	if (!strcmp(s, "RF_ATTACK")) return SW_CAT_RF_ATTACK;
 	if (!strcmp(s, "DFS_RADAR")) return SW_CAT_DFS_RADAR;
+	if (!strcmp(s, "EVIL_TWIN")) return SW_CAT_EVIL_TWIN;
 	return SW_CAT_WATCHLIST;
 }
 
@@ -681,6 +683,23 @@ static void apply_match_locked(struct sw_engine *e, struct sw_sighting *s, uint6
 	}
 }
 
+void sw_engine_record_audit_alert_locked(struct sw_engine *e, struct sw_sighting *s,
+					 const struct sw_wifi_frame *f, enum sw_cat cat,
+					 enum sw_tier tier, int weight, const char *rule_id,
+					 const char *rule_name, const char *detail)
+{
+	if (!e || !f)
+		return;
+	if (s) {
+		apply_match_locked(e, s, f->ts_ms, cat, tier, weight, rule_id, rule_name, detail);
+		return;
+	}
+	if (is_allowlisted_locked(e, f->bssid, f->ssid))
+		return;
+	record_alert_locked(e, f->ts_ms, f->bssid, 0, f->band, f->freq_mhz, f->rssi_dbm,
+			    cat, tier, weight, 1, rule_id, rule_name, detail, &f->gps);
+}
+
 /* Behavioral detector: Flock rapid ascending-channel wildcard probe requests */
 static int check_flock_probe_cadence(struct sw_engine *e, const struct sw_wifi_frame *f)
 {
@@ -880,6 +899,10 @@ void sw_engine_on_wifi(struct sw_engine *e, const struct sw_wifi_frame *f)
 				   "alpr-probe-cadence", "Flock-like Ascending Wildcard Probe Sweep",
 				   "Rapid ascending-channel empty-SSID probe cadence");
 	}
+
+	/* 4. 100% Passive Wi-Fi Security Posture & Evil-Twin RF-CSI Audit */
+	if (f->has_ap_meta)
+		sw_audit_on_wifi_locked(e, f, s);
 
 	pthread_mutex_unlock(&e->lock);
 }
@@ -1281,6 +1304,7 @@ void sw_engine_tick(struct sw_engine *e, uint64_t now_ms)
 	pthread_mutex_lock(&e->lock);
 	apply_decay_locked(e, now_ms);
 	pthread_mutex_unlock(&e->lock);
+	sw_audit_poll_esb_status(e, now_ms);
 }
 
 void sw_engine_clear(struct sw_engine *e)
@@ -1312,6 +1336,7 @@ void sw_engine_clear(struct sw_engine *e)
 	e->dfs_hist_count = 0;
 	e->dfs_last_radar_ms = 0;
 	e->dfs_last_radar_freq = 0;
+	sw_audit_clear_locked(e);
 	pthread_mutex_unlock(&e->lock);
 }
 
@@ -1749,6 +1774,14 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 			     e->last_gps.lat, e->last_gps.lon, e->last_gps.alt_m);
 	else
 		sw_sb_puts(sb, "{\"valid\":false}");
+	struct sw_audit_summary asum;
+
+	sw_audit_compute_summary_locked(e, &asum);
+	sw_sb_printf(sb,
+		     ",\"audit\":{\"score\":%d,\"grade\":\"%s\",\"audited_aps\":%d,"
+		     "\"weak_aps\":%d,\"evil_twin_aps\":%d,\"esb_mousejack\":%d}",
+		     asum.score, asum.grade, asum.audited_aps,
+		     asum.weak_aps, asum.evil_twin_aps, asum.esb.mousejack_exposed);
 	sw_sb_puts(sb, "}");
 	pthread_mutex_unlock(&e->lock);
 }

@@ -929,7 +929,10 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 				      (unsigned long long)st.ch_packets[best]);
 		}
 	}
-	esb_sb_printf(&sb, "],\"aoa\":%s,\"gps\":%s,\"devices\":%s}\n", aoa_buf, gps_buf, devs);
+	esb_sb_printf(&sb,
+		      "],\"hid_audit\":{\"hid_devices\":%d,\"unencrypted_devices\":%d,\"mousejack_exposed\":%d},"
+		      "\"aoa\":%s,\"gps\":%s,\"devices\":%s}\n",
+		      st.hid_devices, st.hid_unencrypted, st.mousejack_exposed, aoa_buf, gps_buf, devs);
 	free(devs);
 	return (int)sb.len;
 }
