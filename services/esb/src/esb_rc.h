@@ -27,7 +27,13 @@ enum esb_rc_proto {
 	ESB_RC_H8 = 5,
 	ESB_RC_FLYSKY_AFHDS2A = 6,
 	ESB_RC_FRSKY_D8 = 7,
-	ESB_RC_FRSKY_D16 = 8
+	ESB_RC_FRSKY_D16 = 8,
+	ESB_RC_DSM2 = 9,
+	ESB_RC_DSMX = 10,
+	ESB_RC_HOTT = 11,
+	ESB_RC_SFHSS = 12,
+	ESB_RC_TFHSS = 13,
+	ESB_RC_JETI_EX = 14
 };
 
 #define ESB_RC_MAX_CHANNELS 16
@@ -121,6 +127,12 @@ struct esb_rc_frame {
 	int16_t tlm_snr;		/* AFHDS 2A receiver SNR (dB) */
 	int has_err_pct;
 	uint8_t err_pct;		/* AFHDS 2A link error rate (0..100%) */
+	int has_fades;
+	uint16_t fades;			/* Spektrum X-Bus Flight Log antenna fades */
+	int has_frame_losses;
+	uint16_t frame_losses;		/* Spektrum X-Bus Flight Log frame losses */
+	int has_holds;
+	uint16_t holds;			/* Spektrum X-Bus Flight Log holds */
 
 	/* Environmental / flight telemetry */
 	int has_temp;
@@ -154,9 +166,13 @@ struct esb_rc_frame {
 	struct esb_rc_stream stream;
 };
 
-/* Human-readable protocol name ("Bayang", "SymaX", "Hubsan", "CX-10", "H8",
- * "FLYSKY_AFHDS2A", "FRSKY_D8", "FRSKY_D16", or ""). */
+/* Human-readable protocol name ("Bayang", ..., "FLYSKY_AFHDS2A", "FRSKY_D8", "FRSKY_D16",
+ * "DSM2", "DSMX", "HOTT", "SFHSS", "TFHSS", "JETI_EX", or ""). */
 const char *esb_rc_proto_name(enum esb_rc_proto proto);
+
+/* Lowercase normalized protocol slug ("dsm2", "dsmx", "hott", "sfhss", "tfhss", "jeti_ex",
+ * "frsky_d8", "frsky_d16", "flysky_afhds2a", "bayang", ...). */
+const char *esb_rc_proto_slug(enum esb_rc_proto proto);
 
 /* Decode a single ESB/XN297 payload into `out`.
  * Returns 1 if payload matches a supported micro-drone protocol with valid checksum/bounds, 0 otherwise. */

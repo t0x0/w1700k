@@ -435,6 +435,10 @@ static int parse(int argc, char **argv, struct options *o)
 			o->pipe.try_rc_gfsk = 1;
 		} else if (!strcmp(a, "--no-rc-gfsk")) {
 			o->pipe.try_rc_gfsk = 0;
+		} else if (!strcmp(a, "--rc-dsss")) {
+			o->pipe.try_rc_dsss = 1;
+		} else if (!strcmp(a, "--no-rc-dsss")) {
+			o->pipe.try_rc_dsss = 0;
 		} else if (!strcmp(a, "--no-preamble-check")) {
 			o->pipe.scan.require_preamble = 0;
 		} else if (!strcmp(a, "--verbose")) {
@@ -453,6 +457,8 @@ static int parse(int argc, char **argv, struct options *o)
 			o->write_path = v, i++;
 		} else if (!strcmp(a, "--write-json")) {
 			o->write_json_path = v, i++;
+		} else if (!strcmp(a, "--events-sock")) {
+			o->pipe.events_sock_path = v, i++;
 		} else if (!strcmp(a, "--listen")) {
 			struct in_addr addr;
 
@@ -816,7 +822,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	char gps_buf[384] = "{}";
 	char aoa_buf[512] = "{}";
 	int rung, gain_mode, lna, lpf, filter_mhz, file_err = 0;
-	int inc_pay, try_xn, try_leg, crc8, try_rc;
+	int inc_pay, try_xn, try_leg, crc8, try_rc, try_dsss;
 	struct aoa_cal aoa_cal;
 	struct aoa_estimate aoa_est;
 	int have_aoa_est = 0;
@@ -843,6 +849,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	try_leg = app->o->pipe.scan.try_legacy;
 	crc8 = app->o->pipe.scan.crc8;
 	try_rc = app->o->pipe.try_rc_gfsk;
+	try_dsss = app->o->pipe.try_rc_dsss;
 	aoa_cal = app->aoa_cal;
 	snprintf(state, sizeof(state), "%s", app->state);
 	snprintf(error, sizeof(error), "%s", app->error);
@@ -917,9 +924,9 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"http_listening\":%s,\"sse_clients\":%d,\"http_requests\":%llu,\"http_bytes\":%llu,"
 		      "\"rate_msps\":%d,\"dual_rx\":%s,\"follow\":%s,\"tracking\":%s,\"tracked_channels\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
 		      "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
-		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,"
+		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s,"
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
-		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,\"rc_gfsk_packets\":%llu,"
+		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,\"rc_gfsk_packets\":%llu,\"rc_dsss_packets\":%llu,"
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
 		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
 		      "\"top_burst_ch\":[",
@@ -932,12 +939,13 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      gain_mode == GAIN_AGC ? "agc" : gain_mode == GAIN_AUTO ? "auto" : "fixed",
 		      eff_lna, eff_lpf, (double)app->o->pipe.noise_dbm,
 		      inc_pay ? "true" : "false", try_xn ? "true" : "false",
-		      try_leg ? "true" : "false", crc8 ? "true" : "false", try_rc ? "true" : "false",
+		      try_leg ? "true" : "false", crc8 ? "true" : "false",
+		      try_rc ? "true" : "false", try_dsss ? "true" : "false",
 		      (unsigned long long)st.slices, (unsigned long long)st.slices_lost,
 		      (unsigned long long)st.bursts, (unsigned long long)st.bursts_dropped,
 		      (unsigned long long)st.bursts_lapped, (unsigned long long)st.images, (unsigned long long)st.packets,
 		      (unsigned long long)st.packets_confirmed, (unsigned long long)st.duplicates,
-		      (unsigned long long)st.rc_gfsk_packets,
+		      (unsigned long long)st.rc_gfsk_packets, (unsigned long long)st.rc_dsss_packets,
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
 		      st.queued,
 		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched);
@@ -1272,17 +1280,19 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		int leg = app->o->pipe.scan.try_legacy;
 		int crc8 = app->o->pipe.scan.crc8;
 		int rc_g = app->o->pipe.try_rc_gfsk;
+		int rc_d = app->o->pipe.try_rc_dsss;
 		pthread_mutex_unlock(&app->lock);
 		snprintf(resp, resp_cap,
-			 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s}\n",
+			 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s}\n",
 			 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
 			 inc_pay ? "true" : "false", xn ? "true" : "false",
-			 leg ? "true" : "false", crc8 ? "true" : "false", rc_g ? "true" : "false");
+			 leg ? "true" : "false", crc8 ? "true" : "false",
+			 rc_g ? "true" : "false", rc_d ? "true" : "false");
 		return 200;
 	}
 
 	pthread_mutex_lock(&app->lock);
-	int f_pay = -1, f_xn = -1, f_leg = -1, f_crc8 = -1, f_rc = -1;
+	int f_pay = -1, f_xn = -1, f_leg = -1, f_crc8 = -1, f_rc = -1, f_dsss = -1;
 
 	if (json_get_bool(body, "payloads", &bv)) {
 		app->o->pipe.include_payload = bv;
@@ -1304,10 +1314,16 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		app->o->pipe.try_rc_gfsk = bv;
 		f_rc = bv;
 	}
+	if (json_get_bool(body, "rc_dsss", &bv)) {
+		app->o->pipe.try_rc_dsss = bv;
+		f_dsss = bv;
+	}
 	if (app->pipe && (f_pay >= 0 || f_xn >= 0 || f_leg >= 0 || f_crc8 >= 0))
 		esb_pipe_set_flags(app->pipe, f_pay, f_xn, f_leg, f_crc8);
 	if (app->pipe && f_rc >= 0)
 		esb_pipe_set_rc_gfsk(app->pipe, f_rc);
+	if (app->pipe && f_dsss >= 0)
+		esb_pipe_set_rc_dsss(app->pipe, f_dsss);
 
 	if (json_get_str(body, "gain", val, sizeof(val))) {
 		int lna = 0, lpf = 0;
@@ -1356,13 +1372,15 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	int leg = app->o->pipe.scan.try_legacy;
 	int crc8 = app->o->pipe.scan.crc8;
 	int rc_g = app->o->pipe.try_rc_gfsk;
+	int rc_d = app->o->pipe.try_rc_dsss;
 	pthread_mutex_unlock(&app->lock);
 
 	snprintf(resp, resp_cap,
-		 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s}\n",
+		 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s}\n",
 		 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
 		 inc_pay ? "true" : "false", xn ? "true" : "false",
-		 leg ? "true" : "false", crc8 ? "true" : "false", rc_g ? "true" : "false");
+		 leg ? "true" : "false", crc8 ? "true" : "false",
+		 rc_g ? "true" : "false", rc_d ? "true" : "false");
 	return 200;
 }
 
@@ -2184,6 +2202,8 @@ int main(int argc, char **argv)
 			.rate_mask = ESB_RATE_MASK_ALL,
 			.include_payload = 1,
 			.try_rc_gfsk = 1,
+			.try_rc_dsss = 1,
+			.events_sock_path = "/tmp/w1700k-events.sock",
 			.have_noise = 1,
 			.noise_dbm = -95.0f,
 			.open_db = 10.0f,

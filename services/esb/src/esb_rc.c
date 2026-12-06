@@ -47,6 +47,33 @@ const char *esb_rc_proto_name(enum esb_rc_proto proto)
 	case ESB_RC_FLYSKY_AFHDS2A: return "FLYSKY_AFHDS2A";
 	case ESB_RC_FRSKY_D8:       return "FRSKY_D8";
 	case ESB_RC_FRSKY_D16:      return "FRSKY_D16";
+	case ESB_RC_DSM2:           return "DSM2";
+	case ESB_RC_DSMX:           return "DSMX";
+	case ESB_RC_HOTT:           return "HOTT";
+	case ESB_RC_SFHSS:          return "SFHSS";
+	case ESB_RC_TFHSS:          return "TFHSS";
+	case ESB_RC_JETI_EX:        return "JETI_EX";
+	default:                    return "";
+	}
+}
+
+const char *esb_rc_proto_slug(enum esb_rc_proto proto)
+{
+	switch (proto) {
+	case ESB_RC_BAYANG:         return "bayang";
+	case ESB_RC_SYMAX:          return "symax";
+	case ESB_RC_HUBSAN:         return "hubsan";
+	case ESB_RC_CX10:           return "cx10";
+	case ESB_RC_H8:             return "h8";
+	case ESB_RC_FLYSKY_AFHDS2A: return "flysky_afhds2a";
+	case ESB_RC_FRSKY_D8:       return "frsky_d8";
+	case ESB_RC_FRSKY_D16:      return "frsky_d16";
+	case ESB_RC_DSM2:           return "dsm2";
+	case ESB_RC_DSMX:           return "dsmx";
+	case ESB_RC_HOTT:           return "hott";
+	case ESB_RC_SFHSS:          return "sfhss";
+	case ESB_RC_TFHSS:          return "tfhss";
+	case ESB_RC_JETI_EX:        return "jeti_ex";
 	default:                    return "";
 	}
 }
@@ -860,6 +887,18 @@ void esb_rc_merge(struct esb_rc_frame *dst, const struct esb_rc_frame *in)
 		dst->has_err_pct = 1;
 		dst->err_pct = in->err_pct;
 	}
+	if (in->has_fades) {
+		dst->has_fades = 1;
+		dst->fades = in->fades;
+	}
+	if (in->has_frame_losses) {
+		dst->has_frame_losses = 1;
+		dst->frame_losses = in->frame_losses;
+	}
+	if (in->has_holds) {
+		dst->has_holds = 1;
+		dst->holds = in->holds;
+	}
 	if (in->has_temp) {
 		dst->has_temp = 1;
 		dst->temp_c = in->temp_c;
@@ -976,6 +1015,18 @@ void esb_rc_backfill(struct esb_rc_frame *dst, const struct esb_rc_frame *in)
 		dst->has_err_pct = 1;
 		dst->err_pct = in->err_pct;
 	}
+	if (!dst->has_fades && in->has_fades) {
+		dst->has_fades = 1;
+		dst->fades = in->fades;
+	}
+	if (!dst->has_frame_losses && in->has_frame_losses) {
+		dst->has_frame_losses = 1;
+		dst->frame_losses = in->frame_losses;
+	}
+	if (!dst->has_holds && in->has_holds) {
+		dst->has_holds = 1;
+		dst->holds = in->holds;
+	}
 	if (!dst->has_temp && in->has_temp) {
 		dst->has_temp = 1;
 		dst->temp_c = in->temp_c;
@@ -1043,6 +1094,8 @@ void esb_rc_format_json(const struct esb_rc_frame *f, float pkt_rate_hz,
 		return;
 	esb_sb_puts(sb, "{\"protocol\":");
 	esb_sb_put_json_str(sb, esb_rc_proto_name(f->proto));
+	esb_sb_puts(sb, ",\"proto\":");
+	esb_sb_put_json_str(sb, esb_rc_proto_slug(f->proto));
 	if (f->has_tx_id) {
 		int w = f->tx_id_bytes >= 2 && f->tx_id_bytes <= 4 ? (int)f->tx_id_bytes * 2 : 8;
 
@@ -1089,7 +1142,8 @@ void esb_rc_format_json(const struct esb_rc_frame *f, float pkt_rate_hz,
 	}
 
 	int has_ext = f->has_int_vbat || f->has_curr || f->has_tlm_rssi || f->has_tlm_noise ||
-		      f->has_tlm_snr || f->has_err_pct || f->has_temp || f->has_rpm ||
+		      f->has_tlm_snr || f->has_err_pct || f->has_fades || f->has_frame_losses ||
+		      f->has_holds || f->has_temp || f->has_rpm ||
 		      f->has_alt || f->has_vario || f->has_gps || f->has_gps_alt || f->has_gps_speed;
 
 	if (has_ext) {
@@ -1119,6 +1173,18 @@ void esb_rc_format_json(const struct esb_rc_frame *f, float pkt_rate_hz,
 		}
 		if (f->has_err_pct) {
 			esb_sb_printf(sb, "%s\"err_pct\":%u", tf ? "" : ",", (unsigned)f->err_pct);
+			tf = 0;
+		}
+		if (f->has_fades) {
+			esb_sb_printf(sb, "%s\"fades\":%u", tf ? "" : ",", (unsigned)f->fades);
+			tf = 0;
+		}
+		if (f->has_frame_losses) {
+			esb_sb_printf(sb, "%s\"frame_losses\":%u", tf ? "" : ",", (unsigned)f->frame_losses);
+			tf = 0;
+		}
+		if (f->has_holds) {
+			esb_sb_printf(sb, "%s\"holds\":%u", tf ? "" : ",", (unsigned)f->holds);
 			tf = 0;
 		}
 		if (f->has_temp) {

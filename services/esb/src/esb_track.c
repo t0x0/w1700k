@@ -135,6 +135,18 @@ static const char *kind_name(enum esb_kind k)
 		return "frsky_d8";
 	case ESB_FRSKY_D16:
 		return "frsky_d16";
+	case ESB_DSM2:
+		return "dsm2";
+	case ESB_DSMX:
+		return "dsmx";
+	case ESB_HOTT:
+		return "hott";
+	case ESB_SFHSS:
+		return "sfhss";
+	case ESB_TFHSS:
+		return "tfhss";
+	case ESB_JETI_EX:
+		return "jeti_ex";
 	}
 	return "esb";
 }
@@ -854,7 +866,7 @@ int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns
 	return esb_track_json_aoa(t, NULL, buf, cap, now_ns);
 }
 
-int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns)
+int esb_track_rc_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns)
 {
 	struct esb_sb sb;
 
@@ -871,7 +883,7 @@ int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now
 
 	for (int i = 0; i < ESB_TRACK_MAX; i++) {
 		const struct esb_device *d = &t->devs[i];
-		char item[1536];
+		char item[2048];
 		struct esb_sb isb;
 
 		if (!d->used || !d->confirmed || !d->has_rc)
@@ -881,14 +893,34 @@ int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now
 			esb_sb_puts(&isb, ",");
 		esb_sb_puts(&isb, "{\"addr\":");
 		sb_put_hex(&isb, d->addr, d->addr_len);
+		esb_sb_puts(&isb, ",\"proto\":");
+		esb_sb_put_json_str(&isb, esb_rc_proto_slug(d->rc.proto));
+		if (d->rc.has_tx_id) {
+			int w = d->rc.tx_id_bytes >= 2 && d->rc.tx_id_bytes <= 4 ? (int)d->rc.tx_id_bytes * 2 : 8;
+
+			esb_sb_printf(&isb, ",\"tx_id\":\"0x%0*x\"", w, (unsigned)d->rc.tx_id);
+		}
+		uint64_t last_seen_ms = (now_ns > d->last_ns) ? ((now_ns - d->last_ns) / 1000000ull) : 0ull;
+
 		esb_sb_printf(&isb,
 			      ",\"kind\":\"%s\",\"rate_bps\":%d,\"channel\":%d,\"hits\":%llu,"
-			      "\"rssi_dbfs\":%.1f,\"last_ns\":%llu",
+			      "\"rssi_dbfs\":%.1f,\"last_ns\":%llu,\"last_seen_ms\":%llu",
 			      kind_name(d->kind), d->rate_bps, d->last_channel,
 			      (unsigned long long)d->hits, (double)d->rssi_dbfs,
-			      (unsigned long long)d->last_ns);
+			      (unsigned long long)d->last_ns, (unsigned long long)last_seen_ms);
 		if (d->have_dbm)
 			esb_sb_printf(&isb, ",\"rssi_dbm\":%.1f", (double)d->rssi_dbm);
+		if (d->rc.has_lqi)
+			esb_sb_printf(&isb, ",\"lq\":%u", (unsigned)d->rc.rx_lqi);
+		if (d->has_aoa) {
+			float b_deg = d->aoa_bearing_deg;
+			struct aoa_estimate est;
+
+			if (aoa_smoother_estimate(&d->aoa_sm, cal, AOA_BAND_2G4,
+						  esb_channel_hz(d->last_channel), &est) == 0 && est.valid)
+				b_deg = est.bearing_deg;
+			esb_sb_printf(&isb, ",\"aoa_deg\":%.1f", (double)b_deg);
+		}
 		esb_sb_puts(&isb, ",\"rc\":");
 		esb_rc_format_json(&d->rc, d->rc_pkt_rate_hz, d->rc_packets, &isb);
 		esb_sb_puts(&isb, "}");
@@ -900,6 +932,11 @@ int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now
 	pthread_mutex_unlock(&t->lock);
 	esb_sb_puts(&sb, "]");
 	return (int)sb.len;
+}
+
+int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns)
+{
+	return esb_track_rc_json_aoa(t, NULL, buf, cap, now_ns);
 }
 
 int esb_packet_json_rc(const struct esb_packet *p, const struct esb_rx_meta *m,

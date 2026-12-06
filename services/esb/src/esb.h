@@ -120,7 +120,13 @@ enum esb_kind {
 	ESB_EXT9 = 4,			/* 9-bit extended header (MSB=1 + seq8) + 31B payload = 257b + CRC16 */
 	ESB_FLYSKY_AFHDS2A = 5,		/* FlySky AFHDS 2A (A7105 500 kbps GFSK) */
 	ESB_FRSKY_D8 = 6,		/* FrSky ACCST D8 (CC2500 100 kbps 2-FSK) */
-	ESB_FRSKY_D16 = 7		/* FrSky ACCST D16 v1.x (CC2500 100 kbps 2-FSK) */
+	ESB_FRSKY_D16 = 7,		/* FrSky ACCST D16 v1.x (CC2500 100 kbps 2-FSK) */
+	ESB_DSM2 = 8,			/* Spektrum DSM2 (CYRF6936 1 Mchip/s DSSS, 10-bit) */
+	ESB_DSMX = 9,			/* Spektrum DSMX (CYRF6936 1 Mchip/s DSSS, 11-bit) */
+	ESB_HOTT = 10,			/* Graupner HoTT (CC2500 115.2 kbps GFSK) */
+	ESB_SFHSS = 11,			/* Futaba S-FHSS (CC2500 125 kbps GFSK) */
+	ESB_TFHSS = 12,			/* Futaba T-FHSS (CC2500 250 kbps GFSK) */
+	ESB_JETI_EX = 13		/* Jeti Duplex EX (250 kbps GFSK) */
 };
 
 struct esb_packet {
@@ -313,6 +319,7 @@ void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_dev
 void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs, int *mousejack_devs);
 void esb_track_rc_counts(struct esb_tracker *t, int *rc_devs);
 int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
+int esb_track_rc_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
@@ -350,7 +357,9 @@ struct esb_pipe_cfg {
 	struct esb_scan_cfg scan;
 	struct esb_track_cfg track;
 	int include_payload;		/* emit payloads in PCAP, SSE, and tracker JSON (default 1; --no-payloads to strip) */
-	int try_rc_gfsk;		/* enable FlySky AFHDS 2A & FrSky D8/D16 GFSK demodulator (default 1) */
+	int try_rc_gfsk;		/* enable wideband GFSK RC demodulators (AFHDS 2A, FrSky, HoTT, S/T-FHSS, Jeti EX) */
+	int try_rc_dsss;		/* enable CYRF6936 1 Mchip/s DSSS demodulator (Spektrum DSM2/DSMX) */
+	const char *events_sock_path;	/* optional non-blocking SigWatch Unix event socket (default /tmp/w1700k-events.sock) */
 	int have_cal;
 	float cal_db;
 	int have_noise;
@@ -366,7 +375,7 @@ struct esb_pipe_cfg {
 struct esb_pipe_stats {
 	uint64_t slices, slices_lost;
 	uint64_t bursts, bursts_dropped, bursts_lapped, images;
-	uint64_t packets, packets_confirmed, duplicates, rc_gfsk_packets;
+	uint64_t packets, packets_confirmed, duplicates, rc_gfsk_packets, rc_dsss_packets;
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
 	int hid_devices, hid_unencrypted, mousejack_exposed;
@@ -402,6 +411,7 @@ int esb_pipe_rc_json(struct esb_pipe *p, char *dst, size_t cap);
 void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
 void esb_pipe_set_rc_gfsk(struct esb_pipe *p, int enable);
+void esb_pipe_set_rc_dsss(struct esb_pipe *p, int enable);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
 void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal);
 int esb_pipe_get_aoa_target_phase(struct esb_pipe *p, const char *addr_hex,

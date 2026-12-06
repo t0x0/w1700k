@@ -75,7 +75,8 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
       <label><input type="checkbox" id="c-xn"> XN297</label>
       <label><input type="checkbox" id="c-leg"> Legacy</label>
       <label><input type="checkbox" id="c-crc8"> CRC-8</label>
-      <label><input type="checkbox" id="c-rcg"> RC GFSK (FrSky/FlySky)</label>
+      <label><input type="checkbox" id="c-rcg"> RC GFSK (FrSky/FlySky/HoTT/Futaba/Jeti)</label>
+      <label><input type="checkbox" id="c-rcd"> RC DSSS (Spektrum)</label>
       <label>Gain
         <select id="c-gain">
           <option value="auto">auto</option>
@@ -105,10 +106,11 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
 
   <section class="card" id="rc-panel">
     <h2>
-      <span>RC Sticks &amp; Telemetry (FrSky D8/D16 · FlySky AFHDS 2A · Bayang · SymaX · Hubsan · CX-10 · H8)</span>
+      <span>RC Sticks &amp; Telemetry (Spektrum DSM2/DSMX · HoTT · Futaba S/T-FHSS · Jeti EX · FrSky · FlySky · Toys)</span>
       <span class="controls">
         <select id="rc-sel" style="display:none"></select>
         <span id="rc-proto" class="pill">no RC link</span>
+        <span id="rc-ch-cnt" class="pill dim" style="display:none"></span>
         <span id="rc-rate" class="pill dim" style="display:none"></span>
         <span id="rc-vbat" class="pill ok" style="display:none"></span>
         <span id="rc-lq" class="pill" style="display:none"></span>
@@ -124,7 +126,7 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
           <div class="rc-row"><span>PIT</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-pit" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-pit" class="dim">0%</span></div>
           <div class="rc-row"><span>ROL</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-rol" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-rol" class="dim">0%</span></div>
         </div>
-        <div id="rc-flags" class="rc-flags"><span class="dim" style="font-size:11px">Waiting for FrSky D8/D16, FlySky AFHDS 2A, Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…</span></div>
+        <div id="rc-flags" class="rc-flags"><span class="dim" style="font-size:11px">Waiting for Spektrum DSM2/DSMX, HoTT, Futaba S/T-FHSS, Jeti EX, FrSky, FlySky, or ESB micro-drone packets…</span></div>
         <div id="rc-tlm" class="rc-tlm"></div>
       </div>
     </div>
@@ -188,7 +190,7 @@ let rcMap = new Map();
   }
 })();
 
-function fmtRate(r){ return r >= 1500000 ? '2M' : r >= 750000 ? '1M' : r >= 400000 ? '500k' : r >= 175000 ? '250k' : '100k'; }
+function fmtRate(r){ return r >= 1500000 ? '2M' : r >= 750000 ? '1M' : r >= 400000 ? '500k' : r >= 175000 ? '250k' : r >= 120000 ? '125k' : r >= 110000 ? '115k' : '100k'; }
 function fmtRssi(o){ return o.rssi_dbm !== undefined ? `${o.rssi_dbm.toFixed(1)} dBm` : `${o.rssi_dbfs.toFixed(1)} dBFS`; }
 
 function drawPolarRose(devs, aoa){
@@ -308,6 +310,7 @@ function renderStatus(s){
   $('c-leg').checked = !!s.legacy;
   $('c-crc8').checked = !!s.crc8;
   if($('c-rcg')) $('c-rcg').checked = s.rc_gfsk !== false;
+  if($('c-rcd')) $('c-rcd').checked = s.rc_dsss !== false;
   if(['auto','agc'].includes(s.gain)) $('c-gain').value = s.gain;
   else if(s.gain === 'fixed' && s.lna != null && s.lpf != null) {
     const k = `${s.lna},${s.lpf}`;
@@ -401,6 +404,7 @@ function renderRcPanel(){
   const entry = selectedRcAddr ? rcMap.get(selectedRcAddr) : null;
   const rc = entry ? entry.rc : null;
   const protoEl = $('rc-proto');
+  const chCntEl = $('rc-ch-cnt');
   const rateEl = $('rc-rate');
   const vbatEl = $('rc-vbat');
   const lqEl = $('rc-lq');
@@ -412,6 +416,7 @@ function renderRcPanel(){
   drawRcGimbals(rc);
   if(!rc){
     if(protoEl){ protoEl.textContent = 'no RC link'; protoEl.className = 'pill'; }
+    if(chCntEl) chCntEl.style.display = 'none';
     if(rateEl) rateEl.style.display = 'none';
     if(vbatEl) vbatEl.style.display = 'none';
     if(lqEl) lqEl.style.display = 'none';
@@ -428,17 +433,27 @@ function renderRcPanel(){
       const sp = document.createElement('span');
       sp.className = 'dim';
       sp.style.fontSize = '11px';
-      sp.textContent = 'Waiting for FrSky D8/D16, FlySky AFHDS 2A, Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…';
+      sp.textContent = 'Waiting for Spektrum DSM2/DSMX, HoTT, Futaba S/T-FHSS, Jeti EX, FrSky, FlySky, or ESB micro-drone packets…';
       flagsEl.appendChild(sp);
     }
     return;
   }
   const tlm = rc.telemetry || null;
-  const isGfskRc = rc.protocol === 'FRSKY_D8' || rc.protocol === 'FRSKY_D16' || rc.protocol === 'FLYSKY_AFHDS2A';
+  const multiProtos = new Set(['FRSKY_D8','FRSKY_D16','FLYSKY_AFHDS2A','DSM2','DSMX','HOTT','SFHSS','TFHSS','JETI_EX']);
+  const isGfskRc = multiProtos.has(rc.protocol);
   if(protoEl){
     const idLabel = rc.tx_id ? rc.tx_id : entry.addr;
     protoEl.textContent = (rc.protocol || 'RC') + ' · ' + idLabel + (entry.channel != null ? ' · ch ' + entry.channel : '');
     protoEl.className = 'pill ' + (isGfskRc ? 'proto-badge' : 'ok');
+  }
+  if(chCntEl){
+    const nc = Array.isArray(rc.channels) ? rc.channels.length : 0;
+    if(nc > 0){
+      chCntEl.style.display = 'inline-block';
+      chCntEl.textContent = nc + ' ch';
+    } else {
+      chCntEl.style.display = 'none';
+    }
   }
   if(rateEl){
     if(rc.pkt_rate_hz > 0){
@@ -528,6 +543,9 @@ function renderRcPanel(){
       if(tlm.snr !== undefined) addPill('SNR ' + tlm.snr + ' dB', 'dim');
       if(tlm.noise !== undefined) addPill('Noise ' + tlm.noise + ' dBm', 'dim');
       if(tlm.err_pct !== undefined) addPill('Err ' + tlm.err_pct + '%', tlm.err_pct > 15 ? 'warn' : 'dim');
+      if(tlm.fades !== undefined) addPill('Fades ' + tlm.fades, tlm.fades > 50 ? 'warn' : 'dim');
+      if(tlm.frame_losses !== undefined) addPill('Loss ' + tlm.frame_losses, tlm.frame_losses > 10 ? 'warn' : 'dim');
+      if(tlm.holds !== undefined) addPill('Holds ' + tlm.holds, tlm.holds > 0 ? 'bad' : 'dim');
       if(tlm.temp_c !== undefined) addPill('Temp ' + Number(tlm.temp_c).toFixed(1) + ' °C', 'dim');
       if(tlm.rpm !== undefined) addPill('RPM ' + tlm.rpm, 'dim');
       if(tlm.gps){
@@ -674,6 +692,7 @@ $('c-xn').onchange = e => postControl({xn297: e.target.checked});
 $('c-leg').onchange = e => postControl({legacy: e.target.checked});
 $('c-crc8').onchange = e => postControl({crc8: e.target.checked});
 if($('c-rcg')) $('c-rcg').onchange = e => postControl({rc_gfsk: e.target.checked});
+if($('c-rcd')) $('c-rcd').onchange = e => postControl({rc_dsss: e.target.checked});
 $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-filter').onchange = e => postControl({filter_mhz: Number(e.target.value)});
 $('b-clear').onclick = () => postControl({clear_devices: true});

@@ -8,6 +8,7 @@
  * deduplicate, fold into the per-device tracker, and emit PCAP + SSE JSON events.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -16,10 +17,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "esb.h"
+#include "rc_cc2500_ext.h"
+#include "rc_spektrum.h"
 
 #define BURST_QUEUE 512
 #define WORKER_MAX 8
@@ -102,6 +108,7 @@ struct esb_pipe {
 	atomic_int try_legacy;
 	atomic_int try_crc8;
 	atomic_int try_rc_gfsk;
+	atomic_int try_rc_dsss;
 	atomic_int emit_events;
 
 	/* Threads & two-tier priority queue (q_hi = productive ESB channels, q_lo = discovery/other). */
@@ -148,11 +155,21 @@ struct esb_pipe {
 	struct aoa_smoother aoa_last_sm;
 	double aoa_last_freq_hz;
 
+	/* Bounded-rate non-blocking SigWatch Unix event socket rate-limiter (under meta_lock). */
+	struct {
+		enum esb_rc_proto proto;
+		uint32_t tx_id;
+		uint64_t last_ms;
+	} sw_rl[16];
+	int sw_rl_next;
+	uint64_t sw_win_ms;
+	int sw_win_cnt;
+
 	/* Counters. */
 	_Atomic uint64_t slices, slices_lost;
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
 	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched;
-	_Atomic uint64_t packets, packets_confirmed, duplicates, rc_gfsk_packets;
+	_Atomic uint64_t packets, packets_confirmed, duplicates, rc_gfsk_packets, rc_dsss_packets;
 	_Atomic uint64_t located, clock_sets;
 	_Atomic int64_t newest_sample;
 	_Atomic uint64_t ch_bursts[ESB_NCHAN];
@@ -601,7 +618,126 @@ static enum esb_kind rc_proto_to_kind(enum esb_rc_proto proto)
 	case ESB_RC_FLYSKY_AFHDS2A: return ESB_FLYSKY_AFHDS2A;
 	case ESB_RC_FRSKY_D8:       return ESB_FRSKY_D8;
 	case ESB_RC_FRSKY_D16:      return ESB_FRSKY_D16;
+	case ESB_RC_DSM2:           return ESB_DSM2;
+	case ESB_RC_DSMX:           return ESB_DSMX;
+	case ESB_RC_HOTT:           return ESB_HOTT;
+	case ESB_RC_SFHSS:          return ESB_SFHSS;
+	case ESB_RC_TFHSS:          return ESB_TFHSS;
+	case ESB_RC_JETI_EX:        return ESB_JETI_EX;
 	default:                    return ESB_ENHANCED;
+	}
+}
+
+static uint64_t mono_ms_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+/* Non-blocking, bounded-rate normalized RC-link-detected event emitter to /tmp/w1700k-events.sock.
+ * Strictly invoked ONLY after conf_state >= 1 (>= 2 CRC-verified frames with matching tx_id). */
+static void emit_sigwatch_rc_event(struct esb_pipe *p, const struct esb_rc_frame *rcf,
+				   const struct esb_rx_meta *meta)
+{
+	const char *sock_path = p->cfg.events_sock_path;
+
+	if (!sock_path || !*sock_path || !rcf || rcf->proto == ESB_RC_NONE)
+		return;
+
+	uint64_t now = mono_ms_now();
+	int allow = 0;
+
+	pthread_mutex_lock(&p->meta_lock);
+	if (now < p->sw_win_ms || now - p->sw_win_ms >= 1000ull) {
+		p->sw_win_ms = now;
+		p->sw_win_cnt = 0;
+	}
+	if (p->sw_win_cnt < 10) {
+		int idx = -1;
+
+		for (int i = 0; i < 16; i++) {
+			if (p->sw_rl[i].proto == rcf->proto && p->sw_rl[i].tx_id == rcf->tx_id) {
+				idx = i;
+				break;
+			}
+		}
+		if (idx >= 0) {
+			if (now >= p->sw_rl[idx].last_ms && now - p->sw_rl[idx].last_ms >= 1000ull) {
+				p->sw_rl[idx].last_ms = now;
+				p->sw_win_cnt++;
+				allow = 1;
+			}
+		} else {
+			int slot = p->sw_rl_next & 15;
+
+			p->sw_rl_next = (p->sw_rl_next + 1) & 15;
+			p->sw_rl[slot].proto = rcf->proto;
+			p->sw_rl[slot].tx_id = rcf->tx_id;
+			p->sw_rl[slot].last_ms = now;
+			p->sw_win_cnt++;
+			allow = 1;
+		}
+	}
+	pthread_mutex_unlock(&p->meta_lock);
+
+	if (!allow)
+		return;
+
+	char buf[512];
+	struct esb_sb sb;
+
+	esb_sb_init(&sb, buf, sizeof(buf));
+	esb_sb_puts(&sb, "{\"source\":\"esb\",\"event\":\"rc_link\",\"proto\":");
+	esb_sb_put_json_str(&sb, esb_rc_proto_slug(rcf->proto));
+	esb_sb_puts(&sb, ",\"protocol\":");
+	esb_sb_put_json_str(&sb, esb_rc_proto_name(rcf->proto));
+	if (rcf->has_tx_id) {
+		int w = rcf->tx_id_bytes >= 2 && rcf->tx_id_bytes <= 4 ? (int)rcf->tx_id_bytes * 2 : 8;
+
+		esb_sb_printf(&sb, ",\"tx_id\":\"0x%0*x\"", w, (unsigned)rcf->tx_id);
+	}
+	esb_sb_printf(&sb, ",\"channel\":%d,\"freq_mhz\":%d,\"num_channels\":%u,\"confirmed\":true,\"t_ns\":%llu",
+		      meta->channel, 2400 + meta->channel, (unsigned)rcf->num_channels,
+		      (unsigned long long)meta->t_ns);
+	if (meta->have_dbm)
+		esb_sb_printf(&sb, ",\"rssi_dbm\":%.1f", (double)meta->rssi_dbm);
+	else
+		esb_sb_printf(&sb, ",\"rssi_dbfs\":%.1f", (double)meta->rssi_dbfs);
+	if (rcf->has_lqi)
+		esb_sb_printf(&sb, ",\"lq\":%u", (unsigned)rcf->rx_lqi);
+	if (meta->has_aoa)
+		esb_sb_printf(&sb, ",\"aoa_deg\":%.1f", (double)meta->aoa_bearing_deg);
+	esb_sb_puts(&sb, "}\n");
+	if (sb.truncated)
+		return;
+
+	struct sockaddr_un sun;
+
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	if (strlen(sock_path) >= sizeof(sun.sun_path))
+		return;
+	memcpy(sun.sun_path, sock_path, strlen(sock_path) + 1u);
+
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0)
+		return;
+	ssize_t wr = sendto(fd, sb.buf, sb.len, MSG_DONTWAIT | MSG_NOSIGNAL,
+			    (const struct sockaddr *)&sun, sizeof(sun));
+	int err = wr < 0 ? errno : 0;
+
+	close(fd);
+	if (wr < 0 && err == EPROTOTYPE) {
+		/* Peer is a SOCK_STREAM listener: attempt non-blocking connect+send. */
+		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		if (fd >= 0) {
+			if (connect(fd, (const struct sockaddr *)&sun, sizeof(sun)) == 0)
+				(void)send(fd, sb.buf, sb.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+			close(fd);
+		}
 	}
 }
 
@@ -719,7 +855,10 @@ static void on_rc_gfsk_found(void *vctx, const struct rc_gfsk_hit *hit)
 
 	rcx->hits++;
 	atomic_fetch_add(&p->packets, 1);
-	atomic_fetch_add(&p->rc_gfsk_packets, 1);
+	if (hit->proto == ESB_RC_DSM2 || hit->proto == ESB_RC_DSMX)
+		atomic_fetch_add(&p->rc_dsss_packets, 1);
+	else
+		atomic_fetch_add(&p->rc_gfsk_packets, 1);
 	if (rcx->b->channel >= 0 && rcx->b->channel < ESB_NCHAN)
 		atomic_fetch_add_explicit(&p->ch_packets[rcx->b->channel], 1, memory_order_relaxed);
 	if (meta.has_fix)
@@ -727,6 +866,7 @@ static void on_rc_gfsk_found(void *vctx, const struct rc_gfsk_hit *hit)
 
 	if (conf_state > 0) {
 		atomic_fetch_add(&p->packets_confirmed, 1);
+		emit_sigwatch_rc_event(p, &rc_snap, &meta);
 		if (rcx->b->channel >= 0 && rcx->b->channel < ESB_NCHAN && fabs(hit->cfo_hz) <= 750000.0) {
 			int c = rcx->b->channel;
 			uint32_t prev_wp = atomic_fetch_add_explicit(&p->ch_win_pkts[c], 1, memory_order_relaxed);
@@ -908,11 +1048,14 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 				break;
 		}
 
-		/* Wideband GFSK RC demodulator (FlySky AFHDS 2A 500k + FrSky ACCST D8/D16 100k):
-		 * strictly skipped on ESB hits, short bursts (< 600 us), wideband noise, or live queue backlog
+		/* Unified Multi-Protocol 2.4 GHz RC Engine (T2-06 + T2-07):
+		 * GFSK (AFHDS 2A, FrSky D8/D16, HoTT, Futaba S/T-FHSS, Jeti EX) + DSSS (Spektrum DSM2/DSMX).
+		 * Strictly skipped on ESB hits, short bursts (< 600 us), wideband noise, or live queue backlog
 		 * so ESB capture keeps zero regressions (slices_lost=0, bursts_lapped=0). */
-		if (seg_esb_hits == 0 && w->rc_sc &&
-		    atomic_load_explicit(&p->try_rc_gfsk, memory_order_relaxed) &&
+		int en_gfsk = atomic_load_explicit(&p->try_rc_gfsk, memory_order_relaxed);
+		int en_dsss = atomic_load_explicit(&p->try_rc_dsss, memory_order_relaxed);
+
+		if (seg_esb_hits == 0 && w->rc_sc && (en_gfsk || en_dsss) &&
 		    (act_last - act_first) >= 4800 && fabs(cfo_hz) <= 850000.0 &&
 		    (p->cfg.drop_s >= 1e8 || atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 12)) {
 			struct rc_gfsk_ctx rcx = {
@@ -926,8 +1069,8 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 				.hits = 0,
 			};
 
-			rc_gfsk_scan_iq(iq, nsamp, act_first, act_last, mean_w, p_thr, w->rc_sc,
-					on_rc_gfsk_found, &rcx);
+			rc_multi_scan_iq(iq, nsamp, act_first, act_last, mean_w, p_thr,
+					 en_gfsk, en_dsss, w->rc_sc, on_rc_gfsk_found, &rcx);
 		}
 	}
 }
@@ -1573,6 +1716,7 @@ struct esb_pipe *esb_pipe_new(const struct esb_pipe_cfg *cfg, const struct esb_r
 	atomic_store(&p->try_legacy, cfg->scan.try_legacy ? 1 : 0);
 	atomic_store(&p->try_crc8, cfg->scan.crc8 ? 1 : 0);
 	atomic_store(&p->try_rc_gfsk, cfg->try_rc_gfsk ? 1 : 0);
+	atomic_store(&p->try_rc_dsss, cfg->try_rc_dsss ? 1 : 0);
 	atomic_store(&p->emit_events, 1);
 
 	struct esb_detect_cfg dcfg = {
@@ -1784,6 +1928,7 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->packets_confirmed = atomic_load(&p->packets_confirmed);
 	out->duplicates = atomic_load(&p->duplicates);
 	out->rc_gfsk_packets = atomic_load(&p->rc_gfsk_packets);
+	out->rc_dsss_packets = atomic_load(&p->rc_dsss_packets);
 	out->located = atomic_load(&p->located);
 	out->clock_sets = atomic_load(&p->clock_sets);
 
@@ -1920,8 +2065,12 @@ int esb_pipe_rc_json(struct esb_pipe *p, char *dst, size_t cap)
 		return (int)sb.len;
 	}
 	uint64_t now_ns = p->view.final ? 0 : esb_pipe_time_ns(p, esb_pipe_newest(p));
+	struct aoa_cal cal;
 
-	return esb_track_rc_json(p->trk, dst, cap, now_ns);
+	pthread_mutex_lock(&p->meta_lock);
+	cal = p->aoa_cal;
+	pthread_mutex_unlock(&p->meta_lock);
+	return esb_track_rc_json_aoa(p->trk, &cal, dst, cap, now_ns);
 }
 
 void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal)
@@ -1993,6 +2142,12 @@ void esb_pipe_set_rc_gfsk(struct esb_pipe *p, int enable)
 {
 	if (p)
 		atomic_store(&p->try_rc_gfsk, enable ? 1 : 0);
+}
+
+void esb_pipe_set_rc_dsss(struct esb_pipe *p, int enable)
+{
+	if (p)
+		atomic_store(&p->try_rc_dsss, enable ? 1 : 0);
 }
 
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable)
