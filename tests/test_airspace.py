@@ -108,6 +108,7 @@ class AirspaceExplorerTest(unittest.TestCase):
                 f'-I{ROOT / "services/sigwatch/src"}',
                 str(ROOT / 'tests/airspace_check.c'),
                 str(ROOT / 'services/sigwatch/src/airspace.c'),
+                str(ROOT / 'services/sigwatch/src/ble_sensors.c'),
                 str(ROOT / 'services/sigwatch/src/audit.c'),
                 str(ROOT / 'services/sigwatch/src/engine.c'),
                 str(ROOT / 'services/sigwatch/src/wifi_ingest.c'),

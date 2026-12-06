@@ -239,6 +239,7 @@ class PassiveAuditTest(unittest.TestCase):
                 str(ROOT / 'tests/audit_check.c'),
                 str(ROOT / 'services/sigwatch/src/audit.c'),
                 str(ROOT / 'services/sigwatch/src/airspace.c'),
+                str(ROOT / 'services/sigwatch/src/ble_sensors.c'),
                 str(ROOT / 'services/sigwatch/src/engine.c'),
                 str(ROOT / 'services/sigwatch/src/wifi_ingest.c'),
                 str(ROOT / 'services/sigwatch/src/rid.c'),

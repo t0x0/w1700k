@@ -176,8 +176,10 @@ int sw_ble_parse_bgapi_evt(uint8_t cls, uint8_t id, const uint8_t *body, size_t 
 	out->rssi_dbm = (int8_t)body[9];
 	out->channel = body[10];
 
-	if (ad_len > 0)
+	if (ad_len > 0) {
 		parse_ad_structures(ad, ad_len, out);
+		sw_sensor_parse_ad(ad, ad_len, &out->sensor);
+	}
 	return 1;
 }
 

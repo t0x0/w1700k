@@ -338,6 +338,14 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
 		return;
 	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/sensors")) {
+		struct sw_sb sb;
+
+		sw_sb_init(&sb, work_buf, work_cap);
+		sw_json_sensors(e, &sb);
+		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
+		return;
+	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/snapshot")) {
 		char listen_s[80];
 		struct sw_sb sb;

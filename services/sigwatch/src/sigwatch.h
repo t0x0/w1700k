@@ -202,6 +202,8 @@ struct sw_wifi_frame {
 	struct sw_remote_id rid;
 };
 
+#include "ble_sensors.h"
+
 /* Decoded passive BLE advertisement report passed from ble_ingest -> engine */
 struct sw_ble_adv {
 	uint64_t ts_ms;
@@ -226,6 +228,7 @@ struct sw_ble_adv {
 	int dult_separated;		/* Apple Find My / DULT unwanted-tracker separated bit */
 	int ble_spam_candidate;		/* AppleJuice / FastPair / SwiftPair rapid random-MAC spam pattern */
 	struct sw_remote_id rid;
+	struct sw_ble_sensor_sample sensor;
 };
 
 /* Decoded Band-0 WF4 DFS / RDD pulse descriptor passed from dfs_ingest -> engine */
@@ -522,6 +525,9 @@ struct sw_engine {
 
 	/* Live tri-band Wi-Fi Airspace Explorer state (airspace.c) */
 	struct sw_airspace airspace;
+
+	/* Live passive BLE IoT & environmental sensor wall (ble_sensors.c) */
+	struct sw_sensors sensors;
 };
 
 /* Helpers */
