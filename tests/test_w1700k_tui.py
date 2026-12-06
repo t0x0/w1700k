@@ -594,6 +594,19 @@ class TuiCoreLogicTest(unittest.TestCase):
         self.assertEqual(gates_bad['provisioned'].status, 'fail')
         self.assertEqual(gates_bad['size'].status, 'fail')
 
+    def test_live_repo_pkg_manager_integration(self):
+        cat = CatalogAdapter(root=ROOT)
+        self.assertTrue(cat.has_pkg_manager)
+        self.assertEqual(cat.source, 'pkg_manager')
+        netd = cat.get_package('netd')
+        self.assertIsNotNone(netd)
+        self.assertTrue(netd.required)
+        self.assertTrue(netd.is_implemented)
+        esbv = cat.get_package('esb-video')
+        self.assertIsNotNone(esbv)
+        self.assertEqual(esbv.est_squashfs_bytes, 95_000)
+        self.assertEqual(cat.resolve_selection([]).resolved_ids, ('base', 'hub', 'netd'))
+
     def test_existing_cli_switches_and_tui_hooks_intact(self):
         # build.py --help & --list remain intact
         res_help = subprocess.run([sys.executable, str(ROOT / 'build.py'), '--help'], capture_output=True, text=True)
@@ -704,7 +717,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             # Profile switching: minimal -> full (auto-enables --with-tx)
             app.apply_profile('minimal')
             await pilot.pause()
-            self.assertEqual(app.selected_ids, {'base', 'hub', 'sdr'})
+            self.assertEqual(app.selected_ids, {'base', 'hub', 'netd', 'sdr'})
             self.assertFalse(app.query_one('#build-with-tx', Switch).value)
             self.assertFalse(app.query_one('#ota-with-tx', Switch).value)
 

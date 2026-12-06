@@ -33,11 +33,11 @@ DEFAULT_SCRATCH = Path(
 )
 
 SANDBOX_UNIT_TARGETS = (
-    'firmware', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'radar',
+    'firmware', 'netd', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'radar',
     'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx',
 )
 HOST_SERVICE_TARGETS = (
-    'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video',
+    'netd', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video',
     'droneid', 'spectrum', 'radar', 'hub', 'tx',
 )
 FULL_BUILD_PRESETS = (
