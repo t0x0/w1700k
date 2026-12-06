@@ -34,7 +34,7 @@ settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
 	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
-	listen=${TX_LISTEN:-${EXPORT_ADDRESS:-10.77.0.1/24}}
+	listen=${TX_LISTEN:-0.0.0.0}
 	listen=${listen%/*}
 }
 

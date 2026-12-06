@@ -56,6 +56,7 @@ ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'
 DRONEID = ROOT / 'services/droneid/build/unit/w1700k-droneidd'
 HUB = ROOT / 'services/hub/build/unit/w1700k-hubd'
 SDRD = ROOT / 'services/hub/build/unit/w1700k-sdrd'
+NETD = ROOT / 'services/netd/build/unit/w1700k-netd'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
 # Overlay files and inittab line included only when building the --with-tx path.
 TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
@@ -202,7 +203,7 @@ def overlay_files(with_sdr, with_tx=False):
             files[name] = (data, overlay_mode(name))
     files['etc/fw_env.config'] = (fw_env_config().encode(), 0o644)
     if with_sdr:
-        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPSD, SPECTRUM, RADAR, ELRS, ESB, ESB_VIDEO, DRONEID, HUB, SDRD]
+        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPSD, SPECTRUM, RADAR, ELRS, ESB, ESB_VIDEO, DRONEID, HUB, SDRD, NETD]
         if with_tx:
             needed.append(TX)
         missing = [path for path in needed if not path.is_file()]
@@ -223,6 +224,7 @@ def overlay_files(with_sdr, with_tx=False):
         files[f'usr/sbin/{DRONEID.name}'] = (DRONEID.read_bytes(), 0o755)
         files[f'usr/sbin/{HUB.name}'] = (HUB.read_bytes(), 0o755)
         files[f'usr/sbin/{SDRD.name}'] = (SDRD.read_bytes(), 0o755)
+        files[f'usr/sbin/{NETD.name}'] = (NETD.read_bytes(), 0o755)
         if with_tx:
             files[f'usr/sbin/{TX.name}'] = (TX.read_bytes(), 0o755)
         for name, path in SNIFFER_LICENSES.items():

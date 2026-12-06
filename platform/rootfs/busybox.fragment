@@ -13,7 +13,9 @@ CONFIG_DHCPD_LEASES_FILE="/run/w1700k-dhcp/leases"
 # What w1700k-sniffer and w1700k-dhcp use beyond the defaults.
 CONFIG_SHA256SUM=y
 CONFIG_PIDOF=y
-# CONFIG_UDHCPC is not set
+# DHCP client (for CLI diagnostics alongside w1700k-netd).
+CONFIG_UDHCPC=y
+CONFIG_FEATURE_UDHCPC_ARPING=y
 # CONFIG_CROND is not set
 # CONFIG_INETD is not set
 CONFIG_ASH=y

@@ -70,6 +70,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     </span>
     <span id="hub-gps" class="pill dim">GPS: —</span>
     <span id="hub-ble" class="pill dim">BLE: —</span>
+    <span id="hub-net" class="pill dim" title="Active network interfaces and mDNS hostname">NET: —</span>
   </div>
   <div class="brand">
     <button id="btn-refresh">Refresh</button>
@@ -547,6 +548,31 @@ function render(data) {
   }
   $('hub-ble').textContent = bleTxt;
   $('hub-ble').className = bleCls;
+
+  const netEl = $('hub-net');
+  if (netEl) {
+    if (data.network && Array.isArray(data.network.interfaces)) {
+      const activeIfs = data.network.interfaces.filter(n => n && n.ip);
+      const hostTag = data.network.hostname ? data.network.hostname : '';
+      if (activeIfs.length > 0) {
+        const parts = activeIfs.map(n => {
+          const spd = n.speed_mbps > 0 ? (n.speed_mbps >= 1000 ? (n.speed_mbps / 1000) + 'G' : n.speed_mbps + 'M') : '';
+          const meta = [n.state, spd, n.mtu && n.mtu !== 1500 ? ('MTU ' + n.mtu) : ''].filter(Boolean).join(' · ');
+          return n.name + ': ' + n.ip + (meta ? ' (' + meta + ')' : '');
+        });
+        netEl.textContent = parts.join(' | ');
+        netEl.className = activeIfs.some(n => n.state === 'conflict') ? 'pill warn' : 'pill ok';
+        netEl.title = (hostTag ? hostTag + ' · ' : '') + 'mode=' + (data.network.mode || 'auto');
+      } else {
+        netEl.textContent = 'NET: link down';
+        netEl.className = 'pill warn';
+        netEl.title = hostTag || 'No active interface';
+      }
+    } else {
+      netEl.textContent = 'NET: ' + (location.hostname || '—');
+      netEl.className = 'pill dim';
+    }
+  }
 
   const cpuPill = $('hub-cpu');
   const cpuTxt = $('hub-cpu-txt');

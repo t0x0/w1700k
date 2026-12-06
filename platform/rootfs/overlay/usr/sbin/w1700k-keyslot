@@ -139,8 +139,9 @@ status)
 	echo "persist=$persist"
 	;;
 serve)
-	. /etc/w1700k/network.conf
-	/usr/sbin/w1700k-key --listen "${MGMT_ADDRESS%/*}" || :
+	[ -r /etc/w1700k/network.conf ] && . /etc/w1700k/network.conf
+	listen=${KEYSLOT_LISTEN:-0.0.0.0}
+	/usr/sbin/w1700k-key --listen "${listen%/*}" || :
 	sleep 5		# init starts it again; not in a tight loop if it cannot run
 	;;
 *)

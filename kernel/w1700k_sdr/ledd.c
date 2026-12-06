@@ -116,6 +116,11 @@ static int look(struct watch *w, struct led_status *s)
 	int spoke = 0;
 
 	s->link = !read_text(w->carrier, text, sizeof(text)) && text[0] == '1';
+	if (!s->link && !read_text("/run/w1700k-net/state.json", text, sizeof(text))) {
+		if (strstr(text, "\"state\":\"dhcp\"") || strstr(text, "\"state\":\"fallback\"") ||
+		    strstr(text, "\"state\":\"static\"") || strstr(text, "\"state\":\"conflict\""))
+			s->link = 1;
+	}
 	tx = !read_text(w->tx_bytes, text, sizeof(text)) ? strtoull(text, NULL, 10) : 0;
 	s->flowing = tx - w->last_tx >= FLOWING_BYTES;
 	w->last_tx = tx;

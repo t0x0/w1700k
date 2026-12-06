@@ -29,13 +29,41 @@ DAEMON=w1700k-sdrd
 say() { echo "w1700k-sdr: $*" >&2; }
 die() { say "$*"; exit 1; }
 
+NET_RUN=${W1700K_NET_RUN:-/run/w1700k-net}
+
+live_iface_ip() {
+	_if=$1
+	_env="$NET_RUN/$_if.env"
+	if [ -r "$_env" ]; then
+		_ip=$(sed -n 's/^IP=//p' "$_env" 2>/dev/null | head -n 1)
+		if [ -n "$_ip" ]; then
+			printf '%s' "$_ip"
+			return 0
+		fi
+	fi
+	if command -v ip >/dev/null 2>&1; then
+		_ip=$(ip -4 -o addr show dev "$_if" 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}')
+		if [ -n "$_ip" ]; then
+			printf '%s' "$_ip"
+			return 0
+		fi
+	fi
+	return 1
+}
+
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
 	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
-	src_ip=${EXPORT_ADDRESS:-10.77.0.1/24}
-	src_ip=${src_ip%/*}
 	iface=${EXPORT_IF:-eth1}
+	src_ip=${SDR_SRC_IP:-}
+	if [ -z "$src_ip" ]; then
+		src_ip=$(live_iface_ip "$iface" || :)
+	fi
+	if [ -z "$src_ip" ]; then
+		src_ip=${EXPORT_ADDRESS:-10.77.0.1/24}
+	fi
+	src_ip=${src_ip%/*}
 }
 
 arguments() {

@@ -410,7 +410,7 @@ class GpsViewScriptTest(unittest.TestCase):
             ares = subprocess.run(['sh', str(GPSVIEW_SCRIPT), 'args'], capture_output=True, text=True, env=env)
             self.assertEqual(ares.returncode, 0, ares.stderr)
             args = ares.stdout.splitlines()
-            self.assertEqual(args[args.index('--listen') + 1], '10.77.0.1')
+            self.assertEqual(args[args.index('--listen') + 1], '0.0.0.0')
             self.assertEqual(args[args.index('--port') + 1], '57019')
             self.assertEqual(args[args.index('--raw-port') + 1], '57020')
             self.assertEqual(args[args.index('--mode') + 1], 'waas')

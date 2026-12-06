@@ -1,23 +1,58 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Bring up the management and IQ export ports from /etc/w1700k/network.conf.
+# Early boot network bring-up from /etc/w1700k/network.conf.
+# When w1700k-netd is present and NET_MODE is not static, interfaces are brought admin-UP
+# at MTU 1500 so PHY negotiation starts immediately while w1700k-netd runs DHCP-first + fallback.
+# In NET_MODE=static (or if w1700k-netd is absent), static addresses are configured directly.
 set -u
-. /etc/w1700k/network.conf
+CONF=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
+NETD=${W1700K_NETD:-/usr/sbin/w1700k-netd}
+[ -r "$CONF" ] && . "$CONF"
 failed=0
 fail() { echo "w1700k-network: $*" >&2; failed=1; }
 
-ip link set "$MGMT_IF" up || fail "cannot bring up $MGMT_IF"
-ip address replace "$MGMT_ADDRESS" dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
+MGMT_IF=${MGMT_IF:-lan3}
+MGMT_ADDRESS=${MGMT_ADDRESS:-192.168.1.1/24}
+EXPORT_IF=${EXPORT_IF:-eth1}
+EXPORT_ADDRESS=${EXPORT_ADDRESS:-10.77.0.1/24}
+EXPORT_MTU=${EXPORT_MTU:-9216}
+EXPORT2_IF=${EXPORT2_IF:-eth2}
+AUX_IF=${AUX_IF:-lan4}
+NET_MODE=${NET_MODE:-auto}
 
-# The export pump sends 8 KiB slices in single datagrams, so the MTU must be set
-# before the link carries traffic.
-ip link set "$EXPORT_IF" mtu "$EXPORT_MTU" || fail "cannot set the $EXPORT_IF MTU"
-ip link set "$EXPORT_IF" up || fail "cannot bring up $EXPORT_IF"
-ip address replace "$EXPORT_ADDRESS" dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
+# Loose reverse-path filtering so multi-interface SSH/HTTP replies never drop.
+[ -w /proc/sys/net/ipv4/conf/all/rp_filter ] && echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || :
+[ -w /proc/sys/net/ipv4/conf/default/rp_filter ] && echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || :
+
+# DSA CPU master (eth0) must stay UP with no IP so lan3/lan4 carry traffic.
+if [ -d /sys/class/net/eth0 ]; then
+	ip link set eth0 up || fail "cannot bring up eth0"
+fi
+
+if [ "$NET_MODE" = static ] || [ ! -x "$NETD" ]; then
+	ip link set "$MGMT_IF" up || fail "cannot bring up $MGMT_IF"
+	ip address replace "$MGMT_ADDRESS" dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
+
+	# The export pump sends 8 KiB slices in single datagrams, so the MTU must be set
+	# before the link carries traffic.
+	ip link set "$EXPORT_IF" mtu "$EXPORT_MTU" || fail "cannot set the $EXPORT_IF MTU"
+	ip link set "$EXPORT_IF" up || fail "cannot bring up $EXPORT_IF"
+	ip address replace "$EXPORT_ADDRESS" dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
+else
+	# Bring managed interfaces admin-UP at safe MTU 1500 so slow PHYs start auto-negotiation.
+	for iface in "$MGMT_IF" "$EXPORT_IF" "$EXPORT2_IF" "$AUX_IF"; do
+		[ -n "$iface" ] && [ -d "/sys/class/net/$iface" ] || continue
+		ip link set "$iface" mtu 1500 2>/dev/null || :
+		ip link set "$iface" up || fail "cannot bring up $iface"
+	done
+fi
 
 # All airoha_eth QDMA interrupts on CPU0, away from the CPUs the stream reader
 # and the export thread are pinned to.
-for irq in $(awk '/airoha_eth/ { sub(":", "", $1); print $1 }' /proc/interrupts); do
-	echo 0 > "/proc/irq/$irq/smp_affinity_list" || fail "cannot pin IRQ $irq"
-done
+if [ -r /proc/interrupts ]; then
+	for irq in $(awk '/airoha_eth/ { sub(":", "", $1); print $1 }' /proc/interrupts); do
+		[ -w "/proc/irq/$irq/smp_affinity_list" ] && \
+			echo 0 > "/proc/irq/$irq/smp_affinity_list" || fail "cannot pin IRQ $irq"
+	done
+fi
 exit "$failed"

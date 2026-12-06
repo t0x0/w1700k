@@ -24,13 +24,18 @@ settings() {
 	[ -r "$SNIFFER_CONF" ] && . "$SNIFFER_CONF"
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
-	listen=${SIGWATCH_LISTEN:-}
-	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
+	listen=${SIGWATCH_LISTEN:-0.0.0.0}
 	listen=${listen%/*}
 	port=${SIGWATCH_PORT:-57018}
 	wifi_host=${SIGWATCH_WIFI_HOST:-}
 	if [ -z "$wifi_host" ]; then
-		wifi_host=${SNIFFER_LISTEN:-$listen}
+		snif_listen=${SNIFFER_LISTEN:-}
+		snif_listen=${snif_listen%/*}
+		if [ -n "$snif_listen" ] && [ "$snif_listen" != "0.0.0.0" ]; then
+			wifi_host=$snif_listen
+		else
+			wifi_host=127.0.0.1
+		fi
 	fi
 	wifi_port=${SIGWATCH_WIFI_PORT:-${SNIFFER_PORT:-57012}}
 	ble_en=${SIGWATCH_BLE:-1}

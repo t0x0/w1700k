@@ -24,8 +24,7 @@ settings() {
 	[ -r "$ESB_CONF" ] && . "$ESB_CONF"
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
-	listen=${ESB_VIDEO_LISTEN:-}
-	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
+	listen=${ESB_VIDEO_LISTEN:-0.0.0.0}
 	listen=${listen%/*}
 	port=${ESB_VIDEO_PORT:-57017}
 	source=${ESB_VIDEO_SOURCE:-}
@@ -34,7 +33,12 @@ settings() {
 		if [ -n "$unix_sock" ]; then
 			source="unix://${unix_sock}"
 		else
-			source="${listen}:${ESB_PORT:-57014}"
+			esb_host=${ESB_LISTEN:-}
+			esb_host=${esb_host%/*}
+			if [ -z "$esb_host" ] || [ "$esb_host" = "0.0.0.0" ]; then
+				esb_host=127.0.0.1
+			fi
+			source="${esb_host}:${ESB_PORT:-57014}"
 		fi
 	fi
 }

@@ -66,6 +66,7 @@ RX_SERVICES = {
     'droneid':   ('services/droneid/build.py',   ['services/droneid/build/unit/w1700k-droneidd']),
     'hub':       ('services/hub/build.py',       ['services/hub/build/unit/w1700k-hubd',
                                                   'services/hub/build/unit/w1700k-sdrd']),
+    'netd':      ('services/netd/build.py',      ['services/netd/build/unit/w1700k-netd']),
 }
 TX_SERVICES = {
     'tx':        ('services/tx/build.py',        ['services/tx/build/unit/w1700k-txd']),

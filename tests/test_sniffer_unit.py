@@ -115,7 +115,7 @@ class ControlTest(Unit):
         result = self.script(SNIFFER, 'args')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split('\n')[:-1], [
-            '--device', '/dev/null', '--listen', '10.77.0.1', '--port', '57012', '--format', 'pcapng',
+            '--device', '/dev/null', '--listen', '0.0.0.0', '--port', '57012', '--format', 'pcapng',
             '--header', 'ppi', '--frames', 'mgmt', '--rate', '160',
             '--lo', '2442e6', '--channels', '1-13', '--gain', 'auto', '--noise-dbm', '-95', '--workers', '2',
             '--pump-cpu', '1',
@@ -129,7 +129,7 @@ class ControlTest(Unit):
                        SNIFFER_PHY_RECORDS='0', SNIFFER_HEADER='radiotap', SNIFFER_NOISE_DBM='-92.5',
                        SNIFFER_EXTRA='"--cal -52 --open-db 6"')
         args = self.script(SNIFFER, 'args').stdout.split('\n')[:-1]
-        for flag, value in (('--listen', '10.9.8.1'), ('--port', '4000'), ('--format', 'pcap'), ('--frames', 'all'),
+        for flag, value in (('--listen', '0.0.0.0'), ('--port', '4000'), ('--format', 'pcap'), ('--frames', 'all'),
                             ('--rate', '80'), ('--lo', '2427e6'), ('--channels', '1-6'), ('--gain', '3,9'), ('--cal', '-52'),
                             ('--open-db', '6'), ('--header', 'radiotap'), ('--noise-dbm', '-92.5')):
             self.assertEqual(args[args.index(flag) + 1], value, flag)
@@ -240,7 +240,7 @@ class ControlTest(Unit):
         self.assertEqual(result.returncode, 0, result.stderr)
         non_pidof = [c for c in self.calls() if not c.startswith('pidof ')]
         self.assertEqual(len(non_pidof), 1)
-        self.assertTrue(non_pidof[0].startswith('w1700k-sniffd --device /dev/null --listen 10.77.0.1 --port 57012 '))
+        self.assertTrue(non_pidof[0].startswith('w1700k-sniffd --device /dev/null --listen 0.0.0.0 --port 57012 '))
 
     def test_run_yields_when_other_sniffer_or_stream_holds_radio(self):
         (self.tmp / 'state.json').write_text('{"session": "elrs", "busy": "sniffing ELRS"}')
@@ -436,9 +436,10 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(files[name][0].startswith(b'#!/bin/sh\n'), name)
         inittab = files['etc/inittab'][0].decode().splitlines()
         self.assertIn('::respawn:/usr/sbin/w1700k-sniffer run', inittab)
-        self.assertIn('::respawn:/usr/sbin/w1700k-dhcp', inittab)
+        self.assertIn('::respawn:/usr/sbin/w1700k-netd', inittab)
         fragment = (ROOT / 'platform/rootfs/busybox.fragment').read_text().splitlines()
         self.assertIn('CONFIG_UDHCPD=y', fragment)
+        self.assertIn('CONFIG_UDHCPC=y', fragment)
         self.assertNotIn('# CONFIG_UDHCPD is not set', fragment)
 
     @unittest.skipUnless(shutil.which('git') and (ROOT / '.git').exists(), 'needs the git checkout')

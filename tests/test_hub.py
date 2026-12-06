@@ -719,7 +719,7 @@ class HubUnitAndSourceTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         args = res.stdout.splitlines()
         for flag, expected in (
-            ('--listen', '10.77.0.1'),
+            ('--listen', '0.0.0.0'),
             ('--port', '8080'),
             ('--sniffer-port', '58012'),
             ('--elrs-port', '58013'),
@@ -736,16 +736,16 @@ class HubUnitAndSourceTest(unittest.TestCase):
             vres = subprocess.run(['sh', str(ESB_VIDEO_SCRIPT), 'args'], capture_output=True, text=True, env=env)
             self.assertEqual(vres.returncode, 0, vres.stderr)
             vargs = vres.stdout.splitlines()
-            self.assertEqual(vargs[vargs.index('-listen') + 1], '10.77.0.1:58017')
+            self.assertEqual(vargs[vargs.index('-listen') + 1], '0.0.0.0:58017')
             self.assertEqual(vargs[vargs.index('-source') + 1], 'unix:///tmp/test-esb.sock')
 
-            # Explicit empty ESB_PCAP_UNIX="" falls back to TCP rather than default /tmp/esb.sock
+            # Explicit empty ESB_PCAP_UNIX="" falls back to loopback TCP rather than 0.0.0.0
             esb_conf.write_text('ESB_PORT=58014\nESB_HTTP_PORT=58015\nESB_PCAP_UNIX=\n')
             esb_video_conf.write_text('ESB_VIDEO_PORT=58017\n')
             vres_tcp = subprocess.run(['sh', str(ESB_VIDEO_SCRIPT), 'args'], capture_output=True, text=True, env=env)
             self.assertEqual(vres_tcp.returncode, 0, vres_tcp.stderr)
             vargs_tcp = vres_tcp.stdout.splitlines()
-            self.assertEqual(vargs_tcp[vargs_tcp.index('-source') + 1], '10.77.0.1:58014')
+            self.assertEqual(vargs_tcp[vargs_tcp.index('-source') + 1], '127.0.0.1:58014')
 
         main_src = (HUB_SRC / 'main.c').read_text()
         for w in args:

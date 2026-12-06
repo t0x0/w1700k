@@ -4,7 +4,8 @@ All on-unit user-space services live under [`services/`](../services/) and share
 
 | Service | Directory | Binary | Unit CLI / Config | Ports / Endpoints | Boot Default |
 | --- | --- | --- | --- | --- | --- |
-| **Control Hub** | [`services/hub/`](../services/hub/) | `w1700k-hubd` | `w1700k-hub` / `hub.conf` | `http://10.77.0.1/` (`:80`) | Enabled |
+| **Control Hub** | [`services/hub/`](../services/hub/) | `w1700k-hubd` | `w1700k-hub` / `hub.conf` | `http://w1700k.local/` / `0.0.0.0:80` | Enabled |
+| **Network Supervisor** | [`services/netd/`](../services/netd/) | `w1700k-netd` | `inittab` / `network.conf` | `mDNS :5353`, `LLMNR :5355`, `/run/w1700k-net/state.json` | Enabled |
 | **Wideband SDR Stream** | [`services/hub/`](../services/hub/) | `w1700k-sdrd` | `w1700k-sdr` / `sdr.conf` | `UDP 10.77.0.10:7700` | On-demand |
 | **802.11 Wi-Fi Sniffer** | [`services/sniffer/`](../services/sniffer/) | `w1700k-sniffd` | `w1700k-sniffer` / `sniffer.conf` | `TCP@10.77.0.1:57012` | Enabled |
 | **Counter-Surveillance (SigWatch)** | [`services/sigwatch/`](../services/sigwatch/) | `w1700k-sigwatchd` | `w1700k-sigwatch` / `sigwatch.conf` | `http://10.77.0.1:57018/` | On-demand (companion to `sniffer`) |
@@ -35,7 +36,7 @@ To eliminate cross-service coupling, every shared C module and vendored library 
 
 Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
 
-- **`w1700k-hubd`** never opens `/dev/w1700k-sdr` and stays running permanently.
+- **`w1700k-hubd`** and **`w1700k-netd`** never open `/dev/w1700k-sdr` and stay running permanently. All service wrappers default blank `*_LISTEN` settings to `0.0.0.0` (wildcard bind, still honoring explicit operator overrides) so every SPA and stream stays reachable on both DHCP LAN leases and direct-attached fallback IPs (`10.77.0.1`, `192.168.1.1`). Local companions (`w1700k-sigwatch`, `w1700k-esb-video` TCP fallback) connect via `127.0.0.1`, while `w1700k-sdr` resolves the live IPv4 of `EXPORT_IF` from `/run/w1700k-net/<iface>.env`.
 - Starting any radio service via the Control Hub or `w1700k-<svc> start` stops the other radio services before taking `/dev/w1700k-sdr` and writes its ownership record to `/tmp/w1700k-state.json`.
 - **`w1700k-sigwatchd`** attaches as a companion to `w1700k-sniffd` over `TCP :57012` (auto-starting `sniffer` if needed), optionally reads passive BLE advertisements from the EFR32MG21 on `/dev/ttyS1`, and optionally polls Band-0 WF4 DFS/RDD radar pulses from the WM's lock-free patch-SRAM ring (`0x0090b580`) via `W1700K_SDR_CTL` without claiming the capture DMA ring.
 - **`w1700k-gpsd`** (`w1700k-gpsview`) never opens `/dev/w1700k-sdr`; it opens only `/dev/ttyS2` and re-serves a clean NMEA mirror on `127.0.0.1:57021`, so it runs simultaneously alongside any radio service without conflict.
@@ -326,13 +327,30 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
 
 ---
 
-## 13. Building & Offline Replay on Host
+## 13. Network Supervisor & Zero-DNS Discovery (`services/netd/`)
+
+`w1700k-netd` is a single-thread `poll()` pure-C11 daemon launched from `/etc/inittab` (`::respawn:/usr/sbin/w1700k-netd`) that manages `eth1`, `eth2`, `lan3`, and `lan4` while keeping `eth0` (DSA CPU master) UP with no IP and pinning `airoha_eth` QDMA IRQs to CPU 0.
+
+- **Per-Interface State Machine (`NET_MODE=auto|static|dhcp`):**
+  - **`auto` (default, including legacy `network.conf` files without `NET_MODE`):** Waits for Netlink `IFF_LOWER_UP` (500 ms debounce), negotiates DHCPv4 at safe **MTU 1500** (`DHCPDISCOVER` with deterministic FNV-1a MAC jitter `0..2500 ms`), and if leased applies Option 26 MTU (or `1500` unless `EXPORT_MTU_FORCE=1`), installs a metric-ordered default route (`eth1=100`, `eth2=110`, `lan3=200`, `lan4=210`), updates `/tmp/resolv.conf` atomically, and keeps `udhcpd` strictly OFF.
+  - **ARP-Guarded Fallback (`FALLBACK_SERVER`):** When no DHCP server answers (e.g., direct laptop cable), runs 3 RFC 5227 ARP probes (`150 ms` apart). If clear, assigns the fallback static IP (`10.77.0.1/24` on `eth1`, `10.77.1.1/24` on `eth2`, `192.168.1.1/24` on `lan3`, `192.168.77.1/24` on `lan4`), raises `eth1`/`eth2` to `EXPORT_MTU` (`9216`), and starts scoped `udhcpd` (`300 s` lease, zero Option 3 router / zero Option 6 DNS, Option 60 `"w1700k-fallback:<mac>"`). If `.1` is already claimed on the wire, enters `CONFLICT_STATIC` (`.253` or `169.254.77.x`, `udhcpd` OFF).
+  - **Two-Layer Rogue-DHCP Sentinel & Tie-Breaker:** While in `FALLBACK_SERVER`, a passive BPF raw socket (`udp src port 67`) plus exponential-backoff active probes (`15 s -> 30 s -> 60 s -> 120 s`) immediately kill `udhcpd` and switch to DHCP client whenever a real router appears; between two W1700Ks on an isolated switch, the lowest MAC stays server while the higher MAC takes a client lease.
+  - **Dynamic Subnet-Overlap Guard:** Real `DHCP_LEASED` subnets always win over `FALLBACK_SERVER` subnets; overlapping fallback interfaces automatically shift to clean non-overlapping backup pools (`192.168.78.1/24`, etc.).
+  - **Legacy `NET_MODE=static` & Anti-Brick Preservation:** Setting `NET_MODE=static` (or per-interface `EXPORT_MODE=static` / `MGMT_MODE=static`) pins exact legacy static + `udhcpd` behavior; `/usr/sbin/w1700k-network` also falls back to direct static configuration if `/usr/sbin/w1700k-netd` is absent.
+- **Built-In RFC 6762 mDNS + RFC 4795 LLMNR (+ Opt-In RFC 1002 NetBIOS-NS):**
+  - Answers permanent unique `w1700k-<id>.local` (`TTL=120 s`, last 4 hex of `eth1` MAC — zero serial leakage) and floating `w1700k.local` / `w1700k` (`TTL=20 s`, plus DNS-SD `_http._tcp.local` `:80` and `_ssh._tcp.local` `:22`) using `IP_PKTINFO` so each query receives the exact IPv4 address of the interface it arrived on.
+  - Watches `/run/w1700k-mesh/leader.state` (`role=leader|follower`, `epoch`, `lease_valid=0|1`) so standalone units always answer `w1700k.local` while multi-unit clusters (`T3-01`) advertise it exclusively from the live leader with `Cache-Flush` takeover bursts and `TTL=0` Goodbye packets.
+- **Runtime State:** Publishes `/run/w1700k-net/<iface>.env` and `/run/w1700k-net/state.json` (surfaced in Control Hub `/api/services` `network` field and header pill).
+
+---
+
+## 14. Building & Offline Replay on Host
 
 Every service builds natively on the host for offline IQ/PCAP replay and testing:
 
 ```sh
 # Build host binaries for RX services (add `tx` or `--with-tx` for w1700k-txd):
-uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub
+uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd
 uv run build.py tx
 
 # Replay raw MT7996 14-bit (default), --ci16 (sdr-recv), or --cf32 captures:

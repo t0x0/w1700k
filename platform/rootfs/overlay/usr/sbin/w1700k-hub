@@ -71,10 +71,7 @@ settings() {
 	HUB_ENABLE=$(conf_get "$CONF" HUB_ENABLE 1)
 	HUB_PORT=$(conf_get "$CONF" HUB_PORT 80)
 	HUB_EXTRA=$(conf_get "$CONF" HUB_EXTRA "")
-	listen=$(conf_get "$CONF" HUB_LISTEN "")
-	if [ -z "$listen" ]; then
-		listen=$(conf_get "$NETWORK" EXPORT_ADDRESS 10.77.0.1/24)
-	fi
+	listen=$(conf_get "$CONF" HUB_LISTEN "0.0.0.0")
 	listen=${listen%/*}
 	sniffer_port=$(conf_get "$SNIFFER_CONF" SNIFFER_PORT 57012)
 	sigwatch_port=$(conf_get "$SIGWATCH_CONF" SIGWATCH_PORT 57018)

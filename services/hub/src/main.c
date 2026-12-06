@@ -87,6 +87,7 @@ struct hub_cfg {
 	const char *listen;
 	int port;
 	const char *state_file;
+	const char *net_state_file;
 	const char *status_file;
 	const char *port_file;
 	const char *gps_script;
@@ -1288,7 +1289,11 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 	} else {
 		sb_puts(&sb, ",\"efr32_hw\":{\"available\":false}");
 	}
-	sb_printf(&sb, ",\"requests\":%llu}\n", (unsigned long long)h->requests);
+	char net_json[4096];
+	int have_net = read_json_object_file(h->cfg.net_state_file, net_json, sizeof(net_json));
+
+	sb_printf(&sb, ",\"network\":%s,\"requests\":%llu}\n",
+		  have_net ? net_json : "null", (unsigned long long)h->requests);
 
 	if (sb.truncated)
 		return 0;
@@ -2069,6 +2074,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 				return -1;
 		} else if (!strcmp(a, "--state")) {
 			c->state_file = v;
+		} else if (!strcmp(a, "--net-state")) {
+			c->net_state_file = v;
 		} else if (!strcmp(a, "--status")) {
 			c->status_file = v;
 		} else if (!strcmp(a, "--port-file")) {
@@ -2181,9 +2188,10 @@ int main(int argc, char **argv)
 	h.job.pipe_fd = -1;
 	h.job.client_idx = -1;
 	h.cfg = (struct hub_cfg){
-		.listen = "10.77.0.1",
+		.listen = "0.0.0.0",
 		.port = 80,
 		.state_file = "/tmp/w1700k-state.json",
+		.net_state_file = "/run/w1700k-net/state.json",
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.svcs = {
