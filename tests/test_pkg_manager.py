@@ -39,9 +39,9 @@ class ManifestValidationTest(unittest.TestCase):
 
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
-            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'tx',
+            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'tx',
         }
-        expected_planned = {'fpvd', 'auracastd', 'tapd'}
+        expected_planned = {'auracastd', 'tapd'}
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
         all_ids = {p.id for p in pm.list_packages(mf, include_planned=True)}
         self.assertEqual(impl_ids, expected_impl)
@@ -134,7 +134,8 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertFalse(res.requires_tx)
         self.assertNotIn('tx', res.resolved)
-        self.assertNotIn('fpvd', res.resolved)
+        self.assertNotIn('auracastd', res.resolved)
+        self.assertIn('fpvd', res.resolved)
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
         self.assertIn('netd', res.resolved)
@@ -157,7 +158,10 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertFalse(any('planned' in w for w in res_mesh.warnings))
 
         res_fpv = pm.resolve_selection(['fpvd'])
-        self.assertTrue(any('planned' in w for w in res_fpv.warnings))
+        self.assertFalse(any('planned' in w for w in res_fpv.warnings))
+
+        res_plan = pm.resolve_selection(['auracastd'])
+        self.assertTrue(any('planned' in w for w in res_plan.warnings))
 
     def test_excluding_required_or_dependency_retains_with_warning(self):
         res = pm.resolve_selection(['sigwatch'], exclude_ids=['base', 'hub', 'netd', 'sniffer'])
@@ -577,7 +581,7 @@ class CLIIntegrationTest(unittest.TestCase):
 
         # Reject planned package
         r_plan = subprocess.run(
-            [sys.executable, str(ROOT / 'build.py'), '--packages', 'fpvd', 'firmware'],
+            [sys.executable, str(ROOT / 'build.py'), '--packages', 'auracastd', 'firmware'],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r_plan.returncode, 1)

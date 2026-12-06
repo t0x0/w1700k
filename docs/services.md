@@ -18,6 +18,7 @@ All on-unit user-space services live under [`services/`](../services/) and share
 | **RF Spectrum Analyzer** | [`services/spectrum/`](../services/spectrum/) | `w1700k-specd` | `w1700k-spectrum` / `spectrum.conf` | `http://10.77.0.1:57022/` | On-demand |
 | **Wi-Fi Micro-Doppler Radar** | [`services/radar/`](../services/radar/) | `w1700k-radard` | `w1700k-radar` / `radar.conf` | `http://10.77.0.1:57023/` | On-demand |
 | **1 GbE Narrowband DDC Exporter** | [`services/ddc/`](../services/ddc/) | `w1700k-ddcd` | `w1700k-ddc` / `ddc.conf` | `http://10.77.0.1:57025/`, VFO `:57026–57029`, `rtl_tcp :1234` | On-demand (`DDC_ENABLE=0`) |
+| **Analog 5.8 / 2.4 GHz FPV Video** | [`services/fpv/`](../services/fpv/) | `w1700k-fpvd` | `w1700k-fpv` / `fpv.conf` | `http://10.77.0.1:57030/` | On-demand (`FPV_ENABLE=0`) |
 | **Full-Duplex TX SDR** *(`--with-tx`)* | [`services/tx/`](../services/tx/) | `w1700k-txd` | `w1700k-tx` / `tx.conf` | `TCP/UDP :7701` (IQ), `TCP :7702` (JSON) | Disabled (`TX_ENABLE=0`, loopback ePA OFF) |
 
 ---
@@ -82,6 +83,13 @@ On-demand radio-owning service (`DDC_ENABLE=0` at boot; configured via `/etc/w17
 - **4 Independent VFO Channels (`TCP :57026..57029` + optional unicast UDP):** Independently tuned NCO frequency offset (`--offset-hz` or `POST /api/vfo`), power-of-2 decimation (`1..128`), and `CS16` / `CF32` / `CU8` output packing.
 - **`rtl_tcp` Compatibility Server (`TCP :1234`):** Emits the standard 12-byte `RTL0` dongle header (`R820T`, 29 gains), parses 5-byte big-endian tuning/rate/gain/ppm commands (`0x01`–`0x0d`), and streams `CU8` IQ straight to SDR++, GNU Radio (`osmosdr`), and Gqrx.
 - **Control & Status API (`http://10.77.0.1:57025/` or Hub `/svc/ddc/`):** Zero-CDN SPA using relative `./api/...` paths (`GET /api/status`, `POST /api/vfo`, `POST /api/radio`). Also supports hardware-free `--input-file <path>` and `--synth-tone-hz <hz>` modes for host/CI testing.
+
+### Analog 5.8 GHz & 2.4 GHz FPV Live Video Decoder (`services/fpv/`, `w1700k-fpvd`, `T2-01`)
+
+On-demand radio-owning service (`FPV_ENABLE=0` at boot; configured via `/etc/w1700k/fpv.conf` and `/usr/sbin/w1700k-fpv`) that captures 40 Msps IQ on Band 1 (`5.8 GHz`: all 48 standard Raceband/FatShark/Boscam A/B/E/Lowband channels `5362–5945 MHz`) or Band 0 (`2.4 GHz`: 16 analog FPV & wireless camera channels `2370–2510 MHz`), with coherent dual-RX SNR-weighted diversity:
+
+- **FM + CVBS Pipeline:** 7-tap `/2` half-band decimation (`40 → 20 Msps`), quadrature FM discriminator (`atan2f`), baseband LPF (`10 Msps` CVBS) with rolling AFC, sync-pulse autocorrelation scanner distinguishing `15.734 kHz` NTSC vs `15.625 kHz` PAL vs noise/CW, flywheel H/V-sync PLL, luma + optional colorburst chroma demod (`Color` / `Mono` sharp-OSD mode), and zero-dependency pure-C11 Baseline JPEG encoder (`320×240`).
+- **Live Viewer SPA & API (`http://10.77.0.1:57030/` or Hub `/svc/fpv/`):** Zero-CDN SPA using relative `./api/...` paths (`GET /api/status`, `GET /api/scan`, `POST /api/control`, `GET /api/frame.jpg`, `GET /api/mjpg`). Supports hardware-free `--demo` (real synthetic NTSC/PAL FM modulator fed through the full demod pipeline) and `--input-file <path>` `ci16` replay modes.
 
 ---
 

@@ -97,6 +97,7 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 | **RF Spectrum Analyzer** | `http://10.77.0.1:57022/` | `w1700k-spectrum` | Viewer-gated 2.4 / 5 / 6 GHz ICAP0 snapshot sweeper, waterfall, peak hold & channel guides |
 | **Wi-Fi Micro-Doppler Radar** | `http://10.77.0.1:57023/` | `w1700k-radar` | Passive 2.4 / 5 / 6 GHz dual-RX OFDM CSI micro-Doppler, Detail PC1 vitals & Range multi-AP spatial sensing SPA |
 | **1 GbE Narrowband DDC Exporter** | `http://10.77.0.1:57025/`, `TCP :57026–57029`, `rtl_tcp :1234` | `w1700k-ddc` | 4 independent digitally-tuned narrowband VFOs (`1.25–20 Msps` `CS16`/`CF32`/`CU8` TCP/UDP) + `rtl_tcp` server over plain 1 GbE |
+| **Analog 5.8 / 2.4 GHz FPV Video** | `http://10.77.0.1:57030/` | `w1700k-fpv` | Live 5.8 GHz (48 ch: Raceband/FatShark/Boscam/Lowband) & 2.4 GHz (16 ch) analog NTSC/PAL FM video decoder with dual-RX diversity, 64-ch H-sync auto-scanner & MJPEG SPA |
 | **Wideband SDR Stream** | `UDP 10.77.0.10:7700` | `w1700k-sdr` | Launches 40–320 Msps IQ export for `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR |
 | **Full-Duplex TX SDR** *(opt-in `--with-tx`)* | `TCP/UDP :7701`, `TCP :7702` | `w1700k-tx` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; 3-band arbitrary-IQ TX, `autocal`, `vna`, `radar`, `relay`, `serve` |
 
@@ -180,6 +181,8 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 │   ├── droneid/                 #   w1700k-droneidd (DJI OcuSync 2.4/5.8 GHz DroneID tracker)
 │   ├── spectrum/                #   w1700k-specd (On-unit 2.4/5/6 GHz RF Spectrum & Waterfall SPA)
 │   ├── radar/                   #   w1700k-radard (Wi-Fi/OFDM Micro-Doppler Radar, Detail vitals & Range multi-AP SPA)
+│   ├── ddc/                     #   w1700k-ddcd (1 GbE 4-VFO narrowband DDC & rtl_tcp exporter)
+│   ├── fpv/                     #   w1700k-fpvd (Analog 5.8/2.4 GHz NTSC/PAL FPV live video decoder & 64-ch scanner)
 │   └── tx/                      #   w1700k-txd (opt-in --with-tx 3-band full-duplex TX SDR + DSP firmware)
 ├── host/                        # Host SDR software (w1700k controller, stream, spectrum, recv, soapy)
 ├── firmware/                    # Our MT7996 RISC-V firmware (ROM patch, WM, WA, DSP occupancy)

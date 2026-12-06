@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>w1700k Analog FPV Video Receiver</title>
+<style>
+:root{--bg:#0b1017;--panel:#131b26;--line:#233145;--text:#e6edf7;--muted:#8fa2bc;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 18px;border-bottom:1px solid var(--line);background:#0f1621}
+header h1{margin:0;font-size:16px;letter-spacing:.3px}
+.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pill{padding:3px 9px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:#162030;color:var(--muted)}
+.pill.ok{border-color:#1e5633;color:#86efac;background:#10291a}
+.pill.warn{border-color:#6b4e16;color:#fde68a;background:#2a1f0a}
+main{display:grid;grid-template-columns:minmax(320px,1.4fr) minmax(300px,1fr);gap:14px;padding:14px;max-width:1420px;margin:0 auto}
+@media(max-width:960px){main{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.card h2{margin:0 0 10px;font-size:14px;color:#cbd5e1;display:flex;justify-content:space-between;align-items:center}
+.viewer{position:relative;background:#05080d;border:1px solid var(--line);border-radius:8px;overflow:hidden;aspect-ratio:4/3;display:flex;align-items:center;justify-content:center}
+.viewer img{width:100%;height:100%;object-fit:contain;image-rendering:pixelated;display:block}
+.hud-bar{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;font-size:12px;color:var(--muted)}
+.hud-bar b{color:var(--text)}
+.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+button,select,input[type=number]{background:#182334;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font-size:13px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.active{background:#0e3a5c;border-color:var(--accent);color:#e0f2fe}
+button.scan-on{background:#422006;border-color:var(--warn);color:#fef3c7}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.ch-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:12px}
+.ch-btn{display:flex;flex-direction:column;align-items:flex-start;padding:7px 8px;text-align:left}
+.ch-btn .cid{font-weight:700;font-size:13px}
+.ch-btn .cfq{font-size:11px;color:var(--muted)}
+.ch-btn.has-vid{border-color:var(--ok);box-shadow:inset 0 0 0 1px rgba(34,197,94,.3)}
+.scan-wrap{max-height:310px;overflow-y:auto;border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{padding:6px 8px;border-bottom:1px solid #1c2838;text-align:left}
+th{background:#0f1723;position:sticky;top:0;color:var(--muted)}
+tr:hover td{background:#182436;cursor:pointer}
+.bar{height:8px;border-radius:4px;background:#1e293b;overflow:hidden;width:90px}
+.bar>i{display:block;height:100%;background:var(--accent)}
+.bar>i.vid{background:var(--ok)}
+.badge{padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:#14532d;color:#bbf7d0}
+</style>
+</head>
+<body>
+<header>
+  <h1>w1700k Analog 5.8 / 2.4 GHz FPV Receiver</h1>
+  <div class="pills">
+    <span id="p-state" class="pill">connecting</span>
+    <span id="p-ch" class="pill">R4 · 5769 MHz</span>
+    <span id="p-lock" class="pill">UNLOCKED</span>
+    <span id="p-std" class="pill">AUTO</span>
+    <span id="p-fps" class="pill">0.0 fps</span>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>
+      <span>Live Analog Video Feed</span>
+      <span style="font-size:12px;color:var(--muted)" id="v-meta">320×240</span>
+    </h2>
+    <div class="viewer">
+      <img id="live-img" alt="Live FPV Analog Video" src="./api/mjpg">
+    </div>
+    <div class="hud-bar">
+      <span>RSSI: <b id="m-rssi">--</b> dBm</span>
+      <span>Ch0: <b id="m-ch0">--</b> dBm</span>
+      <span>Ch1: <b id="m-ch1">--</b> dBm</span>
+      <span>H-Sync: <b id="m-hsync">0.00</b></span>
+      <span>AFC: <b id="m-afc">0.0</b> kHz</span>
+      <span>Frames: <b id="m-frames">0</b></span>
+    </div>
+    <div class="controls">
+      <button id="btn-scan" type="button">Auto-Scan</button>
+      <select id="sel-std" title="Video Standard">
+        <option value="auto">Std: Auto</option>
+        <option value="ntsc">Std: NTSC (60 Hz)</option>
+        <option value="pal">Std: PAL (50 Hz)</option>
+      </select>
+      <button id="btn-color" type="button">Color</button>
+      <button id="btn-div" type="button">Dual-RX Diversity</button>
+      <input id="inp-freq" type="number" min="2080" max="7580" step="1" style="width:92px" title="Direct MHz">
+      <button id="btn-tune" type="button">Tune MHz</button>
+      <a id="btn-snap" href="./api/frame.jpg" download="fpv-frame.jpg"><button type="button">Snapshot JPG</button></a>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>Channel Tuner &amp; 64-Ch Video Scanner</span>
+      <span id="s-detected" style="font-size:12px;color:var(--ok)">0 video ch</span>
+    </h2>
+    <div class="tabs" id="band-tabs"></div>
+    <div class="ch-grid" id="ch-grid"></div>
+    <div class="scan-wrap">
+      <table>
+        <thead>
+          <tr><th>Ch</th><th>Freq</th><th>RSSI</th><th>H-Sync</th><th>Video</th></tr>
+        </thead>
+        <tbody id="scan-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const GROUPS = ['R', 'F', 'A', 'B', 'E', 'L', '2G', '2C'];
+let activeGroup = 'R';
+let lastStatus = null;
+let scanChannels = [];
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function postControl(patch) {
+  const r = await fetch('./api/control', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(patch),
+  });
+  if (r.ok) {
+    lastStatus = await r.json();
+    renderStatus(lastStatus);
+  }
+}
+
+function renderTabs() {
+  const el = $('band-tabs');
+  el.innerHTML = GROUPS.map((g) => {
+    const label = g.startsWith('2') ? g + ' (2.4G)' : g + ' (5.8G)';
+    return `<button type="button" data-group="${g}" class="${g === activeGroup ? 'active' : ''}">${label}</button>`;
+  }).join('');
+  el.querySelectorAll('button').forEach((b) => {
+    b.addEventListener('click', () => {
+      activeGroup = b.dataset.group;
+      renderTabs();
+      renderChannelGrid();
+    });
+  });
+}
+
+function renderChannelGrid() {
+  const el = $('ch-grid');
+  const curId = lastStatus ? lastStatus.channel : '';
+  const list = scanChannels.filter((c) => c.group === activeGroup);
+  el.innerHTML = list.map((c) => {
+    const cls = ['ch-btn'];
+    if (c.id === curId) cls.push('active');
+    if (c.video) cls.push('has-vid');
+    return `<button type="button" class="${cls.join(' ')}" data-ch="${esc(c.id)}">` +
+      `<span class="cid">${esc(c.id)}</span>` +
+      `<span class="cfq">${c.freq_mhz} MHz · ${c.rssi_dbm.toFixed(0)} dBm</span>` +
+      `</button>`;
+  }).join('');
+  el.querySelectorAll('button').forEach((b) => {
+    b.addEventListener('click', () => postControl({channel: b.dataset.ch, scan: false}));
+  });
+}
+
+function renderScanTable() {
+  const tb = $('scan-body');
+  const sorted = [...scanChannels].sort((a, b) => (b.video - a.video) || (b.hsync_score - a.hsync_score) || (b.rssi_dbm - a.rssi_dbm));
+  const vidCount = scanChannels.filter((c) => c.video).length;
+  $('s-detected').textContent = `${vidCount} active video`;
+  tb.innerHTML = sorted.slice(0, 24).map((c) => {
+    const pct = Math.max(0, Math.min(100, Math.round((c.rssi_dbm + 110) * 1.4)));
+    const badge = c.video ? `<span class="badge">${esc(c.standard.toUpperCase())}</span>` : '<span style="color:var(--muted)">—</span>';
+    return `<tr data-ch="${esc(c.id)}">` +
+      `<td><b>${esc(c.id)}</b></td>` +
+      `<td>${c.freq_mhz} MHz</td>` +
+      `<td><div class="bar"><i class="${c.video ? 'vid' : ''}" style="width:${pct}%"></i></div> ${c.rssi_dbm.toFixed(1)}</td>` +
+      `<td>${c.hsync_score.toFixed(2)}</td>` +
+      `<td>${badge}</td></tr>`;
+  }).join('');
+  tb.querySelectorAll('tr').forEach((tr) => {
+    tr.addEventListener('click', () => postControl({channel: tr.dataset.ch, scan: false}));
+  });
+}
+
+function renderStatus(st) {
+  if (!st) return;
+  $('p-state').textContent = st.mode === 'demo' ? 'DEMO' : st.state.toUpperCase();
+  $('p-state').className = 'pill ' + (st.state === 'streaming' || st.state === 'demo' ? 'ok' : 'warn');
+  $('p-ch').textContent = `${st.channel} · ${st.freq_mhz} MHz`;
+  const locked = st.hsync_locked && st.vsync_locked;
+  $('p-lock').textContent = locked ? 'H+V LOCK' : (st.hsync_locked ? 'H-LOCK' : 'SEARCHING');
+  $('p-lock').className = 'pill ' + (locked ? 'ok' : 'warn');
+  $('p-std').textContent = `${st.standard.toUpperCase()} (${st.detected_standard.toUpperCase()})`;
+  $('p-fps').textContent = `${Number(st.fps || 0).toFixed(1)} fps`;
+  $('v-meta').textContent = `${st.width}×${st.height} · ${st.color ? 'Color' : 'Mono OSD'}`;
+
+  $('m-rssi').textContent = Number(st.rssi_dbm).toFixed(1);
+  $('m-ch0').textContent = Number(st.rssi_ch0_dbm).toFixed(1);
+  $('m-ch1').textContent = Number(st.rssi_ch1_dbm).toFixed(1);
+  $('m-hsync').textContent = Number(st.hsync_score).toFixed(2);
+  $('m-afc').textContent = Number(st.afc_khz).toFixed(1);
+  $('m-frames').textContent = String(st.frames_decoded || 0);
+
+  $('sel-std').value = st.standard || 'auto';
+  $('btn-color').textContent = st.color ? 'Color: ON' : 'Mono (Sharp OSD)';
+  $('btn-color').className = st.color ? 'active' : '';
+  $('btn-div').textContent = st.diversity ? 'Dual-RX: ON' : 'Single-RX';
+  $('btn-div').className = st.diversity ? 'active' : '';
+  $('btn-scan').textContent = st.scan_active ? 'Stop Scan' : 'Auto-Scan';
+  $('btn-scan').className = st.scan_active ? 'scan-on' : '';
+  if (document.activeElement !== $('inp-freq')) $('inp-freq').value = String(st.freq_mhz || 5769);
+}
+
+async function poll() {
+  try {
+    const [rs, rsc] = await Promise.all([fetch('./api/status'), fetch('./api/scan')]);
+    if (rs.ok) {
+      lastStatus = await rs.json();
+      renderStatus(lastStatus);
+    }
+    if (rsc.ok) {
+      const sc = await rsc.json();
+      scanChannels = sc.channels || [];
+      renderChannelGrid();
+      renderScanTable();
+    }
+  } catch (_e) {}
+}
+
+$('btn-scan').addEventListener('click', () => postControl({scan: !(lastStatus && lastStatus.scan_active)}));
+$('btn-color').addEventListener('click', () => postControl({color: !(lastStatus && lastStatus.color)}));
+$('btn-div').addEventListener('click', () => postControl({diversity: !(lastStatus && lastStatus.diversity)}));
+$('sel-std').addEventListener('change', (e) => postControl({standard: e.target.value}));
+$('btn-tune').addEventListener('click', () => {
+  const f = parseInt($('inp-freq').value, 10);
+  if (Number.isFinite(f)) postControl({freq_mhz: f, scan: false});
+});
+
+renderTabs();
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

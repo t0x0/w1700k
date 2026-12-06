@@ -312,6 +312,14 @@ function serviceMetrics(s, radio) {
         ['SPA / rtl_tcp', ':' + (s.spa_port || 57025) + ' / :' + (s.pcap_port || 1234)],
       ];
     }
+    if (s.id === 'fpv') {
+      return [
+        ['State', s.state],
+        ['Bands / Channels', '5.8 GHz (48 ch) + 2.4 GHz (16 ch)'],
+        ['Standards', 'NTSC / PAL · Dual-RX Diversity'],
+        ['SPA', ':' + (s.spa_port || 57030)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -436,6 +444,15 @@ function serviceMetrics(s, radio) {
       ['Active VFOs', (st.active_vfos ?? 0) + ' / 4'],
       ['rtl_tcp', (rt.connected ? 'connected' : 'ready') + ' :' + (rt.port || s.pcap_port || 1234)],
       ['Clients', st.clients ?? 0],
+    ];
+  }
+  if (s.id === 'fpv') {
+    const lock = (st.hsync_locked && st.vsync_locked) ? 'H+V lock' : (st.hsync_locked ? 'H-lock' : 'searching');
+    return [
+      ['Channel', (st.channel || 'R4') + ' · ' + (st.freq_mhz || 5769) + ' MHz'],
+      ['Sync / Std', lock + ' · ' + String(st.detected_standard || 'auto').toUpperCase()],
+      ['RSSI / Mode', (st.rssi_dbm != null ? Number(st.rssi_dbm).toFixed(1) + ' dBm' : '—') + ' · ' + (st.color ? 'Color' : 'Mono')],
+      ['Frames / Clients', (st.frames_decoded ?? 0) + ' · ' + (st.clients ?? 0)],
     ];
   }
   if (s.id === 'tx') {
@@ -1007,7 +1024,7 @@ function render(data) {
   $('last-upd').textContent = 'Last update: ' + new Date().toLocaleTimeString();
 }
 
-const MESH_ROLES = ['idle','sniffer','sigwatch','sniffer+sigwatch','droneid','spectrum','elrs','esb','esb-video','radar','ddc','sdr','gpsview'];
+const MESH_ROLES = ['idle','sniffer','sigwatch','sniffer+sigwatch','droneid','spectrum','elrs','esb','esb-video','radar','ddc','fpv','sdr','gpsview'];
 let failoverSince = 0;
 
 function validIpv4(s) {

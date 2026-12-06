@@ -505,20 +505,20 @@
     {
       "id": "fpvd",
       "name": "Analog 5.8/2.4 GHz FPV Video Decoder",
-      "description": "Roadmap (T2-01): Live 5.8 GHz & 2.4 GHz analog NTSC/PAL FPV video receiver with dual-RX diversity and browser WebGL2 viewer.",
+      "description": "Live 5.8 GHz (48 ch: Raceband/FatShark/Boscam/Lowband) & 2.4 GHz analog NTSC/PAL FM video receiver with dual-RX diversity, 64-ch H-sync auto-scanner, and MJPEG SPA (T2-01).",
       "category": "video",
       "required": false,
-      "default_selected": false,
+      "default_selected": true,
       "radio_owner": true,
       "opt_in": false,
-      "status": "planned",
+      "status": "implemented",
       "roadmap_id": "T2-01",
-      "ports": [57024],
+      "ports": [57030],
       "binaries": [
         "usr/sbin/w1700k-fpvd"
       ],
       "built_artifacts": [
-        "services/fpvd/build/unit/w1700k-fpvd"
+        "services/fpv/build/unit/w1700k-fpvd"
       ],
       "overlay_files": [
         "usr/sbin/w1700k-fpv",
@@ -527,12 +527,12 @@
       "inittab_entries": [
         "::respawn:/usr/sbin/w1700k-fpv run"
       ],
-      "build_target": "fpvd",
-      "build_script": "services/fpvd/build.py",
+      "build_target": "fpv",
+      "build_script": "services/fpv/build.py",
       "depends_on": ["base"],
       "recommends": [],
       "conflicts_with": [],
-      "est_squashfs_bytes": 110000
+      "est_squashfs_bytes": 75000
     },
     {
       "id": "ddcd",
@@ -657,7 +657,8 @@
         "droneid",
         "spectrum",
         "radar",
-        "ddcd"
+        "ddcd",
+        "fpvd"
       ]
     },
     {
@@ -729,6 +730,7 @@
         "spectrum",
         "radar",
         "ddcd",
+        "fpvd",
         "tx"
       ]
     }

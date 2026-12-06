@@ -59,7 +59,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 12
+#define NUM_SERVICES 13
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -72,8 +72,9 @@ enum svc_idx {
 	SVC_ESB_VIDEO = 7,
 	SVC_DRONEID = 8,
 	SVC_DDC = 9,
-	SVC_SDR = 10,
-	SVC_TX = 11
+	SVC_FPV = 10,
+	SVC_SDR = 11,
+	SVC_TX = 12
 };
 
 struct service_cfg {
@@ -1843,7 +1844,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2901,6 +2902,7 @@ static int usage(void)
 		"       [--spectrum-script PATH] [--spectrum-run DIR] [--spectrum-port N]\n"
 		"       [--radar-script PATH] [--radar-run DIR] [--radar-port N]\n"
 		"       [--ddc-script PATH] [--ddc-run DIR] [--ddc-port N] [--ddc-rtltcp-port N]\n"
+		"       [--fpv-script PATH] [--fpv-run DIR] [--fpv-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n");
@@ -3028,6 +3030,13 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 				return -1;
 		} else if (!strcmp(a, "--ddc-rtltcp-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_DDC].pcap_port))
+				return -1;
+		} else if (!strcmp(a, "--fpv-script")) {
+			c->svcs[SVC_FPV].script = v;
+		} else if (!strcmp(a, "--fpv-run")) {
+			c->svcs[SVC_FPV].run_dir = v;
+		} else if (!strcmp(a, "--fpv-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_FPV].spa_port))
 				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
@@ -3199,6 +3208,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-ddc",
 				.spa_port = 57025,
 				.pcap_port = 1234,
+			},
+			[SVC_FPV] = {
+				.id = "fpv",
+				.name = "Analog 5.8 / 2.4 GHz FPV Video",
+				.daemon = "w1700k-fpvd",
+				.description = "Live 5.8 GHz (48 ch: Raceband/FatShark/Boscam/Lowband) & 2.4 GHz analog NTSC/PAL FM video receiver with dual-RX diversity, auto-scanner & MJPEG SPA",
+				.script = "/usr/sbin/w1700k-fpv",
+				.run_dir = "/run/w1700k-fpv",
+				.spa_port = 57030,
+				.pcap_port = 0,
 			},
 			[SVC_SDR] = {
 				.id = "sdr",

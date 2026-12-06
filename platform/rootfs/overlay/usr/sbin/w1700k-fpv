@@ -1,0 +1,159 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# On-unit Analog 5.8 GHz & 2.4 GHz FPV Video Decoder lifecycle script (T2-01).
+#
+#   w1700k-fpv run       what init runs (inittab): w1700k-fpvd in foreground, or wait
+#   w1700k-fpv start     stop competing radio services and start w1700k-fpvd
+#   w1700k-fpv stop      stop w1700k-fpvd and keep it stopped until `start` or reboot
+#   w1700k-fpv status    print status JSON; exit 0 when streaming
+#   w1700k-fpv args      print command-line arguments `run` would pass
+set -u
+CONF=${W1700K_FPV_CONF:-/etc/w1700k/fpv.conf}
+NETWORK=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
+RUN=${W1700K_FPV_RUN:-/run/w1700k-fpv}
+DEV=${W1700K_DEVICE:-/dev/w1700k-sdr}
+STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
+SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
+SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
+ELRS=${W1700K_ELRS:-/usr/sbin/w1700k-elrs}
+ESB=${W1700K_ESB:-/usr/sbin/w1700k-esb}
+DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
+SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
+RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
+DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
+SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
+TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
+HOLD=$RUN/hold
+DAEMON=w1700k-fpvd
+
+say() { echo "w1700k-fpv: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+settings() {
+	[ -r "$CONF" ] && . "$CONF"
+	[ -r "$NETWORK" ] && . "$NETWORK"
+	listen=${FPV_LISTEN:-0.0.0.0}
+	listen=${listen%/*}
+}
+
+arguments() {
+	settings
+	printf '%s\n' --device "$DEV" --listen "$listen" \
+		--port "${FPV_PORT:-57030}" \
+		--channel "${FPV_CHANNEL:-R4}" \
+		--standard "${FPV_STANDARD:-auto}" \
+		--quality "${FPV_QUALITY:-78}" \
+		--pump-cpu "${FPV_PUMP_CPU:-1}" \
+		--load "$SNIFFER load" --eeprom "$SNIFFER_RUN/eeprom.bin" \
+		--status "$RUN/status.json" --state "$STATE"
+	if [ "${FPV_COLOR:-1}" = 0 ]; then
+		printf '%s\n' --mono
+	else
+		printf '%s\n' --color
+	fi
+	if [ "${FPV_DIVERSITY:-1}" = 0 ]; then
+		printf '%s\n' --single-rx
+	else
+		printf '%s\n' --dual-rx
+	fi
+	if [ -n "${FPV_EXTRA:-}" ]; then
+		set -f
+		# shellcheck disable=SC2086  # FPV_EXTRA is words
+		printf '%s\n' $FPV_EXTRA
+		set +f
+	fi
+}
+
+running() { pidof "$DAEMON" > /dev/null 2>&1; }
+
+radio_busy_other() {
+	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-ddcd w1700k-sdrd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
+	if [ -r "$STATE" ]; then
+		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"esb"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"droneid"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"ddc"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"sdr"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null && return 0
+	fi
+	return 1
+}
+
+run() {
+	settings
+	mkdir -p "$RUN"
+	if [ -e "$HOLD" ] || { [ "${FPV_ENABLE:-0}" != 1 ] && [ ! -e "$RUN/wanted" ]; }; then
+		exec sleep 5
+	fi
+	if radio_busy_other; then
+		say "radio is held by another session; waiting"
+		exec sleep 5
+	fi
+	[ -c "$DEV" ] || { say "no $DEV: the radio driver is not loaded"; exec sleep 30; }
+	set --
+	while IFS= read -r argument; do
+		set -- "$@" "$argument"
+	done <<LIST
+$(arguments)
+LIST
+	exec "$DAEMON" "$@"
+}
+
+stop() {
+	mkdir -p "$RUN"
+	: > "$HOLD"
+	rm -f "$RUN/wanted"
+	n=0
+	while pids=$(pidof "$DAEMON"); do
+		if [ "$n" -eq 0 ] || [ "$n" -eq 30 ] || [ "$n" -eq 60 ]; then
+			kill -TERM $pids 2>/dev/null || true
+		elif [ "$n" -ge 100 ]; then
+			kill -KILL $pids 2>/dev/null || true
+		fi
+		[ "$n" -lt 150 ] || die "$DAEMON does not end"
+		sleep 0.1
+		n=$((n + 1))
+	done
+	rm -f "$RUN/status.json"
+	if grep -q 'w1700k-fpv' "$STATE" 2>/dev/null || grep -q '"session"[[:space:]]*:[[:space:]]*"fpv"' "$STATE" 2>/dev/null; then rm -f "$STATE"; fi
+	return 0
+}
+
+start() {
+	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$SPECTRUM" "$RADAR" "$DDC" "$SDR" "$TX"; do
+		if [ -x "$svc" ]; then
+			"$svc" stop || die "could not stop $svc"
+		fi
+	done
+	mkdir -p "$RUN"
+	: > "$RUN/wanted"
+	rm -f "$HOLD"
+}
+
+status() {
+	if running && [ -r "$RUN/status.json" ]; then
+		cat "$RUN/status.json"
+		grep -q '"state":"streaming"' "$RUN/status.json"
+	elif [ -e "$HOLD" ]; then
+		echo '{"state":"stopped"}'
+		return 1
+	else
+		echo '{"state":"not running"}'
+		return 1
+	fi
+}
+
+case ${1:-} in
+run) run ;;
+start) start ;;
+stop) stop ;;
+status) status ;;
+args) arguments ;;
+*)
+	echo "usage: w1700k-fpv run|start|stop|status|args" >&2
+	exit 2
+	;;
+esac

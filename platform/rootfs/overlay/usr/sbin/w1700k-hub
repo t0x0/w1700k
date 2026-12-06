@@ -21,6 +21,7 @@ SPECTRUM_CONF=${W1700K_SPECTRUM_CONF:-/etc/w1700k/spectrum.conf}
 RADAR_CONF=${W1700K_RADAR_CONF:-/etc/w1700k/radar.conf}
 SDR_CONF=${W1700K_SDR_CONF:-/etc/w1700k/sdr.conf}
 DDC_CONF=${W1700K_DDC_CONF:-/etc/w1700k/ddc.conf}
+FPV_CONF=${W1700K_FPV_CONF:-/etc/w1700k/fpv.conf}
 TX_CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
 MESH_CONF=${W1700K_MESH_CONF:-/etc/w1700k/mesh.conf}
 RUN=${W1700K_HUB_RUN:-/run/w1700k-hub}
@@ -48,6 +49,8 @@ SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 SDR_RUN=${W1700K_SDR_RUN:-/run/w1700k-sdr}
 DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
 DDC_RUN=${W1700K_DDC_RUN:-/run/w1700k-ddc}
+FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
+FPV_RUN=${W1700K_FPV_RUN:-/run/w1700k-fpv}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 TX_RUN=${W1700K_TX_RUN:-/run/w1700k-tx}
 HOLD=$RUN/hold
@@ -92,6 +95,7 @@ settings() {
 	sdr_port=$(conf_get "$SDR_CONF" SDR_PORT 7700)
 	ddc_port=$(conf_get "$DDC_CONF" DDC_PORT 57025)
 	ddc_rtltcp_port=$(conf_get "$DDC_CONF" DDC_RTLTCP_PORT 1234)
+	fpv_port=$(conf_get "$FPV_CONF" FPV_PORT 57030)
 	tx_iq_port=$(conf_get "$TX_CONF" TX_IQ_PORT 7701)
 	tx_ctl_port=$(conf_get "$TX_CONF" TX_CTL_PORT 7702)
 	mesh_port=$(conf_get "$MESH_CONF" MESH_HTTP_PORT 57024)
@@ -112,6 +116,7 @@ arguments() {
 		--spectrum-script "$SPECTRUM" --spectrum-run "$SPECTRUM_RUN" --spectrum-port "$spectrum_port" \
 		--radar-script "$RADAR" --radar-run "$RADAR_RUN" --radar-port "$radar_port" \
 		--ddc-script "$DDC" --ddc-run "$DDC_RUN" --ddc-port "$ddc_port" --ddc-rtltcp-port "$ddc_rtltcp_port" \
+		--fpv-script "$FPV" --fpv-run "$FPV_RUN" --fpv-port "$fpv_port" \
 		--sdr-script "$SDR" --sdr-run "$SDR_RUN" --sdr-port "$sdr_port"
 	if [ -x "$TX" ]; then
 		printf '%s\n' --tx-script "$TX" --tx-run "$TX_RUN" \

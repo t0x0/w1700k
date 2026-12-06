@@ -83,6 +83,7 @@ RX_SERVICES = {
     'netd':      ('services/netd/build.py',      ['services/netd/build/unit/w1700k-netd']),
     'mesh':      ('services/mesh/build.py',      ['services/mesh/build/unit/w1700k-meshd']),
     'ddc':       ('services/ddc/build.py',       ['services/ddc/build/unit/w1700k-ddcd']),
+    'fpv':       ('services/fpv/build.py',       ['services/fpv/build/unit/w1700k-fpvd']),
 }
 TX_SERVICES = {
     'tx':        ('services/tx/build.py',        ['services/tx/build/unit/w1700k-txd']),
@@ -91,14 +92,14 @@ SERVICES = {**RX_SERVICES, **TX_SERVICES}
 
 OVERLAY_SCRIPTS = (
     'w1700k-ddc', 'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
-    'w1700k-esb-video', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
+    'w1700k-esb-video', 'w1700k-fpv', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
     'w1700k-mesh', 'w1700k-network', 'w1700k-radar', 'w1700k-sdr', 'w1700k-sigwatch',
     'w1700k-sniffer', 'w1700k-spectrum',
 )
 TX_OVERLAY_SCRIPTS = ('w1700k-tx',)
 
 OVERLAY_CONFS = (
-    'ddc.conf', 'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'gpsview.conf',
+    'ddc.conf', 'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'fpv.conf', 'gpsview.conf',
     'hub.conf', 'mesh.conf', 'radar.conf', 'sdr.conf', 'sigwatch.conf', 'spectrum.conf',
 )
 TX_OVERLAY_CONFS = ('tx.conf',)
