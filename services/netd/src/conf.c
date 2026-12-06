@@ -285,11 +285,34 @@ static void trim_ws(char *s)
 		s[--n] = '\0';
 }
 
-static void apply_iface_role(struct netd_iface_cfg *ic, const char *val)
+static const char *slot_default_role(int slot)
+{
+	switch (slot) {
+	case 0:  return "export";
+	case 1:  return "export2";
+	case 2:  return "mgmt";
+	case 3:  return "aux";
+	default: return "aux";
+	}
+}
+
+static void reset_non_l3_mode(struct netd_iface_cfg *ic)
+{
+	if (ic->mode == NET_MODE_OFF ||
+	    ic->mode == NET_MODE_TAP_PASSIVE ||
+	    ic->mode == NET_MODE_BRIDGE) {
+		ic->mode = NET_MODE_AUTO;
+		ic->mode_explicit = 0;
+	}
+}
+
+static void apply_iface_role(struct netd_iface_cfg *ic, int slot, const char *val)
 {
 	if (!strcmp(val, "auto")) {
-		/* Keep default role (export/export2/mgmt/aux) and inherit mode */
-		ic->role_explicit = 1;
+		/* Restore slot default role (export/export2/mgmt/aux) and inherit L3 mode */
+		reset_non_l3_mode(ic);
+		snprintf(ic->role, sizeof(ic->role), "%s", slot_default_role(slot));
+		ic->role_explicit = 0;
 		ic->bridge_requested = 0;
 		ic->config_mode[0] = '\0';
 	} else if (!strcmp(val, "off") || !strcmp(val, "none") || !strcmp(val, "disabled")) {
@@ -307,12 +330,14 @@ static void apply_iface_role(struct netd_iface_cfg *ic, const char *val)
 		ic->role_explicit = 1;
 		ic->bridge_requested = 0;
 	} else if (!strcmp(val, "bridge")) {
+		reset_non_l3_mode(ic);
 		snprintf(ic->role, sizeof(ic->role), "bridge");
 		snprintf(ic->config_mode, sizeof(ic->config_mode), "bridge");
 		ic->role_explicit = 1;
 		ic->bridge_requested = 1;
 	} else if (!strcmp(val, "mgmt") || !strcmp(val, "export") ||
 		   !strcmp(val, "export2") || !strcmp(val, "aux")) {
+		reset_non_l3_mode(ic);
 		snprintf(ic->role, sizeof(ic->role), "%s", val);
 		snprintf(ic->config_mode, sizeof(ic->config_mode), "%s", val);
 		ic->role_explicit = 1;
@@ -320,7 +345,7 @@ static void apply_iface_role(struct netd_iface_cfg *ic, const char *val)
 	}
 }
 
-static void apply_iface_key(struct netd_iface_cfg *ic, struct raw_pool_strings *ps,
+static void apply_iface_key(struct netd_iface_cfg *ic, int slot, struct raw_pool_strings *ps,
 			    const char *suffix, const char *val)
 {
 	if (!strcmp(suffix, "IF")) {
@@ -359,7 +384,7 @@ static void apply_iface_key(struct netd_iface_cfg *ic, struct raw_pool_strings *
 		if (l >= 60 && l <= 86400 * 7)
 			ic->static_lease_s = (uint32_t)l;
 	} else if (!strcmp(suffix, "ROLE")) {
-		apply_iface_role(ic, val);
+		apply_iface_role(ic, slot, val);
 	} else if (!strcmp(suffix, "MODE")) {
 		enum netd_mode m;
 
@@ -373,9 +398,15 @@ static void apply_iface_key(struct netd_iface_cfg *ic, struct raw_pool_strings *
 			} else if (m == NET_MODE_TAP_PASSIVE) {
 				snprintf(ic->role, sizeof(ic->role), "tap_passive");
 				snprintf(ic->config_mode, sizeof(ic->config_mode), "tap_passive");
+			} else if (!strcmp(ic->role, "off") ||
+				   !strcmp(ic->role, "tap_passive") ||
+				   !strcmp(ic->role, "bridge")) {
+				snprintf(ic->role, sizeof(ic->role), "%s", slot_default_role(slot));
+				ic->role_explicit = 0;
+				ic->config_mode[0] = '\0';
 			}
 		} else {
-			apply_iface_role(ic, val);
+			apply_iface_role(ic, slot, val);
 		}
 	} else if (!strcmp(suffix, "METRIC")) {
 		unsigned long m = strtoul(val, NULL, 10);
@@ -470,15 +501,15 @@ int netd_config_load_str(struct netd_config *cfg, const char *text)
 			if (val[0] == '/' && strlen(val) < sizeof(cfg->leader_file))
 				snprintf(cfg->leader_file, sizeof(cfg->leader_file), "%s", val);
 		} else if (!strncmp(key, "EXPORT_", 7)) {
-			apply_iface_key(&cfg->ifaces[0], &pools[0], key + 7, val);
+			apply_iface_key(&cfg->ifaces[0], 0, &pools[0], key + 7, val);
 		} else if (!strncmp(key, "EXPORT2_", 8)) {
-			apply_iface_key(&cfg->ifaces[1], &pools[1], key + 8, val);
+			apply_iface_key(&cfg->ifaces[1], 1, &pools[1], key + 8, val);
 		} else if (!strncmp(key, "MGMT_", 5)) {
-			apply_iface_key(&cfg->ifaces[2], &pools[2], key + 5, val);
+			apply_iface_key(&cfg->ifaces[2], 2, &pools[2], key + 5, val);
 		} else if (!strncmp(key, "AUX_", 4)) {
-			apply_iface_key(&cfg->ifaces[3], &pools[3], key + 4, val);
+			apply_iface_key(&cfg->ifaces[3], 3, &pools[3], key + 4, val);
 		} else if (!strncmp(key, "LAN4_", 5)) {
-			apply_iface_key(&cfg->ifaces[3], &pools[3], key + 5, val);
+			apply_iface_key(&cfg->ifaces[3], 3, &pools[3], key + 5, val);
 		}
 	}
 
@@ -582,14 +613,34 @@ void netd_apply_bridge_support(struct netd_config *cfg, int bridge_supported)
 			cfg->ifaces[0].fallback_mtu = 9216u;
 	}
 
+	/* Bridge requires at least one secondary port (lan4 or eth2) to join lan3 into br-lan.
+	 * Matches main.c 1:1 so MGMT_ROLE=bridge alone never synthesizes an absent br-lan or
+	 * strips lan3 of its L3 IP. */
 	int any_bridge = 0;
 
 	for (int i = 1; i < cfg->iface_count; i++) {
+		if (i == 2)
+			continue;
 		if (cfg->ifaces[i].bridge_requested)
 			any_bridge = 1;
 	}
-	if (!any_bridge)
+	if (!any_bridge) {
+		if (cfg->iface_count > 2 && cfg->ifaces[2].bridge_requested) {
+			struct netd_iface_cfg *mgmt = &cfg->ifaces[2];
+
+			mgmt->bridge_requested = 0;
+			if (!cfg->bridge_supported) {
+				mgmt->bridge_unsupported = 1;
+				cfg->bridge_warning = 1;
+			}
+			snprintf(mgmt->role, sizeof(mgmt->role), "mgmt");
+			mgmt->fallback_mtu = NETD_DEFAULT_MTU;
+			if (!mgmt->mode_explicit || mgmt->mode == NET_MODE_BRIDGE ||
+			    mgmt->mode == NET_MODE_OFF || mgmt->mode == NET_MODE_TAP_PASSIVE)
+				mgmt->mode = safe_l3_fallback_mode(cfg);
+		}
 		return;
+	}
 
 	if (!cfg->bridge_supported) {
 		cfg->bridge_warning = 1;

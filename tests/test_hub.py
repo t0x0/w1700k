@@ -954,7 +954,8 @@ class HubUnitAndSourceTest(unittest.TestCase):
             self.assertEqual((by2['eth1']['role'], by2['eth1']['config_mode']), ('export', 'auto'))
             self.assertEqual((by2['eth2']['role'], by2['eth2']['config_mode']), ('mgmt', 'mgmt'))
             self.assertEqual((by2['lan4']['role'], by2['lan4']['config_mode']), ('tap_passive', 'tap_passive'))
-            self.assertEqual((by2['eth0']['internal'], by2['eth0']['role']), (True, 'dsa'))
+            self.assertEqual((by2['eth0']['internal'], by2['eth0']['role'], by2['eth0']['config_mode']),
+                             (True, 'dsa', None))
             self.assertEqual(body2['network']['bridge_supported'], False)
             self.assertEqual(body2['network']['warnings'], ['bridge_unsupported'])
         finally:

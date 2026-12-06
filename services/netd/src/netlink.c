@@ -235,24 +235,28 @@ int netd_sys_bridge_setup(const char *brname, const char *const *slaves, int nsl
 		netd_sys_flush_ip(slaves[i]);
 		char *m_argv[] = { "ip", "link", "set", "dev", (char *)slaves[i], "master", (char *)brname, NULL };
 
-		if (run_ip_cmd(m_argv) != 0) {
-			/* Roll back cleanly so no existing interface is left half-configured. */
-			for (int j = enslaved - 1; j >= 0; j--) {
-				char *nm_argv[] = { "ip", "link", "set", "dev", (char *)slaves[j], "nomaster", NULL };
-
-				run_ip_cmd(nm_argv);
-			}
-			if (created) {
-				char *del_argv[] = { "ip", "link", "del", "dev", (char *)brname, NULL };
-
-				run_ip_cmd(del_argv);
-			}
-			return -1;
-		}
+		if (run_ip_cmd(m_argv) != 0)
+			goto rollback;
 		netd_sys_link_up(slaves[i], NETD_DEFAULT_MTU);
 		enslaved++;
 	}
-	return netd_sys_link_up(brname, NETD_DEFAULT_MTU);
+	if (netd_sys_link_up(brname, NETD_DEFAULT_MTU) != 0)
+		goto rollback;
+	return 0;
+
+rollback:
+	/* Roll back cleanly so no existing interface is left enslaved to a down/broken bridge. */
+	for (int j = enslaved - 1; j >= 0; j--) {
+		char *nm_argv[] = { "ip", "link", "set", "dev", (char *)slaves[j], "nomaster", NULL };
+
+		run_ip_cmd(nm_argv);
+	}
+	if (created) {
+		char *del_argv[] = { "ip", "link", "del", "dev", (char *)brname, NULL };
+
+		run_ip_cmd(del_argv);
+	}
+	return -1;
 }
 
 int netd_sys_flush_ip(const char *ifname)

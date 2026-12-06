@@ -726,6 +726,38 @@ static void test_t2_17_port_roles_bridge_and_mdns_silence(void)
 	CHECK(strcmp(cfg.ifaces[4].role, "bridge") == 0 && cfg.ifaces[4].is_bridge_master == 1);
 	CHECK(cfg.ifaces[4].mode == NET_MODE_AUTO && cfg.ifaces[4].static_ip == ip4(192, 168, 1, 1));
 
+	/* 4b. Regression (Blocker #2): MGMT_ROLE=bridge alone (no lan4/eth2 bridge) must NOT
+	 * synthesize a non-existent br-lan or strip lan3's L3 IP on either bridge-enabled or disabled kernels. */
+	CHECK(netd_config_load_str(&cfg, "MGMT_ROLE=bridge\n") == 0);
+	netd_apply_bridge_support(&cfg, 1);
+	CHECK(cfg.iface_count == 4);
+	CHECK(strcmp(cfg.ifaces[2].role, "mgmt") == 0);
+	CHECK(cfg.ifaces[2].mode == NET_MODE_AUTO && cfg.ifaces[2].static_ip == ip4(192, 168, 1, 1));
+
+	CHECK(netd_config_load_str(&cfg, "MGMT_MODE=bridge\n") == 0);
+	netd_apply_bridge_support(&cfg, 0);
+	CHECK(cfg.iface_count == 4 && cfg.bridge_warning == 1);
+	CHECK(strcmp(cfg.ifaces[2].role, "mgmt") == 0 && cfg.ifaces[2].bridge_unsupported == 1);
+	CHECK(cfg.ifaces[2].mode == NET_MODE_AUTO && cfg.ifaces[2].static_ip == ip4(192, 168, 1, 1));
+
+	/* 4c. Regression (Blocker #3): shell-style last-wins overrides across off/tap_passive/mgmt/export/auto */
+	CHECK(netd_config_load_str(&cfg,
+		"EXPORT2_ROLE=off\nEXPORT2_ROLE=mgmt\n"
+		"LAN4_ROLE=tap_passive\nLAN4_ROLE=aux\n") == 0);
+	CHECK(strcmp(cfg.ifaces[1].role, "mgmt") == 0 && strcmp(cfg.ifaces[1].config_mode, "mgmt") == 0);
+	CHECK(cfg.ifaces[1].mode == NET_MODE_AUTO && cfg.ifaces[1].fallback_mtu == 1500 && cfg.ifaces[1].metric == 50);
+	CHECK(cfg.ifaces[1].dhcp_server_enable == 1);
+	CHECK(strcmp(cfg.ifaces[3].role, "aux") == 0 && strcmp(cfg.ifaces[3].config_mode, "aux") == 0);
+	CHECK(cfg.ifaces[3].mode == NET_MODE_AUTO && cfg.ifaces[3].dhcp_server_enable == 1);
+
+	CHECK(netd_config_load_str(&cfg,
+		"EXPORT2_ROLE=mgmt\nEXPORT2_ROLE=auto\n"
+		"LAN4_ROLE=off\nLAN4_MODE=auto\n") == 0);
+	CHECK(strcmp(cfg.ifaces[1].role, "export2") == 0 && strcmp(cfg.ifaces[1].config_mode, "auto") == 0);
+	CHECK(cfg.ifaces[1].mode == NET_MODE_AUTO && cfg.ifaces[1].fallback_mtu == 9216 && cfg.ifaces[1].metric == 110);
+	CHECK(strcmp(cfg.ifaces[3].role, "aux") == 0 && strcmp(cfg.ifaces[3].config_mode, "auto") == 0);
+	CHECK(cfg.ifaces[3].mode == NET_MODE_AUTO && cfg.ifaces[3].dhcp_server_enable == 1);
+
 	/* 5. Strict mDNS / LLMNR / NetBIOS silence on off, tap_passive, and bridge slave in mdns.c */
 	struct netd_mdns_ctx mctx;
 	uint8_t q[256], r[1500];

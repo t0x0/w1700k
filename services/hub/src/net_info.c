@@ -379,7 +379,7 @@ void net_info_overlay_netd(struct net_inventory *inv, const char *net_state_json
 				continue;
 			if (!ni->internal && valid_role_token(role))
 				snprintf(ni->role, sizeof(ni->role), "%s", role);
-			if (valid_role_token(cmode))
+			if (!ni->internal && valid_role_token(cmode))
 				snprintf(ni->config_mode, sizeof(ni->config_mode), "%s", cmode);
 			break;
 		}
