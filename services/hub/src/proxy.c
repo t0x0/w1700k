@@ -344,6 +344,17 @@ static int hdr_allowed(const char *name, size_t nlen)
 	return 0;
 }
 
+static int hdr_line_safe(const char *line, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)line[i];
+
+		if (c == '\r' || c == '\n' || c >= 0x7fu || (c < 0x20u && c != '\t'))
+			return 0;
+	}
+	return 1;
+}
+
 uint8_t *hub_proxy_build_request(const char *method,
 				 const struct hub_proxy_target *tgt,
 				 const char *orig_hdrs, size_t orig_hdr_len,
@@ -385,7 +396,7 @@ uint8_t *hub_proxy_build_request(const char *method,
 		pos += (size_t)n;
 	}
 
-	/* Forward only whitelisted single-line headers */
+	/* Forward only whitelisted single-line headers with zero bare CR/LF/CTL bytes */
 	if (orig_hdrs && orig_hdr_len > 0) {
 		const char *end = orig_hdrs + orig_hdr_len;
 		const char *line = strstr(orig_hdrs, "\r\n");
@@ -398,11 +409,14 @@ uint8_t *hub_proxy_build_request(const char *method,
 
 			if (!eol || eol > end)
 				eol = end;
-			const char *colon = memchr(line, ':', (size_t)(eol - line));
+			size_t llen = (size_t)(eol - line);
+			const char *colon = memchr(line, ':', llen);
 
 			if (colon && hdr_allowed(line, (size_t)(colon - line))) {
-				size_t llen = (size_t)(eol - line);
-
+				if (!hdr_line_safe(line, llen)) {
+					free(buf);
+					return NULL;
+				}
 				if (pos + llen + 2 < cap) {
 					memcpy(buf + pos, line, llen);
 					pos += llen;

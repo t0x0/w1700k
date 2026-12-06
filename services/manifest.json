@@ -473,15 +473,15 @@
     {
       "id": "mesh",
       "name": "Multi-Unit Mesh Coordinator",
-      "description": "Roadmap (T3-01): Zero-config multi-unit discovery, floating w1700k.local leader election, HMAC-SHA256 pairing, and federated Hub orchestration.",
+      "description": "Zero-config multi-unit LAN discovery, HMAC-SHA256 pairing, floating w1700k.local leader election & failover, RF role partitioning, and federated Hub orchestration (T3-01).",
       "category": "networking",
       "required": false,
-      "default_selected": false,
+      "default_selected": true,
       "radio_owner": false,
       "opt_in": false,
-      "status": "planned",
+      "status": "implemented",
       "roadmap_id": "T3-01",
-      "ports": [57030],
+      "ports": [57030, 57024],
       "binaries": [
         "usr/sbin/w1700k-meshd"
       ],
@@ -500,7 +500,7 @@
       "depends_on": ["base", "hub", "netd"],
       "recommends": ["gps"],
       "conflicts_with": [],
-      "est_squashfs_bytes": 40000
+      "est_squashfs_bytes": 55000
     },
     {
       "id": "fpvd",
@@ -646,6 +646,7 @@
         "base",
         "hub",
         "netd",
+        "mesh",
         "sdr",
         "sniffer",
         "sigwatch",
@@ -714,6 +715,7 @@
         "base",
         "hub",
         "netd",
+        "mesh",
         "sdr",
         "sniffer",
         "sigwatch",

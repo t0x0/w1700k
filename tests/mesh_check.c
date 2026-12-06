@@ -283,6 +283,68 @@ static void test_election_failover_stepdown_and_netd_interop(void)
 	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 560, &want_ack, &ack_pkt) == 1);
 	assert(want_ack == 1 && b->pending_role_apply == 1 && strcmp(b->assigned_role, "droneid") == 0);
 
+	/* Regression (Blocker #2): 16-char "sniffer+sigwatch" role MUST round-trip without truncation */
+	assert(mesh_cluster_assign_role(a, "0002", "sniffer+sigwatch", t + 565, &role_pkt, &dst_ip, &dst_port) == 1);
+	assert(strcmp(role_pkt.assigned_role, "sniffer+sigwatch") == 0);
+	assert(mesh_packet_encode(&role_pkt, key, 1, wire) == 0);
+	b->pending_role_apply = 0;
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 566, &want_ack, &ack_pkt) == 1);
+	assert(want_ack == 1 && b->pending_role_apply == 1 && strcmp(b->assigned_role, "sniffer+sigwatch") == 0);
+	assert(strcmp(ack_pkt.assigned_role, "sniffer+sigwatch") == 0);
+
+	/* Regression (Blocker #1): spoofed unauthenticated beacon matching paired leader node_id "0001"
+	 * MUST be rejected (-1) and MUST NOT overwrite IP/MAC or de-pair/eject the leader! */
+	struct mesh_packet spoof;
+
+	memset(&spoof, 0, sizeof(spoof));
+	spoof.msg_type = MESH_MSG_BEACON;
+	snprintf(spoof.node_id, sizeof(spoof.node_id), "0001");
+	spoof.mac[0] = 0xde; spoof.mac[5] = 0xad;
+	spoof.advertise_ip = 0x01020304u;
+	spoof.http_port = 9999;
+	spoof.seq = 99999;
+	assert(mesh_packet_encode(&spoof, other_key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), 0xc0a80199u, 57030, t + 570, NULL, NULL) == -1);
+	assert(b->is_leader == 0 && strcmp(b->leader_id, "0001") == 0);
+	assert(b->peers[0].paired == 1 && b->peers[0].ip == a->own_ip && b->peers[0].http_port == 80);
+
+	/* Regression (Blocker #1): untrusted new beacon MUST record src_ip (never spoofed advertise_ip)
+	 * and MUST NOT evict an offline paired peer when all MESH_MAX_PEERS slots are occupied */
+	snprintf(spoof.node_id, sizeof(spoof.node_id), "unp01");
+	spoof.advertise_ip = 0x0a4d0009u; /* spoofed fallback IP */
+	assert(mesh_packet_encode(&spoof, other_key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), 0xc0a80199u, 57030, t + 575, NULL, NULL) == 0);
+	int found_unp = 0;
+
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		if (b->peers[i].in_use && strcmp(b->peers[i].node_id, "unp01") == 0) {
+			assert(b->peers[i].paired == 0);
+			assert(b->peers[i].ip == 0xc0a80199u); /* src_ip, NOT spoofed advertise_ip */
+			found_unp = 1;
+		}
+	}
+	assert(found_unp == 1);
+
+	/* Fill remaining slots with offline paired peers and verify untrusted flood cannot evict them */
+	struct mesh_cluster *ev = calloc(1, sizeof(*ev));
+
+	assert(ev != NULL);
+	mesh_cluster_init(ev, "self", mac_b, "w1700k");
+	mesh_cluster_set_key(ev, key);
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		ev->peers[i].in_use = 1;
+		ev->peers[i].paired = 1;
+		ev->peers[i].online = 0;
+		ev->peers[i].last_seen_ms = 100 + (uint64_t)i;
+		snprintf(ev->peers[i].node_id, sizeof(ev->peers[i].node_id), "pair%02d", i);
+	}
+	snprintf(spoof.node_id, sizeof(spoof.node_id), "flood1");
+	assert(mesh_packet_encode(&spoof, other_key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(ev, wire, sizeof(wire), 0xc0a80199u, 57030, 500, NULL, NULL) == -1);
+	for (int i = 0; i < MESH_MAX_PEERS; i++)
+		assert(ev->peers[i].paired == 1 && strncmp(ev->peers[i].node_id, "pair", 4) == 0);
+	free(ev);
+
 	/* Graceful step-down on A -> B immediately takes over with epoch + 1! */
 	uint64_t old_epoch = b->epoch;
 	struct mesh_packet sd;

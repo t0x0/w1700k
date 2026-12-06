@@ -210,7 +210,7 @@ fillChannels(1, 36);
 
 async function sendControl(obj){
   try{
-    const r = await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+    const r = await fetch('./api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
     if(r.ok) applyStatus(await r.json());
   }catch(e){console.error(e);}
 }
@@ -528,13 +528,13 @@ function applyStatus(st){
 }
 
 async function pollStatus(){
-  try{ const r = await fetch('/api/status'); if(r.ok) applyStatus(await r.json()); }catch(e){}
+  try{ const r = await fetch('./api/status'); if(r.ok) applyStatus(await r.json()); }catch(e){}
 }
 pollStatus();
 setInterval(pollStatus, 2000);
 
 function connectSSE(){
-  const es = new EventSource('/events');
+  const es = new EventSource('./events');
   es.addEventListener('frame', e=>{ try{ applyFrame(JSON.parse(e.data)); }catch(_){} });
   es.onerror = ()=>{ const cp=document.getElementById('connPill'); cp.textContent='Reconnecting...'; cp.className='pill warn'; };
 }

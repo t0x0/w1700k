@@ -274,6 +274,17 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
 
         _wait_until(all_roles_applied, timeout=4.0, msg='distinct roles applied across 3 nodes')
 
+        # 4b. Regression (Blocker #2): remote assignment of 16-char "sniffer+sigwatch" over UDP
+        code_r16, _, raw_r16 = _http_req(
+            na['http_port'], 'POST', '/api/role', {'node_id': 'node-b', 'role': 'sniffer+sigwatch'},
+        )
+        self.assertEqual(code_r16, 200, raw_r16)
+        _wait_until(
+            lambda: nb['role_log'].is_file() and 'apply-role sniffer+sigwatch' in nb['role_log'].read_text(encoding='utf-8'),
+            timeout=4.0,
+            msg='remote peer applied 16-char sniffer+sigwatch role without truncation',
+        )
+
         # 5. Graceful Leader Step-Down: node-a steps down -> node-b promotes immediately
         code_sd, _, _ = _http_req(na['http_port'], 'POST', '/api/stepdown', {})
         self.assertEqual(code_sd, 200)
@@ -469,6 +480,37 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
         self.assertEqual(sse_out['res'][0], 200)
         self.assertIn(b'data: tick-2', sse_out['res'][2])
 
+        # C2) Regression (Blocker #3): extra/pipelined client bytes on an open proxied SSE stream
+        # must be drained cleanly without spinning hubd CPU!
+        def read_proc_ticks(pid):
+            stat_txt = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
+            fields = stat_txt.rsplit(')', 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+
+        with socket.create_connection(('127.0.0.1', leader_hub_port), timeout=5) as s:
+            s.settimeout(3.0)
+            s.sendall(b'GET /svc/spectrum/events HTTP/1.1\r\nHost: localhost\r\n\r\nEXTRA_BYTES_NO_SPIN')
+            t_start = read_proc_ticks(leader_hub.pid)
+            chunks = b''
+            while b'tick-2' not in chunks:
+                part = s.recv(4096)
+                if not part:
+                    break
+                chunks += part
+            t_delta = read_proc_ticks(leader_hub.pid) - t_start
+            self.assertIn(b'data: tick-2', chunks)
+            self.assertLess(t_delta, 15, f'hubd spun CPU ({t_delta} ticks) on extra SSE client bytes')
+
+        # C3) Regression (Blocker #4): header injection (bare LF) rejected with 400;
+        # unvalidated /svc/tx and /svc/bogus return 404 directly (NOT 302 redirect!)
+        with socket.create_connection(('127.0.0.1', leader_hub_port), timeout=5) as s:
+            s.sendall(b'GET /svc/spectrum/api/data HTTP/1.1\r\nHost: localhost\r\nAccept: */*\nX-Injected: 1\r\n\r\n')
+            resp_inj = s.recv(1024)
+            self.assertIn(b'400 Bad Request', resp_inj)
+        for bad_no_slash in ('/svc/tx', '/svc/bogus'):
+            cn, _, _ = _http_req(leader_hub_port, 'GET', bad_no_slash)
+            self.assertEqual(cn, 404, f'{bad_no_slash} must return 404, not redirect')
+
         # D) Paired peer Hub & peer SPA proxy (/peer/node-b/... and /node/node-b/svc/spectrum/...)
         cp1, _, rp1 = _http_req(leader_hub_port, 'GET', '/peer/node-b/api/services')
         self.assertEqual(cp1, 200)
@@ -539,12 +581,15 @@ class MeshWiringAndHygieneTest(unittest.TestCase):
                 self.assertNotRegex(txt, r'\bsystem\s*\(', path.name)
                 self.assertNotRegex(txt, r'\bpopen\s*\(', path.name)
 
-        # 3. Zero external CDN URLs in Hub HTML
+        # 3. Zero external CDN URLs in Hub HTML and zero root-absolute fetch/EventSource across all SPAs
         html = (ROOT / 'services/hub/web/index.html').read_text(encoding='utf-8')
         self.assertNotIn('https://', html)
         self.assertNotIn('cdn.', html)
         self.assertIn('Fleet Mesh', html)
         self.assertIn('./api/mesh/', html)
+        for spa_html in sorted((ROOT / 'services').glob('*/web/index.html')):
+            stxt = spa_html.read_text(encoding='utf-8')
+            self.assertNotRegex(stxt, r"(?:fetch|EventSource)\(\s*['`]/", str(spa_html.relative_to(ROOT)))
 
         # 4. Inittab, build.py, sdr.py, rootfs/build.py, sandbox_deploy.py wiring + anti-brick
         inittab = (OVERLAY / 'etc/inittab').read_text(encoding='utf-8').splitlines()

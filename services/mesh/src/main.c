@@ -1567,6 +1567,12 @@ int main(int argc, char **argv)
 			}
 		}
 
+		/* Sweep timed-out idle HTTP clients even when no poll events fire */
+		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
+			if (d->clients[i].fd >= 0 && now >= d->clients[i].start_ms + 5000u)
+				close_http_cli(&d->clients[i]);
+		}
+
 		if (now >= d->last_telemetry_ms + 2000u) {
 			refresh_local_telemetry(d);
 			d->last_telemetry_ms = now;

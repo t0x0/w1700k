@@ -142,7 +142,7 @@ class Failed(RuntimeError):
     pass
 
 
-SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub', 'netd', 'tx')
+SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub', 'netd', 'mesh', 'tx')
 
 
 def _load_pkg_manager():

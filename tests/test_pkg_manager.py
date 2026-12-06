@@ -38,10 +38,10 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertEqual(mf.rollback_safe_bytes, pm.ROLLBACK_SAFE_BYTES)
 
         expected_impl = {
-            'base', 'hub', 'netd', 'sdr', 'sniffer', 'sigwatch', 'gps',
+            'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
             'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'tx',
         }
-        expected_planned = {'mesh', 'fpvd', 'ddcd', 'auracastd', 'tapd'}
+        expected_planned = {'fpvd', 'ddcd', 'auracastd', 'tapd'}
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
         all_ids = {p.id for p in pm.list_packages(mf, include_planned=True)}
         self.assertEqual(impl_ids, expected_impl)
@@ -130,10 +130,11 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertFalse(res.requires_tx)
         self.assertNotIn('tx', res.resolved)
-        self.assertNotIn('mesh', res.resolved)
+        self.assertNotIn('fpvd', res.resolved)
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
         self.assertIn('netd', res.resolved)
+        self.assertIn('mesh', res.resolved)
         self.assertIn('sniffer', res.resolved)
 
     def test_dependency_closure_and_required_auto_add(self):
@@ -149,7 +150,10 @@ class SelectionResolutionTest(unittest.TestCase):
         res_mesh = pm.resolve_selection(['mesh'])
         self.assertEqual(res_mesh.resolved, ('base', 'hub', 'netd', 'mesh'))
         self.assertIn('netd', res_mesh.auto_added)
-        self.assertTrue(any('planned' in w for w in res_mesh.warnings))
+        self.assertFalse(any('planned' in w for w in res_mesh.warnings))
+
+        res_fpv = pm.resolve_selection(['fpvd'])
+        self.assertTrue(any('planned' in w for w in res_fpv.warnings))
 
     def test_excluding_required_or_dependency_retains_with_warning(self):
         res = pm.resolve_selection(['sigwatch'], exclude_ids=['base', 'hub', 'netd', 'sniffer'])
@@ -217,32 +221,34 @@ class SelectionResolutionTest(unittest.TestCase):
 class BudgetEstimationTest(unittest.TestCase):
     def test_budget_status_thresholds_and_no_base_double_count(self):
         mf = pm.load_manifest()
-        # With or without 'base' explicitly listed, base_bytes is never double-counted
-        r_with = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=3_000_000, manifest=mf)
-        r_without = pm.estimate_squashfs_budget(['hub'], base_bytes=3_000_000, manifest=mf)
-        self.assertEqual(r_with.projected_bytes, r_without.projected_bytes)
-        self.assertEqual(r_with.projected_bytes, 3_000_000 + mf.packages['hub'].est_squashfs_bytes)
-        self.assertEqual(r_with.status, 'ok')
-        self.assertTrue(r_with.within_cap)
-        self.assertTrue(r_with.rollback_safe)
+        with tempfile.TemporaryDirectory() as td:
+            empty_built = Path(td)
+            # With or without 'base' explicitly listed, base_bytes is never double-counted
+            r_with = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=3_000_000, built_dir=empty_built, manifest=mf)
+            r_without = pm.estimate_squashfs_budget(['hub'], base_bytes=3_000_000, built_dir=empty_built, manifest=mf)
+            self.assertEqual(r_with.projected_bytes, r_without.projected_bytes)
+            self.assertEqual(r_with.projected_bytes, 3_000_000 + mf.packages['hub'].est_squashfs_bytes)
+            self.assertEqual(r_with.status, 'ok')
+            self.assertTrue(r_with.within_cap)
+            self.assertTrue(r_with.rollback_safe)
 
-        hub_sz = mf.packages['hub'].est_squashfs_bytes
-        # Exact rollback boundary
-        at_rb = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROLLBACK_SAFE_BYTES - hub_sz, manifest=mf)
-        self.assertEqual(at_rb.status, 'ok')
-        over_rb = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROLLBACK_SAFE_BYTES - hub_sz + 1, manifest=mf)
-        self.assertEqual(over_rb.status, 'rollback_warn')
-        self.assertTrue(over_rb.within_cap)
-        self.assertFalse(over_rb.rollback_safe)
+            hub_sz = mf.packages['hub'].est_squashfs_bytes
+            # Exact rollback boundary
+            at_rb = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROLLBACK_SAFE_BYTES - hub_sz, built_dir=empty_built, manifest=mf)
+            self.assertEqual(at_rb.status, 'ok')
+            over_rb = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROLLBACK_SAFE_BYTES - hub_sz + 1, built_dir=empty_built, manifest=mf)
+            self.assertEqual(over_rb.status, 'rollback_warn')
+            self.assertTrue(over_rb.within_cap)
+            self.assertFalse(over_rb.rollback_safe)
 
-        # Exact hard cap boundary
-        at_cap = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROOTFS_HARD_CAP_BYTES - hub_sz, manifest=mf)
-        self.assertEqual(at_cap.status, 'rollback_warn')
-        self.assertTrue(at_cap.within_cap)
-        over_cap = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROOTFS_HARD_CAP_BYTES - hub_sz + 1, manifest=mf)
-        self.assertEqual(over_cap.status, 'exceeds_cap')
-        self.assertFalse(over_cap.within_cap)
-        self.assertEqual(over_cap.remaining_hard_bytes, -1)
+            # Exact hard cap boundary
+            at_cap = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROOTFS_HARD_CAP_BYTES - hub_sz, built_dir=empty_built, manifest=mf)
+            self.assertEqual(at_cap.status, 'rollback_warn')
+            self.assertTrue(at_cap.within_cap)
+            over_cap = pm.estimate_squashfs_budget(['base', 'hub'], base_bytes=pm.ROOTFS_HARD_CAP_BYTES - hub_sz + 1, built_dir=empty_built, manifest=mf)
+            self.assertEqual(over_cap.status, 'exceeds_cap')
+            self.assertFalse(over_cap.within_cap)
+            self.assertEqual(over_cap.remaining_hard_bytes, -1)
 
     def test_dynamic_measurement_from_built_binaries(self):
         with tempfile.TemporaryDirectory() as td:

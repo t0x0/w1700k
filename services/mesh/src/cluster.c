@@ -220,8 +220,8 @@ void mesh_cluster_build_beacon(struct mesh_cluster *c, uint64_t now_ms,
 	out->seq = next_tx_seq(c);
 	out->uptime_s = c->uptime_s;
 	out->caps_mask = c->caps_mask;
-	snprintf(out->active_svc, sizeof(out->active_svc), "%.15s", c->active_svc);
-	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.15s", c->assigned_role);
+	snprintf(out->active_svc, sizeof(out->active_svc), "%.16s", c->active_svc);
+	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.16s", c->assigned_role);
 	snprintf(out->perm_host, sizeof(out->perm_host), "%.23s", c->perm_host);
 }
 
@@ -244,7 +244,7 @@ int mesh_cluster_build_role_assign(struct mesh_cluster *c, const char *target_id
 	out->seq = next_tx_seq(c);
 	out->uptime_s = c->uptime_s;
 	out->caps_mask = c->caps_mask;
-	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.15s", role);
+	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.16s", role);
 	snprintf(out->target_node_id, sizeof(out->target_node_id), "%.15s", target_id);
 	snprintf(out->perm_host, sizeof(out->perm_host), "%.23s", c->perm_host);
 	return 0;
@@ -270,13 +270,13 @@ void mesh_cluster_build_stepdown(struct mesh_cluster *c, struct mesh_packet *out
 }
 
 static struct mesh_peer *find_or_alloc_peer(struct mesh_cluster *c, const char *node_id,
-					    int allow_evict_unpaired, uint64_t now_ms)
+					    int trusted, uint64_t now_ms)
 {
 	int free_idx = -1;
 	int oldest_unpaired = -1;
 	uint64_t oldest_unpaired_ms = UINT64_MAX;
-	int oldest_offline = -1;
-	uint64_t oldest_offline_ms = UINT64_MAX;
+	int oldest_offline_paired = -1;
+	uint64_t oldest_offline_paired_ms = UINT64_MAX;
 
 	for (int i = 0; i < MESH_MAX_PEERS; i++) {
 		struct mesh_peer *p = &c->peers[i];
@@ -288,9 +288,9 @@ static struct mesh_peer *find_or_alloc_peer(struct mesh_cluster *c, const char *
 				oldest_unpaired_ms = p->last_seen_ms;
 				oldest_unpaired = i;
 			}
-			if (!p->online && p->last_seen_ms < oldest_offline_ms) {
-				oldest_offline_ms = p->last_seen_ms;
-				oldest_offline = i;
+			if (p->paired && !p->online && p->last_seen_ms < oldest_offline_paired_ms) {
+				oldest_offline_paired_ms = p->last_seen_ms;
+				oldest_offline_paired = i;
 			}
 		} else if (free_idx < 0) {
 			free_idx = i;
@@ -299,10 +299,11 @@ static struct mesh_peer *find_or_alloc_peer(struct mesh_cluster *c, const char *
 
 	int slot = free_idx;
 
-	if (slot < 0 && oldest_offline >= 0)
-		slot = oldest_offline;
-	if (slot < 0 && allow_evict_unpaired && oldest_unpaired >= 0)
+	if (slot < 0 && oldest_unpaired >= 0)
 		slot = oldest_unpaired;
+	/* Never let an untrusted beacon evict any paired peer (online or offline). */
+	if (slot < 0 && trusted && oldest_offline_paired >= 0)
+		slot = oldest_offline_paired;
 	if (slot < 0)
 		return NULL;
 
@@ -363,14 +364,12 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	if (c->has_key && mesh_packet_verify(raw, len, c->key) == 0)
 		hmac_ok = 1;
 
-	/* Opt-in OPEN trust mode only permits unauthenticated join on isolated 10.77.0.0/24 */
+	/* Opt-in OPEN trust mode only permits unauthenticated join on isolated 10.77.0.0/24 (source IP only) */
 	int open_ok = 0;
 
 	if (!hmac_ok && c->trust_mode == MESH_TRUST_OPEN && pkt.msg_type == MESH_MSG_BEACON) {
-		uint32_t check_ip = src_ip ? src_ip : pkt.advertise_ip;
-
-		if (mesh_ipv4_is_fallback_lan(check_ip) ||
-		    (c->allow_open_loopback && check_ip == 0x7f000001u))
+		if (mesh_ipv4_is_fallback_lan(src_ip) ||
+		    (c->allow_open_loopback && src_ip == 0x7f000001u))
 			open_ok = 1;
 	}
 
@@ -385,14 +384,18 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	if (!p)
 		return -1;
 
+	/* Never let an unauthenticated beacon overwrite or de-pair an existing paired peer! */
+	if (!trusted && p->paired)
+		return -1;
+
 	if (trusted) {
 		if (mesh_replay_check(&p->replay, pkt.seq) != 0)
 			return -1;
 	}
 
-	/* Update peer metadata */
+	/* Update peer metadata (untrusted beacons use src_ip only, never spoofable advertise_ip) */
 	memcpy(p->mac, pkt.mac, 6);
-	uint32_t eff_ip = pkt.advertise_ip ? pkt.advertise_ip : src_ip;
+	uint32_t eff_ip = trusted ? (pkt.advertise_ip ? pkt.advertise_ip : src_ip) : src_ip;
 
 	if (eff_ip != 0)
 		p->ip = eff_ip;
@@ -465,8 +468,8 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 					ack_pkt_out->seq = next_tx_seq(c);
 					ack_pkt_out->uptime_s = c->uptime_s;
 					ack_pkt_out->caps_mask = c->caps_mask;
-					snprintf(ack_pkt_out->active_svc, sizeof(ack_pkt_out->active_svc), "%.15s", c->active_svc);
-					snprintf(ack_pkt_out->assigned_role, sizeof(ack_pkt_out->assigned_role), "%.15s", c->assigned_role);
+					snprintf(ack_pkt_out->active_svc, sizeof(ack_pkt_out->active_svc), "%.16s", c->active_svc);
+					snprintf(ack_pkt_out->assigned_role, sizeof(ack_pkt_out->assigned_role), "%.16s", c->assigned_role);
 					snprintf(ack_pkt_out->target_node_id, sizeof(ack_pkt_out->target_node_id), "%.15s", p->node_id);
 					snprintf(ack_pkt_out->perm_host, sizeof(ack_pkt_out->perm_host), "%.23s", c->perm_host);
 					*want_ack_out = 1;

@@ -1932,9 +1932,9 @@ static int start_proxy(struct hub_server *h, struct http_client *c,
 					      body, c->body_len, &tx_len);
 
 	if (!tx) {
-		const char *err = "{\"error\":\"proxy request build failed\"}\n";
+		const char *err = "{\"error\":\"invalid proxy request headers\"}\n";
 
-		set_response(c, 500, "Internal Server Error", "application/json",
+		set_response(c, 400, "Bad Request", "application/json",
 			     (const uint8_t *)err, strlen(err));
 		return 0;
 	}
@@ -2061,24 +2061,8 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 	if (strncmp(path_only, "/svc/", 5) == 0) {
 		const char *p = path_only + 5;
 		const char *slash = strchr(p, '/');
-
-		if (!slash) {
-			/* Redirect /svc/<id> -> /svc/<id>/ so relative SPA fetches resolve cleanly */
-			char loc[64];
-
-			if (strlen(p) == 0 || strlen(p) >= 24) {
-				const char *err = "{\"error\":\"unknown service\"}\n";
-
-				set_response(c, 404, "Not Found", "application/json",
-					     (const uint8_t *)err, strlen(err));
-				return 1;
-			}
-			snprintf(loc, sizeof(loc), "/svc/%.24s/", p);
-			set_redirect(c, loc);
-			return 1;
-		}
 		char svc_id[32];
-		size_t idlen = (size_t)(slash - p);
+		size_t idlen = slash ? (size_t)(slash - p) : strlen(p);
 
 		if (idlen == 0 || idlen >= sizeof(svc_id)) {
 			const char *err = "{\"error\":\"unknown service\"}\n";
@@ -2105,6 +2089,14 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 
 			set_response(c, 404, "Not Found", "application/json",
 				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		if (!slash) {
+			/* Redirect validated /svc/<id> -> /svc/<id>/ so relative SPA fetches resolve cleanly */
+			char loc[64];
+
+			snprintf(loc, sizeof(loc), "/svc/%.24s/", svc_id);
+			set_redirect(c, loc);
 			return 1;
 		}
 		struct hub_proxy_target tgt;
@@ -2373,7 +2365,7 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			} else {
 				if (up_ev)
 					*up_ev = POLLOUT;
-				return POLLIN;
+				return 0; /* Do not poll POLLIN on client while connect is pending */
 			}
 		}
 	}
@@ -2383,11 +2375,22 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			close_client(h, cidx);
 			return 0;
 		}
-		/* Check if downstream browser closed the connection (e.g. SSE tab closed) */
-		char peek_c;
-		ssize_t pk = recv(c->fd, &peek_c, 1, MSG_PEEK);
+		/* Drain and discard any unexpected/pipelined client bytes without busy-spinning,
+		 * closing immediately if the downstream client closed the socket (e.g. SSE tab closed). */
+		for (int d_iter = 0; d_iter < 8; d_iter++) {
+			char drain[256];
+			ssize_t dn = recv(c->fd, drain, sizeof(drain), 0);
 
-		if (pk == 0 || (pk < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			if (dn > 0)
+				continue;
+			if (dn == 0) {
+				close_client(h, cidx);
+				return 0;
+			}
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			if (errno == EINTR)
+				continue;
 			close_client(h, cidx);
 			return 0;
 		}
