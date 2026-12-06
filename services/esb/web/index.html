@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>w1700k nRF24 / ESB Sniffer</title>
 <style>
-:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--purp:#bc8cff}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--bd)}
@@ -14,20 +14,28 @@ h1{margin:0;font-size:15px;color:var(--acc)}
 .ok{border-color:var(--ok);color:var(--ok)}.warn{border-color:var(--warn);color:var(--warn)}.bad{border-color:var(--bad);color:var(--bad)}
 main{display:grid;gap:12px;padding:12px 16px;max-width:1440px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:10px 12px}
-.card h2{margin:0 0 8px;font-size:13px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
+.card h2{margin:0 0 8px;font-size:13px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
-button,select{background:#21262d;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 9px;font:inherit;cursor:pointer}
+button,select,input[type=number]{background:#21262d;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 9px;font:inherit;cursor:pointer}
+input[type=number]{width:78px;cursor:text}
 button:hover{border-color:var(--acc)}
 .grid{display:grid;grid-template-columns:repeat(42,1fr);gap:2px}
 .ch{height:20px;border-radius:2px;background:#21262d;font-size:9px;display:flex;align-items:center;justify-content:center;color:#6e7681;user-select:none}
 .ch.oob{background:#1c1d24}
 .ch.hit{background:#1f6feb;color:#fff}
 .ch.hot{background:var(--ok);color:#000;font-weight:700}
+.split{display:grid;grid-template-columns:minmax(280px,360px) 1fr;gap:12px}
+@media(max-width:960px){.split{grid-template-columns:1fr}}
+.aoa-box{display:flex;flex-direction:column;gap:8px}
+canvas#aoa-rose{width:100%;max-width:340px;height:auto;aspect-ratio:1/1;background:#090d13;border:1px solid var(--bd);border-radius:6px;align-self:center}
+.aoa-meta{font-size:11px;color:var(--dim);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th,td{padding:4px 8px;text-align:left;border-bottom:1px solid #21262d;white-space:nowrap}
 th{color:var(--dim);font-weight:600}
-.feed{max-height:280px;overflow-y:auto}
+tbody tr.pick{cursor:pointer}
+tbody tr.pick:hover{background:#1f2937}
+tbody tr.sel{background:#16243a}
 .dim{color:var(--dim)}
 .navlink{color:var(--dim);text-decoration:none;border:1px solid var(--bd);border-radius:4px;padding:2px 7px;font-size:12px}
 .navlink:hover{border-color:var(--acc);color:var(--fg)}
@@ -79,15 +87,35 @@ th{color:var(--dim);font-weight:600}
     <div id="ch-grid" class="grid"></div>
   </section>
 
-  <section class="card">
-    <h2>Confirmed Devices</h2>
-    <div style="overflow-x:auto">
-      <table>
-        <thead>
-          <tr><th>Address</th><th>Kind</th><th>Rate</th><th>CRC</th><th>Hits</th><th>Channels</th><th>RSSI</th><th>CFO</th><th>Last Len</th><th>Last Payload</th></tr>
-        </thead>
-        <tbody id="dev-body"><tr><td colspan="10" class="dim">No confirmed devices yet.</td></tr></tbody>
-      </table>
+  <section class="split">
+    <div class="card aoa-box">
+      <h2>
+        <span>2-Ch AoA Polar Rose</span>
+        <span id="aoa-pill" class="pill">uncalibrated</span>
+      </h2>
+      <canvas id="aoa-rose" width="320" height="320"></canvas>
+      <div class="controls">
+        <label>d (mm) <input type="number" id="aoa-dmm" min="1" max="2000" step="0.5" value="61.4"></label>
+        <button id="b-aoa-dmm">Set d</button>
+        <button id="b-aoa-cal" title="Set 0° boresight using selected device or latest dual-RX burst">Calibrate 0° Boresight</button>
+        <button id="b-aoa-rst">Reset</button>
+      </div>
+      <div class="aoa-meta">
+        <span id="aoa-info">φ₀=0.0° · 2-element front/back mirror ambiguous</span>
+        <span id="aoa-msg" class="dim"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Confirmed Devices <span class="dim" style="text-transform:none;font-weight:400">(click row to select for 0° boresight cal)</span></h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr><th>Address</th><th>Kind</th><th>Rate</th><th>CRC</th><th>Hits</th><th>Channels</th><th>RSSI</th><th>CFO</th><th>AoA</th><th>Last Len</th><th>Last Payload</th></tr>
+          </thead>
+          <tbody id="dev-body"><tr><td colspan="11" class="dim">No confirmed devices yet.</td></tr></tbody>
+        </table>
+      </div>
     </div>
   </section>
 </main>
@@ -95,8 +123,12 @@ th{color:var(--dim);font-weight:600}
 const $ = id => document.getElementById(id);
 const chEls = [];
 const prevHits = new Map();
+const ROSE_COLS = ['#3fb950','#58a6ff','#d29922','#bc8cff','#f778ba','#79c0ff'];
 let syncing = false;
 let polling = false;
+let selectedAddr = '';
+let lastAoa = null;
+let lastDevs = [];
 
 (function buildGrid(){
   const g = $('ch-grid');
@@ -112,6 +144,108 @@ let polling = false;
 
 function fmtRate(r){ return r >= 1500000 ? '2M' : r >= 500000 ? '1M' : '250k'; }
 function fmtRssi(o){ return o.rssi_dbm !== undefined ? `${o.rssi_dbm.toFixed(1)} dBm` : `${o.rssi_dbfs.toFixed(1)} dBFS`; }
+
+function drawPolarRose(devs, aoa){
+  const cv = $('aoa-rose');
+  if(!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2, R = W * 0.39;
+  ctx.fillStyle = '#090d13';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = '#21262d';
+  ctx.lineWidth = 1;
+  for(const frac of [0.33, 0.66, 1.0]){
+    ctx.beginPath(); ctx.arc(cx, cy, R * frac, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - R); ctx.lineTo(cx, cy + R);
+  ctx.moveTo(cx - R, cy); ctx.lineTo(cx + R, cy);
+  ctx.stroke();
+
+  // Rear half-plane shading to make 2-element front/back mirror ambiguity obvious
+  ctx.fillStyle = 'rgba(139,148,158,0.06)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#8b949e';
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('0° FRONT', cx, cy - R - 8);
+  ctx.fillText('180° MIRROR', cx, cy + R + 14);
+  ctx.textAlign = 'left';
+  ctx.fillText('+90°', cx + R + 4, cy + 4);
+  ctx.textAlign = 'right';
+  ctx.fillText('-90°', cx - R - 4, cy + 4);
+
+  const tracked = (devs || []).filter(d => d.bearing_deg !== undefined && d.coherence !== undefined);
+  tracked.forEach((d, idx) => {
+    const col = ROSE_COLS[idx % ROSE_COLS.length];
+    const rad = R * (0.2 + 0.8 * Math.max(0, Math.min(1, d.coherence)));
+    const aFront = (d.bearing_deg - 90) * Math.PI / 180;
+    const x = cx + Math.cos(aFront) * rad;
+    const y = cy + Math.sin(aFront) * rad;
+
+    if(d.mirror_deg !== undefined){
+      const aMir = (d.mirror_deg - 90) * Math.PI / 180;
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(aMir) * rad, cy + Math.sin(aMir) * rad); ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.strokeStyle = col;
+    ctx.lineWidth = d.addr === selectedAddr ? 3 : 2;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke();
+
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(x, y, d.addr === selectedAddr ? 6 : 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e6edf3';
+    ctx.font = '10px monospace';
+    ctx.textAlign = Math.cos(aFront) >= 0 ? 'left' : 'right';
+    const lbl = `${d.addr.slice(-4)} ${d.bearing_deg >= 0 ? '+' : ''}${d.bearing_deg.toFixed(0)}°`;
+    ctx.fillText(lbl, x + (Math.cos(aFront) >= 0 ? 7 : -7), y + 3);
+  });
+
+  if(!tracked.length && aoa && aoa.has_estimate){
+    const rad = R * (0.2 + 0.8 * Math.max(0, Math.min(1, aoa.coherence || 0)));
+    const aFront = ((aoa.bearing_deg || 0) - 90) * Math.PI / 180;
+    ctx.strokeStyle = '#58a6ff';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(aFront) * rad, cy + Math.sin(aFront) * rad); ctx.stroke();
+  }
+
+  ctx.fillStyle = '#58a6ff';
+  ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.textAlign = 'left';
+}
+
+function renderAoa(aoa){
+  if(!aoa) return;
+  lastAoa = aoa;
+  const pill = $('aoa-pill');
+  if(!aoa.enabled){
+    pill.textContent = '1-RX off';
+    pill.className = 'pill warn';
+  } else if(aoa.calibrated){
+    pill.textContent = 'calibrated';
+    pill.className = 'pill ok';
+  } else {
+    pill.textContent = 'uncalibrated';
+    pill.className = 'pill warn';
+  }
+  if(document.activeElement !== $('aoa-dmm') && aoa.d_mm){
+    $('aoa-dmm').value = Number(aoa.d_mm).toFixed(1);
+  }
+  const ref = selectedAddr ? `ref=${selectedAddr}` : 'ref=latest';
+  const est = aoa.has_estimate ? ` · last ${aoa.bearing_deg >= 0 ? '+' : ''}${aoa.bearing_deg.toFixed(1)}° (coh ${(aoa.coherence*100).toFixed(0)}%)` : '';
+  $('aoa-info').textContent = `d=${Number(aoa.d_mm||61.4).toFixed(1)}mm · φ₀=${Number(aoa.phi0_deg||0).toFixed(1)}° · ${ref}${est} · front/back mirror`;
+}
 
 function renderStatus(s){
   const st = $('st-state');
@@ -134,10 +268,13 @@ function renderStatus(s){
   }
   if(s.filter_mhz === 320 || s.filter_mhz === 160) $('c-filter').value = String(s.filter_mhz);
   syncing = false;
+  renderAoa(s.aoa);
   renderDevices(s.devices || []);
+  drawPolarRose(lastDevs, s.aoa);
 }
 
 function renderDevices(devs){
+  lastDevs = devs;
   const tb = $('dev-body');
   const activeCh = new Set();
   const hotCh = new Set();
@@ -160,16 +297,26 @@ function renderDevices(devs){
   }
   if(!devs.length){
     prevHits.clear();
-    tb.innerHTML = '<tr><td colspan="10" class="dim">No confirmed devices yet.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="11" class="dim">No confirmed devices yet.</td></tr>';
     return;
   }
   tb.innerHTML = '';
-  devs.sort((a,b) => (b.hits||0) - (a.hits||0)).forEach(d => {
+  devs.slice().sort((a,b) => (b.hits||0) - (a.hits||0)).forEach(d => {
     const tr = document.createElement('tr');
+    tr.className = 'pick' + (d.addr === selectedAddr ? ' sel' : '');
+    tr.onclick = () => {
+      selectedAddr = (selectedAddr === d.addr) ? '' : d.addr;
+      renderAoa(lastAoa);
+      renderDevices(lastDevs);
+      drawPolarRose(lastDevs, lastAoa);
+    };
+    const aoaStr = d.bearing_deg !== undefined
+      ? `${d.bearing_deg >= 0 ? '+' : ''}${d.bearing_deg.toFixed(1)}° (${Math.round((d.coherence||0)*100)}%)`
+      : '—';
     const cells = [
       d.addr, d.kind, fmtRate(d.rate_bps), `CRC-${d.crc_len*8}`, d.hits,
       (d.channels||[]).join(','), fmtRssi(d), `${(d.cfo_hz/1e3).toFixed(1)} kHz`,
-      d.last_payload_len, d.last_payload || '—'
+      aoaStr, d.last_payload_len, d.last_payload || '—'
     ];
     cells.forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
     tb.appendChild(tr);
@@ -182,6 +329,23 @@ async function postControl(obj){
   pollStatus();
 }
 
+async function postAoa(obj){
+  $('aoa-msg').textContent = '';
+  try{
+    const r = await fetch('./api/aoa/calibrate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)});
+    const j = await r.json();
+    if(!r.ok){
+      $('aoa-msg').textContent = j.error || 'calibration failed';
+    } else {
+      if(j.aoa) renderAoa(j.aoa);
+      $('aoa-msg').textContent = 'ok';
+      pollStatus();
+    }
+  }catch(_){
+    $('aoa-msg').textContent = 'request error';
+  }
+}
+
 $('c-pay').onchange = e => postControl({payloads: e.target.checked});
 $('c-xn').onchange = e => postControl({xn297: e.target.checked});
 $('c-leg').onchange = e => postControl({legacy: e.target.checked});
@@ -189,6 +353,13 @@ $('c-crc8').onchange = e => postControl({crc8: e.target.checked});
 $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-filter').onchange = e => postControl({filter_mhz: Number(e.target.value)});
 $('b-clear').onclick = () => postControl({clear_devices: true});
+$('b-aoa-dmm').onclick = () => postAoa({d_mm: Number($('aoa-dmm').value)});
+$('b-aoa-cal').onclick = () => {
+  const payload = {calibrate: true, d_mm: Number($('aoa-dmm').value)};
+  if(selectedAddr) payload.addr = selectedAddr;
+  postAoa(payload);
+};
+$('b-aoa-rst').onclick = () => postAoa({reset: true, reset_spacing: true});
 
 async function pollStatus(){
   if(polling) return;

@@ -28,6 +28,7 @@ import cbuild                                  # noqa: E402
 NAME = 'w1700k-radard'
 SOURCES = ('radar_csi.c', 'radar_doppler.c', 'radar_http.c', 'main.c')
 COMMON_SOURCES = (
+    COMMON / 'src' / 'aoa.c',
     COMMON / 'src' / 'radio.c',
     COMMON / 'src' / 'viterbi.c',
     COMMON / 'third_party' / 'kissfft' / 'kiss_fft.c',

@@ -102,6 +102,9 @@ struct radar_csi {
 	uint8_t data_bin[48];
 	uint16_t *deint[7];		/* Deinterleaver maps for n_bpsc = 1,2,4,6 */
 	struct viterbi *vit;
+	int8_t mac_coded[9 * 48 * 6];
+	int8_t mac_dep[2 * 9 * 48 * 6];
+	uint8_t mac_dbits[9 * 48 * 6];
 
 	/* Atomic counters for telemetry + auto-gain. */
 	_Atomic uint64_t triggers, ltf_ok, mac_decoded, csi_obs;
@@ -603,9 +606,9 @@ static int64_t process_candidate(struct radar_csi *c, int64_t plateau, radar_cf 
 
 		if (need_syms <= n_lsym && need_syms <= 9 && data_at + need_syms * SYM_LEN < c->len) {
 			int n_cbps = 48 * r->n_bpsc;
-			int8_t coded[9 * 48 * 6];
-			int8_t dep[2 * 9 * 48 * 6];
-			uint8_t dbits[9 * 48 * 6];
+			int8_t *coded = c->mac_coded;
+			int8_t *dep = c->mac_dep;
+			uint8_t *dbits = c->mac_dbits;
 			uint8_t hdr[16];
 			int n_dec = need_syms * n_dbps;
 

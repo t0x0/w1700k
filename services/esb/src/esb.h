@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "aoa.h"
 #include "gps.h"
 
 typedef float _Complex cf;
@@ -155,6 +156,9 @@ struct esb_burst {
 	float power, floor;		/* linear power & channel floor in ADC^2 units */
 	float p0, p1;			/* mean active-look power on path 0 / path 1 (dual-RX) */
 	float min_p0, min_p1;		/* minimum active-look power on path 0 / path 1 (dual-RX) */
+	int has_aoa;			/* 1 if dual-RX coherent cross-correlation was measured */
+	double aoa_r10_re, aoa_r10_im;	/* sum(X1 * conj(X0)) over active channel bins */
+	double aoa_e0, aoa_e1;		/* sum(|X0|^2), sum(|X1|^2) over active channel bins */
 };
 
 struct esb_detect_cfg {
@@ -267,6 +271,13 @@ struct esb_rx_meta {
 	float cfo_hz;
 	int has_fix;
 	struct gps_fix fix;
+	int has_aoa;
+	float aoa_raw_phase_rad;
+	float aoa_phase_deg;
+	float aoa_bearing_deg;
+	float aoa_mirror_deg;
+	float aoa_coherence;
+	int aoa_mirror_ambiguous;
 };
 
 struct esb_tracker;
@@ -282,6 +293,9 @@ int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int add
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
+int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns);
+int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
+			    float *raw_phase_rad, float *coherence, int *channel);
 /* Format a single validated packet/device SSE event JSON into buf; returns length written. */
 int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int confirmed,
 		    int include_payload, char *buf, size_t cap);
@@ -321,6 +335,7 @@ struct esb_pipe_cfg {
 	double drop_s;
 	int verbose;
 	uint8_t chan_mask[16];
+	const char *aoa_cal_path;	/* optional override for AoA calibration JSON path */
 };
 
 struct esb_pipe_stats {
@@ -359,6 +374,10 @@ int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap);
 void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
+void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal);
+int esb_pipe_get_aoa_target_phase(struct esb_pipe *p, const char *addr_hex,
+				  float *raw_phase_rad, float *coherence, double *freq_hz);
+int esb_pipe_get_aoa_last(struct esb_pipe *p, struct aoa_estimate *out);
 
 /* ---- HTTP/1.1 + SSE server (esb_http.c) ------------------------------------------------------- */
 
@@ -377,6 +396,7 @@ struct esb_http;
 struct esb_http *esb_http_new(const char *address, int port, size_t ring_bytes,
 			      esb_json_fn on_status, esb_json_fn on_devices,
 			      esb_control_fn on_control, void *ctx);
+void esb_http_set_aoa_cb(struct esb_http *h, esb_control_fn on_aoa);
 int esb_http_start(struct esb_http *h);
 void esb_http_stop(struct esb_http *h, int flush_ms);
 void esb_http_emit(struct esb_http *h, const char *json, size_t len);

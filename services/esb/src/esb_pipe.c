@@ -141,6 +141,9 @@ struct esb_pipe {
 	int n_gains;
 	int top_floor_ready;
 	float top_floor[ESB_NCHAN];	/* per-channel noise floor power at top gain (less_db == 0) */
+	struct aoa_cal aoa_cal;		/* dual-RX AoA per-band calibration profile */
+	struct aoa_smoother aoa_last_sm;
+	double aoa_last_freq_hz;
 
 	/* Counters. */
 	_Atomic uint64_t slices, slices_lost;
@@ -461,7 +464,27 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 		p->top_floor[ch] = sc->b->floor;
 	float top_floor = (ch >= 0 && ch < ESB_NCHAN) ? p->top_floor[ch] : 0.0f;
 	meta.has_fix = fix_at_locked(p, pkt_sample, &meta.fix);
+	struct aoa_cal cal_snap = p->aoa_cal;
 	pthread_mutex_unlock(&p->meta_lock);
+
+	if (sc->b->has_aoa) {
+		struct aoa_xcorr xc;
+		struct aoa_estimate est;
+		double f_hz = esb_channel_hz(meta.channel);
+
+		aoa_xcorr_reset(&xc);
+		aoa_xcorr_add_accum(&xc, sc->b->aoa_r10_re, sc->b->aoa_r10_im,
+				    sc->b->aoa_e0, sc->b->aoa_e1, 1);
+		if (aoa_estimate_xcorr(&xc, &cal_snap, AOA_BAND_2G4, f_hz, &est) == 0 && est.valid) {
+			meta.has_aoa = 1;
+			meta.aoa_raw_phase_rad = est.raw_phase_rad;
+			meta.aoa_phase_deg = est.cal_phase_deg;
+			meta.aoa_bearing_deg = est.bearing_deg;
+			meta.aoa_mirror_deg = est.mirror_deg;
+			meta.aoa_coherence = est.coherence;
+			meta.aoa_mirror_ambiguous = est.mirror_ambiguous;
+		}
+	}
 
 	if (less_db != ESB_GAIN_UNKNOWN) {
 		if (p->cfg.have_cal) {
@@ -488,6 +511,12 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 
 	if (conf_state < 0)
 		return;		/* Preamble-shifted shadow of an active confirmed device on this channel. */
+	if (meta.has_aoa && (conf_state > 0 || meta.aoa_coherence >= 0.25f)) {
+		pthread_mutex_lock(&p->meta_lock);
+		aoa_smoother_update(&p->aoa_last_sm, meta.aoa_raw_phase_rad, meta.aoa_coherence);
+		p->aoa_last_freq_hz = esb_channel_hz(meta.channel);
+		pthread_mutex_unlock(&p->meta_lock);
+	}
 
 	sc->hits++;
 	if (pkt->crc_len == 2 && (pkt->kind != ESB_LEGACY || pkt->addr_len == ESB_ADDR_MAX))
@@ -1344,6 +1373,11 @@ struct esb_pipe *esb_pipe_new(const struct esb_pipe_cfg *cfg, const struct esb_r
 	pthread_mutex_init(&p->dedup_lock, NULL);
 	pthread_mutex_init(&p->out_lock, NULL);
 	pthread_mutex_init(&p->meta_lock, NULL);
+	aoa_cal_load(&p->aoa_cal,
+		     (cfg->aoa_cal_path && *cfg->aoa_cal_path) ? cfg->aoa_cal_path : AOA_RUN_CAL_PATH,
+		     AOA_ETC_CAL_PATH);
+	aoa_smoother_init(&p->aoa_last_sm, 0.25f);
+	p->aoa_last_freq_hz = cfg->lo_hz > 0.0 ? cfg->lo_hz : AOA_NOMINAL_2G4_HZ;
 
 	p->reorder = calloc(REORDER_MAX, sizeof(*p->reorder));
 	memcpy(dcfg.chan_mask, cfg->chan_mask, sizeof(dcfg.chan_mask));
@@ -1646,8 +1680,55 @@ int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap)
 		return (int)sb.len;
 	}
 	uint64_t now_ns = p->view.final ? 0 : esb_pipe_time_ns(p, esb_pipe_newest(p));
+	struct aoa_cal cal;
 
-	return esb_track_json(p->trk, dst, cap, now_ns);
+	pthread_mutex_lock(&p->meta_lock);
+	cal = p->aoa_cal;
+	pthread_mutex_unlock(&p->meta_lock);
+	return esb_track_json_aoa(p->trk, &cal, dst, cap, now_ns);
+}
+
+void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal)
+{
+	if (!p || !cal)
+		return;
+	pthread_mutex_lock(&p->meta_lock);
+	p->aoa_cal = *cal;
+	pthread_mutex_unlock(&p->meta_lock);
+}
+
+int esb_pipe_get_aoa_target_phase(struct esb_pipe *p, const char *addr_hex,
+				  float *raw_phase_rad, float *coherence, double *freq_hz)
+{
+	if (!p)
+		return -1;
+	if (addr_hex && *addr_hex) {
+		int ch = 0;
+
+		if (esb_track_get_raw_phase(p->trk, addr_hex, raw_phase_rad, coherence, &ch) != 0)
+			return -1;
+		if (freq_hz)
+			*freq_hz = esb_channel_hz(ch);
+		return 0;
+	}
+	pthread_mutex_lock(&p->meta_lock);
+	int rc = aoa_smoother_get_phase(&p->aoa_last_sm, raw_phase_rad, coherence);
+
+	if (rc == 0 && freq_hz)
+		*freq_hz = p->aoa_last_freq_hz;
+	pthread_mutex_unlock(&p->meta_lock);
+	return rc;
+}
+
+int esb_pipe_get_aoa_last(struct esb_pipe *p, struct aoa_estimate *out)
+{
+	if (!p || !out)
+		return -1;
+	pthread_mutex_lock(&p->meta_lock);
+	int rc = aoa_smoother_estimate(&p->aoa_last_sm, &p->aoa_cal, AOA_BAND_2G4,
+				       p->aoa_last_freq_hz, out);
+	pthread_mutex_unlock(&p->meta_lock);
+	return rc;
 }
 
 void esb_pipe_clear_devices(struct esb_pipe *p)

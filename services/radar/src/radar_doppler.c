@@ -39,8 +39,10 @@ struct csi_sample {
 	float snr_db;
 	radar_cf z[RADAR_SUBCARRIERS];	/* Coherent RX1/RX0 ratio (or real normalized |H0|) */
 	float amp[RADAR_SUBCARRIERS];	/* Normalized |H0| (or avg |H0|,|H1|) for profile plot */
+	float raw_phase_rad;
 	float phase_deg;
 	float coherence;
+	int has_aoa;
 	int is_ratio;
 };
 
@@ -59,6 +61,7 @@ struct radar_source {
 	float cfo_ema;
 	float phase_deg;
 	float coherence;
+	struct aoa_smoother aoa_sm;
 
 	/* Ring buffer of recent CSI observations (oldest..newest). */
 	struct csi_sample ring[SRC_RING_CAP];
@@ -86,8 +89,10 @@ struct radar_source {
 struct radar_doppler {
 	pthread_mutex_t lock;
 	struct radar_config cfg;
+	struct aoa_cal aoa_cal;
 	struct radar_source srcs[SRC_TABLE_CAP];
 	struct radar_source work_set[RADAR_MAX_MONITORED];	/* Lock-free snapshots for NUFFT */
+	struct radar_source_info work_infos[SRC_TABLE_CAP];
 	float work_dopp[RADAR_MAX_MONITORED][RADAR_DOPPLER_BINS];
 	int last_mon_ids[RADAR_MAX_MONITORED];
 	int last_mon_n;
@@ -161,9 +166,6 @@ static void build_csi_sample(const struct radar_csi_obs *obs, int csi_mode, stru
 
 	s->is_ratio = use_ratio;
 
-	radar_cf xcorr = 0;
-	float xmag = 0.0f;
-
 	for (int k = 0; k < RADAR_SUBCARRIERS; k++) {
 		float a0 = cabsf(obs->h0[k]) / rms0;
 
@@ -171,17 +173,22 @@ static void build_csi_sample(const struct radar_csi_obs *obs, int csi_mode, stru
 			float a1 = cabsf(obs->h1[k]) / rms1;
 
 			s->amp[k] = 0.5f * (a0 + a1);
-			radar_cf cc = obs->h1[k] * conjf(obs->h0[k]);
-
-			xcorr += cc;
-			xmag += cabsf(cc);
 		} else {
 			s->amp[k] = a0;
 		}
 	}
-	if (obs->dual_rx && xmag > 1e-9f) {
-		s->phase_deg = (float)(cargf(xcorr) * (180.0 / M_PI));
-		s->coherence = clamp_f(cabsf(xcorr) / xmag, 0.0f, 1.0f);
+	if (obs->dual_rx && p0_mean > 1e-6f && p1_mean > 1e-6f) {
+		struct aoa_xcorr xc;
+		struct aoa_estimate est;
+
+		aoa_xcorr_reset(&xc);
+		aoa_xcorr_add_cf(&xc, obs->h0, obs->h1, RADAR_SUBCARRIERS);
+		if (aoa_estimate_xcorr(&xc, NULL, AOA_BAND_5G, AOA_NOMINAL_5G_HZ, &est) == 0 && est.valid) {
+			s->raw_phase_rad = est.raw_phase_rad;
+			s->phase_deg = est.raw_phase_deg;
+			s->coherence = est.coherence;
+			s->has_aoa = 1;
+		}
 	}
 
 	if (use_ratio) {
@@ -1087,6 +1094,7 @@ struct radar_doppler *radar_doppler_new(void)
 	d->cfg.doppler_span_hz = 25.0f;
 	d->cfg.sensitivity = 1.0f;
 	d->cfg.target_source_id = -1;
+	aoa_cal_init(&d->aoa_cal);
 	return d;
 }
 
@@ -1120,6 +1128,60 @@ void radar_doppler_set_config(struct radar_doppler *d, const struct radar_config
 	pthread_mutex_unlock(&d->lock);
 }
 
+void radar_doppler_set_aoa_cal(struct radar_doppler *d, const struct aoa_cal *cal)
+{
+	if (!d || !cal)
+		return;
+	pthread_mutex_lock(&d->lock);
+	d->aoa_cal = *cal;
+	pthread_mutex_unlock(&d->lock);
+}
+
+void radar_doppler_get_aoa_cal(struct radar_doppler *d, struct aoa_cal *out)
+{
+	if (!d || !out)
+		return;
+	pthread_mutex_lock(&d->lock);
+	*out = d->aoa_cal;
+	pthread_mutex_unlock(&d->lock);
+}
+
+int radar_doppler_get_source_raw_phase(struct radar_doppler *d, int source_id,
+				       float *raw_phase_rad, float *coherence)
+{
+	if (!d)
+		return -1;
+	pthread_mutex_lock(&d->lock);
+	int want_id = source_id >= 0 ? source_id
+				     : (d->cfg.target_source_id >= 0 ? d->cfg.target_source_id : d->last_auto_id);
+	const struct radar_source *best = NULL;
+
+	if (want_id >= 0) {
+		for (int i = 0; i < SRC_TABLE_CAP; i++) {
+			const struct radar_source *s = &d->srcs[i];
+
+			if (s->used && s->id == want_id && s->aoa_sm.initialized) {
+				best = s;
+				break;
+			}
+		}
+	}
+	if (!best && source_id < 0) {
+		for (int i = 0; i < SRC_TABLE_CAP; i++) {
+			const struct radar_source *s = &d->srcs[i];
+
+			if (!s->used || !s->aoa_sm.initialized)
+				continue;
+			if (!best || s->frames > best->frames)
+				best = s;
+		}
+	}
+	int rc = best ? aoa_smoother_get_phase(&best->aoa_sm, raw_phase_rad, coherence) : -1;
+
+	pthread_mutex_unlock(&d->lock);
+	return rc;
+}
+
 void radar_doppler_push(struct radar_doppler *d, const struct radar_csi_obs *obs)
 {
 	if (!d || !obs)
@@ -1142,6 +1204,11 @@ void radar_doppler_push(struct radar_doppler *d, const struct radar_csi_obs *obs
 		s->cfo_ema += (obs->cfo_hz - s->cfo_ema) * 0.05f;
 		s->phase_deg = samp.phase_deg;
 		s->coherence = samp.coherence;
+		if (samp.has_aoa) {
+			if (!s->aoa_sm.initialized)
+				aoa_smoother_init(&s->aoa_sm, 0.25f);
+			aoa_smoother_update(&s->aoa_sm, samp.raw_phase_rad, samp.coherence);
+		}
 		memcpy(s->last_amp, samp.amp, sizeof(s->last_amp));
 		for (int k = 0; k < RADAR_SUBCARRIERS; k++)
 			s->last_phase[k] = samp.is_ratio ? (float)(cargf(samp.z[k]) * (180.0 / M_PI)) : 0.0f;
@@ -1348,6 +1415,14 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 	out->monitored_count = actual_mon;
 	out->monitored_active = mon_active;
 
+	int aoa_band = (cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G;
+	double aoa_freq_hz = cfg.freq_mhz * 1e6;
+
+	out->aoa_calibrated = d->aoa_cal.band[aoa_band].calibrated ? 1 : 0;
+	out->aoa_d_mm = (float)d->aoa_cal.band[aoa_band].d_mm;
+	out->aoa_phi0_deg = (float)(d->aoa_cal.band[aoa_band].phi0_rad * (180.0 / M_PI));
+	out->aoa_mirror_ambiguous = 1;
+
 	if (best) {
 		int spec_m = (is_range && hottest_m >= 0) ? hottest_m : best_m;
 
@@ -1363,6 +1438,19 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		out->source_rssi_dbfs = best->rssi_ema;
 		out->phase_deg = best->phase_deg;
 		out->coherence = best->coherence;
+		{
+			struct aoa_estimate est;
+
+			if (aoa_smoother_estimate(&best->aoa_sm, &d->aoa_cal, aoa_band, aoa_freq_hz, &est) == 0 &&
+			    est.valid) {
+				out->aoa_valid = 1;
+				out->bearing_deg = est.bearing_deg;
+				out->mirror_deg = est.mirror_deg;
+				out->aoa_mirror_ambiguous = est.mirror_ambiguous;
+				out->phase_deg = est.cal_phase_deg;
+				out->coherence = est.coherence;
+			}
+		}
 		if (best->count > 0) {
 			int last_i = (best->head - 1 + SRC_RING_CAP) % SRC_RING_CAP;
 
@@ -1435,7 +1523,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 	out->hist_n = d->hist_n;
 	memcpy(out->motion_hist, d->motion_hist, (size_t)d->hist_n * sizeof(float));
 
-	struct radar_source_info all_srcs[SRC_TABLE_CAP];
+	struct radar_source_info *all_srcs = d->work_infos;
 	int ns = 0;
 
 	for (int i = 0; i < SRC_TABLE_CAP; i++) {
@@ -1445,6 +1533,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 			continue;
 		struct radar_source_info *dst = &all_srcs[ns++];
 
+		memset(dst, 0, sizeof(*dst));
 		dst->id = s->id;
 		memcpy(dst->label, s->label, sizeof(dst->label));
 		dst->label[sizeof(dst->label) - 1] = '\0';
@@ -1464,6 +1553,19 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		dst->heart_conf = s->heart_conf;
 		dst->phase_deg = s->phase_deg;
 		dst->coherence = s->coherence;
+		{
+			struct aoa_estimate est;
+
+			if (aoa_smoother_estimate(&s->aoa_sm, &d->aoa_cal, aoa_band, aoa_freq_hz, &est) == 0 &&
+			    est.valid) {
+				dst->aoa_valid = 1;
+				dst->bearing_deg = est.bearing_deg;
+				dst->mirror_deg = est.mirror_deg;
+				dst->mirror_ambiguous = est.mirror_ambiguous;
+				dst->phase_deg = est.cal_phase_deg;
+				dst->coherence = est.coherence;
+			}
+		}
 		dst->age_s = now_s - s->last_s;
 		dst->monitored = was_monitored_id(d, s->id);
 	}

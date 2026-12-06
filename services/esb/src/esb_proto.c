@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esb.h"
@@ -793,22 +794,25 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 	int found = 0;
 	int amin = (cfg->addr_min >= ESB_ADDR_MIN && cfg->addr_min <= ESB_ADDR_MAX) ? cfg->addr_min : ESB_ADDR_MIN;
 	int amax = (cfg->addr_max >= amin && cfg->addr_max <= ESB_ADDR_MAX) ? cfg->addr_max : ESB_ADDR_MAX;
-	uint8_t pbytes_buf[8][PACK_MAX_BITS / 8 + 1];
+	uint8_t (*pbytes_buf)[PACK_MAX_BITS / 8 + 1] = NULL;
 	const uint8_t (*pbytes)[PACK_MAX_BITS / 8 + 1] = NULL;
 
 	if ((cfg->try_legacy || cfg->try_enhanced) && nbits <= PACK_MAX_BITS) {
-		crc_init_tabs();
-		uint32_t sr = 0;
+		pbytes_buf = malloc(8u * sizeof(*pbytes_buf));
+		if (pbytes_buf) {
+			crc_init_tabs();
+			uint32_t sr = 0;
 
-		for (int i = 0; i < nbits; i++) {
-			sr = (sr << 1) | (uint32_t)(bits[i] & 1u);
-			if (i >= 7) {
-				int o = i - 7;
+			for (int i = 0; i < nbits; i++) {
+				sr = (sr << 1) | (uint32_t)(bits[i] & 1u);
+				if (i >= 7) {
+					int o = i - 7;
 
-				pbytes_buf[o & 7][o >> 3] = (uint8_t)sr;
+					pbytes_buf[o & 7][o >> 3] = (uint8_t)sr;
+				}
 			}
+			pbytes = pbytes_buf;
 		}
-		pbytes = pbytes_buf;
 	}
 
 	/* Buffer hits within the burst so ambiguous 256-bit Legacy vs 257-bit Ext9 CRC-16
@@ -996,5 +1000,6 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 		}
 		found++;
 	}
+	free(pbytes_buf);
 	return found;
 }

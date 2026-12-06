@@ -136,6 +136,7 @@ struct app_ctx {
 	int req_gain_mode, req_lna, req_lpf;
 	int pending_filter;
 	int req_filter_mhz;
+	struct aoa_cal aoa_cal;
 };
 
 static volatile sig_atomic_t stopping;
@@ -256,7 +257,7 @@ static int usage(void)
 		"       [--legacy] [--crc8] [--no-preamble-check]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--max-burst-us US] [--drop-ms MS]\n"
 		"       [--pump-cpu N] [--gps PORT] [--gps-baud N] [--set-clock]\n"
-		"       [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
+		"       [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE] [--aoa-cal FILE]\n"
 		"       w1700k-esbd --replay FILE [--ci16|--cf32] [--write FILE] [--write-json FILE]\n"
 		"       [--serve-clients N] [--gps FILE] [--gain-steps S:DB[,S:DB]...]\n"
 		"       w1700k-esbd --gps-only --gps PORT [--gps-baud N] [--set-clock]\n");
@@ -574,6 +575,12 @@ static int parse(int argc, char **argv, struct options *o)
 			o->status = v, i++;
 		} else if (!strcmp(a, "--state")) {
 			o->state = v, i++;
+		} else if (!strcmp(a, "--aoa-cal")) {
+			if (!v[0] || strlen(v) >= 256) {
+				say("--aoa-cal: invalid calibration file path");
+				return -1;
+			}
+			o->pipe.aoa_cal_path = v, i++;
 		} else {
 			say("unknown option: %s", a);
 			return -1;
@@ -780,11 +787,16 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	struct server_stats ps = { 0 };
 	char *devs = malloc(65536);
 	char gps_buf[384] = "{}";
+	char aoa_buf[512] = "{}";
 	int rung, gain_mode, lna, lpf, filter_mhz, file_err = 0;
 	int inc_pay, try_xn, try_leg, crc8;
+	struct aoa_cal aoa_cal;
+	struct aoa_estimate aoa_est;
+	int have_aoa_est = 0;
 	char state[32], error[256], pcap_listen[64], http_listen[64];
 	struct esb_sb sb;
 
+	memset(&aoa_est, 0, sizeof(aoa_est));
 	if (!devs)
 		return 0;
 	strcpy(devs, "[]");
@@ -799,13 +811,40 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	try_xn = app->o->pipe.scan.try_xn297;
 	try_leg = app->o->pipe.scan.try_legacy;
 	crc8 = app->o->pipe.scan.crc8;
+	aoa_cal = app->aoa_cal;
 	snprintf(state, sizeof(state), "%s", app->state);
 	snprintf(error, sizeof(error), "%s", app->error);
 	if (p) {
 		esb_pipe_stats(p, &st);
 		esb_pipe_devices_json(p, devs, 65536);
+		if (esb_pipe_get_aoa_last(p, &aoa_est) == 0 && aoa_est.valid)
+			have_aoa_est = 1;
 	}
 	pthread_mutex_unlock(&app->lock);
+
+	{
+		struct esb_sb asb;
+		const struct aoa_band_cal *bc = &aoa_cal.band[AOA_BAND_2G4];
+
+		esb_sb_init(&asb, aoa_buf, sizeof(aoa_buf));
+		esb_sb_printf(&asb,
+			      "{\"enabled\":%s,\"band\":%d,\"d_mm\":%.2f,\"phi0_rad\":%.6f,"
+			      "\"phi0_deg\":%.1f,\"calibrated\":%s,\"mirror_ambiguous\":true,"
+			      "\"has_estimate\":%s",
+			      app->o->pipe.dual_rx ? "true" : "false", AOA_BAND_2G4,
+			      bc->d_mm, bc->phi0_rad, bc->phi0_rad * (180.0 / M_PI),
+			      bc->calibrated ? "true" : "false",
+			      have_aoa_est ? "true" : "false");
+		if (have_aoa_est) {
+			esb_sb_printf(&asb,
+				      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
+				      "\"phase_deg\":%.1f,\"raw_phase_deg\":%.1f,\"coherence\":%.3f",
+				      (double)aoa_est.bearing_deg, (double)aoa_est.mirror_deg,
+				      (double)aoa_est.cal_phase_deg, (double)aoa_est.raw_phase_deg,
+				      (double)aoa_est.coherence);
+		}
+		esb_sb_puts(&asb, "}");
+	}
 
 	pthread_mutex_lock(&app->sink->lock);
 	file_err = app->sink->file_err;
@@ -890,7 +929,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 				      (unsigned long long)st.ch_packets[best]);
 		}
 	}
-	esb_sb_printf(&sb, "],\"gps\":%s,\"devices\":%s}\n", gps_buf, devs);
+	esb_sb_printf(&sb, "],\"aoa\":%s,\"gps\":%s,\"devices\":%s}\n", aoa_buf, gps_buf, devs);
 	free(devs);
 	return (int)sb.len;
 }
@@ -980,6 +1019,164 @@ static int json_get_int(const char *body, const char *key, long *out)
 		return 0;
 	*out = v;
 	return 1;
+}
+
+static int json_get_double(const char *body, const char *key, double *out)
+{
+	const char *p = json_find_val(body, key);
+
+	if (!p)
+		return 0;
+	char *end;
+	errno = 0;
+	double v = strtod(p, &end);
+
+	if (end == p || errno == ERANGE || !isfinite(v))
+		return 0;
+	*out = v;
+	return 1;
+}
+
+static int on_http_aoa(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
+{
+	struct app_ctx *app = ctx;
+	struct esb_sb sb;
+
+	esb_sb_init(&sb, resp, resp_cap);
+	if (!strcmp(method, "GET")) {
+		struct aoa_cal cal;
+		struct aoa_estimate est;
+		int have_est = 0;
+
+		memset(&est, 0, sizeof(est));
+		pthread_mutex_lock(&app->lock);
+		cal = app->aoa_cal;
+		if (app->pipe && esb_pipe_get_aoa_last(app->pipe, &est) == 0 && est.valid)
+			have_est = 1;
+		pthread_mutex_unlock(&app->lock);
+
+		const struct aoa_band_cal *bc = &cal.band[AOA_BAND_2G4];
+
+		esb_sb_printf(&sb,
+			      "{\"ok\":true,\"aoa\":{\"enabled\":%s,\"band\":%d,\"d_mm\":%.2f,"
+			      "\"phi0_rad\":%.6f,\"phi0_deg\":%.1f,\"calibrated\":%s,"
+			      "\"mirror_ambiguous\":true,\"has_estimate\":%s",
+			      app->o->pipe.dual_rx ? "true" : "false", AOA_BAND_2G4,
+			      bc->d_mm, bc->phi0_rad, bc->phi0_rad * (180.0 / M_PI),
+			      bc->calibrated ? "true" : "false",
+			      have_est ? "true" : "false");
+		if (have_est) {
+			esb_sb_printf(&sb,
+				      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
+				      "\"phase_deg\":%.1f,\"raw_phase_deg\":%.1f,\"coherence\":%.3f",
+				      (double)est.bearing_deg, (double)est.mirror_deg,
+				      (double)est.cal_phase_deg, (double)est.raw_phase_deg,
+				      (double)est.coherence);
+		}
+		esb_sb_puts(&sb, "}}\n");
+		return 200;
+	}
+
+	double dv = 0.0;
+	int bv = 0;
+	int do_reset = 0, reset_sp = 0, do_cal = 0, has_d = 0, has_ph = 0;
+	double new_d_mm = 0.0, cal_phi_rad = 0.0;
+	char target_addr[32] = "";
+
+	if (json_get_bool(body, "reset", &bv) && bv)
+		do_reset = 1;
+	if (json_get_bool(body, "reset_spacing", &bv) && bv)
+		reset_sp = 1;
+	if (json_get_double(body, "d_mm", &dv)) {
+		has_d = 1;
+		new_d_mm = dv;
+	}
+	if (json_get_double(body, "phase_rad", &dv)) {
+		has_ph = 1;
+		cal_phi_rad = dv;
+	} else if (json_get_double(body, "phase_deg", &dv)) {
+		has_ph = 1;
+		cal_phi_rad = dv * (M_PI / 180.0);
+	}
+	json_get_str(body, "addr", target_addr, sizeof(target_addr));
+	if (json_get_bool(body, "calibrate", &bv) && bv)
+		do_cal = 1;
+	if (target_addr[0] && !has_ph)
+		do_cal = 1;
+	/* Empty POST {} or {"boresight":true} triggers 0-deg boresight calibration from current phase. */
+	if (json_get_bool(body, "boresight", &bv) && bv)
+		do_cal = 1;
+	if (!do_reset && !has_d && !has_ph && !do_cal)
+		do_cal = 1;
+
+	pthread_mutex_lock(&app->lock);
+	struct aoa_cal cal = app->aoa_cal;
+	struct esb_pipe *p = app->pipe;
+
+	if (do_reset)
+		aoa_cal_reset_band(&cal, AOA_BAND_2G4, reset_sp);
+	if (has_d) {
+		if (aoa_cal_set_spacing(&cal, AOA_BAND_2G4, new_d_mm) != 0) {
+			pthread_mutex_unlock(&app->lock);
+			esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"d_mm must be between 1 and 2000\"}\n");
+			return 400;
+		}
+	}
+	if (has_ph) {
+		if (aoa_calibrate_boresight(&cal, AOA_BAND_2G4, cal_phi_rad) != 0) {
+			pthread_mutex_unlock(&app->lock);
+			esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"invalid calibration phase\"}\n");
+			return 400;
+		}
+	} else if (do_cal) {
+		float raw_phi = 0.0f, coh = 0.0f;
+		double fhz = 0.0;
+
+		if (!p || esb_pipe_get_aoa_target_phase(p, target_addr[0] ? target_addr : NULL,
+							&raw_phi, &coh, &fhz) != 0) {
+			pthread_mutex_unlock(&app->lock);
+			esb_sb_puts(&sb,
+				    "{\"ok\":false,\"error\":\"no coherent dual-RX signal available to calibrate\"}\n");
+			return 400;
+		}
+		aoa_calibrate_boresight(&cal, AOA_BAND_2G4, (double)raw_phi);
+	}
+	app->aoa_cal = cal;
+	if (p)
+		esb_pipe_set_aoa_cal(p, &cal);
+	const char *save_path = (app->o->pipe.aoa_cal_path && *app->o->pipe.aoa_cal_path)
+					? app->o->pipe.aoa_cal_path
+					: AOA_RUN_CAL_PATH;
+	int saved = (aoa_cal_save_atomic(&cal, save_path) == 0);
+	struct aoa_estimate est;
+	int have_est = 0;
+
+	memset(&est, 0, sizeof(est));
+	if (p && esb_pipe_get_aoa_last(p, &est) == 0 && est.valid)
+		have_est = 1;
+	pthread_mutex_unlock(&app->lock);
+
+	const struct aoa_band_cal *bc = &cal.band[AOA_BAND_2G4];
+
+	esb_sb_printf(&sb,
+		      "{\"ok\":true,\"saved\":%s,\"aoa\":{\"enabled\":%s,\"band\":%d,\"d_mm\":%.2f,"
+		      "\"phi0_rad\":%.6f,\"phi0_deg\":%.1f,\"calibrated\":%s,"
+		      "\"mirror_ambiguous\":true,\"has_estimate\":%s",
+		      saved ? "true" : "false",
+		      app->o->pipe.dual_rx ? "true" : "false", AOA_BAND_2G4,
+		      bc->d_mm, bc->phi0_rad, bc->phi0_rad * (180.0 / M_PI),
+		      bc->calibrated ? "true" : "false",
+		      have_est ? "true" : "false");
+	if (have_est) {
+		esb_sb_printf(&sb,
+			      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
+			      "\"phase_deg\":%.1f,\"raw_phase_deg\":%.1f,\"coherence\":%.3f",
+			      (double)est.bearing_deg, (double)est.mirror_deg,
+			      (double)est.cal_phase_deg, (double)est.raw_phase_deg,
+			      (double)est.coherence);
+	}
+	esb_sb_puts(&sb, "}}\n");
+	return 200;
 }
 
 static int on_http_control(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
@@ -1294,6 +1491,7 @@ static int replay(struct app_ctx *app)
 		goto out;
 	}
 	pthread_mutex_lock(&app->lock);
+	esb_pipe_set_aoa_cal(p, &app->aoa_cal);
 	app->pipe = p;
 	snprintf(app->state, sizeof(app->state), "replaying");
 	pthread_mutex_unlock(&app->lock);
@@ -1602,18 +1800,27 @@ static void publish_state(const struct options *o, int up)
 
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
+	uint8_t *file = malloc(16384);
+
+	if (!file)
+		return -1;
 	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	size_t n = f ? fread(file, 1, 16384, f) : 0;
 
 	if (f)
 		fclose(f);
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+	if ((n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79) {
+		free(file);
 		return -1;
-	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
-		if (file[i] != 0x00 && file[i] != 0xff)
+	}
+	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++) {
+		if (file[i] != 0x00 && file[i] != 0xff) {
+			free(file);
 			return -1;
+		}
+	}
 	memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
 	return 0;
 }
 
@@ -1632,9 +1839,14 @@ static int session(struct app_ctx *app)
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = d };
 	struct radio_err err = { "" };
 	struct esb_pipe *p = NULL;
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
 	uint32_t req = 0;
 	int rung = 0, quiet = 0, streaming = 0, again = 1;
+
+	if (!eeprom) {
+		set_error(app, "out of memory for EEPROM buffer");
+		return 1;
+	}
 
 	pthread_mutex_lock(&app->lock);
 	struct radio_plan plan = {
@@ -1655,21 +1867,26 @@ static int session(struct app_ctx *app)
 
 	dev_unmap(d);
 	if (system(o->load)) {
+		free(eeprom);
 		set_error(app, "firmware load failed (%s)", o->load);
 		return 1;
 	}
 	if (read_eeprom(o->eeprom, eeprom)) {
+		free(eeprom);
 		set_error(app, "%s is not a valid calibration EEPROM", o->eeprom);
 		return 1;
 	}
 	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
+		free(eeprom);
 		set_error(app, "host ownership: %s", strerror(errno));
 		return 1;
 	}
 	if (radio_bring_up(&io, &plan, eeprom, &err) || dev_map(d)) {
+		free(eeprom);
 		set_error(app, "%s", err.text[0] ? err.text : "cannot map ring");
 		return 1;
 	}
+	free(eeprom);
 	d->view.dual_rx = cfg.dual_rx ? 1 : 0;
 
 	if (d->view.n_slices > d->view.slots + 64) {
@@ -1690,6 +1907,7 @@ static int session(struct app_ctx *app)
 	else if (init_gm == GAIN_FIXED)
 		esb_pipe_gain(p, 0, fixed_gain_less_db(init_lna, init_lpf));
 	pthread_mutex_lock(&app->lock);
+	esb_pipe_set_aoa_cal(p, &app->aoa_cal);
 	app->pipe = p;
 	pthread_mutex_unlock(&app->lock);
 
@@ -1829,6 +2047,8 @@ static int start_servers(struct options *o, struct sink *sink, struct app_ctx *a
 	}
 	sink->http = esb_http_new(o->listen, o->http_port, HTTP_RING_BYTES,
 				  on_http_status, on_http_devices, on_http_control, app);
+	if (sink->http)
+		esb_http_set_aoa_cb(sink->http, on_http_aoa);
 	if (!sink->http || esb_http_start(sink->http)) {
 		say("cannot serve HTTP on %s:%d", o->listen, o->http_port);
 		return -1;
@@ -1895,6 +2115,9 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 	pthread_mutex_init(&sink.lock, NULL);
 	pthread_mutex_init(&app.lock, NULL);
+	aoa_cal_load(&app.aoa_cal,
+		     (o.pipe.aoa_cal_path && *o.pipe.aoa_cal_path) ? o.pipe.aoa_cal_path : AOA_RUN_CAL_PATH,
+		     AOA_ETC_CAL_PATH);
 	locator.o = &o;
 
 	if (o.gps_only) {

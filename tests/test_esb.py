@@ -378,7 +378,7 @@ int main(void)
                 cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
                 f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
                 str(src), str(ESB_SRC / 'esb_proto.c'), str(ESB_SRC / 'esb_track.c'),
-                str(ESB_SRC / 'esb_capture.c'), '-lm', '-pthread', '-o', str(exe),
+                str(ESB_SRC / 'esb_capture.c'), str(ROOT / 'services/common/src/aoa.c'), '-lm', '-pthread', '-o', str(exe),
             ]
             # Try ASan+UBSan first, fallback if sanitizer runtime not installed
             res = subprocess.run([*base_cmd, '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],

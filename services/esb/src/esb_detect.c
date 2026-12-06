@@ -47,6 +47,7 @@ struct esb_open {
 	int open, n_active, strong;
 	uint64_t first, last;
 	double power, sum_p0, sum_p1;
+	double r10_re, r10_im;
 	float min_p0, min_p1;
 	double own, mirror;
 	double dot_re, dot_im;
@@ -929,6 +930,19 @@ static void close_burst(struct esb_detect *d, int ch)
 	b.p1 = d->dual_rx ? (float)(o->sum_p1 / denom) * d->scale : 0.0f;
 	b.min_p0 = d->dual_rx ? o->min_p0 * d->scale : b.power;
 	b.min_p1 = d->dual_rx ? o->min_p1 * d->scale : 0.0f;
+	if (d->dual_rx && o->sum_p0 > 0.0 && o->sum_p1 > 0.0) {
+		b.has_aoa = 1;
+		b.aoa_r10_re = o->r10_re;
+		b.aoa_r10_im = o->r10_im;
+		b.aoa_e0 = o->sum_p0;
+		b.aoa_e1 = o->sum_p1;
+	} else {
+		b.has_aoa = 0;
+		b.aoa_r10_re = 0.0;
+		b.aoa_r10_im = 0.0;
+		b.aoa_e0 = 0.0;
+		b.aoa_e1 = 0.0;
+	}
 	d->cb(d->ctx, &b);
 }
 
@@ -1473,6 +1487,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			if (do_floor)
 				any_busy = 1;
 			float p0_ch = 0.0f, p1_ch = 0.0f;
+			double r10_re_ch = 0.0, r10_im_ch = 0.0;
 
 			for (int b = d->centre[best] - HALF_BINS; b <= d->centre[best] + HALF_BINS; b++) {
 				int m = n - b;
@@ -1486,6 +1501,9 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 
 					p0_ch += p0b;
 					p1_ch += p1b;
+					/* R10 = X1 * conj(X0) for coherent 2-channel AoA */
+					r10_re_ch += (double)re1[kb] * (double)re[kb] + (double)im1[kb] * (double)im[kb];
+					r10_im_ch += (double)im1[kb] * (double)re[kb] - (double)re1[kb] * (double)im[kb];
 					if (m > 0 && m < n && m != b) {
 						int km = (m + half) & (n - 1);
 						float dr = re[kb] * re[km] - im[kb] * im[km];
@@ -1518,6 +1536,8 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			if (d->dual_rx) {
 				o->sum_p0 += (double)p0_ch;
 				o->sum_p1 += (double)p1_ch;
+				o->r10_re += r10_re_ch;
+				o->r10_im += r10_im_ch;
 				if (o->n_active == 1) {
 					o->min_p0 = p0_ch;
 					o->min_p1 = p1_ch;
@@ -1567,6 +1587,8 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				double avg_p = o->power / denom;
 				double avg_p0 = o->sum_p0 / denom;
 				double avg_p1 = o->sum_p1 / denom;
+				double avg_r10r = o->r10_re / denom;
+				double avg_r10i = o->r10_im / denom;
 				float mp0 = o->min_p0, mp1 = o->min_p1;
 
 				close_burst(d, ch);
@@ -1583,6 +1605,8 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 					.power = avg_p,
 					.sum_p0 = avg_p0,
 					.sum_p1 = avg_p1,
+					.r10_re = avg_r10r,
+					.r10_im = avg_r10i,
 					.min_p0 = mp0,
 					.min_p1 = mp1,
 				};

@@ -98,6 +98,7 @@ tr.src-row.active{background:#0f2942}
     </label>
     <label>Sens <input id="sensRng" type="range" min="0.25" max="4.0" step="0.25" value="1.0" style="width:76px"><span id="sensVal" class="mono">1.0×</span></label>
     <button id="btnAutoSrc">Auto TX</button>
+    <button id="btnAoaCal" title="Calibrate 0° boresight on active dual-RX illuminator">Cal 0° AoA</button>
     <button id="btnReset">Reset Floor</button>
   </div>
 </header>
@@ -131,6 +132,24 @@ tr.src-row.active{background:#0f2942}
     <div class="val mono" id="phaseDeg">0°</div>
     <div class="bar"><i id="cohBar" style="background:var(--purple)"></i></div>
     <div class="sub mono" id="cohTxt">coherence 0%</div>
+  </div>
+  <div class="card" id="cardAoa">
+    <div class="lbl" style="display:flex;justify-content:space-between;align-items:center">
+      <span>2-Ch AoA Bearing</span>
+      <span id="aoaCalBadge" class="mono" style="font-size:10px;color:var(--warn)">uncal</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px">
+      <svg id="aoaSvg" viewBox="0 0 88 52" width="88" height="52" style="flex:0 0 auto;background:#06090e;border:1px solid #1b2536;border-radius:6px">
+        <path d="M 8 44 A 36 36 0 0 1 80 44" fill="none" stroke="#243044" stroke-width="1.5"/>
+        <line x1="44" y1="44" x2="44" y2="8" stroke="#1b2536" stroke-width="1" stroke-dasharray="2,2"/>
+        <line id="aoaNeedle" x1="44" y1="44" x2="44" y2="11" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/>
+        <circle cx="44" cy="44" r="3" fill="#38bdf8"/>
+      </svg>
+      <div>
+        <div class="val mono" id="aoaBear" style="font-size:20px">--°</div>
+        <div class="sub mono" id="aoaSub">mirror --° · d=--mm</div>
+      </div>
+    </div>
   </div>
   <div class="card">
     <div class="lbl">Active Illuminator</div>
@@ -168,7 +187,7 @@ tr.src-row.active{background:#0f2942}
       <thead>
         <tr>
           <th>Transmitter</th><th>Rate</th><th>Frames</th><th>SNR</th><th>RSSI</th>
-          <th>CFO</th><th>Motion</th><th>State</th><th>Doppler</th><th>Phase</th>
+          <th>CFO</th><th>Motion</th><th>State</th><th>Doppler</th><th>Phase</th><th>Bearing</th>
         </tr>
       </thead>
       <tbody id="srcBody"></tbody>
@@ -215,6 +234,22 @@ async function sendControl(obj){
   }catch(e){console.error(e);}
 }
 
+async function calibrateAoa(){
+  try{
+    const r = await fetch('./api/aoa/calibrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({calibrate:1})});
+    const j = await r.json();
+    const badge = document.getElementById('aoaCalBadge');
+    if(r.ok && j.ok){
+      badge.textContent = 'cal 0°';
+      badge.style.color = 'var(--good)';
+      pollStatus();
+    } else {
+      badge.textContent = j.error ? 'no sig' : 'err';
+      badge.style.color = 'var(--hot)';
+    }
+  }catch(e){console.error(e);}
+}
+
 bandSel.onchange = ()=>{ const b=+bandSel.value; const c=(b===0?6:(b===1?36:37)); fillChannels(b,c); sendControl({band:b,channel:c}); };
 chSel.onchange = ()=> sendControl({band:+bandSel.value, channel:+chSel.value});
 spanSel.onchange = ()=> sendControl({doppler_span_hz:+spanSel.value});
@@ -222,6 +257,7 @@ modeSel.onchange = ()=> sendControl({csi_mode:+modeSel.value});
 sensRng.oninput = ()=>{ sensVal.textContent = (+sensRng.value).toFixed(2)+'×'; };
 sensRng.onchange = ()=> sendControl({sensitivity:+sensRng.value});
 document.getElementById('btnAutoSrc').onclick = ()=> sendControl({target_source_id:-1});
+document.getElementById('btnAoaCal').onclick = calibrateAoa;
 document.getElementById('btnReset').onclick = ()=> sendControl({reset:1});
 btnDetail.onclick = ()=>{ setModeButtons(false); sendControl({sense_mode:0}); };
 btnRange.onclick = ()=>{ setModeButtons(true); sendControl({sense_mode:1}); };
@@ -452,6 +488,29 @@ function applyFrame(f){
   document.getElementById('srcLbl').textContent = f.source_label + (f.locked_source_id >= 0 ? ' 🔒' : '');
   document.getElementById('srcMeta').textContent = `${f.source_fps.toFixed(1)} Hz • SNR ${f.source_snr_db.toFixed(1)} dB • ${f.source_rssi_dbfs.toFixed(1)} dBFS`;
 
+  const aoaBear = document.getElementById('aoaBear');
+  const aoaSub = document.getElementById('aoaSub');
+  const aoaBadge = document.getElementById('aoaCalBadge');
+  const aoaNeedle = document.getElementById('aoaNeedle');
+  if(f.aoa_valid){
+    const b = Number(f.bearing_deg || 0);
+    const m = Number(f.mirror_deg || 0);
+    aoaBear.textContent = `${b >= 0 ? '+' : ''}${b.toFixed(1)}°`;
+    aoaSub.textContent = `mir ${m >= 0 ? '+' : ''}${m.toFixed(0)}° · d=${Number(f.aoa_d_mm||0).toFixed(1)}mm`;
+    const rad = (b - 90) * Math.PI / 180;
+    const len = 14 + 20 * Math.max(0, Math.min(1, Number(f.coherence || 0)));
+    aoaNeedle.setAttribute('x2', (44 + Math.cos(rad) * len).toFixed(1));
+    aoaNeedle.setAttribute('y2', (44 + Math.sin(rad) * len).toFixed(1));
+    aoaNeedle.setAttribute('stroke', f.aoa_calibrated ? '#22c55e' : '#38bdf8');
+  } else {
+    aoaBear.textContent = '--°';
+    aoaSub.textContent = `mirror --° · d=${Number(f.aoa_d_mm||0).toFixed(1)}mm`;
+    aoaNeedle.setAttribute('x2', '44');
+    aoaNeedle.setAttribute('y2', '16');
+  }
+  aoaBadge.textContent = f.aoa_calibrated ? `cal φ₀=${Number(f.aoa_phi0_deg||0).toFixed(0)}°` : 'uncal (2-ch)';
+  aoaBadge.style.color = f.aoa_calibrated ? 'var(--good)' : 'var(--warn)';
+
   drawSpectrumAndWaterfall(f.doppler_db, f.doppler_span_hz, f.max_vel_ms);
   drawHistory(f.motion_hist);
   if(isRange) drawSpatialRadar(f.sources, f.zone_label);
@@ -502,6 +561,11 @@ function applyFrame(f){
     tdPh.className = 'mono';
     tdPh.textContent = `${s.phase_deg.toFixed(0)}°`;
     tr.appendChild(tdPh);
+    const tdBr = document.createElement('td');
+    tdBr.className = 'mono';
+    tdBr.textContent = s.aoa_valid ? `${s.bearing_deg>=0?'+':''}${s.bearing_deg.toFixed(1)}°` : '--';
+    tdBr.title = s.aoa_valid ? `mirror ${s.mirror_deg>=0?'+':''}${s.mirror_deg.toFixed(1)}° (coh ${Math.round((s.coherence||0)*100)}%)` : 'single-RX';
+    tr.appendChild(tdBr);
     tb.appendChild(tr);
   }
 }

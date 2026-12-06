@@ -26,8 +26,8 @@ extern const size_t radar_web_index_html_len;
 #define HTTP_MAX_CLIENTS   16
 #define HTTP_REQ_MAX       4096
 #define HTTP_SSE_BUF_CAP   65536
-#define HTTP_FRAME_MSG_CAP 16384
-#define HTTP_JSON_BUF_CAP  24576
+#define HTTP_FRAME_MSG_CAP 20480
+#define HTTP_JSON_BUF_CAP  28672
 #define HTTP_PING_MS       15000
 #define HTTP_REQ_TIMEOUT_MS 5000
 
@@ -52,6 +52,7 @@ struct radar_http {
 	int wake_pipe[2];
 	radar_status_cb on_status;
 	radar_control_cb on_control;
+	radar_aoa_cb on_aoa;
 	void *cb_ctx;
 	pthread_mutex_t lock;
 	pthread_mutex_t fmt_lock;
@@ -136,7 +137,9 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			 "\"peak_doppler_hz\":%.2f,\"peak_vel_ms\":%.3f,"
 			 "\"breath_bpm\":%.1f,\"breath_conf\":%.2f,"
 			 "\"heart_bpm\":%.1f,\"heart_conf\":%.2f,"
-			 "\"phase_deg\":%.1f,\"coherence\":%.3f,\"doppler_db\":[",
+			 "\"phase_deg\":%.1f,\"coherence\":%.3f,"
+			 "\"aoa_valid\":%s,\"aoa_calibrated\":%s,\"aoa_d_mm\":%.2f,\"aoa_phi0_deg\":%.1f,"
+			 "\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,\"mirror_ambiguous\":%s,\"doppler_db\":[",
 			 (unsigned long long)f->seq, (unsigned long long)f->wall_ms,
 			 f->band, f->channel, finite_d(f->freq_mhz),
 			 f->dual_rx ? "true" : "false",
@@ -152,7 +155,11 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			 finite_d((double)f->peak_doppler_hz), finite_d((double)f->peak_vel_ms),
 			 finite_d((double)f->breath_bpm), finite_d((double)f->breath_conf),
 			 finite_d((double)f->heart_bpm), finite_d((double)f->heart_conf),
-			 finite_d((double)f->phase_deg), finite_d((double)f->coherence));
+			 finite_d((double)f->phase_deg), finite_d((double)f->coherence),
+			 f->aoa_valid ? "true" : "false", f->aoa_calibrated ? "true" : "false",
+			 finite_d((double)f->aoa_d_mm), finite_d((double)f->aoa_phi0_deg),
+			 finite_d((double)f->bearing_deg), finite_d((double)f->mirror_deg),
+			 f->aoa_mirror_ambiguous ? "true" : "false");
 	if (n < 0 || (size_t)n >= cap)
 		return 0;
 
@@ -224,16 +231,19 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			     "%s{\"id\":%d,\"label\":\"%s\",\"have_ta\":%s,\"frames\":%llu,"
 			     "\"fps\":%.1f,\"snr_db\":%.1f,\"rssi_dbfs\":%.1f,\"cfo_hz\":%.0f,"
 			     "\"motion_score\":%.1f,\"state\":\"%s\",\"peak_doppler_hz\":%.1f,"
-			     "\"breath_bpm\":%.1f,\"phase_deg\":%.0f,\"coherence\":%.2f,\"age_s\":%.1f,"
-			     "\"monitored\":%s}",
+			     "\"breath_bpm\":%.1f,\"phase_deg\":%.1f,\"coherence\":%.3f,"
+			     "\"aoa_valid\":%s,\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,\"mirror_ambiguous\":%s,"
+			     "\"age_s\":%.1f,\"monitored\":%s}",
 			     i ? "," : "", s->id, slbl, s->have_ta ? "true" : "false",
 			     (unsigned long long)s->frames, finite_d((double)s->fps),
 			     finite_d((double)s->snr_db), finite_d((double)s->rssi_dbfs),
 			     finite_d((double)s->cfo_hz), finite_d((double)s->motion_score),
 			     state_name(s->state), finite_d((double)s->peak_doppler_hz),
 			     finite_d((double)s->breath_bpm), finite_d((double)s->phase_deg),
-			     finite_d((double)s->coherence), finite_d(s->age_s),
-			     s->monitored ? "true" : "false");
+			     finite_d((double)s->coherence),
+			     s->aoa_valid ? "true" : "false", finite_d((double)s->bearing_deg),
+			     finite_d((double)s->mirror_deg), s->mirror_ambiguous ? "true" : "false",
+			     finite_d(s->age_s), s->monitored ? "true" : "false");
 		if (a < 0 || (size_t)a >= sizeof(item))
 			continue;
 		/* Reserve 4 bytes for closing "]}\0". */
@@ -347,6 +357,12 @@ void radar_http_free(struct radar_http *h)
 	pthread_mutex_destroy(&h->lock);
 	free(h->frame_buf);
 	free(h);
+}
+
+void radar_http_set_aoa_cb(struct radar_http *h, radar_aoa_cb on_aoa)
+{
+	if (h)
+		h->on_aoa = on_aoa;
 }
 
 int radar_http_bound_port(const struct radar_http *h)
@@ -531,6 +547,15 @@ static void handle_request(struct radar_http *h, int idx)
 
 			queue_resp(c, 400, "Bad Request", "application/json", resp, (size_t)(rlen > 0 ? rlen : 0));
 		}
+		return;
+	}
+	if ((!strcmp(method, "POST") || !strcmp(method, "GET")) && !strcmp(path, "/api/aoa/calibrate")) {
+		char *hdr_end = strstr(c->req, "\r\n\r\n");
+		const char *body = hdr_end ? hdr_end + 4 : "";
+		char resp[2048] = "{\"ok\":false,\"error\":\"no handler\"}\n";
+		int code = h->on_aoa ? h->on_aoa(h->cb_ctx, method, body, resp, sizeof(resp)) : 500;
+
+		queue_resp(c, code, code == 200 ? "OK" : "Bad Request", "application/json", resp, strlen(resp));
 		return;
 	}
 	queue_resp(c, 404, "Not Found", "text/plain", "not found\n", 10);

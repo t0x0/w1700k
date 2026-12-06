@@ -6,6 +6,7 @@
  * CRC-16, 3 hits for CRC-8 / legacy / XN297) to eliminate false-positive noise devices,
  * and omits payloads unless explicitly enabled (privacy by default).
  */
+#include <ctype.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,12 +25,20 @@ struct esb_device {
 	uint64_t hits;
 	int confirmed;
 	uint64_t first_ns, last_ns;
+	int last_channel;
 	float rssi_dbfs, noise_dbfs;
 	float rssi_dbm, noise_dbm;
 	int have_dbm;
 	float cfo_hz;
 	int has_fix;
 	struct gps_fix fix;
+	int has_aoa;
+	struct aoa_smoother aoa_sm;
+	float aoa_bearing_deg;
+	float aoa_mirror_deg;
+	float aoa_phase_deg;
+	float aoa_coherence;
+	int aoa_mirror_ambiguous;
 	int last_pid, last_no_ack;
 	int last_payload_len;
 	uint8_t last_payload[ESB_PAYLOAD_MAX];
@@ -326,6 +335,7 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 	}
 	if (d->hits == 1 || m->t_ns >= d->last_ns) {
 		d->last_ns = m->t_ns;
+		d->last_channel = m->channel;
 		d->rssi_dbfs = m->rssi_dbfs;
 		d->noise_dbfs = m->noise_dbfs;
 		d->rssi_dbm = m->rssi_dbm;
@@ -347,6 +357,17 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 	} else if (m->has_fix && !d->has_fix) {
 		d->has_fix = 1;
 		d->fix = m->fix;
+	}
+	if (m->has_aoa) {
+		if (!d->aoa_sm.initialized)
+			aoa_smoother_init(&d->aoa_sm, 0.25f);
+		aoa_smoother_update(&d->aoa_sm, m->aoa_raw_phase_rad, m->aoa_coherence);
+		d->has_aoa = 1;
+		d->aoa_bearing_deg = m->aoa_bearing_deg;
+		d->aoa_mirror_deg = m->aoa_mirror_deg;
+		d->aoa_phase_deg = m->aoa_phase_deg;
+		d->aoa_coherence = m->aoa_coherence;
+		d->aoa_mirror_ambiguous = m->aoa_mirror_ambiguous;
 	}
 
 	if (p->payload_len >= 0 && p->payload_len <= ESB_PAYLOAD_MAX &&
@@ -446,7 +467,63 @@ static void sb_put_hex(struct esb_sb *sb, const uint8_t *bytes, int len)
 	esb_sb_puts(sb, "\"");
 }
 
-int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns)
+static int parse_hex_addr(const char *hex, uint8_t out[ESB_ADDR_MAX])
+{
+	if (!hex || !*hex)
+		return 0;
+	size_t slen = strlen(hex);
+
+	if (slen < (size_t)(ESB_ADDR_MIN * 2) || slen > (size_t)(ESB_ADDR_MAX * 2) || (slen & 1u))
+		return 0;
+	int n = (int)(slen / 2);
+
+	for (int i = 0; i < n; i++) {
+		int hi = tolower((unsigned char)hex[2 * i]);
+		int lo = tolower((unsigned char)hex[2 * i + 1]);
+		int vhi = (hi >= '0' && hi <= '9') ? (hi - '0') : (hi >= 'a' && hi <= 'f') ? (10 + hi - 'a') : -1;
+		int vlo = (lo >= '0' && lo <= '9') ? (lo - '0') : (lo >= 'a' && lo <= 'f') ? (10 + lo - 'a') : -1;
+
+		if (vhi < 0 || vlo < 0)
+			return 0;
+		out[i] = (uint8_t)((vhi << 4) | vlo);
+	}
+	return n;
+}
+
+int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
+			    float *raw_phase_rad, float *coherence, int *channel)
+{
+	uint8_t want[ESB_ADDR_MAX];
+	int want_len = parse_hex_addr(addr_hex, want);
+
+	if (!t || want_len <= 0)
+		return -1;
+	pthread_mutex_lock(&t->lock);
+	const struct esb_device *best = NULL;
+
+	for (int i = 0; i < ESB_TRACK_MAX; i++) {
+		const struct esb_device *d = &t->devs[i];
+
+		if (!d->used || !d->has_aoa || d->addr_len != want_len)
+			continue;
+		if (memcmp(d->addr, want, (size_t)want_len) != 0)
+			continue;
+		if (!best || (d->confirmed && !best->confirmed) ||
+		    (d->confirmed == best->confirmed && d->hits > best->hits))
+			best = d;
+	}
+	int rc = -1;
+
+	if (best && aoa_smoother_get_phase(&best->aoa_sm, raw_phase_rad, coherence) == 0) {
+		if (channel)
+			*channel = best->last_channel;
+		rc = 0;
+	}
+	pthread_mutex_unlock(&t->lock);
+	return rc;
+}
+
+int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns)
 {
 	struct esb_sb sb;
 
@@ -488,6 +565,28 @@ int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns
 		if (d->have_dbm)
 			esb_sb_printf(&isb, ",\"rssi_dbm\":%.1f,\"noise_dbm\":%.1f",
 				      (double)d->rssi_dbm, (double)d->noise_dbm);
+		if (d->has_aoa) {
+			float b_deg = d->aoa_bearing_deg;
+			float m_deg = d->aoa_mirror_deg;
+			float p_deg = d->aoa_phase_deg;
+			float coh = d->aoa_coherence;
+			int mir = d->aoa_mirror_ambiguous;
+			struct aoa_estimate est;
+
+			if (aoa_smoother_estimate(&d->aoa_sm, cal, AOA_BAND_2G4,
+						  esb_channel_hz(d->last_channel), &est) == 0 && est.valid) {
+				b_deg = est.bearing_deg;
+				m_deg = est.mirror_deg;
+				p_deg = est.cal_phase_deg;
+				coh = est.coherence;
+				mir = est.mirror_ambiguous;
+			}
+			esb_sb_printf(&isb,
+				      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
+				      "\"phase_deg\":%.1f,\"coherence\":%.3f,\"mirror_ambiguous\":%s",
+				      (double)b_deg, (double)m_deg, (double)p_deg, (double)coh,
+				      mir ? "true" : "false");
+		}
 		if (d->has_fix)
 			esb_sb_printf(&isb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
 				      d->fix.lat, d->fix.lon, d->fix.alt_m);
@@ -517,6 +616,11 @@ int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns
 	return (int)sb.len;
 }
 
+int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns)
+{
+	return esb_track_json_aoa(t, NULL, buf, cap, now_ns);
+}
+
 int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int confirmed,
 		    int include_payload, char *buf, size_t cap)
 {
@@ -538,6 +642,13 @@ int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int
 	if (m->have_dbm)
 		esb_sb_printf(&sb, ",\"rssi_dbm\":%.1f,\"noise_dbm\":%.1f",
 			      (double)m->rssi_dbm, (double)m->noise_dbm);
+	if (m->has_aoa)
+		esb_sb_printf(&sb,
+			      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
+			      "\"phase_deg\":%.1f,\"coherence\":%.3f,\"mirror_ambiguous\":%s",
+			      (double)m->aoa_bearing_deg, (double)m->aoa_mirror_deg,
+			      (double)m->aoa_phase_deg, (double)m->aoa_coherence,
+			      m->aoa_mirror_ambiguous ? "true" : "false");
 	if (m->has_fix)
 		esb_sb_printf(&sb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
 			      m->fix.lat, m->fix.lon, m->fix.alt_m);

@@ -70,6 +70,7 @@ struct esb_ddc {
 	int mid_cap;
 	cf *mrc_tmp;			/* 8 Msps path-1 scratch for dual-RX coherent MRC */
 	int mrc_cap;
+	float mrc_bp0[1536], mrc_bp1[1536], mrc_brr[1536], mrc_bri[1536];
 	float resamp[RESAMP_PHASES][RESAMP_TAPS];
 	_Atomic int lapped;
 	_Atomic int64_t converted;
@@ -701,10 +702,10 @@ static void mrc_apply_range(cf *restrict x0, const cf *restrict x1, int s, int e
 /* Per-segment coherent Maximal Ratio Combining of two 8.0 Msps complex baseband streams (x0 in-place).
  * Splits at TX/RX turnaround gaps (>= 16 us quiet) or >60-deg antenna phase jumps so TX + ACK packets
  * from different physical locations in the same burst each get their own exact coherent phase weights. */
-static void mrc_combine_chunk(cf *restrict x0, const cf *restrict x1, int n)
+static void mrc_combine_chunk(struct esb_ddc *d, cf *restrict x0, const cf *restrict x1, int n)
 {
 	enum { BLK = 64, MAX_BLKS = 1024 };
-	float b_p0[MAX_BLKS], b_p1[MAX_BLKS], b_rr[MAX_BLKS], b_ri[MAX_BLKS];
+	float *b_p0 = d->mrc_bp0, *b_p1 = d->mrc_bp1, *b_rr = d->mrc_brr, *b_ri = d->mrc_bri;
 	int nb = (n + BLK - 1) / BLK;
 
 	if (nb <= 0)
@@ -840,7 +841,7 @@ static void mrc_combine_chunk(cf *restrict x0, const cf *restrict x1, int n)
 	}
 }
 
-static void mrc_combine(cf *restrict x0, const cf *restrict x1, int n)
+static void mrc_combine(struct esb_ddc *d, cf *restrict x0, const cf *restrict x1, int n)
 {
 	const int step = 65536;
 
@@ -849,7 +850,7 @@ static void mrc_combine(cf *restrict x0, const cf *restrict x1, int n)
 
 		if (m > step)
 			m = step;
-		mrc_combine_chunk(x0 + off, x1 + off, m);
+		mrc_combine_chunk(d, x0 + off, x1 + off, m);
 	}
 }
 
@@ -1525,7 +1526,7 @@ static void mrc_apply_c8_range(int16_t *restrict r0, int16_t *restrict i0,
 /* Pre-FIR coherent MRC at 20.0 Msps: estimates channel-filtered per-8us-block MRC weights via a
  * 1.0 Msps subsampled phase-0 FIR probe (8x cheaper than full 2-path FIR), combines path 0 & 1
  * in-place into (r0, i0) with Q15 NEON, so the full 32-tap fir20_to_8 only runs ONCE. */
-static void mrc_combine_c8(const int16_t fir0[FIR20_TAPS],
+static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 			   int16_t *restrict r0, int16_t *restrict i0,
 			   const int16_t *restrict r1, const int16_t *restrict i1,
 			   int c8_n)
@@ -1541,7 +1542,7 @@ static void mrc_combine_c8(const int16_t fir0[FIR20_TAPS],
 	if (nb > MAX_BLKS)
 		nb = MAX_BLKS;
 
-	float b_p0[MAX_BLKS], b_p1[MAX_BLKS], b_rr[MAX_BLKS], b_ri[MAX_BLKS];
+	float *b_p0 = d->mrc_bp0, *b_p1 = d->mrc_bp1, *b_rr = d->mrc_brr, *b_ri = d->mrc_bri;
 	float e_min = 1e30f, e_max = 0.0f;
 	double tot_p0 = 0.0, tot_p1 = 0.0, tot_rr = 0.0, tot_ri = 0.0;
 
@@ -1886,7 +1887,7 @@ static int extract_cic8_dual(struct esb_ddc *d, int64_t first, int64_t last, int
 		atomic_fetch_add_explicit(&d->converted, (int64_t)n, memory_order_relaxed);
 	}
 	if (!single_path)
-		mrc_combine_c8(d->fir20[0], r0, i0, r1, i1, c8_n);
+		mrc_combine_c8(d, d->fir20[0], r0, i0, r1, i1, c8_n);
 	return fir20_to_8(d->fir20, r0, i0, c8_n, in_first, first, out, max_out, out_start_sample);
 }
 
@@ -2065,10 +2066,10 @@ void esb_ddc_extract2_dual(struct esb_ddc *d,
 			atomic_fetch_add_explicit(&d->converted, conv_add, memory_order_relaxed);
 	}
 	if (mode0 == ESB_DDC_MRC)
-		mrc_combine_c8(d->fir20[0], r0a, i0a, r0b, i0b, n0);
+		mrc_combine_c8(d, d->fir20[0], r0a, i0a, r0b, i0b, n0);
 	*n_out0 = fir20_to_8(d->fir20, r0a, i0a, n0, f0, first0, out0, max_out0, out_start0);
 	if (mode1 == ESB_DDC_MRC)
-		mrc_combine_c8(d->fir20[0], r1a, i1a, r1b, i1b, n1);
+		mrc_combine_c8(d, d->fir20[0], r1a, i1a, r1b, i1b, n1);
 	*n_out1 = fir20_to_8(d->fir20, r1a, i1a, n1, f1, first1, out1, max_out1, out_start1);
 }
 
@@ -2461,7 +2462,7 @@ int esb_ddc_extract_dual(struct esb_ddc *d, int channel, int64_t first, int64_t 
 	int nm = n0 < n1 ? n0 : n1;
 
 	if (nm > 0)
-		mrc_combine(out, d->mrc_tmp, nm);
+		mrc_combine(d, out, d->mrc_tmp, nm);
 	return nm;
 }
 

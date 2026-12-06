@@ -51,6 +51,7 @@ struct options {
 	const char *status_path;
 	const char *state_path;
 	const char *replay_path;
+	const char *aoa_cal_path;
 	int port;
 	int pump_cpu;
 	int demo;
@@ -82,6 +83,7 @@ struct app_ctx {
 
 	pthread_mutex_t lock;
 	struct radar_config cfg;
+	struct aoa_cal aoa_cal;
 	struct radar_frame last_frame;
 	struct radar_stats stats;
 	char state_str[32];
@@ -547,15 +549,19 @@ static void *http_thread_main(void *arg)
 static int http_on_status(void *ctx, char *buf, size_t cap)
 {
 	struct app_ctx *app = ctx;
-	struct radar_frame f;
+	struct radar_frame *f = malloc(sizeof(*f));
 	struct radar_config cfg;
 	struct radar_stats st;
+	struct aoa_cal aoa_cal;
 	char state_s[32], err_s[256], err_esc[280];
 
+	if (!f)
+		return 0;
 	pthread_mutex_lock(&app->lock);
-	f = app->last_frame;
+	*f = app->last_frame;
 	cfg = app->cfg;
 	st = app->stats;
+	aoa_cal = app->aoa_cal;
 	memcpy(state_s, app->state_str, sizeof(state_s));
 	state_s[sizeof(state_s) - 1] = '\0';
 	memcpy(err_s, app->error_str, sizeof(err_s));
@@ -563,17 +569,25 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 	pthread_mutex_unlock(&app->lock);
 
 	json_escape_str(err_s, err_esc, sizeof(err_esc));
-	char *fjson = malloc(16384);
+	char *fjson = malloc(20480);
 
-	if (!fjson)
+	if (!fjson) {
+		free(f);
 		return 0;
-	int flen = radar_format_frame_json(&f, fjson, 16384);
+	}
+	int flen = radar_format_frame_json(f, fjson, 20480);
+	int band = (cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G;
+	const struct aoa_band_cal *bc = &aoa_cal.band[band];
 	int n = snprintf(buf, cap,
 			 "{\"state\":\"%.31s\",\"error\":\"%.240s\",\"clients\":%d,"
 			 "\"config\":{\"band\":%d,\"channel\":%d,\"freq_mhz\":%.1f,"
 			 "\"dual_rx\":%s,\"csi_mode\":%d,\"sense_mode\":%d,\"doppler_span_hz\":%.1f,"
 			 "\"sensitivity\":%.2f,\"gain_auto\":%s,\"lna\":%d,\"lpf\":%d,"
 			 "\"target_source_id\":%d},"
+			 "\"aoa\":{\"enabled\":%s,\"band\":%d,\"d_mm\":%.2f,\"phi0_rad\":%.6f,"
+			 "\"phi0_deg\":%.1f,\"calibrated\":%s,\"mirror_ambiguous\":true,"
+			 "\"valid\":%s,\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
+			 "\"phase_deg\":%.1f,\"coherence\":%.3f},"
 			 "\"stats\":{\"slices\":%llu,\"slices_lost\":%llu,\"triggers\":%llu,"
 			 "\"ltf_ok\":%llu,\"mac_decoded\":%llu,\"csi_obs\":%llu,"
 			 "\"peak_adc\":%d,\"eff_lna\":%d,\"eff_lpf\":%d},"
@@ -583,12 +597,17 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 			 cfg.dual_rx ? "true" : "false", cfg.csi_mode, cfg.sense_mode,
 			 (double)cfg.doppler_span_hz, (double)cfg.sensitivity,
 			 cfg.gain_auto ? "true" : "false", cfg.lna, cfg.lpf, cfg.target_source_id,
+			 cfg.dual_rx ? "true" : "false", band, bc->d_mm, bc->phi0_rad,
+			 bc->phi0_rad * (180.0 / M_PI), bc->calibrated ? "true" : "false",
+			 f->aoa_valid ? "true" : "false", (double)f->bearing_deg,
+			 (double)f->mirror_deg, (double)f->phase_deg, (double)f->coherence,
 			 (unsigned long long)st.slices, (unsigned long long)st.slices_lost,
 			 (unsigned long long)st.triggers, (unsigned long long)st.ltf_ok,
 			 (unsigned long long)st.mac_decoded, (unsigned long long)st.csi_obs,
 			 st.peak_adc, st.eff_lna, st.eff_lpf,
 			 flen > 0 ? fjson : "{}");
 	free(fjson);
+	free(f);
 	return (n > 0 && (size_t)n < cap) ? n : 0;
 }
 
@@ -723,6 +742,127 @@ static int http_on_control(void *ctx, const char *body, char *err, size_t err_ca
 	if (reset_dopp)
 		radar_doppler_reset(app->dopp);
 	return 0;
+}
+
+static int http_on_aoa(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
+{
+	struct app_ctx *app = ctx;
+
+	if (!strcmp(method, "GET")) {
+		pthread_mutex_lock(&app->lock);
+		struct aoa_cal cal = app->aoa_cal;
+		struct radar_config cfg = app->cfg;
+		int valid = app->last_frame.aoa_valid;
+		float bearing = app->last_frame.bearing_deg;
+		float mirror = app->last_frame.mirror_deg;
+		float phase = app->last_frame.phase_deg;
+		float coh = app->last_frame.coherence;
+		pthread_mutex_unlock(&app->lock);
+
+		int b = (cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G;
+		const struct aoa_band_cal *bc = &cal.band[b];
+
+		snprintf(resp, resp_cap,
+			 "{\"ok\":true,\"aoa\":{\"enabled\":%s,\"band\":%d,\"d_mm\":%.2f,"
+			 "\"phi0_rad\":%.6f,\"phi0_deg\":%.1f,\"calibrated\":%s,"
+			 "\"mirror_ambiguous\":true,\"valid\":%s,\"bearing_deg\":%.1f,"
+			 "\"mirror_deg\":%.1f,\"phase_deg\":%.1f,\"coherence\":%.3f}}\n",
+			 cfg.dual_rx ? "true" : "false", b, bc->d_mm, bc->phi0_rad,
+			 bc->phi0_rad * (180.0 / M_PI), bc->calibrated ? "true" : "false",
+			 valid ? "true" : "false", (double)bearing, (double)mirror,
+			 (double)phase, (double)coh);
+		return 200;
+	}
+
+	int iv = 0;
+	double dv = 0.0;
+	int do_reset = 0, reset_sp = 0, do_cal = 0, has_d = 0, has_ph = 0, has_src = 0;
+	int req_band = -1, src_id = -1;
+	double new_d_mm = 0.0, cal_phi_rad = 0.0;
+
+	if (json_get_int(body, "band", &iv)) {
+		if (iv < 0 || iv >= AOA_BAND_COUNT) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or 2\"}\n");
+			return 400;
+		}
+		req_band = iv;
+	}
+	if (json_get_int(body, "reset", &iv) && iv)
+		do_reset = 1;
+	if (json_get_int(body, "reset_spacing", &iv) && iv)
+		reset_sp = 1;
+	if (json_get_double(body, "d_mm", &dv)) {
+		has_d = 1;
+		new_d_mm = dv;
+	}
+	if (json_get_double(body, "phase_rad", &dv)) {
+		has_ph = 1;
+		cal_phi_rad = dv;
+	} else if (json_get_double(body, "phase_deg", &dv)) {
+		has_ph = 1;
+		cal_phi_rad = dv * (M_PI / 180.0);
+	}
+	if (json_get_int(body, "source_id", &iv)) {
+		has_src = 1;
+		src_id = iv;
+	}
+	if (json_get_int(body, "calibrate", &iv) && iv)
+		do_cal = 1;
+	if (json_get_int(body, "boresight", &iv) && iv)
+		do_cal = 1;
+	if (has_src && !has_ph)
+		do_cal = 1;
+	if (!do_reset && !has_d && !has_ph && !do_cal)
+		do_cal = 1;
+
+	pthread_mutex_lock(&app->lock);
+	struct aoa_cal cal = app->aoa_cal;
+	struct radar_config cfg = app->cfg;
+	int band = (req_band >= 0) ? req_band
+				   : ((cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G);
+
+	if (do_reset)
+		aoa_cal_reset_band(&cal, band, reset_sp);
+	if (has_d) {
+		if (aoa_cal_set_spacing(&cal, band, new_d_mm) != 0) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"d_mm must be between 1 and 2000\"}\n");
+			return 400;
+		}
+	}
+	if (has_ph) {
+		if (aoa_calibrate_boresight(&cal, band, cal_phi_rad) != 0) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid calibration phase\"}\n");
+			return 400;
+		}
+	} else if (do_cal) {
+		float raw_phi = 0.0f, coh = 0.0f;
+
+		if (radar_doppler_get_source_raw_phase(app->dopp, has_src ? src_id : -1, &raw_phi, &coh) != 0) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"no coherent dual-RX illuminator available to calibrate\"}\n");
+			return 400;
+		}
+		aoa_calibrate_boresight(&cal, band, (double)raw_phi);
+	}
+	app->aoa_cal = cal;
+	radar_doppler_set_aoa_cal(app->dopp, &cal);
+	const char *save_path = (app->o.aoa_cal_path && *app->o.aoa_cal_path)
+					? app->o.aoa_cal_path
+					: AOA_RUN_CAL_PATH;
+	int saved = (aoa_cal_save_atomic(&cal, save_path) == 0);
+	pthread_mutex_unlock(&app->lock);
+
+	const struct aoa_band_cal *bc = &cal.band[band];
+
+	snprintf(resp, resp_cap,
+		 "{\"ok\":true,\"saved\":%s,\"aoa\":{\"enabled\":%s,\"band\":%d,\"d_mm\":%.2f,"
+		 "\"phi0_rad\":%.6f,\"phi0_deg\":%.1f,\"calibrated\":%s,\"mirror_ambiguous\":true}}\n",
+		 saved ? "true" : "false", cfg.dual_rx ? "true" : "false", band, bc->d_mm,
+		 bc->phi0_rad, bc->phi0_rad * (180.0 / M_PI), bc->calibrated ? "true" : "false");
+	return 200;
 }
 
 static void write_atomic_str(const char *path, const char *data, size_t len)
@@ -885,15 +1025,18 @@ static int run_demo(struct app_ctx *app)
 			next_aux += 0.100;	/* ~10 Hz auxiliary Beacons for Range spatial map */
 		}
 		if (t >= next_frame) {
-			struct radar_frame f;
+			struct radar_frame *f = malloc(sizeof(*f));
 
-			radar_doppler_compute(app->dopp, t, &f);
-			f.wall_ms = wall_ms();
-			pthread_mutex_lock(&app->lock);
-			app->last_frame = f;
-			app->stats.csi_obs++;
-			pthread_mutex_unlock(&app->lock);
-			radar_http_broadcast_frame(app->http, &f);
+			if (f) {
+				radar_doppler_compute(app->dopp, t, f);
+				f->wall_ms = wall_ms();
+				pthread_mutex_lock(&app->lock);
+				app->last_frame = *f;
+				app->stats.csi_obs++;
+				pthread_mutex_unlock(&app->lock);
+				radar_http_broadcast_frame(app->http, f);
+				free(f);
+			}
 			next_frame = t + 0.1;
 		}
 		usleep(10000);
@@ -919,13 +1062,23 @@ static int run_replay(struct app_ctx *app)
 		return 1;
 	}
 
-	radar_cf buf0[2048], buf1[2048];
-	float raw[2048 * 4];
+	radar_cf *buf0 = malloc(2048 * sizeof(*buf0));
+	radar_cf *buf1 = malloc(2048 * sizeof(*buf1));
+	float *raw = malloc(2048 * 4 * sizeof(*raw));
+	struct radar_frame *f = calloc(1, sizeof(*f));
+
+	if (!buf0 || !buf1 || !raw || !f) {
+		free(buf0);
+		free(buf1);
+		free(raw);
+		free(f);
+		radar_csi_free(csi);
+		fclose(fp);
+		return 1;
+	}
 	int64_t total_samp = 0;
 	double next_eval = 0.5;
-	struct radar_frame f;
 
-	memset(&f, 0, sizeof(f));
 	for (;;) {
 		size_t floats_per = dual ? 4u : 2u;
 		size_t got = fread(raw, sizeof(float) * floats_per, 2048, fp);
@@ -947,23 +1100,23 @@ static int run_replay(struct app_ctx *app)
 		double t_now = (double)total_samp / RADAR_OFDM_FS_HZ;
 
 		if (t_now >= next_eval) {
-			radar_doppler_compute(app->dopp, t_now, &f);
+			radar_doppler_compute(app->dopp, t_now, f);
 			next_eval = t_now + 0.1;
 		}
 	}
 	fclose(fp);
 	double t_end = (double)total_samp / RADAR_OFDM_FS_HZ;
 
-	radar_doppler_compute(app->dopp, t_end, &f);
+	radar_doppler_compute(app->dopp, t_end, f);
 	struct radar_stats st;
 
 	memset(&st, 0, sizeof(st));
 	radar_csi_take_stats(csi, &st);
 
-	char *fjson = malloc(16384);
+	char *fjson = malloc(20480);
 
 	if (fjson) {
-		int n = radar_format_frame_json(&f, fjson, 16384);
+		int n = radar_format_frame_json(f, fjson, 20480);
 
 		printf("{\"triggers\":%llu,\"ltf_ok\":%llu,\"mac_decoded\":%llu,\"csi_obs\":%llu,"
 		       "\"duration_s\":%.3f,\"frame\":%s}\n",
@@ -972,6 +1125,10 @@ static int run_replay(struct app_ctx *app)
 		       t_end, n > 0 ? fjson : "{}");
 		free(fjson);
 	}
+	free(buf0);
+	free(buf1);
+	free(raw);
+	free(f);
 	radar_csi_free(csi);
 	return 0;
 }
@@ -983,9 +1140,16 @@ static int run_live_session(struct app_ctx *app)
 	struct device *d = &app->dev;
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = d };
 	struct radio_err err = { "" };
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
+	struct radar_frame *live_f = calloc(1, sizeof(*live_f));
 	uint32_t stream_req = 0;
 	int streaming = 0, quiet_ticks = 0;
+
+	if (!eeprom || !live_f) {
+		free(eeprom);
+		free(live_f);
+		return 1;
+	}
 
 	pthread_mutex_lock(&app->lock);
 	struct radar_config cfg = app->cfg;
@@ -998,6 +1162,8 @@ static int run_live_session(struct app_ctx *app)
 
 	dev_unmap(d);
 	if (system(app->o.load) != 0) {
+		free(eeprom);
+		free(live_f);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "firmware load failed");
@@ -1005,6 +1171,8 @@ static int run_live_session(struct app_ctx *app)
 		return 1;
 	}
 	if (read_eeprom(app->o.eeprom, eeprom) != 0) {
+		free(eeprom);
+		free(live_f);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "cannot read EEPROM %s", app->o.eeprom);
@@ -1012,6 +1180,8 @@ static int run_live_session(struct app_ctx *app)
 		return 1;
 	}
 	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
+		free(eeprom);
+		free(live_f);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "acquire host: %s", strerror(errno));
@@ -1019,21 +1189,27 @@ static int run_live_session(struct app_ctx *app)
 		return 1;
 	}
 	if (radio_bring_up_multiband(&io, &cfg, eeprom, &err) != 0 || dev_map(d) != 0) {
+		free(eeprom);
+		free(live_f);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "bringup failed");
 		pthread_mutex_unlock(&app->lock);
 		return 1;
 	}
+	free(eeprom);
 
 	app->csi = radar_csi_new(cfg.dual_rx, RADAR_RAW_FS_HZ, on_csi_obs, app);
-	if (!app->csi)
+	if (!app->csi) {
+		free(live_f);
 		return 1;
+	}
 
 	if (stream_start(d, &io, cfg.dual_rx, &stream_req, &err) != 0) {
 		say("stream_start failed: %s", err.text);
 		radar_csi_free(app->csi);
 		app->csi = NULL;
+		free(live_f);
 		return 1;
 	}
 	streaming = 1;
@@ -1135,10 +1311,9 @@ static int run_live_session(struct app_ctx *app)
 		 * so brief burst backlogs never shift packets past the STFT window trailing edge. */
 		uint64_t cur_seq = atomic_load_explicit(&app->dsp_seq, memory_order_relaxed);
 		double stream_t = (cur_seq > app->start_seq) ? (double)(cur_seq - app->start_seq) * dt_slice : 0.0;
-		struct radar_frame f;
 
-		radar_doppler_compute(app->dopp, stream_t, &f);
-		f.wall_ms = wall_ms();
+		radar_doppler_compute(app->dopp, stream_t, live_f);
+		live_f->wall_ms = wall_ms();
 
 		struct radar_stats st;
 
@@ -1176,7 +1351,7 @@ static int run_live_session(struct app_ctx *app)
 		}
 
 		pthread_mutex_lock(&app->lock);
-		app->last_frame = f;
+		app->last_frame = *live_f;
 		app->stats.triggers = st.triggers;
 		app->stats.ltf_ok = st.ltf_ok;
 		app->stats.mac_decoded = st.mac_decoded;
@@ -1189,10 +1364,12 @@ static int run_live_session(struct app_ctx *app)
 		}
 		pthread_mutex_unlock(&app->lock);
 
-		radar_http_broadcast_frame(app->http, &f);
+		radar_http_broadcast_frame(app->http, live_f);
 		if ((tick_cnt % 10) == 0)
 			write_status_file(app);
 	}
+
+	free(live_f);
 
 	if (app->dsp_started) {
 		atomic_store(&app->dsp_stop, 1);
@@ -1279,6 +1456,9 @@ static int parse_args(int argc, char **argv, struct options *o)
 			o->status_path = v; i++;
 		} else if (!strcmp(a, "--state") && v) {
 			o->state_path = v; i++;
+		} else if (!strcmp(a, "--aoa-cal") && v) {
+			if (!v[0] || strlen(v) >= 256) { say("invalid --aoa-cal path"); return -1; }
+			o->aoa_cal_path = v; i++;
 		} else if (!strcmp(a, "--replay") && v) {
 			o->replay_path = v; i++;
 		} else if (!strcmp(a, "--replay-dual")) {
@@ -1290,7 +1470,7 @@ static int parse_args(int argc, char **argv, struct options *o)
 			       "[--band 2g4|5g|6g] [--channel CH] [--mode detail|range] "
 			       "[--dual-rx|--single-rx] [--doppler-span 25] [--sensitivity 1.0] "
 			       "[--gain auto|LNA,LPF] [--pump-cpu 1] [--status FILE] [--state FILE] "
-			       "[--replay FILE [--replay-dual]] [--demo]\n");
+			       "[--aoa-cal FILE] [--replay FILE [--replay-dual]] [--demo]\n");
 			exit(0);
 		} else {
 			say("unknown option: %s", a);
@@ -1307,11 +1487,12 @@ static int parse_args(int argc, char **argv, struct options *o)
 
 int main(int argc, char **argv)
 {
-	struct app_ctx app;
+	struct app_ctx *app = calloc(1, sizeof(*app));
 
-	memset(&app, 0, sizeof(app));
-	app.dev.fd = -1;
-	app.o = (struct options){
+	if (!app)
+		return 1;
+	app->dev.fd = -1;
+	app->o = (struct options){
 		.device = "/dev/w1700k-sdr",
 		.listen = "10.77.0.1",
 		.load = "/usr/sbin/w1700k-sniffer load",
@@ -1332,23 +1513,33 @@ int main(int argc, char **argv)
 			.target_source_id = -1,
 		},
 	};
-	if (parse_args(argc, argv, &app.o) != 0)
+	if (parse_args(argc, argv, &app->o) != 0) {
+		free(app);
 		return 1;
+	}
 
-	pthread_mutex_init(&app.lock, NULL);
-	app.cfg = app.o.cfg;
-	snprintf(app.state_str, sizeof(app.state_str), "init");
+	pthread_mutex_init(&app->lock, NULL);
+	app->cfg = app->o.cfg;
+	snprintf(app->state_str, sizeof(app->state_str), "init");
+	aoa_cal_load(&app->aoa_cal,
+		     (app->o.aoa_cal_path && *app->o.aoa_cal_path) ? app->o.aoa_cal_path : AOA_RUN_CAL_PATH,
+		     AOA_ETC_CAL_PATH);
 
-	app.dopp = radar_doppler_new();
-	if (!app.dopp)
+	app->dopp = radar_doppler_new();
+	if (!app->dopp) {
+		pthread_mutex_destroy(&app->lock);
+		free(app);
 		return 1;
-	radar_doppler_set_config(app.dopp, &app.cfg);
+	}
+	radar_doppler_set_config(app->dopp, &app->cfg);
+	radar_doppler_set_aoa_cal(app->dopp, &app->aoa_cal);
 
-	if (app.o.replay_path) {
-		int rc = run_replay(&app);
+	if (app->o.replay_path) {
+		int rc = run_replay(app);
 
-		radar_doppler_free(app.dopp);
-		pthread_mutex_destroy(&app.lock);
+		radar_doppler_free(app->dopp);
+		pthread_mutex_destroy(&app->lock);
+		free(app);
 		return rc;
 	}
 
@@ -1359,43 +1550,46 @@ int main(int argc, char **argv)
 
 	sigaction(SIGUSR1, &sa, NULL);
 
-	app.http = radar_http_new(app.o.listen, app.o.port, http_on_status, http_on_control, &app);
-	if (!app.http) {
-		say("cannot bind HTTP server on %s:%d", app.o.listen, app.o.port);
-		radar_doppler_free(app.dopp);
-		pthread_mutex_destroy(&app.lock);
+	app->http = radar_http_new(app->o.listen, app->o.port, http_on_status, http_on_control, app);
+	if (!app->http) {
+		say("cannot bind HTTP server on %s:%d", app->o.listen, app->o.port);
+		radar_doppler_free(app->dopp);
+		pthread_mutex_destroy(&app->lock);
+		free(app);
 		return 1;
 	}
-	if (pthread_create(&app.http_thr, NULL, http_thread_main, &app) == 0)
-		app.http_started = 1;
+	radar_http_set_aoa_cb(app->http, http_on_aoa);
+	if (pthread_create(&app->http_thr, NULL, http_thread_main, app) == 0)
+		app->http_started = 1;
 	say("listening on http://%s:%d/ (band=%d ch=%d %.1f MHz dual_rx=%d)",
-	    app.o.listen, radar_http_bound_port(app.http),
-	    app.cfg.band, app.cfg.channel, app.cfg.freq_mhz, app.cfg.dual_rx);
+	    app->o.listen, radar_http_bound_port(app->http),
+	    app->cfg.band, app->cfg.channel, app->cfg.freq_mhz, app->cfg.dual_rx);
 
 	int rc = 0;
 
-	if (app.o.demo) {
-		rc = run_demo(&app);
+	if (app->o.demo) {
+		rc = run_demo(app);
 	} else {
-		app.dev.cpu = app.o.pump_cpu;
-		if (dev_open(&app.dev, app.o.device) != 0) {
+		app->dev.cpu = app->o.pump_cpu;
+		if (dev_open(&app->dev, app->o.device) != 0) {
 			rc = 1;
 		} else {
-			rc = run_live_session(&app);
-			close(app.dev.fd);
-			app.dev.fd = -1;
+			rc = run_live_session(app);
+			close(app->dev.fd);
+			app->dev.fd = -1;
 		}
 	}
 
 	g_stop = 1;
-	if (app.http_started)
-		pthread_join(app.http_thr, NULL);
-	if (app.o.status_path && *app.o.status_path)
-		unlink(app.o.status_path);
-	if (app.o.state_path && *app.o.state_path && !app.o.demo)
-		unlink(app.o.state_path);
-	radar_http_free(app.http);
-	radar_doppler_free(app.dopp);
-	pthread_mutex_destroy(&app.lock);
+	if (app->http_started)
+		pthread_join(app->http_thr, NULL);
+	if (app->o.status_path && *app->o.status_path)
+		unlink(app->o.status_path);
+	if (app->o.state_path && *app->o.state_path && !app->o.demo)
+		unlink(app->o.state_path);
+	radar_http_free(app->http);
+	radar_doppler_free(app->dopp);
+	pthread_mutex_destroy(&app->lock);
+	free(app);
 	return rc;
 }

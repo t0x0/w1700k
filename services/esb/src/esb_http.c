@@ -71,6 +71,7 @@ struct esb_http {
 	atomic_int listening, stopping, bound_port, flush_ms;
 	esb_json_fn on_status, on_devices;
 	esb_control_fn on_control;
+	esb_control_fn on_aoa;
 	void *ctx;
 	struct http_client clients[HTTP_CLIENTS_MAX];
 	_Atomic uint64_t requests, sse_accepted, sse_dropped, bytes_sent;
@@ -114,6 +115,12 @@ struct esb_http *esb_http_new(const char *address, int port, size_t ring_bytes,
 fail:
 	free(h);
 	return NULL;
+}
+
+void esb_http_set_aoa_cb(struct esb_http *h, esb_control_fn on_aoa)
+{
+	if (h)
+		h->on_aoa = on_aoa;
 }
 
 int esb_http_has_clients(const struct esb_http *h)
@@ -311,6 +318,18 @@ static void handle_request(struct esb_http *h, struct http_client *c)
 
 		if (h->on_control)
 			code = h->on_control(h->ctx, method, body_in, resp, sizeof(resp));
+		set_response(c, code, code == 200 ? "OK" : "Bad Request", "application/json",
+			     (const uint8_t *)resp, strlen(resp));
+		return;
+	}
+
+	if ((!strcmp(method, "POST") || !strcmp(method, "GET")) && !strcmp(path, "/api/aoa/calibrate")) {
+		const char *body_in = hdr_end + 4;
+		char resp[2048] = "{\"ok\":false,\"error\":\"no handler\"}";
+		int code = 500;
+
+		if (h->on_aoa)
+			code = h->on_aoa(h->ctx, method, body_in, resp, sizeof(resp));
 		set_response(c, code, code == 200 ? "OK" : "Bad Request", "application/json",
 			     (const uint8_t *)resp, strlen(resp));
 		return;

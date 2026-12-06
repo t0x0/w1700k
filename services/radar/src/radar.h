@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "aoa.h"
+
 typedef float complex radar_cf;
 
 #define RADAR_DEFAULT_PORT      57023
@@ -86,6 +88,10 @@ struct radar_source_info {
 	float heart_conf;
 	float phase_deg;
 	float coherence;
+	int aoa_valid;
+	float bearing_deg;
+	float mirror_deg;
+	int mirror_ambiguous;
 	double age_s;
 	int monitored;			/* 1 if included in auto-selected spatial diversity set */
 };
@@ -124,6 +130,13 @@ struct radar_frame {
 	float heart_conf;		/* 0..1 confidence */
 	float phase_deg;		/* Mean RX1-RX0 differential phase (-180..+180 deg) */
 	float coherence;		/* 0..1 inter-antenna complex coherence */
+	int aoa_valid;			/* 1 if dual-RX AoA bearing estimate is available */
+	int aoa_calibrated;		/* 1 if active band boresight calibration is set */
+	int aoa_mirror_ambiguous;	/* 1 for 2-element linear array front/back ambiguity */
+	float aoa_d_mm;			/* Active band antenna spacing in mm */
+	float aoa_phi0_deg;		/* Active band boresight phase offset in deg */
+	float bearing_deg;		/* Active illuminator AoA bearing (-90..+90 deg) */
+	float mirror_deg;		/* Front/back mirror bearing (-180..+180 deg) */
 
 	float doppler_db[RADAR_DOPPLER_BINS];		/* Signed power spectrum (dB rel peak/floor) */
 	float csi_amp[RADAR_SUBCARRIERS];		/* Normalized subcarrier magnitude */
@@ -191,6 +204,10 @@ struct radar_doppler *radar_doppler_new(void);
 void radar_doppler_free(struct radar_doppler *d);
 void radar_doppler_reset(struct radar_doppler *d);
 void radar_doppler_set_config(struct radar_doppler *d, const struct radar_config *cfg);
+void radar_doppler_set_aoa_cal(struct radar_doppler *d, const struct aoa_cal *cal);
+void radar_doppler_get_aoa_cal(struct radar_doppler *d, struct aoa_cal *out);
+int radar_doppler_get_source_raw_phase(struct radar_doppler *d, int source_id,
+				       float *raw_phase_rad, float *coherence);
 void radar_doppler_push(struct radar_doppler *d, const struct radar_csi_obs *obs);
 void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_frame *out);
 
@@ -198,9 +215,11 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 struct radar_http;
 typedef int (*radar_status_cb)(void *ctx, char *buf, size_t cap);
 typedef int (*radar_control_cb)(void *ctx, const char *body, char *err, size_t err_cap);
+typedef int (*radar_aoa_cb)(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap);
 
 struct radar_http *radar_http_new(const char *listen_ip, int port,
 				  radar_status_cb on_status, radar_control_cb on_control, void *cb_ctx);
+void radar_http_set_aoa_cb(struct radar_http *h, radar_aoa_cb on_aoa);
 void radar_http_free(struct radar_http *h);
 int radar_http_bound_port(const struct radar_http *h);
 int radar_http_client_count(const struct radar_http *h);
