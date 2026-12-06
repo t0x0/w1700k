@@ -141,6 +141,39 @@ int mesh_role_valid(const char *role)
 	return 0;
 }
 
+int mesh_http_port_valid(uint16_t port)
+{
+	/* Allow standard Hub HTTP port 80 and unprivileged ports >= 1024; reject privileged ports (e.g. SSH 22) */
+	return port == 80u || port >= 1024u;
+}
+
+int mesh_ipv4_is_valid_unicast(uint32_t ip_host_order)
+{
+	/* Reject 0.0.0.0/8, multicast 224.0.0.0/4, broadcast/reserved 240.0.0.0/4 */
+	if ((ip_host_order & 0xff000000u) == 0u)
+		return 0;
+	if ((ip_host_order & 0xe0000000u) == 0xe0000000u)
+		return 0;
+	return 1;
+}
+
+int mesh_ipv4_is_private_lan(uint32_t ip_host_order)
+{
+	/* RFC 1918 private LANs (10/8 incl. 10.77.x.x fallback, 172.16/12, 192.168/16),
+	 * RFC 3927 link-local (169.254/16 excl. 169.254.169.254), and RFC 6598 (100.64/10). */
+	if ((ip_host_order & 0xff000000u) == 0x0a000000u)
+		return 1;
+	if ((ip_host_order & 0xfff00000u) == 0xac100000u)
+		return 1;
+	if ((ip_host_order & 0xffff0000u) == 0xc0a80000u)
+		return 1;
+	if ((ip_host_order & 0xffff0000u) == 0xa9fe0000u && ip_host_order != 0xa9fea9feu)
+		return 1;
+	if ((ip_host_order & 0xffc00000u) == 0x64400000u)
+		return 1;
+	return 0;
+}
+
 int mesh_ipv4_is_fallback_lan(uint32_t ip_host_order)
 {
 	/* Isolated fallback server subnet 10.77.0.0/24 (§9.4) */

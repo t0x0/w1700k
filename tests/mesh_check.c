@@ -195,6 +195,15 @@ static void test_election_failover_stepdown_and_netd_interop(void)
 	mesh_cluster_init(b, "0002", mac_b, "w1700k");
 	mesh_cluster_init(rogue, "0000", mac_rogue, "w1700k");
 
+	/* Default trust mode MUST be open */
+	assert(a->trust_mode == MESH_TRUST_OPEN);
+	assert(b->trust_mode == MESH_TRUST_OPEN);
+
+	/* Switch to explicit paired (PSK) mode for strict HMAC-SHA256 verification */
+	assert(mesh_cluster_set_trust_mode(a, MESH_TRUST_PAIRED, 100) == 0);
+	assert(mesh_cluster_set_trust_mode(b, MESH_TRUST_PAIRED, 100) == 0);
+	assert(mesh_cluster_set_trust_mode(rogue, MESH_TRUST_PAIRED, 100) == 0);
+
 	a->own_ip = 0x0a4d0001u;
 	b->own_ip = 0x0a4d0064u;
 	rogue->own_ip = 0xc0a80150u; /* 192.168.1.80 */
@@ -216,13 +225,12 @@ static void test_election_failover_stepdown_and_netd_interop(void)
 	assert(mesh_packet_encode(&pkt, other_key, 1, wire) == 0);
 	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), rogue->own_ip, 57030, t, NULL, NULL) == 0);
 	assert(a->is_leader == 1 && strcmp(a->leader_id, "0001") == 0);
-	/* Even in OPEN trust mode, non-10.77.0.0/24 IP MUST be rejected */
-	a->trust_mode = MESH_TRUST_OPEN;
-	mesh_cluster_build_beacon(rogue, t + 100, &pkt);
+	/* Even if rogue sets OPEN_TRUST flag, paired mode MUST reject unauthenticated peers */
+	pkt.flags |= MESH_FLAG_OPEN_TRUST;
+	pkt.seq++;
 	assert(mesh_packet_encode(&pkt, other_key, 1, wire) == 0);
 	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), rogue->own_ip, 57030, t + 100, NULL, NULL) == 0);
 	assert(a->is_leader == 1);
-	a->trust_mode = MESH_TRUST_PAIRED;
 
 	/* Rogue cannot inject ROLE_ASSIGN without valid HMAC */
 	assert(mesh_cluster_build_role_assign(rogue, "0001", "droneid", &pkt) == 0);
@@ -330,6 +338,7 @@ static void test_election_failover_stepdown_and_netd_interop(void)
 
 	assert(ev != NULL);
 	mesh_cluster_init(ev, "self", mac_b, "w1700k");
+	assert(mesh_cluster_set_trust_mode(ev, MESH_TRUST_PAIRED, 100) == 0);
 	mesh_cluster_set_key(ev, key);
 	for (int i = 0; i < MESH_MAX_PEERS; i++) {
 		ev->peers[i].in_use = 1;
@@ -385,12 +394,160 @@ static void test_election_failover_stepdown_and_netd_interop(void)
 	free(a);
 }
 
+static void test_open_mode_lan_subnets_and_live_trust_switch(void)
+{
+	/* Verify default OPEN mode auto-links sibling units with ZERO PSK on BOTH:
+	 *  - disconnected 10.77.0.x fallback LAN
+	 *  - private DHCP LANs (192.168.50.x, 10.x.x.x, 172.16.x.x)
+	 * while still rejecting public IPs, self-MAC spoofs, invalid IPs, and privileged ports! */
+	uint8_t mac_a[6] = { 0x02, 0x11, 0x22, 0x33, 0x00, 0x01 };
+	uint8_t mac_b[6] = { 0x02, 0x11, 0x22, 0x33, 0x00, 0x02 };
+	uint8_t mac_c[6] = { 0x02, 0x11, 0x22, 0x33, 0x00, 0x03 };
+	uint8_t mac_pub[6] = { 0x02, 0x11, 0x22, 0x33, 0x00, 0x00 }; /* lower MAC, public IP */
+
+	static const uint32_t subnets[][2] = {
+		{ 0x0a4d0001u, 0x0a4d0002u }, /* 10.77.0.1 / 10.77.0.2 (disconnected fallback) */
+		{ 0xc0a8320au, 0xc0a8320bu }, /* 192.168.50.10 / 192.168.50.11 (private DHCP LAN) */
+		{ 0xac100501u, 0xac100502u }, /* 172.16.5.1 / 172.16.5.2 (RFC1918 private LAN) */
+		{ 0x0a010203u, 0x0a010204u }, /* 10.1.2.3 / 10.1.2.4 (RFC1918 10/8 LAN) */
+	};
+
+	for (size_t s = 0; s < sizeof(subnets) / sizeof(subnets[0]); s++) {
+		struct mesh_cluster *a = calloc(1, sizeof(*a));
+		struct mesh_cluster *b = calloc(1, sizeof(*b));
+
+		assert(a && b);
+		mesh_cluster_init(a, "sib-a", mac_a, "w1700k");
+		mesh_cluster_init(b, "sib-b", mac_b, "w1700k");
+		assert(a->trust_mode == MESH_TRUST_OPEN);
+		assert(b->trust_mode == MESH_TRUST_OPEN);
+		assert(a->has_key == 0 && b->has_key == 0);
+
+		a->own_ip = subnets[s][0];
+		b->own_ip = subnets[s][1];
+
+		uint64_t t = 5000;
+		struct mesh_packet pkt;
+		uint8_t wire[MESH_PACKET_SIZE];
+
+		/* A -> B unsigned open beacon (zero PSK) */
+		mesh_cluster_build_beacon(a, t, &pkt);
+		assert((pkt.flags & MESH_FLAG_OPEN_TRUST) != 0);
+		assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+		assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t, NULL, NULL) == 1);
+
+		/* B -> A unsigned open beacon (zero PSK) */
+		mesh_cluster_build_beacon(b, t + 50, &pkt);
+		assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+		assert(mesh_cluster_on_packet(a, wire, sizeof(wire), b->own_ip, 57030, t + 50, NULL, NULL) == 1);
+
+		/* Deterministic election: A (lowest MAC) wins, B becomes follower */
+		assert(a->is_leader == 1 && a->lease_valid == 1 && strcmp(a->leader_id, "sib-a") == 0);
+		assert(b->is_leader == 0 && b->lease_valid == 0 && strcmp(b->leader_id, "sib-a") == 0);
+		assert(b->peers[0].paired == 1 && b->peers[0].hmac_authed == 0 && b->peers[0].ip == a->own_ip);
+
+		/* Verify leader.state parses cleanly in w1700k-netd */
+		char lsa_s[256], lsb_s[256];
+		struct netd_leader_state lsa, lsb;
+
+		assert(mesh_cluster_format_leader_state(a, lsa_s, sizeof(lsa_s)) > 0);
+		assert(mesh_cluster_format_leader_state(b, lsb_s, sizeof(lsb_s)) > 0);
+		assert(netd_mdns_parse_leader_str(lsa_s, "w1700k", &lsa) == 0);
+		assert(netd_mdns_parse_leader_str(lsb_s, "w1700k", &lsb) == 0);
+		assert(lsa.is_leader == 1 && lsb.is_leader == 0);
+
+		/* Live switch open -> paired on B immediately drops open-linked peer A & promotes B! */
+		assert(mesh_cluster_set_trust_mode(b, MESH_TRUST_PAIRED, t + 100) == 0);
+		assert(b->trust_mode == MESH_TRUST_PAIRED);
+		assert(b->peers[0].paired == 0);
+		assert(b->is_leader == 1 && b->lease_valid == 1 && strcmp(b->leader_id, "sib-b") == 0);
+
+		/* Subsequent open beacon from A is NOT trusted while B is in paired mode */
+		mesh_cluster_build_beacon(a, t + 150, &pkt);
+		assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+		assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 150, NULL, NULL) == 0);
+		assert(b->is_leader == 1 && b->peers[0].paired == 0);
+
+		/* Switch back paired -> open: next beacon from A re-links automatically! */
+		assert(mesh_cluster_set_trust_mode(b, MESH_TRUST_OPEN, t + 200) == 0);
+		mesh_cluster_build_beacon(a, t + 250, &pkt);
+		assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+		assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 250, NULL, NULL) == 1);
+		assert(b->is_leader == 0 && strcmp(b->leader_id, "sib-a") == 0 && b->peers[0].paired == 1);
+
+		free(b);
+		free(a);
+	}
+
+	/* Sanity / spoof / SSRF rejections in OPEN mode */
+	struct mesh_cluster *n = calloc(1, sizeof(*n));
+	struct mesh_cluster *ext = calloc(1, sizeof(*ext));
+
+	assert(n && ext);
+	mesh_cluster_init(n, "lan-1", mac_a, "w1700k");
+	mesh_cluster_init(ext, "pub-0", mac_pub, "w1700k");
+	n->own_ip = 0xc0a8320au;
+
+	struct mesh_packet pkt;
+	uint8_t wire[MESH_PACKET_SIZE];
+
+	/* 1. Public IP (8.8.8.8) MUST NOT auto-link even in OPEN mode */
+	mesh_cluster_build_beacon(ext, 1000, &pkt);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0x08080808u, 57030, 1000, NULL, NULL) == 0);
+	assert(n->is_leader == 1 && strcmp(n->leader_id, "lan-1") == 0);
+
+	/* 2. Multicast / unspecified / broadcast src_ip rejected (-1) */
+	pkt.seq++;
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0x00000000u, 57030, 1010, NULL, NULL) == -1);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0xe0000001u, 57030, 1011, NULL, NULL) == -1);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0xffffffffu, 57030, 1012, NULL, NULL) == -1);
+
+	/* 3. Self-MAC spoof (different node_id, matching our MAC) rejected (-1) */
+	mesh_cluster_build_beacon(ext, 1020, &pkt);
+	memcpy(pkt.mac, mac_a, 6);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0xc0a83214u, 57030, 1020, NULL, NULL) == -1);
+
+	/* 4. Privileged non-HTTP port (22 = SSH) rejected (-1) */
+	mesh_cluster_build_beacon(ext, 1030, &pkt);
+	pkt.http_port = 22;
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0xc0a83214u, 57030, 1030, NULL, NULL) == -1);
+
+	/* 5. Open-mode peer MUST bind to actual UDP src_ip, ignoring spoofed advertise_ip */
+	struct mesh_cluster *c = calloc(1, sizeof(*c));
+
+	assert(c != NULL);
+	mesh_cluster_init(c, "sib-c", mac_c, "w1700k");
+	c->own_ip = 0x08080404u; /* spoofed advertise_ip */
+	mesh_cluster_build_beacon(c, 1040, &pkt);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(n, wire, sizeof(wire), 0xc0a83215u, 57030, 1040, NULL, NULL) == 1);
+	int checked_c = 0;
+
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		if (n->peers[i].in_use && strcmp(n->peers[i].node_id, "sib-c") == 0) {
+			assert(n->peers[i].ip == 0xc0a83215u); /* src_ip, NOT spoofed 8.8.4.4 */
+			assert(n->peers[i].paired == 1 && n->peers[i].hmac_authed == 0);
+			checked_c = 1;
+		}
+	}
+	assert(checked_c == 1);
+
+	free(c);
+	free(ext);
+	free(n);
+}
+
 int main(void)
 {
 	test_sha256_and_hmac_vectors();
 	test_replay_window();
 	test_wire_encode_decode_and_hmac();
 	test_election_failover_stepdown_and_netd_interop();
+	test_open_mode_lan_subnets_and_live_trust_switch();
 	puts("ALL mesh_check C tests passed!");
 	return 0;
 }

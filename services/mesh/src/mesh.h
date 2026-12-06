@@ -65,8 +65,8 @@ enum mesh_msg_type {
 
 /* Trust modes (§9.4) */
 enum mesh_trust_mode {
-	MESH_TRUST_PAIRED = 0,	/* Default: strict HMAC-SHA256 required for cluster membership */
-	MESH_TRUST_OPEN = 1	/* Opt-in: allows auto-join strictly on isolated 10.77.0.0/24 fallback */
+	MESH_TRUST_PAIRED = 0,	/* Explicit PSK mode: strict HMAC-SHA256 required for cluster membership */
+	MESH_TRUST_OPEN = 1	/* Default: auto-link sibling W1700K units across active private/fallback LANs */
 };
 
 struct mesh_packet {
@@ -99,6 +99,7 @@ struct mesh_replay_win {
 struct mesh_peer {
 	int in_use;
 	int paired;
+	int hmac_authed;	/* 1 if authenticated via shared HMAC-SHA256 PSK, 0 if open-linked */
 	int online;
 	int is_leader;
 	char node_id[MESH_NODE_ID_MAX];
@@ -192,6 +193,9 @@ int mesh_packet_verify(const uint8_t in[MESH_PACKET_SIZE], size_t len,
 		       const uint8_t key[MESH_KEY_LEN]);
 int mesh_role_valid(const char *role);
 int mesh_node_id_valid(const char *id);
+int mesh_http_port_valid(uint16_t port);
+int mesh_ipv4_is_valid_unicast(uint32_t ip_host_order);
+int mesh_ipv4_is_private_lan(uint32_t ip_host_order);
 int mesh_ipv4_is_fallback_lan(uint32_t ip_host_order);
 void mesh_format_ipv4(uint32_t ip, char *buf, size_t cap);
 int mesh_parse_ipv4(const char *s, uint32_t *out);
@@ -200,6 +204,8 @@ int mesh_parse_ipv4(const char *s, uint32_t *out);
 void mesh_cluster_init(struct mesh_cluster *c, const char *node_id,
 		       const uint8_t mac[6], const char *alias);
 void mesh_cluster_set_key(struct mesh_cluster *c, const uint8_t key[MESH_KEY_LEN]);
+int mesh_cluster_set_trust_mode(struct mesh_cluster *c, enum mesh_trust_mode mode,
+				uint64_t now_ms);
 uint16_t mesh_cluster_effective_prio(const struct mesh_cluster *c, uint64_t now_ms);
 void mesh_cluster_build_beacon(struct mesh_cluster *c, uint64_t now_ms,
 			       struct mesh_packet *out);

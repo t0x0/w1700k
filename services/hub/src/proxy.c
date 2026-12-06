@@ -13,6 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int is_allowed_peer_port(uint16_t port)
+{
+	/* Allow standard Control Hub port 80 and unprivileged ports >= 1024; block privileged non-HTTP ports (e.g. SSH 22) */
+	return port == 80u || port >= 1024u;
+}
+
 static int is_valid_unicast_ipv4(const char *ip_s, uint32_t *out_be)
 {
 	struct in_addr a;
@@ -221,7 +227,7 @@ int hub_mesh_lookup_peer(const char *mesh_json, const char *node_id,
 			obj_get_str(p, obj_end + 1, "ip", ip_s, sizeof(ip_s));
 			obj_get_u16(p, obj_end + 1, "http_port", &port);
 
-			if (!paired || !online || port == 0 ||
+			if (!paired || !online || !is_allowed_peer_port(port) ||
 			    !is_valid_unicast_ipv4(ip_s, &ip_be))
 				return -1;
 
@@ -313,7 +319,8 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 {
 	static const char *const allowed[] = {
 		"state", "status", "fleet", "peers",
-		"pair/token", "pair/join",
+		"trust",
+		"pair/token", "pair/join", "pair/clear",
 		"role", "partition", "stepdown", "config"
 	};
 

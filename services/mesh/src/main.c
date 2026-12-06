@@ -16,6 +16,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -34,6 +36,7 @@
 #define HTTP_REQ_MAX 4096
 #define STATE_JSON_CAP 32768
 #define ROLE_TIMEOUT_MS 15000u
+#define MESH_MAX_MCAST_IFACES 16
 
 struct static_peer {
 	uint32_t ip;
@@ -64,6 +67,7 @@ struct mesh_daemon {
 	/* Paths & config */
 	char conf_path[256];
 	char run_dir[256];
+	char override_file[320];
 	char leader_file[320];
 	char state_file[320];
 	char key_file[320];
@@ -79,6 +83,8 @@ struct mesh_daemon {
 	uint32_t mcast_ip;
 	int use_mcast;
 	int use_bcast;
+	uint32_t mcast_ifaces[MESH_MAX_MCAST_IFACES];	/* network byte order */
+	int mcast_iface_count;
 
 	char http_listen[32];
 	uint16_t http_port;
@@ -87,6 +93,7 @@ struct mesh_daemon {
 	int explicit_node_id;
 	int explicit_mac;
 	int explicit_adv_ip;
+	int explicit_trust;
 
 	struct static_peer static_peers[MESH_MAX_STATIC_PEERS];
 	int static_peer_count;
@@ -515,7 +522,10 @@ static void load_mesh_conf(struct mesh_daemon *d, const char *path)
 			v++;
 		}
 		if (strcmp(k, "MESH_TRUST") == 0) {
-			d->cl.trust_mode = (strcmp(v, "open") == 0) ? MESH_TRUST_OPEN : MESH_TRUST_PAIRED;
+			if (strcmp(v, "open") == 0)
+				d->cl.trust_mode = MESH_TRUST_OPEN;
+			else if (strcmp(v, "paired") == 0)
+				d->cl.trust_mode = MESH_TRUST_PAIRED;
 		} else if (strcmp(k, "MESH_UDP_PORT") == 0) {
 			long pv = strtol(v, NULL, 10);
 
@@ -622,6 +632,68 @@ static void send_udp_to(struct mesh_daemon *d, uint32_t ip, uint16_t port,
 		     (const struct sockaddr *)&dst, sizeof(dst));
 }
 
+static void refresh_mcast_ifaces(struct mesh_daemon *d)
+{
+	if (!d || !d->use_mcast || d->mcast_ip == 0 || d->udp_fd < 0)
+		return;
+
+	struct ifaddrs *ifaddr = NULL;
+
+	if (getifaddrs(&ifaddr) != 0 || !ifaddr)
+		return;
+
+	uint32_t found[MESH_MAX_MCAST_IFACES];
+	int count = 0;
+
+	for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+			continue;
+		if ((ifa->ifa_flags & (IFF_UP | IFF_MULTICAST)) != (IFF_UP | IFF_MULTICAST))
+			continue;
+		if (ifa->ifa_flags & IFF_LOOPBACK)
+			continue;
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+		uint32_t ip_be = sin->sin_addr.s_addr;
+		uint32_t ip_ho = ntohl(ip_be);
+
+		if (!mesh_ipv4_is_valid_unicast(ip_ho))
+			continue;
+
+		int dup = 0;
+
+		for (int j = 0; j < count; j++) {
+			if (found[j] == ip_be) {
+				dup = 1;
+				break;
+			}
+		}
+		if (!dup && count < MESH_MAX_MCAST_IFACES) {
+			found[count++] = ip_be;
+			struct ip_mreq mreq;
+
+			memset(&mreq, 0, sizeof(mreq));
+			mreq.imr_multiaddr.s_addr = htonl(d->mcast_ip);
+			mreq.imr_interface.s_addr = ip_be;
+			(void)setsockopt(d->udp_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+					 &mreq, sizeof(mreq));
+		}
+		/* Fallback own_ip if net_state_file hasn't populated it yet */
+		if (!d->explicit_adv_ip && d->cl.own_ip == 0 && mesh_ipv4_is_private_lan(ip_ho)) {
+			d->cl.own_ip = ip_ho;
+			if (d->cl.is_leader)
+				d->cl.leader_ip = ip_ho;
+		}
+	}
+	freeifaddrs(ifaddr);
+
+	if (count > 0) {
+		memcpy(d->mcast_ifaces, found, (size_t)count * sizeof(uint32_t));
+		d->mcast_iface_count = count;
+	} else {
+		d->mcast_iface_count = 0;
+	}
+}
+
 static void broadcast_packet(struct mesh_daemon *d, const struct mesh_packet *pkt)
 {
 	uint8_t raw[MESH_PACKET_SIZE];
@@ -630,8 +702,20 @@ static void broadcast_packet(struct mesh_daemon *d, const struct mesh_packet *pk
 			       d->cl.has_key, raw) != 0)
 		return;
 
-	if (d->use_mcast && d->mcast_ip != 0)
-		send_udp_to(d, d->mcast_ip, d->udp_port, raw);
+	if (d->use_mcast && d->mcast_ip != 0) {
+		if (d->mcast_iface_count > 0) {
+			for (int i = 0; i < d->mcast_iface_count; i++) {
+				struct in_addr ifa;
+
+				ifa.s_addr = d->mcast_ifaces[i];
+				(void)setsockopt(d->udp_fd, IPPROTO_IP, IP_MULTICAST_IF,
+						 &ifa, sizeof(ifa));
+				send_udp_to(d, d->mcast_ip, d->udp_port, raw);
+			}
+		} else {
+			send_udp_to(d, d->mcast_ip, d->udp_port, raw);
+		}
+	}
 
 	for (int i = 0; i < d->static_peer_count; i++)
 		send_udp_to(d, d->static_peers[i].ip, d->static_peers[i].port, raw);
@@ -667,7 +751,7 @@ static void send_beacon(struct mesh_daemon *d, uint64_t now)
 
 static void dispatch_pending_peer_roles(struct mesh_daemon *d, uint64_t now)
 {
-	if (!d->cl.is_leader || !d->cl.has_key)
+	if (!d->cl.is_leader || (!d->cl.has_key && d->cl.trust_mode != MESH_TRUST_OPEN))
 		return;
 	for (int i = 0; i < MESH_MAX_PEERS; i++) {
 		struct mesh_peer *p = &d->cl.peers[i];
@@ -683,7 +767,8 @@ static void dispatch_pending_peer_roles(struct mesh_daemon *d, uint64_t now)
 			uint8_t raw[MESH_PACKET_SIZE];
 
 			if (mesh_cluster_build_role_assign(&d->cl, p->node_id, p->desired_role, &pkt) == 0 &&
-			    mesh_packet_encode(&pkt, d->cl.key, 1, raw) == 0) {
+			    mesh_packet_encode(&pkt, d->cl.has_key ? d->cl.key : NULL,
+					       d->cl.has_key, raw) == 0) {
 				send_udp_to(d, p->ip, p->mesh_port ? p->mesh_port : d->udp_port, raw);
 				p->desired_role_sent_ms = now;
 			}
@@ -715,10 +800,11 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 					     now, &want_ack, &ack);
 		if (!was_leader && d->cl.is_leader)
 			send_beacon(d, now);
-		if (want_ack && d->cl.has_key) {
+		if (want_ack && (d->cl.has_key || d->cl.trust_mode == MESH_TRUST_OPEN)) {
 			uint8_t raw_ack[MESH_PACKET_SIZE];
 
-			if (mesh_packet_encode(&ack, d->cl.key, 1, raw_ack) == 0)
+			if (mesh_packet_encode(&ack, d->cl.has_key ? d->cl.key : NULL,
+					       d->cl.has_key, raw_ack) == 0)
 				send_udp_to(d, src_ip, src_port, raw_ack);
 		}
 	}
@@ -872,6 +958,31 @@ static void send_http_json(struct http_cli *c, int code, const char *status,
 	c->sending = 1;
 }
 
+static void save_override_conf(struct mesh_daemon *d)
+{
+	if (!d || !d->override_file[0])
+		return;
+	char buf[64];
+	int n = snprintf(buf, sizeof(buf), "MESH_TRUST=%s\n",
+			 d->cl.trust_mode == MESH_TRUST_OPEN ? "open" : "paired");
+
+	if (n > 0 && (size_t)n < sizeof(buf))
+		(void)mesh_write_file_atomic(d->override_file, buf, 0644);
+}
+
+static void flush_runtime_files(struct mesh_daemon *d, uint64_t now)
+{
+	if (d->cl.leader_file_dirty) {
+		(void)mesh_cluster_write_leader_state_atomic(&d->cl, d->leader_file);
+		d->cl.leader_file_dirty = 0;
+	}
+	if (mesh_cluster_format_state_json(&d->cl, now, d->state_buf,
+					   sizeof(d->state_buf)) > 0)
+		(void)mesh_write_file_atomic(d->state_file, d->state_buf, 0644);
+	d->cl.state_json_dirty = 0;
+	d->last_state_write_ms = now;
+}
+
 static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			    const char *method, const char *path,
 			    const char *body, uint64_t now)
@@ -886,6 +997,81 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		else
 			send_http_json(c, 500, "Internal Server Error",
 				       "{\"ok\":false,\"error\":\"state overflow\"}\n", 39);
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/trust") == 0) {
+		const char *tm = d->cl.trust_mode == MESH_TRUST_OPEN ? "open" : "paired";
+		char out[128];
+		int n = snprintf(out, sizeof(out),
+				 "{\"ok\":true,\"trust\":\"%s\",\"trust_mode\":\"%s\"}\n",
+				 tm, tm);
+
+		send_http_json(c, 200, "OK", out, (size_t)(n > 0 ? n : 0));
+		return;
+	}
+
+	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/trust") == 0) {
+		static const char bad_trust[] = "{\"ok\":false,\"error\":\"trust must be open or paired\"}\n";
+		char trust[16] = "";
+
+		if (!json_get_str(body, "trust", trust, sizeof(trust)) &&
+		    !json_get_str(body, "trust_mode", trust, sizeof(trust))) {
+			send_http_json(c, 400, "Bad Request", bad_trust, sizeof(bad_trust) - 1);
+			return;
+		}
+		enum mesh_trust_mode new_mode;
+
+		if (strcmp(trust, "open") == 0)
+			new_mode = MESH_TRUST_OPEN;
+		else if (strcmp(trust, "paired") == 0)
+			new_mode = MESH_TRUST_PAIRED;
+		else {
+			send_http_json(c, 400, "Bad Request", bad_trust, sizeof(bad_trust) - 1);
+			return;
+		}
+		(void)mesh_cluster_set_trust_mode(&d->cl, new_mode, now);
+		save_override_conf(d);
+		flush_runtime_files(d, now);
+		send_beacon(d, now);
+
+		int paired_online = 0;
+
+		for (int i = 0; i < MESH_MAX_PEERS; i++) {
+			if (d->cl.peers[i].in_use && d->cl.peers[i].paired && d->cl.peers[i].online)
+				paired_online++;
+		}
+		const char *tm = d->cl.trust_mode == MESH_TRUST_OPEN ? "open" : "paired";
+		char out[160];
+		int n = snprintf(out, sizeof(out),
+				 "{\"ok\":true,\"trust\":\"%s\",\"trust_mode\":\"%s\","
+				 "\"is_leader\":%s,\"cluster_size\":%d}\n",
+				 tm, tm, d->cl.is_leader ? "true" : "false", 1 + paired_online);
+
+		send_http_json(c, 200, "OK", out, (size_t)(n > 0 ? n : 0));
+		return;
+	}
+
+	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/pair/clear") == 0) {
+		uint8_t key[MESH_KEY_LEN];
+
+		if (mesh_random_bytes(key, sizeof(key)) != 0) {
+			send_http_json(c, 500, "Internal Server Error",
+				       "{\"ok\":false,\"error\":\"entropy unavailable\"}\n", 44);
+			return;
+		}
+		mesh_cluster_set_key(&d->cl, key);
+		(void)save_key_file(d->key_file, key);
+		memset(key, 0, sizeof(key));
+		mesh_cluster_elect(&d->cl, now);
+		flush_runtime_files(d, now);
+		send_beacon(d, now);
+		char out[192];
+		int n = snprintf(out, sizeof(out),
+				 "{\"ok\":true,\"fingerprint\":\"%s\",\"node_id\":\"%s\"}\n",
+				 d->cl.key_fingerprint, d->cl.node_id);
+
+		send_http_json(c, 200, "OK", out, (size_t)(n > 0 ? n : 0));
 		return;
 	}
 
@@ -976,10 +1162,11 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 				       "{\"ok\":false,\"error\":\"unknown or unpaired peer\"}\n", 49);
 			return;
 		}
-		if (rc == 1 && d->cl.has_key) {
+		if (rc == 1 && (d->cl.has_key || d->cl.trust_mode == MESH_TRUST_OPEN)) {
 			uint8_t raw[MESH_PACKET_SIZE];
 
-			if (mesh_packet_encode(&pkt, d->cl.key, 1, raw) == 0)
+			if (mesh_packet_encode(&pkt, d->cl.has_key ? d->cl.key : NULL,
+					       d->cl.has_key, raw) == 0)
 				send_udp_to(d, dst_ip, dst_port, raw);
 		}
 		char out[160];
@@ -1051,22 +1238,31 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			d->cl.stepdown_until_ms = 0;
 			changed = 1;
 		}
-		if (json_get_str(body, "trust_mode", trust, sizeof(trust))) {
+		int trust_changed = 0;
+
+		if (json_get_str(body, "trust_mode", trust, sizeof(trust)) ||
+		    json_get_str(body, "trust", trust, sizeof(trust))) {
+			enum mesh_trust_mode new_mode;
+
 			if (strcmp(trust, "paired") == 0)
-				d->cl.trust_mode = MESH_TRUST_PAIRED;
+				new_mode = MESH_TRUST_PAIRED;
 			else if (strcmp(trust, "open") == 0)
-				d->cl.trust_mode = MESH_TRUST_OPEN;
+				new_mode = MESH_TRUST_OPEN;
 			else {
 				send_http_json(c, 400, "Bad Request",
 					       "{\"ok\":false,\"error\":\"trust_mode must be paired or open\"}\n", 58);
 				return;
 			}
+			(void)mesh_cluster_set_trust_mode(&d->cl, new_mode, now);
+			trust_changed = 1;
 			changed = 1;
 		}
 		if (changed) {
+			if (trust_changed)
+				save_override_conf(d);
 			mesh_cluster_elect(&d->cl, now);
+			flush_runtime_files(d, now);
 			send_beacon(d, now);
-			d->cl.state_json_dirty = 1;
 		}
 		char out[128];
 		int n = snprintf(out, sizeof(out),
@@ -1234,7 +1430,7 @@ static int usage(void)
 		"       [--advertise-ip IP] [--hub-port PORT]\n"
 		"       [--udp-bind IP] [--udp-port PORT] [--mcast-addr IP] [--no-mcast] [--peers CSV]\n"
 		"       [--http-listen IP] [--http-port PORT] [--http-port-file FILE]\n"
-		"       [--trust paired|open] [--prio N] [--beacon-ms N] [--lease-ms N] [--stepdown-ms N]\n"
+		"       [--trust open|paired] [--prio N] [--beacon-ms N] [--lease-ms N] [--stepdown-ms N]\n"
 		"       [--allow-open-loopback] [--dry-run]\n");
 	return 2;
 }
@@ -1397,11 +1593,13 @@ int main(int argc, char **argv)
 		} else if (strcmp(a, "--trust") == 0 && i + 1 < argc) {
 			const char *tv = argv[++i];
 
-			if (strcmp(tv, "open") == 0)
+			if (strcmp(tv, "open") == 0) {
 				d->cl.trust_mode = MESH_TRUST_OPEN;
-			else if (strcmp(tv, "paired") == 0)
+				d->explicit_trust = 1;
+			} else if (strcmp(tv, "paired") == 0) {
 				d->cl.trust_mode = MESH_TRUST_PAIRED;
-			else {
+				d->explicit_trust = 1;
+			} else {
 				free(d);
 				return usage();
 			}
@@ -1477,6 +1675,12 @@ int main(int argc, char **argv)
 	}
 	d->cl.mesh_port = d->udp_port;
 
+	snprintf(d->override_file, sizeof(d->override_file), "%.255s/override.conf", d->run_dir);
+	if (!d->explicit_trust)
+		load_mesh_conf(d, d->override_file);
+	if (strcmp(d->udp_bind, "127.0.0.1") == 0)
+		d->cl.allow_open_loopback = 1;
+
 	if (!have_leader_file)
 		snprintf(d->leader_file, sizeof(d->leader_file), "%.255s/leader.state", d->run_dir);
 	if (!have_state_file)
@@ -1508,6 +1712,8 @@ int main(int argc, char **argv)
 	if (d->udp_fd < 0)
 		say("warning: UDP socket bind failed on %s:%u (%s)",
 		    d->udp_bind, (unsigned)d->udp_port, strerror(errno));
+	else
+		refresh_mcast_ifaces(d);
 
 	d->http_fd = open_http_listener(d);
 	if (d->http_fd < 0)
@@ -1575,6 +1781,7 @@ int main(int argc, char **argv)
 
 		if (now >= d->last_telemetry_ms + 2000u) {
 			refresh_local_telemetry(d);
+			refresh_mcast_ifaces(d);
 			d->last_telemetry_ms = now;
 		}
 

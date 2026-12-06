@@ -66,9 +66,11 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .node-row.is-leader{border-color:var(--acc)}
 .node-info{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .node-ctrls{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.node-ctrls select,.pair-bar input{background:#161b22;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 7px;font:inherit;font-size:12px}
+.node-ctrls select,.pair-bar select,.pair-bar input{background:#161b22;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 7px;font:inherit;font-size:12px}
 .pair-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:8px 10px;font-size:12px}
 .pair-bar input{min-width:260px;flex:1}
+.psk-section{display:none;flex-direction:column;gap:8px}
+.psk-section.show{display:flex}
 .token-box{display:none;align-items:center;justify-content:space-between;gap:8px;background:#090c10;border:1px solid var(--acc);border-radius:5px;padding:6px 9px;font-size:11px;word-break:break-all}
 .token-box.show{display:flex}
 .cap-bar{display:inline-block;width:96px;height:7px;background:#21262d;border-radius:4px;overflow:hidden;vertical-align:middle}
@@ -161,7 +163,8 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
         <strong>Fleet Mesh</strong>
         <span id="mesh-role-pill" class="pill dim">—</span>
         <span id="mesh-float-pill" class="pill dim">w1700k.local</span>
-        <span id="mesh-fp-pill" class="pill dim">Key: —</span>
+        <span id="mesh-trust-pill" class="pill ok">Auto-linking sibling W1700K units on LAN</span>
+        <span id="mesh-fp-pill" class="pill dim" style="display:none">Key: —</span>
       </div>
       <div class="fleet-meta">
         <button type="button" data-mesh-preset="counter-uas">Partition: Counter-UAS</button>
@@ -172,15 +175,28 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       </div>
     </div>
     <div id="fleet-nodes" class="fleet-nodes"></div>
-    <div class="pair-bar">
-      <button type="button" id="btn-pair-show">Show Pairing Token</button>
-      <button type="button" id="btn-pair-rotate">Rotate Key</button>
-      <input type="text" id="inp-pair-token" placeholder="Paste 64-hex cluster pairing token to join leader..." autocomplete="off" spellcheck="false">
-      <button type="button" id="btn-pair-join" class="primary">Join Cluster</button>
+    <div class="pair-bar" id="mesh-trust-bar">
+      <label for="mesh-trust-sel" style="display:inline-flex;align-items:center;gap:8px;color:var(--dim)">
+        <span>Mesh Trust Mode</span>
+        <select id="mesh-trust-sel">
+          <option value="open">Open — Auto-link LAN siblings (default)</option>
+          <option value="paired">Paired — Require shared PSK</option>
+        </select>
+      </label>
+      <span id="mesh-trust-hint" class="dim" style="font-size:11.5px">Auto-linking sibling W1700K units on LAN</span>
     </div>
-    <div id="pair-token-box" class="token-box">
-      <code id="pair-token-txt"></code>
-      <button type="button" id="btn-pair-copy">Copy Token</button>
+    <div id="mesh-psk-controls" class="psk-section">
+      <div class="pair-bar">
+        <button type="button" id="btn-pair-show">Show / Generate PSK</button>
+        <button type="button" id="btn-pair-rotate">Rotate PSK</button>
+        <button type="button" id="btn-pair-clear" class="danger">Clear PSK</button>
+        <input type="text" id="inp-pair-token" placeholder="Paste 64-hex cluster PSK token to join leader..." autocomplete="off" spellcheck="false">
+        <button type="button" id="btn-pair-join" class="primary">Set / Join PSK</button>
+      </div>
+      <div id="pair-token-box" class="token-box">
+        <code id="pair-token-txt"></code>
+        <button type="button" id="btn-pair-copy">Copy Token</button>
+      </div>
     </div>
   </section>
   <section id="patrol-panel" class="fleet-panel">
@@ -1311,6 +1327,7 @@ function renderFleet(mesh) {
     sessionStorage.setItem('w1700k_mesh_peers', JSON.stringify(cache));
   } catch (_) {}
 
+  const trustMode = mesh.trust_mode === 'paired' ? 'paired' : 'open';
   const csize = Number(mesh.cluster_size) || 1;
   const fhost = String(mesh.floating_host || 'w1700k.local');
   if (pill) {
@@ -1322,7 +1339,7 @@ function renderFleet(mesh) {
       pill.textContent = 'MESH: Follower -> ' + lid;
       pill.className = 'pill warn';
     }
-    pill.title = 'Floating: ' + fhost + ' · epoch ' + (mesh.epoch ?? 0) + ' · trust=' + (mesh.trust_mode || 'paired');
+    pill.title = 'Floating: ' + fhost + ' · epoch ' + (mesh.epoch ?? 0) + ' · trust=' + trustMode;
   }
 
   if (fbanner) {
@@ -1348,7 +1365,25 @@ function renderFleet(mesh) {
   rolePill.className = mesh.is_leader ? 'pill ok' : 'pill warn';
   $('mesh-float-pill').textContent = fhost + (mesh.is_leader ? ' (active)' : '');
   $('mesh-float-pill').className = mesh.is_leader ? 'pill ok' : 'pill dim';
-  $('mesh-fp-pill').textContent = 'HMAC Key: ' + (mesh.key_fingerprint || 'none') + ' · ' + (mesh.trust_mode || 'paired');
+
+  const trustPill = $('mesh-trust-pill');
+  const fpPill = $('mesh-fp-pill');
+  const trustSel = $('mesh-trust-sel');
+  const trustHint = $('mesh-trust-hint');
+  const pskBox = $('mesh-psk-controls');
+  if (trustMode === 'paired') {
+    if (trustPill) { trustPill.textContent = 'Paired (PSK Required)'; trustPill.className = 'pill warn'; }
+    if (fpPill) { fpPill.style.display = 'inline-flex'; fpPill.textContent = 'HMAC Key: ' + (mesh.key_fingerprint || 'none'); }
+    if (trustHint) trustHint.textContent = 'Strict HMAC-SHA256 authentication required for sibling peers';
+    if (pskBox) pskBox.className = 'psk-section show';
+  } else {
+    if (trustPill) { trustPill.textContent = 'Auto-linking sibling W1700K units on LAN'; trustPill.className = 'pill ok'; }
+    if (fpPill) fpPill.style.display = 'none';
+    if (trustHint) trustHint.textContent = 'Auto-linking sibling W1700K units on LAN (private & disconnected subnets)';
+    if (pskBox) pskBox.className = 'psk-section';
+    if ($('pair-token-box')) $('pair-token-box').className = 'token-box';
+  }
+  if (trustSel && document.activeElement !== trustSel) trustSel.value = trustMode;
 
   const sdBtn = $('btn-mesh-stepdown');
   if (sdBtn) sdBtn.style.display = (mesh.is_leader && csize > 1) ? 'inline-flex' : 'none';
@@ -1389,9 +1424,12 @@ function renderFleet(mesh) {
     } else if (!n.online) {
       badge.className = 'pill bad';
       badge.textContent = 'OFFLINE';
+    } else if (n.auth_mode === 'open' || (trustMode === 'open' && n.auth_mode !== 'hmac')) {
+      badge.className = 'pill ok';
+      badge.textContent = 'LINKED (LAN)';
     } else {
       badge.className = 'pill ok';
-      badge.textContent = 'PAIRED';
+      badge.textContent = 'PAIRED (PSK)';
     }
     info.appendChild(badge);
 
@@ -1515,8 +1553,35 @@ async function fetchPairToken(rotate) {
   }
 }
 
+if ($('mesh-trust-sel')) {
+  $('mesh-trust-sel').addEventListener('change', async () => {
+    const mode = $('mesh-trust-sel').value;
+    const res = await meshPost('trust', {trust: mode});
+    if (res) {
+      showToast(
+        mode === 'open'
+          ? 'Mesh trust set to Open — auto-linking sibling W1700K units on LAN'
+          : 'Mesh trust set to Paired — shared PSK required',
+        true,
+      );
+    }
+    poll();
+  });
+}
+
 if ($('btn-pair-show')) $('btn-pair-show').addEventListener('click', () => fetchPairToken(false));
 if ($('btn-pair-rotate')) $('btn-pair-rotate').addEventListener('click', () => fetchPairToken(true));
+if ($('btn-pair-clear')) {
+  $('btn-pair-clear').addEventListener('click', async () => {
+    const res = await meshPost('pair/clear', {});
+    if (res) {
+      $('pair-token-txt').textContent = '';
+      $('pair-token-box').className = 'token-box';
+      showToast('Cleared cluster PSK (isolated local key ' + (res.fingerprint || '') + ')', true);
+      poll();
+    }
+  });
+}
 if ($('btn-pair-copy')) $('btn-pair-copy').addEventListener('click', () => copyText($('pair-token-txt').textContent, $('btn-pair-copy')));
 if ($('btn-pair-join')) {
   $('btn-pair-join').addEventListener('click', async () => {

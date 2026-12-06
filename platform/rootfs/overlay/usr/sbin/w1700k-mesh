@@ -37,7 +37,10 @@ conf_get() {
 
 settings() {
 	MESH_ENABLE=$(conf_get "$CONF" MESH_ENABLE 1)
-	MESH_TRUST=$(conf_get "$CONF" MESH_TRUST paired)
+	MESH_TRUST=$(conf_get "$CONF" MESH_TRUST open)
+	if [ -r "$RUN/override.conf" ]; then
+		MESH_TRUST=$(conf_get "$RUN/override.conf" MESH_TRUST "$MESH_TRUST")
+	fi
 	MESH_UDP_PORT=$(conf_get "$CONF" MESH_UDP_PORT 57030)
 	MESH_MCAST_ADDR=$(conf_get "$CONF" MESH_MCAST_ADDR 239.77.0.1)
 	MESH_HTTP_PORT=$(conf_get "$CONF" MESH_HTTP_PORT 57024)

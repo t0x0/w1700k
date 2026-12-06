@@ -138,7 +138,7 @@ void mesh_cluster_init(struct mesh_cluster *c, const char *node_id,
 	snprintf(c->active_svc, sizeof(c->active_svc), "idle");
 	snprintf(c->assigned_role, sizeof(c->assigned_role), "idle");
 
-	c->trust_mode = MESH_TRUST_PAIRED;
+	c->trust_mode = MESH_TRUST_OPEN;
 	c->beacon_ms = MESH_BEACON_INTERVAL_DEFAULT_MS;
 	c->lease_ms = MESH_LEASE_TIMEOUT_DEFAULT_MS;
 	c->stepdown_hold_ms = MESH_STEPDOWN_HOLD_DEFAULT_MS;
@@ -174,9 +174,36 @@ void mesh_cluster_set_key(struct mesh_cluster *c, const uint8_t key[MESH_KEY_LEN
 		if (!c->peers[i].in_use)
 			continue;
 		c->peers[i].paired = 0;
+		c->peers[i].hmac_authed = 0;
 		memset(&c->peers[i].replay, 0, sizeof(c->peers[i].replay));
 	}
 	c->state_json_dirty = 1;
+}
+
+int mesh_cluster_set_trust_mode(struct mesh_cluster *c, enum mesh_trust_mode mode,
+				uint64_t now_ms)
+{
+	if (!c || (mode != MESH_TRUST_OPEN && mode != MESH_TRUST_PAIRED))
+		return -1;
+	c->trust_mode = mode;
+	if (mode == MESH_TRUST_PAIRED) {
+		/* Immediately drop open-linked peers that have not verified our HMAC-SHA256 PSK */
+		for (int i = 0; i < MESH_MAX_PEERS; i++) {
+			struct mesh_peer *p = &c->peers[i];
+
+			if (!p->in_use)
+				continue;
+			if (!p->hmac_authed) {
+				p->paired = 0;
+				p->is_leader = 0;
+				p->desired_role[0] = '\0';
+				memset(&p->replay, 0, sizeof(p->replay));
+			}
+		}
+	}
+	mesh_cluster_elect(c, now_ms);
+	c->state_json_dirty = 1;
+	return 0;
 }
 
 uint16_t mesh_cluster_effective_prio(const struct mesh_cluster *c, uint64_t now_ms)
@@ -233,7 +260,9 @@ int mesh_cluster_build_role_assign(struct mesh_cluster *c, const char *target_id
 	memset(out, 0, sizeof(*out));
 	out->version = MESH_PROTO_VERSION;
 	out->msg_type = MESH_MSG_ROLE_ASSIGN;
-	out->flags = MESH_FLAG_AUTH | (c->is_leader ? MESH_FLAG_IS_LEADER : 0u);
+	out->flags = (c->has_key ? MESH_FLAG_AUTH : 0u) |
+		     (c->is_leader ? MESH_FLAG_IS_LEADER : 0u) |
+		     (c->trust_mode == MESH_TRUST_OPEN ? MESH_FLAG_OPEN_TRUST : 0u);
 	snprintf(out->node_id, sizeof(out->node_id), "%.8s", c->node_id);
 	memcpy(out->mac, c->mac, 6);
 	out->http_port = c->hub_port;
@@ -255,7 +284,8 @@ void mesh_cluster_build_stepdown(struct mesh_cluster *c, struct mesh_packet *out
 	memset(out, 0, sizeof(*out));
 	out->version = MESH_PROTO_VERSION;
 	out->msg_type = MESH_MSG_STEPDOWN;
-	out->flags = MESH_FLAG_AUTH;
+	out->flags = (c->has_key ? MESH_FLAG_AUTH : 0u) |
+		     (c->trust_mode == MESH_TRUST_OPEN ? MESH_FLAG_OPEN_TRUST : 0u);
 	snprintf(out->node_id, sizeof(out->node_id), "%.8s", c->node_id);
 	memcpy(out->mac, c->mac, 6);
 	out->http_port = c->hub_port;
@@ -333,12 +363,19 @@ static int compare_candidate(uint16_t prio_a, const uint8_t mac_a[6], const char
 	return 0;
 }
 
+static int mac_is_valid_unicast(const uint8_t mac[6])
+{
+	if (mac[0] & 0x01u)
+		return 0;
+	return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
+}
+
 /*
  * Process an inbound UDP wire packet.
  * Returns:
- *   1 if accepted & authenticated
+ *   1 if accepted & trusted (HMAC-SHA256 authenticated, or LAN sibling in open mode)
  *   0 if recorded as unpaired discovery beacon
- *  -1 if malformed, replay, or unauthorized control packet
+ *  -1 if malformed, replay, spoofed, or unauthorized control packet
  */
 int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET_SIZE],
 			   size_t len, uint32_t src_ip, uint16_t src_port,
@@ -355,8 +392,16 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	if (mesh_packet_decode(raw, len, &pkt) != 0)
 		return -1;
 
-	/* Ignore our own multicast/loopback echoes */
-	if (strcmp(pkt.node_id, c->node_id) == 0 && memcmp(pkt.mac, c->mac, 6) == 0)
+	/* Reject malformed source IP, zero sequence, invalid MAC, or bogus privileged HTTP port */
+	if (!mesh_ipv4_is_valid_unicast(src_ip) || pkt.seq == 0)
+		return -1;
+	if (!mac_is_valid_unicast(pkt.mac))
+		return -1;
+	if (pkt.http_port != 0 && !mesh_http_port_valid(pkt.http_port))
+		return -1;
+
+	/* Ignore our own multicast/loopback echoes and self-MAC / self-ID spoofs */
+	if (memcmp(pkt.mac, c->mac, 6) == 0 || strcmp(pkt.node_id, c->node_id) == 0)
 		return -1;
 
 	int hmac_ok = 0;
@@ -364,19 +409,25 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	if (c->has_key && mesh_packet_verify(raw, len, c->key) == 0)
 		hmac_ok = 1;
 
-	/* Opt-in OPEN trust mode only permits unauthenticated join on isolated 10.77.0.0/24 (source IP only) */
+	/*
+	 * Open trust mode (default): auto-link sibling W1700K units across all active
+	 * private/disconnected LAN subnets (10/8 incl. 10.77.x.x, 172.16/12, 192.168/16,
+	 * 169.254/16, 100.64/10; plus loopback when explicitly enabled for local tests).
+	 * Paired trust mode: open_ok is ALWAYS 0 — strict HMAC-SHA256 required!
+	 */
 	int open_ok = 0;
 
-	if (!hmac_ok && c->trust_mode == MESH_TRUST_OPEN && pkt.msg_type == MESH_MSG_BEACON) {
-		if (mesh_ipv4_is_fallback_lan(src_ip) ||
+	if (!hmac_ok && c->trust_mode == MESH_TRUST_OPEN &&
+	    (pkt.flags & MESH_FLAG_OPEN_TRUST)) {
+		if (mesh_ipv4_is_private_lan(src_ip) ||
 		    (c->allow_open_loopback && src_ip == 0x7f000001u))
 			open_ok = 1;
 	}
 
 	int trusted = hmac_ok || open_ok;
 
-	/* Control messages ALWAYS require strict HMAC-SHA256 authentication (never open-trust!) */
-	if (pkt.msg_type != MESH_MSG_BEACON && !hmac_ok)
+	/* Control messages require trust (strict HMAC-SHA256 in paired mode; LAN sibling in open mode) */
+	if (pkt.msg_type != MESH_MSG_BEACON && !trusted)
 		return -1;
 
 	struct mesh_peer *p = find_or_alloc_peer(c, pkt.node_id, trusted, now_ms);
@@ -387,15 +438,25 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	/* Never let an unauthenticated beacon overwrite or de-pair an existing paired peer! */
 	if (!trusted && p->paired)
 		return -1;
+	/* Never let a non-HMAC packet overwrite an HMAC-authenticated peer! */
+	if (!hmac_ok && p->paired && p->hmac_authed)
+		return -1;
+	/* In open mode, reject MAC hijack of an active online peer claiming the same node_id */
+	if (!hmac_ok && p->paired && p->online && memcmp(p->mac, pkt.mac, 6) != 0)
+		return -1;
 
 	if (trusted) {
 		if (mesh_replay_check(&p->replay, pkt.seq) != 0)
 			return -1;
 	}
 
-	/* Update peer metadata (untrusted beacons use src_ip only, never spoofable advertise_ip) */
+	/* Update peer metadata: only HMAC-authenticated peers may supply advertise_ip;
+	 * open-trust and untrusted beacons always bind strictly to the real UDP src_ip. */
 	memcpy(p->mac, pkt.mac, 6);
-	uint32_t eff_ip = trusted ? (pkt.advertise_ip ? pkt.advertise_ip : src_ip) : src_ip;
+	uint32_t eff_ip = src_ip;
+
+	if (hmac_ok && pkt.advertise_ip != 0 && mesh_ipv4_is_valid_unicast(pkt.advertise_ip))
+		eff_ip = pkt.advertise_ip;
 
 	if (eff_ip != 0)
 		p->ip = eff_ip;
@@ -416,12 +477,14 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	if (!trusted) {
 		/* Unpaired discovery beacon: display in Fleet UI, never grant cluster authority */
 		p->paired = 0;
+		p->hmac_authed = 0;
 		p->is_leader = 0;
 		c->state_json_dirty = 1;
 		return 0;
 	}
 
 	p->paired = 1;
+	p->hmac_authed = hmac_ok ? 1 : 0;
 	p->leader_prio = pkt.leader_prio;
 	p->epoch = pkt.epoch;
 	p->is_leader = (pkt.flags & MESH_FLAG_IS_LEADER) ? 1 : 0;
@@ -457,7 +520,8 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 					memset(ack_pkt_out, 0, sizeof(*ack_pkt_out));
 					ack_pkt_out->version = MESH_PROTO_VERSION;
 					ack_pkt_out->msg_type = MESH_MSG_ROLE_ACK;
-					ack_pkt_out->flags = MESH_FLAG_AUTH;
+					ack_pkt_out->flags = (c->has_key ? MESH_FLAG_AUTH : 0u) |
+							     (c->trust_mode == MESH_TRUST_OPEN ? MESH_FLAG_OPEN_TRUST : 0u);
 					snprintf(ack_pkt_out->node_id, sizeof(ack_pkt_out->node_id), "%.8s", c->node_id);
 					memcpy(ack_pkt_out->mac, c->mac, 6);
 					ack_pkt_out->http_port = c->hub_port;
@@ -938,11 +1002,12 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 		sb_put_json_str(&sb, p->perm_host);
 		sb_puts(&sb, ",\"ip\":");
 		sb_put_json_str(&sb, p->ip ? pip : "");
-		sb_printf(&sb, ",\"http_port\":%u,\"mesh_port\":%u,\"paired\":%s,\"online\":%s,"
+		sb_printf(&sb, ",\"http_port\":%u,\"mesh_port\":%u,\"paired\":%s,\"auth_mode\":\"%s\",\"online\":%s,"
 			  "\"is_leader\":%s,\"leader_prio\":%u,\"epoch\":%llu,\"uptime_s\":%u,"
 			  "\"age_ms\":%llu,\"active_service\":",
 			  (unsigned)p->http_port, (unsigned)p->mesh_port,
 			  p->paired ? "true" : "false",
+			  !p->paired ? "none" : (p->hmac_authed ? "hmac" : "open"),
 			  p->online ? "true" : "false",
 			  (p->paired && p->online && strcmp(p->node_id, c->leader_id) == 0) ? "true" : "false",
 			  (unsigned)p->leader_prio,
