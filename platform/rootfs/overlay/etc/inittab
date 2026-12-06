@@ -4,6 +4,8 @@ console::respawn:/bin/sh
 ::respawn:/usr/sbin/w1700k-keyslot serve
 # Network supervisor (DHCP-client-first + static/udhcpd fallback + mDNS/LLMNR).
 ::respawn:/usr/sbin/w1700k-netd
+# Multi-unit mesh coordinator (LAN discovery, HMAC pairing, floating leader, role partitioning).
+::respawn:/usr/sbin/w1700k-mesh run
 ::respawn:/usr/sbin/w1700k-hub run
 ::respawn:/usr/sbin/w1700k-gpsview run
 ::respawn:/usr/sbin/w1700k-sdr run

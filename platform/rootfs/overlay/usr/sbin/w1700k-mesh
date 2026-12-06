@@ -1,0 +1,196 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# The W1700K multi-unit mesh daemon lifecycle & RF role dispatcher script.
+#
+#   w1700k-mesh run               what init runs (inittab): w1700k-meshd in the foreground
+#   w1700k-mesh start|stop|status standard lifecycle controls
+#   w1700k-mesh args              print the command line `run` would use
+#   w1700k-mesh apply-role ROLE   switch local RF service (respects single /dev/w1700k-sdr owner)
+#   w1700k-mesh save-key          persist /run/w1700k-mesh/mesh.key to /durable/w1700k/mesh.key
+set -u
+CONF=${W1700K_MESH_CONF:-/etc/w1700k/mesh.conf}
+HUB_CONF=${W1700K_HUB_CONF:-/etc/w1700k/hub.conf}
+NET_CONF=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
+RUN=${W1700K_MESH_RUN:-/run/w1700k-mesh}
+NET_STATE=${W1700K_NET_STATE:-/run/w1700k-net/state.json}
+RADIO_STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
+HOLD=$RUN/hold
+DAEMON=w1700k-meshd
+SELF=${W1700K_MESH_SCRIPT:-/usr/sbin/w1700k-mesh}
+
+say() { echo "w1700k-mesh: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+conf_get() {
+	file=$1
+	var=$2
+	def=$3
+	if [ -r "$file" ]; then
+		val=$(sh -c '. "$1" >/dev/null 2>&1; eval "printf \"%s\" \"\${$2:-}\""' _ "$file" "$var" 2>/dev/null)
+		if [ -n "$val" ]; then
+			printf '%s' "$val"
+			return
+		fi
+	fi
+	printf '%s' "$def"
+}
+
+settings() {
+	MESH_ENABLE=$(conf_get "$CONF" MESH_ENABLE 1)
+	MESH_TRUST=$(conf_get "$CONF" MESH_TRUST paired)
+	MESH_UDP_PORT=$(conf_get "$CONF" MESH_UDP_PORT 57030)
+	MESH_MCAST_ADDR=$(conf_get "$CONF" MESH_MCAST_ADDR 239.77.0.1)
+	MESH_HTTP_PORT=$(conf_get "$CONF" MESH_HTTP_PORT 57024)
+	MESH_ALIAS=$(conf_get "$CONF" MESH_ALIAS "$(conf_get "$NET_CONF" MDNS_HOSTNAME w1700k)")
+	MESH_PRIO=$(conf_get "$CONF" MESH_PRIO 100)
+	MESH_BEACON_MS=$(conf_get "$CONF" MESH_BEACON_MS 2000)
+	MESH_LEASE_MS=$(conf_get "$CONF" MESH_LEASE_MS 6000)
+	MESH_PEERS=$(conf_get "$CONF" MESH_PEERS "")
+	MESH_EXTRA=$(conf_get "$CONF" MESH_EXTRA "")
+	hub_port=$(conf_get "$HUB_CONF" HUB_PORT 80)
+}
+
+arguments() {
+	settings
+	printf '%s\n' \
+		--conf "$CONF" \
+		--run-dir "$RUN" \
+		--net-state "$NET_STATE" \
+		--radio-state "$RADIO_STATE" \
+		--role-script "$SELF" \
+		--hub-port "$hub_port" \
+		--alias "$MESH_ALIAS" \
+		--trust "$MESH_TRUST" \
+		--udp-port "$MESH_UDP_PORT" \
+		--mcast-addr "$MESH_MCAST_ADDR" \
+		--http-port "$MESH_HTTP_PORT" \
+		--prio "$MESH_PRIO" \
+		--beacon-ms "$MESH_BEACON_MS" \
+		--lease-ms "$MESH_LEASE_MS"
+	if [ -n "$MESH_PEERS" ]; then
+		printf '%s\n' --peers "$MESH_PEERS"
+	fi
+	if [ -n "$MESH_EXTRA" ]; then
+		set -f
+		# shellcheck disable=SC2086  # MESH_EXTRA is words
+		printf '%s\n' $MESH_EXTRA
+		set +f
+	fi
+}
+
+running() { pidof "$DAEMON" >/dev/null 2>&1; }
+
+load_durable_key() {
+	[ -r "$RUN/mesh.key" ] && return 0
+	if [ -r /durable/w1700k/mesh.key ]; then
+		umask 077
+		cp /durable/w1700k/mesh.key "$RUN/mesh.key" 2>/dev/null || true
+		return 0
+	fi
+	if [ -x /usr/sbin/durable-run ] && [ -d /sys/class/mtd ]; then
+		umask 077
+		/usr/sbin/durable-run sh -c '[ -r /durable/w1700k/mesh.key ] && cp /durable/w1700k/mesh.key "$1"' _ "$RUN/mesh.key" >/dev/null 2>&1 || true
+	fi
+}
+
+save_key() {
+	[ -r "$RUN/mesh.key" ] || die "no runtime key at $RUN/mesh.key"
+	[ -x /usr/sbin/durable-run ] || die "durable-run not available"
+	/usr/sbin/durable-run sh -c 'umask 077; mkdir -p /durable/w1700k && cp "$1" /durable/w1700k/mesh.key && chmod 600 /durable/w1700k/mesh.key' _ "$RUN/mesh.key"
+}
+
+run_ctl() {
+	svc=$1
+	act=$2
+	bin="/usr/sbin/w1700k-$svc"
+	[ -x "$bin" ] && "$bin" "$act" >/dev/null 2>&1 || true
+}
+
+apply_role() {
+	role=${1:-}
+	case "$role" in
+	idle)
+		for s in sniffer sigwatch droneid spectrum elrs esb esb-video radar sdr; do
+			run_ctl "$s" stop
+		done
+		;;
+	sniffer+sigwatch)
+		run_ctl sniffer start
+		run_ctl sigwatch start
+		;;
+	sniffer|sigwatch|droneid|spectrum|elrs|esb|esb-video|radar|sdr|gpsview)
+		run_ctl "$role" start
+		;;
+	*)
+		die "unknown role: $role"
+		;;
+	esac
+}
+
+run() {
+	settings
+	mkdir -p "$RUN"
+	if [ -e "$HOLD" ] || { [ "$MESH_ENABLE" != 1 ] && [ ! -e "$RUN/wanted" ]; }; then
+		exec sleep 5
+	fi
+	load_durable_key
+	set --
+	while IFS= read -r argument; do
+		set -- "$@" "$argument"
+	done <<LIST
+$(arguments)
+LIST
+	exec "$DAEMON" "$@"
+}
+
+stop() {
+	mkdir -p "$RUN"
+	: > "$HOLD"
+	rm -f "$RUN/wanted"
+	n=0
+	while pids=$(pidof "$DAEMON"); do
+		if [ "$n" -eq 0 ] || [ "$n" -eq 25 ]; then
+			kill -TERM $pids 2>/dev/null || true
+		elif [ "$n" -ge 50 ]; then
+			kill -KILL $pids 2>/dev/null || true
+		fi
+		[ "$n" -lt 80 ] || die "$DAEMON does not end"
+		sleep 0.1
+		n=$((n + 1))
+	done
+	rm -f "$RUN/leader.state"
+	return 0
+}
+
+start() {
+	mkdir -p "$RUN"
+	: > "$RUN/wanted"
+	rm -f "$HOLD"
+}
+
+status() {
+	if running && [ -r "$RUN/state.json" ]; then
+		cat "$RUN/state.json"
+		return 0
+	elif [ -e "$HOLD" ]; then
+		echo '{"state":"stopped"}'
+		return 1
+	else
+		echo '{"state":"not running"}'
+		return 1
+	fi
+}
+
+case ${1:-} in
+run) run ;;
+start) start ;;
+stop) stop ;;
+status) status ;;
+args) arguments ;;
+apply-role) apply_role "${2:-}" ;;
+save-key) save_key ;;
+*)
+	echo "usage: w1700k-mesh run|start|stop|status|args|apply-role|save-key" >&2
+	exit 2
+	;;
+esac

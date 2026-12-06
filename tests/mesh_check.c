@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Pure C11 unit tests for w1700k-meshd (T3-01):
+ *   1. FIPS 180-4 SHA-256 & RFC 4231 HMAC-SHA256 standard test vectors
+ *   2. Constant-time compare & hex encode/decode
+ *   3. Sliding 64-packet replay window (monotonic, out-of-order, duplicate, stale)
+ *   4. Wire beacon & control encode/decode, HMAC verification, tamper rejection
+ *   5. Trust mode gating (paired rejects unauthenticated; open strictly 10.77.0.0/24)
+ *   6. Deterministic leader election, split-brain tie-breaking, lease failover, step-down
+ *   7. RF role partitioning & single-radio assignment dispatch
+ *   8. Atomic leader.state output verified directly against w1700k-netd's parser!
+ */
+#include "mesh.h"
+#include "netd.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void assert_hex_eq(const uint8_t *got, size_t len, const char *expected_hex, const char *label)
+{
+	char hex[129];
+
+	assert(len * 2 < sizeof(hex));
+	mesh_hex_encode(got, len, hex, sizeof(hex));
+	if (strcmp(hex, expected_hex) != 0) {
+		fprintf(stderr, "FAIL %s:\n  got: %s\n  exp: %s\n", label, hex, expected_hex);
+		exit(1);
+	}
+}
+
+static void test_sha256_and_hmac_vectors(void)
+{
+	uint8_t out[32];
+
+	/* FIPS 180-4 SHA-256("") */
+	mesh_sha256((const uint8_t *)"", 0, out);
+	assert_hex_eq(out, 32,
+		      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		      "sha256_empty");
+
+	/* FIPS 180-4 SHA-256("abc") */
+	mesh_sha256((const uint8_t *)"abc", 3, out);
+	assert_hex_eq(out, 32,
+		      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+		      "sha256_abc");
+
+	/* RFC 4231 Test Case 1: Key = 20 x 0x0b, Data = "Hi There" */
+	uint8_t k1[20];
+
+	memset(k1, 0x0b, sizeof(k1));
+	mesh_hmac_sha256(k1, sizeof(k1), (const uint8_t *)"Hi There", 8, out);
+	assert_hex_eq(out, 32,
+		      "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+		      "rfc4231_tc1");
+
+	/* RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?" */
+	const char *d2 = "what do ya want for nothing?";
+
+	mesh_hmac_sha256((const uint8_t *)"Jefe", 4, (const uint8_t *)d2, strlen(d2), out);
+	assert_hex_eq(out, 32,
+		      "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+		      "rfc4231_tc2");
+
+	/* RFC 4231 Test Case 6: Key > 64 bytes (131 x 0xaa) */
+	uint8_t k6[131];
+	const char *d6 = "Test Using Larger Than Block-Size Key - Hash Key First";
+
+	memset(k6, 0xaa, sizeof(k6));
+	mesh_hmac_sha256(k6, sizeof(k6), (const uint8_t *)d6, strlen(d6), out);
+	assert_hex_eq(out, 32,
+		      "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+		      "rfc4231_tc6");
+
+	/* Constant-time compare */
+	uint8_t a[32], b[32];
+
+	memset(a, 0x5a, sizeof(a));
+	memcpy(b, a, sizeof(b));
+	assert(mesh_ct_memcmp(a, b, 32) == 0);
+	b[31] ^= 0x01;
+	assert(mesh_ct_memcmp(a, b, 32) != 0);
+	b[31] ^= 0x01;
+	b[0] ^= 0x80;
+	assert(mesh_ct_memcmp(a, b, 32) != 0);
+
+	/* Hex decode validation */
+	uint8_t decoded[32];
+
+	assert(mesh_hex_decode("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+			       decoded, 32) == 0);
+	assert(decoded[0] == 0x00 && decoded[15] == 0xff && decoded[31] == 0xff);
+	assert(mesh_hex_decode("short", decoded, 32) != 0);
+	assert(mesh_hex_decode("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+			       decoded, 32) != 0);
+}
+
+static void test_replay_window(void)
+{
+	struct mesh_replay_win w;
+
+	memset(&w, 0, sizeof(w));
+	assert(mesh_replay_check(&w, 0) != 0);   /* seq 0 always rejected */
+	assert(mesh_replay_check(&w, 10) == 0);
+	assert(mesh_replay_check(&w, 10) != 0);  /* exact duplicate rejected */
+	assert(mesh_replay_check(&w, 12) == 0);
+	assert(mesh_replay_check(&w, 11) == 0);  /* out-of-order within window accepted once */
+	assert(mesh_replay_check(&w, 11) != 0);  /* duplicate out-of-order rejected */
+	assert(mesh_replay_check(&w, 100) == 0); /* jump > 64 resets window cleanly */
+	assert(mesh_replay_check(&w, 36) != 0);  /* 100 - 36 = 64 -> outside window, rejected */
+	assert(mesh_replay_check(&w, 37) == 0);  /* 100 - 37 = 63 -> edge of window, accepted */
+	assert(mesh_replay_check(&w, 37) != 0);  /* duplicate edge rejected */
+}
+
+static void test_wire_encode_decode_and_hmac(void)
+{
+	uint8_t key[MESH_KEY_LEN], wrong_key[MESH_KEY_LEN];
+
+	for (size_t i = 0; i < MESH_KEY_LEN; i++) {
+		key[i] = (uint8_t)(0x10 + i);
+		wrong_key[i] = (uint8_t)(0x90 + i);
+	}
+
+	struct mesh_packet tx;
+
+	memset(&tx, 0, sizeof(tx));
+	tx.msg_type = MESH_MSG_BEACON;
+	tx.flags = MESH_FLAG_IS_LEADER;
+	snprintf(tx.node_id, sizeof(tx.node_id), "a1b2");
+	tx.mac[0] = 0x02; tx.mac[1] = 0x00; tx.mac[2] = 0x00;
+	tx.mac[3] = 0x00; tx.mac[4] = 0xa1; tx.mac[5] = 0xb2;
+	tx.http_port = 80;
+	tx.mesh_port = 57030;
+	tx.leader_prio = 100;
+	tx.advertise_ip = 0x0a4d0001u; /* 10.77.0.1 */
+	tx.epoch = 7;
+	tx.seq = 42;
+	tx.uptime_s = 1234;
+	tx.caps_mask = MESH_CAP_RX | MESH_CAP_GPS;
+	snprintf(tx.active_svc, sizeof(tx.active_svc), "sniffer");
+	snprintf(tx.assigned_role, sizeof(tx.assigned_role), "sniffer+sigwatch");
+	snprintf(tx.perm_host, sizeof(tx.perm_host), "w1700k-a1b2.local");
+
+	uint8_t wire[MESH_PACKET_SIZE];
+
+	assert(mesh_packet_encode(&tx, key, 1, wire) == 0);
+	assert(mesh_packet_verify(wire, sizeof(wire), key) == 0);
+	assert(mesh_packet_verify(wire, sizeof(wire), wrong_key) != 0);
+
+	struct mesh_packet rx;
+
+	assert(mesh_packet_decode(wire, sizeof(wire), &rx) == 0);
+	assert(strcmp(rx.node_id, "a1b2") == 0);
+	assert(rx.http_port == 80 && rx.mesh_port == 57030);
+	assert(rx.advertise_ip == 0x0a4d0001u);
+	assert(rx.epoch == 7 && rx.seq == 42 && rx.uptime_s == 1234);
+	assert(strcmp(rx.active_svc, "sniffer") == 0);
+	assert(strcmp(rx.assigned_role, "sniffer+sigwatch") == 0);
+	assert(strcmp(rx.perm_host, "w1700k-a1b2.local") == 0);
+
+	/* Flip 1 bit in payload -> HMAC must fail */
+	wire[45] ^= 0x01;
+	assert(mesh_packet_verify(wire, sizeof(wire), key) != 0);
+	wire[45] ^= 0x01;
+	assert(mesh_packet_verify(wire, sizeof(wire), key) == 0);
+
+	/* Truncated / bad magic rejected */
+	assert(mesh_packet_decode(wire, sizeof(wire) - 1, &rx) != 0);
+	wire[0] = 'X';
+	assert(mesh_packet_decode(wire, sizeof(wire), &rx) != 0);
+}
+
+static void test_election_failover_stepdown_and_netd_interop(void)
+{
+	uint8_t key[MESH_KEY_LEN], other_key[MESH_KEY_LEN];
+
+	memset(key, 0x42, sizeof(key));
+	memset(other_key, 0x99, sizeof(other_key));
+
+	/* Node A (lower MAC -> natural leader) and Node B (higher MAC -> follower) */
+	uint8_t mac_a[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	uint8_t mac_b[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x02 };
+	uint8_t mac_rogue[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 }; /* lower MAC, wrong key! */
+
+	struct mesh_cluster *a = calloc(1, sizeof(*a));
+	struct mesh_cluster *b = calloc(1, sizeof(*b));
+	struct mesh_cluster *rogue = calloc(1, sizeof(*rogue));
+	char *jbuf = malloc(8192);
+
+	assert(a && b && rogue && jbuf);
+
+	mesh_cluster_init(a, "0001", mac_a, "w1700k");
+	mesh_cluster_init(b, "0002", mac_b, "w1700k");
+	mesh_cluster_init(rogue, "0000", mac_rogue, "w1700k");
+
+	a->own_ip = 0x0a4d0001u;
+	b->own_ip = 0x0a4d0064u;
+	rogue->own_ip = 0xc0a80150u; /* 192.168.1.80 */
+
+	mesh_cluster_set_key(a, key);
+	mesh_cluster_set_key(b, key);
+	mesh_cluster_set_key(rogue, other_key);
+
+	/* Standalone: both initially elect themselves cleanly */
+	assert(a->is_leader == 1 && a->lease_valid == 1);
+	assert(b->is_leader == 1 && b->lease_valid == 1);
+
+	uint64_t t = 1000;
+	struct mesh_packet pkt;
+	uint8_t wire[MESH_PACKET_SIZE];
+
+	/* Rogue with wrong key CANNOT steal leadership despite lower MAC! */
+	mesh_cluster_build_beacon(rogue, t, &pkt);
+	assert(mesh_packet_encode(&pkt, other_key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), rogue->own_ip, 57030, t, NULL, NULL) == 0);
+	assert(a->is_leader == 1 && strcmp(a->leader_id, "0001") == 0);
+	/* Even in OPEN trust mode, non-10.77.0.0/24 IP MUST be rejected */
+	a->trust_mode = MESH_TRUST_OPEN;
+	mesh_cluster_build_beacon(rogue, t + 100, &pkt);
+	assert(mesh_packet_encode(&pkt, other_key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), rogue->own_ip, 57030, t + 100, NULL, NULL) == 0);
+	assert(a->is_leader == 1);
+	a->trust_mode = MESH_TRUST_PAIRED;
+
+	/* Rogue cannot inject ROLE_ASSIGN without valid HMAC */
+	assert(mesh_cluster_build_role_assign(rogue, "0001", "droneid", &pkt) == 0);
+	assert(mesh_packet_encode(&pkt, other_key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), rogue->own_ip, 57030, t + 200, NULL, NULL) == -1);
+	assert(a->pending_role_apply == 0);
+
+	/* Node A and Node B exchange authenticated beacons -> A wins (lowest MAC) */
+	mesh_cluster_build_beacon(a, t + 300, &pkt);
+	assert(mesh_packet_encode(&pkt, key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 300, NULL, NULL) == 1);
+	/* Exact replay of A's beacon rejected on B */
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 301, NULL, NULL) == -1);
+
+	mesh_cluster_build_beacon(b, t + 350, &pkt);
+	assert(mesh_packet_encode(&pkt, key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), b->own_ip, 57030, t + 350, NULL, NULL) == 1);
+
+	assert(a->is_leader == 1 && a->lease_valid == 1 && strcmp(a->leader_id, "0001") == 0);
+	assert(b->is_leader == 0 && b->lease_valid == 0 && strcmp(b->leader_id, "0001") == 0);
+
+	/* Verify leader.state output matches w1700k-netd's exact parser! */
+	char lstate_a[256], lstate_b[256];
+	struct netd_mdns_ctx mdns_a, mdns_b;
+
+	netd_mdns_init(&mdns_a, "w1700k", mac_a, 1);
+	netd_mdns_init(&mdns_b, "w1700k", mac_b, 1);
+
+	assert(mesh_cluster_format_leader_state(a, lstate_a, sizeof(lstate_a)) > 0);
+	assert(mesh_cluster_format_leader_state(b, lstate_b, sizeof(lstate_b)) > 0);
+
+	struct netd_leader_state ls_a, ls_b;
+
+	assert(netd_mdns_parse_leader_str(lstate_a, "w1700k", &ls_a) == 0);
+	assert(netd_mdns_parse_leader_str(lstate_b, "w1700k", &ls_b) == 0);
+	assert(ls_a.mesh_active == 1 && ls_a.is_leader == 1 && ls_a.epoch == a->epoch);
+	assert(ls_b.mesh_active == 1 && ls_b.is_leader == 0);
+
+	/* Apply follower state to mdns_b -> triggers 2x Goodbye TTL=0 */
+	assert(netd_mdns_apply_leader(&mdns_b, &ls_b, t + 400) == -1);
+	assert(mdns_b.goodbye_remaining == 2 && mdns_b.leader.is_leader == 0);
+
+	/* Test Role Partitioning: leader A partitions counter-uas -> A=sniffer+sigwatch, B=droneid */
+	int assigned = mesh_cluster_partition_preset(a, "counter-uas", t + 500);
+
+	assert(assigned == 2);
+	assert(strcmp(a->assigned_role, "sniffer+sigwatch") == 0);
+	assert(a->pending_role_apply == 1);
+
+	struct mesh_packet role_pkt, ack_pkt;
+	uint32_t dst_ip = 0;
+	uint16_t dst_port = 0;
+	int want_ack = 0;
+
+	assert(mesh_cluster_assign_role(a, "0002", "droneid", t + 550, &role_pkt, &dst_ip, &dst_port) == 1);
+	assert(dst_ip == b->own_ip);
+	assert(mesh_packet_encode(&role_pkt, key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 560, &want_ack, &ack_pkt) == 1);
+	assert(want_ack == 1 && b->pending_role_apply == 1 && strcmp(b->assigned_role, "droneid") == 0);
+
+	/* Graceful step-down on A -> B immediately takes over with epoch + 1! */
+	uint64_t old_epoch = b->epoch;
+	struct mesh_packet sd;
+
+	mesh_cluster_build_stepdown(a, &sd);
+	mesh_cluster_stepdown(a, t + 600);
+	assert(a->is_leader == 0 && a->lease_valid == 0);
+	assert(mesh_packet_encode(&sd, key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 610, NULL, NULL) == 1);
+	assert(b->is_leader == 1 && b->lease_valid == 1 && b->epoch == old_epoch + 1);
+
+	/* Atomic file write + netd_mdns_load_leader_file integration */
+	char tmp_path[128];
+
+	snprintf(tmp_path, sizeof(tmp_path), "/tmp/w1700k-mesh-check-%ld.state", (long)getpid());
+	assert(mesh_cluster_write_leader_state_atomic(b, tmp_path) == 0);
+	/* B transitioned from follower -> leader -> netd schedules 3x Cache-Flush takeover burst! */
+	assert(netd_mdns_load_leader_file(&mdns_b, tmp_path, t + 620) == 1);
+	assert(mdns_b.leader.is_leader == 1 && mdns_b.announce_remaining == 3);
+	unlink(tmp_path);
+
+	/* Hard crash failover: B goes silent past lease_ms -> A's stepdown expires & A takes back over */
+	uint64_t t_failover = t + 600 + a->stepdown_hold_ms + a->lease_ms + 100;
+
+	assert(mesh_cluster_elect(a, t_failover) == 1);
+	assert(a->is_leader == 1 && a->lease_valid == 1);
+
+	/* State JSON formatting check (no raw key leak!) */
+	int jlen = mesh_cluster_format_state_json(a, t_failover, jbuf, 8192);
+
+	assert(jlen > 0);
+	assert(strstr(jbuf, "\"is_leader\":true") != NULL);
+	assert(strstr(jbuf, "\"floating_host\":\"w1700k.local\"") != NULL);
+	assert(strstr(jbuf, "42424242424242424242424242424242") == NULL); /* key must never leak */
+	free(jbuf);
+	free(rogue);
+	free(b);
+	free(a);
+}
+
+int main(void)
+{
+	test_sha256_and_hmac_vectors();
+	test_replay_window();
+	test_wire_encode_decode_and_hmac();
+	test_election_failover_stepdown_and_netd_interop();
+	puts("ALL mesh_check C tests passed!");
+	return 0;
+}

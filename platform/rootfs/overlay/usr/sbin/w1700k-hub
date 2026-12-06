@@ -21,7 +21,9 @@ SPECTRUM_CONF=${W1700K_SPECTRUM_CONF:-/etc/w1700k/spectrum.conf}
 RADAR_CONF=${W1700K_RADAR_CONF:-/etc/w1700k/radar.conf}
 SDR_CONF=${W1700K_SDR_CONF:-/etc/w1700k/sdr.conf}
 TX_CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
+MESH_CONF=${W1700K_MESH_CONF:-/etc/w1700k/mesh.conf}
 RUN=${W1700K_HUB_RUN:-/run/w1700k-hub}
+MESH_RUN=${W1700K_MESH_RUN:-/run/w1700k-mesh}
 STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
 SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
 SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
@@ -87,12 +89,14 @@ settings() {
 	sdr_port=$(conf_get "$SDR_CONF" SDR_PORT 7700)
 	tx_iq_port=$(conf_get "$TX_CONF" TX_IQ_PORT 7701)
 	tx_ctl_port=$(conf_get "$TX_CONF" TX_CTL_PORT 7702)
+	mesh_port=$(conf_get "$MESH_CONF" MESH_HTTP_PORT 57024)
 }
 
 arguments() {
 	settings
 	printf '%s\n' --listen "$listen" --port "$HUB_PORT" \
 		--state "$STATE" --status "$RUN/status.json" \
+		--mesh-state "$MESH_RUN/state.json" --mesh-port "$mesh_port" \
 		--sniffer-script "$SNIFFER" --sniffer-run "$SNIFFER_RUN" --sniffer-port "$sniffer_port" \
 		--sigwatch-script "$SIGWATCH" --sigwatch-run "$SIGWATCH_RUN" --sigwatch-port "$sigwatch_port" \
 		--gpsview-script "$GPSVIEW" --gpsview-run "$GPSVIEW_RUN" --gpsview-port "$gpsview_port" --gpsview-raw-port "$gpsview_raw_port" \

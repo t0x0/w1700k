@@ -57,6 +57,7 @@ DRONEID = ROOT / 'services/droneid/build/unit/w1700k-droneidd'
 HUB = ROOT / 'services/hub/build/unit/w1700k-hubd'
 SDRD = ROOT / 'services/hub/build/unit/w1700k-sdrd'
 NETD = ROOT / 'services/netd/build/unit/w1700k-netd'
+MESH = ROOT / 'services/mesh/build/unit/w1700k-meshd'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
 # Overlay files and inittab line included only when building the --with-tx path.
 TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
@@ -290,6 +291,7 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             ('hub', HUB),
             ('sdr', SDRD),
             ('netd', NETD),
+            ('mesh', MESH),
         ]
         if with_tx:
             service_bins.append(('tx', TX))

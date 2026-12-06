@@ -162,6 +162,14 @@ def netd():
     return ROOT / 'services/netd/build/unit/w1700k-netd'
 
 
+def mesh():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/mesh/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the mesh daemon did not build')
+    return ROOT / 'services/mesh/build/unit/w1700k-meshd'
+
+
 def tx():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -170,7 +178,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 TARGET_TO_STEP = {'esb-video': 'esb_video'}

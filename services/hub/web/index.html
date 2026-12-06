@@ -55,6 +55,22 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .toast.show{display:block}
 .toast.ok{border-color:var(--ok);color:var(--ok)}
 .toast.bad{border-color:var(--bad);color:var(--bad)}
+.mesh-banner{display:none;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#1c1911;border:1px solid var(--warn);border-radius:8px;padding:9px 14px;font-size:12px;color:var(--warn)}
+.mesh-banner.show{display:flex}
+.mesh-banner a{color:var(--acc);text-decoration:underline}
+.fleet-panel{display:flex;flex-direction:column;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:14px}
+.fleet-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.fleet-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.fleet-nodes{display:grid;gap:8px}
+.node-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:8px 10px}
+.node-row.is-leader{border-color:var(--acc)}
+.node-info{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.node-ctrls{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.node-ctrls select,.pair-bar input{background:#161b22;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 7px;font:inherit;font-size:12px}
+.pair-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:8px 10px;font-size:12px}
+.pair-bar input{min-width:260px;flex:1}
+.token-box{display:none;align-items:center;justify-content:space-between;gap:8px;background:#090c10;border:1px solid var(--acc);border-radius:5px;padding:6px 9px;font-size:11px;word-break:break-all}
+.token-box.show{display:flex}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -71,6 +87,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <span id="hub-gps" class="pill dim">GPS: —</span>
     <span id="hub-ble" class="pill dim">BLE: —</span>
     <span id="hub-net" class="pill dim" title="Active network interfaces and mDNS hostname">NET: —</span>
+    <span id="hub-mesh" class="pill dim" title="Multi-unit cluster mesh status">MESH: —</span>
   </div>
   <div class="brand">
     <button id="btn-refresh">Refresh</button>
@@ -79,6 +96,8 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
 </header>
 <main>
   <div id="toast" class="toast"></div>
+  <div id="failover-banner" class="mesh-banner"></div>
+  <div id="follower-banner" class="mesh-banner"></div>
   <div class="banner">
     <div>
       <strong id="banner-title">Radio status</strong>
@@ -86,6 +105,34 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     </div>
     <span id="banner-host" class="dim"></span>
   </div>
+  <section id="fleet-panel" class="fleet-panel" style="display:none">
+    <div class="fleet-head">
+      <div class="fleet-meta">
+        <strong>Fleet Mesh</strong>
+        <span id="mesh-role-pill" class="pill dim">—</span>
+        <span id="mesh-float-pill" class="pill dim">w1700k.local</span>
+        <span id="mesh-fp-pill" class="pill dim">Key: —</span>
+      </div>
+      <div class="fleet-meta">
+        <button type="button" data-mesh-preset="counter-uas">Partition: Counter-UAS</button>
+        <button type="button" data-mesh-preset="dual-watch">Partition: Dual Watch</button>
+        <button type="button" data-mesh-preset="survey">Partition: RF Survey</button>
+        <button type="button" data-mesh-preset="idle">All Idle</button>
+        <button type="button" id="btn-mesh-stepdown" class="danger" style="display:none">Step Down Leader</button>
+      </div>
+    </div>
+    <div id="fleet-nodes" class="fleet-nodes"></div>
+    <div class="pair-bar">
+      <button type="button" id="btn-pair-show">Show Pairing Token</button>
+      <button type="button" id="btn-pair-rotate">Rotate Key</button>
+      <input type="text" id="inp-pair-token" placeholder="Paste 64-hex cluster pairing token to join leader..." autocomplete="off" spellcheck="false">
+      <button type="button" id="btn-pair-join" class="primary">Join Cluster</button>
+    </div>
+    <div id="pair-token-box" class="token-box">
+      <code id="pair-token-txt"></code>
+      <button type="button" id="btn-pair-copy">Copy Token</button>
+    </div>
+  </section>
   <div id="cards" class="grid"></div>
 </main>
 <footer>
@@ -347,7 +394,7 @@ async function doAction(service, action, extra) {
   renderDisabled(true);
   try {
     const payload = Object.assign({service, action}, extra || {});
-    const r = await fetch('/api/action', {
+    const r = await fetch('./api/action', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
@@ -792,7 +839,9 @@ function render(data) {
       rightAction = `<button type="button" class="${s.running ? 'primary' : ''}" data-act="config" data-svc="tx" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${s.running ? 'Apply Mode Live' : 'Save Mode'}</button>`;
     } else if (s.spa_port > 0) {
       const spaReady = s.running;
-      rightAction = `<a class="btn ${spaReady ? 'primary' : 'disabled'}" href="${esc(spaUrl(s.spa_port))}" target="_blank" rel="noopener">Open SPA :${s.spa_port} &#8599;</a>`;
+      const proxyHref = './svc/' + encodeURIComponent(s.id) + '/';
+      rightAction = `<a class="btn ${spaReady ? 'primary' : 'disabled'}" href="${esc(proxyHref)}" target="_blank" rel="noopener">Open SPA &#8599;</a>` +
+        `<a class="btn ${spaReady ? '' : 'disabled'}" href="${esc(spaUrl(s.spa_port))}" target="_blank" rel="noopener" title="Direct port link">:${s.spa_port}</a>`;
     } else {
       rightAction = `<span class="dim" style="font-size:11px">PCAP-over-IP stream (no separate SPA)</span>`;
     }
@@ -883,14 +932,297 @@ function render(data) {
   $('last-upd').textContent = 'Last update: ' + new Date().toLocaleTimeString();
 }
 
+const MESH_ROLES = ['idle','sniffer','sigwatch','sniffer+sigwatch','droneid','spectrum','elrs','esb','esb-video','radar','sdr','gpsview'];
+let failoverSince = 0;
+
+function validIpv4(s) {
+  return typeof s === 'string' && /^(\d{1,3}\.){3}\d{1,3}$/.test(s);
+}
+
+function peerHttpUrl(ip, port) {
+  if (!validIpv4(ip)) return '';
+  const p = Number(port) || 80;
+  return 'http://' + ip + (p === 80 ? '' : ':' + p) + '/';
+}
+
+async function meshPost(subpath, payload) {
+  try {
+    const r = await fetch('./api/mesh/' + subpath, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload || {}),
+    });
+    const raw = await r.text();
+    let d = null;
+    try { d = JSON.parse(raw); } catch (_) {}
+    if (r.ok && d && d.ok !== false) return d;
+    showToast('Mesh ' + subpath + ' failed: ' + ((d && d.error) || raw.trim() || ('HTTP ' + r.status)), false);
+    return null;
+  } catch (e) {
+    showToast('Mesh request failed: ' + e, false);
+    return null;
+  }
+}
+
+function renderFleet(mesh) {
+  const pill = $('hub-mesh');
+  const panel = $('fleet-panel');
+  const fbanner = $('follower-banner');
+  if (!mesh || !mesh.self) {
+    if (pill) { pill.textContent = 'MESH: standalone'; pill.className = 'pill dim'; }
+    if (panel) panel.style.display = 'none';
+    if (fbanner) { fbanner.className = 'mesh-banner'; fbanner.textContent = ''; }
+    return;
+  }
+
+  try {
+    const cache = [];
+    if (mesh.leader && validIpv4(mesh.leader.ip)) cache.push({id: mesh.leader.node_id, ip: mesh.leader.ip, port: mesh.leader.http_port || 80});
+    if (Array.isArray(mesh.peers)) {
+      for (const p of mesh.peers) {
+        if (p && p.paired && validIpv4(p.ip)) cache.push({id: p.node_id, ip: p.ip, port: p.http_port || 80});
+      }
+    }
+    sessionStorage.setItem('w1700k_mesh_peers', JSON.stringify(cache));
+  } catch (_) {}
+
+  const csize = Number(mesh.cluster_size) || 1;
+  const fhost = String(mesh.floating_host || 'w1700k.local');
+  if (pill) {
+    if (mesh.is_leader) {
+      pill.textContent = csize > 1 ? ('MESH: Leader (' + csize + ' nodes)') : 'MESH: Leader (standalone)';
+      pill.className = 'pill ok';
+    } else {
+      const lid = (mesh.leader && mesh.leader.node_id) ? mesh.leader.node_id : '?';
+      pill.textContent = 'MESH: Follower -> ' + lid;
+      pill.className = 'pill warn';
+    }
+    pill.title = 'Floating: ' + fhost + ' · epoch ' + (mesh.epoch ?? 0) + ' · trust=' + (mesh.trust_mode || 'paired');
+  }
+
+  if (fbanner) {
+    fbanner.textContent = '';
+    if (!mesh.is_leader && mesh.leader && validIpv4(mesh.leader.ip)) {
+      fbanner.className = 'mesh-banner show';
+      const msg = document.createElement('span');
+      msg.textContent = 'Cluster Leader: ' + fhost + ' (' + mesh.leader.ip + ') ';
+      const lnk = document.createElement('a');
+      lnk.href = peerHttpUrl(mesh.leader.ip, mesh.leader.http_port);
+      lnk.textContent = 'Open Fleet View ->';
+      msg.appendChild(lnk);
+      fbanner.appendChild(msg);
+    } else {
+      fbanner.className = 'mesh-banner';
+    }
+  }
+
+  if (!panel) return;
+  panel.style.display = 'flex';
+  const rolePill = $('mesh-role-pill');
+  rolePill.textContent = mesh.is_leader ? ('LEADER · epoch ' + (mesh.epoch ?? 0)) : ('FOLLOWER · leader ' + ((mesh.leader && mesh.leader.node_id) || '?'));
+  rolePill.className = mesh.is_leader ? 'pill ok' : 'pill warn';
+  $('mesh-float-pill').textContent = fhost + (mesh.is_leader ? ' (active)' : '');
+  $('mesh-float-pill').className = mesh.is_leader ? 'pill ok' : 'pill dim';
+  $('mesh-fp-pill').textContent = 'HMAC Key: ' + (mesh.key_fingerprint || 'none') + ' · ' + (mesh.trust_mode || 'paired');
+
+  const sdBtn = $('btn-mesh-stepdown');
+  if (sdBtn) sdBtn.style.display = (mesh.is_leader && csize > 1) ? 'inline-flex' : 'none';
+
+  // Avoid clobbering active dropdown/input focus in fleet panel
+  const activeEl = document.activeElement;
+  if (activeEl && panel.contains(activeEl) && (activeEl.tagName === 'SELECT' || activeEl.tagName === 'INPUT')) {
+    return;
+  }
+
+  const list = $('fleet-nodes');
+  list.textContent = '';
+
+  const allNodes = [];
+  allNodes.push(Object.assign({is_self: true, paired: true, online: true}, mesh.self));
+  if (Array.isArray(mesh.peers)) {
+    for (const p of mesh.peers) allNodes.push(Object.assign({is_self: false}, p));
+  }
+
+  for (const n of allNodes) {
+    const row = document.createElement('div');
+    row.className = 'node-row' + (n.is_leader ? ' is-leader' : '');
+
+    const info = document.createElement('div');
+    info.className = 'node-info';
+
+    const title = document.createElement('strong');
+    title.textContent = (n.node_id || '?') + (n.is_self ? ' (this unit)' : '');
+    info.appendChild(title);
+
+    const badge = document.createElement('span');
+    if (n.is_leader) {
+      badge.className = 'pill ok';
+      badge.textContent = 'LEADER · ' + fhost;
+    } else if (!n.paired) {
+      badge.className = 'pill warn';
+      badge.textContent = 'UNPAIRED';
+    } else if (!n.online) {
+      badge.className = 'pill bad';
+      badge.textContent = 'OFFLINE';
+    } else {
+      badge.className = 'pill ok';
+      badge.textContent = 'PAIRED';
+    }
+    info.appendChild(badge);
+
+    const hostTag = document.createElement('span');
+    hostTag.className = 'dim';
+    const ipPart = n.ip ? (' · ' + n.ip + (n.http_port && n.http_port !== 80 ? (':' + n.http_port) : '')) : '';
+    hostTag.textContent = (n.perm_host || '') + ipPart;
+    info.appendChild(hostTag);
+
+    const svcPill = document.createElement('span');
+    svcPill.className = 'pill dim';
+    svcPill.textContent = 'RF: ' + (n.active_service || 'idle') + (n.assigned_role && n.assigned_role !== n.active_service ? (' -> ' + n.assigned_role) : '');
+    info.appendChild(svcPill);
+
+    row.appendChild(info);
+
+    const ctrls = document.createElement('div');
+    ctrls.className = 'node-ctrls';
+
+    if (n.paired && n.online) {
+      const sel = document.createElement('select');
+      for (const r of MESH_ROLES) {
+        const opt = document.createElement('option');
+        opt.value = r;
+        opt.textContent = r;
+        if ((n.assigned_role || n.active_service || 'idle') === r) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      const applyBtn = document.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.textContent = 'Set Role';
+      applyBtn.addEventListener('click', async () => {
+        const res = await meshPost('role', {node_id: n.node_id, role: sel.value});
+        if (res) {
+          showToast('Assigned role ' + sel.value + ' to ' + n.node_id, true);
+          poll();
+        }
+      });
+      ctrls.appendChild(sel);
+      ctrls.appendChild(applyBtn);
+
+      if (!n.is_self && /^[A-Za-z0-9_-]{1,15}$/.test(String(n.node_id || ''))) {
+        const openPeer = document.createElement('a');
+        openPeer.className = 'btn primary';
+        openPeer.href = './peer/' + encodeURIComponent(n.node_id) + '/';
+        openPeer.target = '_blank';
+        openPeer.rel = 'noopener';
+        openPeer.textContent = 'Open Peer Hub';
+        ctrls.appendChild(openPeer);
+      }
+    }
+    row.appendChild(ctrls);
+    list.appendChild(row);
+  }
+}
+
+function renderFailoverBanner() {
+  const fb = $('failover-banner');
+  if (!fb) return;
+  if (!failoverSince) {
+    fb.className = 'mesh-banner';
+    fb.textContent = '';
+    return;
+  }
+  const elapsed = (Date.now() - failoverSince) / 1000;
+  if (elapsed < 5) return;
+  fb.className = 'mesh-banner show';
+  fb.textContent = '';
+  const msg = document.createElement('span');
+  msg.textContent = 'Leader failover — reconnecting to ' + unitHost() + ' (' + Math.round(elapsed) + 's)...';
+  fb.appendChild(msg);
+  if (elapsed >= 10) {
+    try {
+      const peers = JSON.parse(sessionStorage.getItem('w1700k_mesh_peers') || '[]');
+      if (Array.isArray(peers) && peers.length > 0) {
+        const wrap = document.createElement('span');
+        wrap.textContent = 'Fallback peers: ';
+        for (const p of peers) {
+          const href = peerHttpUrl(p.ip, p.port);
+          if (!href) continue;
+          const a = document.createElement('a');
+          a.href = href;
+          a.textContent = (p.id || p.ip) + ' (' + p.ip + ')';
+          a.style.marginLeft = '8px';
+          wrap.appendChild(a);
+        }
+        fb.appendChild(wrap);
+      }
+    } catch (_) {}
+  }
+}
+
+document.querySelectorAll('button[data-mesh-preset]').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const preset = btn.dataset.meshPreset;
+    const res = await meshPost('partition', {preset});
+    if (res) {
+      showToast('Applied fleet partition "' + preset + '" across ' + (res.assigned || 1) + ' node(s)', true);
+      poll();
+    }
+  });
+});
+
+if ($('btn-mesh-stepdown')) {
+  $('btn-mesh-stepdown').addEventListener('click', async () => {
+    const res = await meshPost('stepdown', {});
+    if (res) {
+      showToast('Leader stepped down — failover handover initiated', true);
+      poll();
+    }
+  });
+}
+
+async function fetchPairToken(rotate) {
+  const res = await meshPost('pair/token', {rotate: !!rotate});
+  if (res && res.token) {
+    $('pair-token-txt').textContent = res.token;
+    $('pair-token-box').className = 'token-box show';
+    showToast(rotate ? 'Rotated cluster HMAC key (re-pair peers with new token)' : 'Cluster pairing token ready', true);
+    poll();
+  }
+}
+
+if ($('btn-pair-show')) $('btn-pair-show').addEventListener('click', () => fetchPairToken(false));
+if ($('btn-pair-rotate')) $('btn-pair-rotate').addEventListener('click', () => fetchPairToken(true));
+if ($('btn-pair-copy')) $('btn-pair-copy').addEventListener('click', () => copyText($('pair-token-txt').textContent, $('btn-pair-copy')));
+if ($('btn-pair-join')) {
+  $('btn-pair-join').addEventListener('click', async () => {
+    const tok = ($('inp-pair-token').value || '').trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(tok)) {
+      showToast('Pairing token must be exactly 64 hex characters', false);
+      return;
+    }
+    const res = await meshPost('pair/join', {token: tok});
+    if (res) {
+      $('inp-pair-token').value = '';
+      showToast('Joined cluster (key fingerprint ' + (res.fingerprint || '') + ')', true);
+      poll();
+    }
+  });
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
   try {
-    const r = await fetch('/api/services', {cache: 'no-store'});
+    const r = await fetch('./api/services', {cache: 'no-store'});
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    render(await r.json());
+    const data = await r.json();
+    failoverSince = 0;
+    renderFailoverBanner();
+    renderFleet(data.mesh || null);
+    render(data);
   } catch (e) {
+    if (!failoverSince) failoverSince = Date.now();
+    renderFailoverBanner();
     $('hub-radio').textContent = 'hub offline';
     $('hub-radio').className = 'pill bad';
   } finally {

@@ -6,6 +6,7 @@ All on-unit user-space services live under [`services/`](../services/) and share
 | --- | --- | --- | --- | --- | --- |
 | **Control Hub** | [`services/hub/`](../services/hub/) | `w1700k-hubd` | `w1700k-hub` / `hub.conf` | `http://w1700k.local/` / `0.0.0.0:80` | Enabled |
 | **Network Supervisor** | [`services/netd/`](../services/netd/) | `w1700k-netd` | `inittab` / `network.conf` | `mDNS :5353`, `LLMNR :5355`, `/run/w1700k-net/state.json` | Enabled |
+| **Multi-Unit Mesh** | [`services/mesh/`](../services/mesh/) | `w1700k-meshd` | `w1700k-mesh` / `mesh.conf` | `UDP 239.77.0.1:57030`, `127.0.0.1:57024`, `/run/w1700k-mesh/` | Enabled |
 | **Wideband SDR Stream** | [`services/hub/`](../services/hub/) | `w1700k-sdrd` | `w1700k-sdr` / `sdr.conf` | `UDP 10.77.0.10:7700` | On-demand |
 | **802.11 Wi-Fi Sniffer** | [`services/sniffer/`](../services/sniffer/) | `w1700k-sniffd` | `w1700k-sniffer` / `sniffer.conf` | `TCP@10.77.0.1:57012` | Enabled |
 | **Counter-Surveillance (SigWatch)** | [`services/sigwatch/`](../services/sigwatch/) | `w1700k-sigwatchd` | `w1700k-sigwatch` / `sigwatch.conf` | `http://10.77.0.1:57018/` | On-demand (companion to `sniffer`) |
@@ -36,7 +37,7 @@ To eliminate cross-service coupling, every shared C module and vendored library 
 
 Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
 
-- **`w1700k-hubd`** and **`w1700k-netd`** never open `/dev/w1700k-sdr` and stay running permanently. All service wrappers default blank `*_LISTEN` settings to `0.0.0.0` (wildcard bind, still honoring explicit operator overrides) so every SPA and stream stays reachable on both DHCP LAN leases and direct-attached fallback IPs (`10.77.0.1`, `192.168.1.1`). Local companions (`w1700k-sigwatch`, `w1700k-esb-video` TCP fallback) connect via `127.0.0.1`, while `w1700k-sdr` resolves the live IPv4 of `EXPORT_IF` from `/run/w1700k-net/<iface>.env`.
+- **`w1700k-hubd`**, **`w1700k-netd`**, and **`w1700k-meshd`** never open `/dev/w1700k-sdr` and stay running permanently. All service wrappers default blank `*_LISTEN` settings to `0.0.0.0` (wildcard bind, still honoring explicit operator overrides) so every SPA and stream stays reachable on both DHCP LAN leases and direct-attached fallback IPs (`10.77.0.1`, `192.168.1.1`). Local companions (`w1700k-sigwatch`, `w1700k-esb-video` TCP fallback) connect via `127.0.0.1`, while `w1700k-sdr` resolves the live IPv4 of `EXPORT_IF` from `/run/w1700k-net/<iface>.env`.
 - Starting any radio service via the Control Hub or `w1700k-<svc> start` stops the other radio services before taking `/dev/w1700k-sdr` and writes its ownership record to `/tmp/w1700k-state.json`.
 - **`w1700k-sigwatchd`** attaches as a companion to `w1700k-sniffd` over `TCP :57012` (auto-starting `sniffer` if needed), optionally reads passive BLE advertisements from the EFR32MG21 on `/dev/ttyS1`, and optionally polls Band-0 WF4 DFS/RDD radar pulses from the WM's lock-free patch-SRAM ring (`0x0090b580`) via `W1700K_SDR_CTL` without claiming the capture DMA ring.
 - **`w1700k-gpsd`** (`w1700k-gpsview`) never opens `/dev/w1700k-sdr`; it opens only `/dev/ttyS2` and re-serves a clean NMEA mirror on `127.0.0.1:57021`, so it runs simultaneously alongside any radio service without conflict.
@@ -344,13 +345,32 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
 
 ---
 
-## 14. Building & Offline Replay on Host
+## 14. Multi-Unit Mesh Coordination & Federated Hub (`services/mesh/` + `services/hub/`)
+
+`w1700k-meshd` is a single-thread `poll()` pure-C11 daemon launched via `/etc/inittab` (`::respawn:/usr/sbin/w1700k-mesh run`) that coordinates 1 to N W1700K units over LAN without opening `/dev/w1700k-sdr`:
+
+- **Zero-Config Discovery & Authenticated HMAC-SHA256 Pairing:**
+  - Broadcasts 160-byte beacons every `2 s` over link-local UDP multicast (`239.77.0.1:57030`, `TTL=1`) and optional unicast `MESH_PEERS` announcing `node_id`, permanent `w1700k-<id>.local`, Hub port, capabilities, active RF service, uptime, leader priority, and epoch.
+  - Default `MESH_TRUST=paired` enforces RFC 2104 **HMAC-SHA256** authentication (constant-time verify + 64-packet sliding replay window) using a 256-bit shared cluster key stored with `0600` permissions in `/run/w1700k-mesh/mesh.key` (loaded from `/durable/w1700k/mesh.key` or `/etc/w1700k/mesh.key`, or auto-generated via `/dev/urandom`). Unpaired nodes are visible in the Fleet UI for pairing but never trusted for election, role dispatch, or peer proxying. Opt-in `MESH_TRUST=open` is strictly gated to isolated `10.77.0.0/24` fallback subnets.
+  - Pairing via Hub UI or local API (`POST /api/mesh/pair/token` on leader -> `POST /api/mesh/pair/join` on joining unit; persist across reboots with `w1700k-mesh save-key`).
+- **Deterministic Leader Election & Floating `w1700k.local` Failover:**
+  - Elects deterministically by `(effective_priority, lowest_MAC)` across live paired peers (single-unit standalone mode elects self cleanly as epoch 1 leader with zero regressions).
+  - Atomically writes `/run/w1700k-mesh/leader.state` (`role=leader|follower`, `lease_valid=1|0`, `epoch=<N>`, `alias=w1700k`) watched by `w1700k-netd` so the elected leader automatically claims `w1700k.local` / `w1700k` with 3× RFC 6762 `Cache-Flush` takeover bursts and emits 2× `TTL=0` Goodbye packets on graceful step-down (`POST /api/mesh/stepdown`).
+- **RF Role Partitioning:**
+  - Leader dispatches signed `ROLE_ASSIGN` control messages (`POST /api/mesh/role` or 1-click presets `counter-uas`, `dual-watch`, `survey`, `idle` via `POST /api/mesh/partition`) so each unit runs a distinct RF service (`sniffer+sigwatch`, `droneid`, `elrs`, `spectrum`, `esb`, `radar`, etc.) while strictly respecting single `/dev/w1700k-sdr` ownership per unit.
+- **Federated Control Hub & Single-Origin Reverse Proxy (`services/hub/`):**
+  - `w1700k-hubd` includes a non-blocking `poll()` reverse proxy (supporting HTTP + streaming SSE) for `/svc/<id>/*` (local SPAs on `127.0.0.1:<spa_port>`), `/api/mesh/*` (allowlisted local `w1700k-meshd` API endpoints on `127.0.0.1:57024`), and `/peer/<node_id>/*` / `/node/<node_id>/svc/<svc_id>/*` (strictly allowlisted against `paired && online` peers in `/run/w1700k-mesh/state.json`, blocking unpaired/offline targets, path traversal, and nested peer recursion for zero SSRF).
+  - Follower units serve `GET /cluster` as `302 Found` to the live leader IP and render a Fleet Leader link banner; the Hub UI caches peer IPs in `sessionStorage` to guide seamless reconnection across leader failover.
+
+---
+
+## 15. Building & Offline Replay on Host
 
 Every service builds natively on the host for offline IQ/PCAP replay and testing:
 
 ```sh
 # Build host binaries for RX services (add `tx` or `--with-tx` for w1700k-txd):
-uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd
+uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd mesh
 uv run build.py tx
 
 # Replay raw MT7996 14-bit (default), --ci16 (sdr-recv), or --cf32 captures:

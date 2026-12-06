@@ -1,0 +1,572 @@
+# SPDX-License-Identifier: MIT
+"""Multi-node integration, security, and SSRF tests for T3-01:
+w1700k-meshd (zero-config discovery, HMAC-SHA256 pairing, deterministic leader
+election + failover, atomic leader.state for w1700k-netd, RF role partitioning)
+and Federated Control Hub single-origin reverse proxy (/svc/<id>/, /peer/<id>/).
+"""
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+OVERLAY = ROOT / 'platform/rootfs/overlay'
+MESH_SRC = ROOT / 'services/mesh/src'
+MESH_BUILD = ROOT / 'services/mesh/build.py'
+MESH_BIN = ROOT / 'services/mesh/build/host/w1700k-meshd'
+NETD_SRC = ROOT / 'services/netd/src'
+HUB_SRC = ROOT / 'services/hub/src'
+HUB_BUILD = ROOT / 'services/hub/build.py'
+HUB_BIN = ROOT / 'services/hub/build/host/w1700k-hubd'
+CC = shutil.which(os.environ.get('CC', 'gcc')) or shutil.which('cc')
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _free_udp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def _http_req(port, method, path, payload=None, timeout=5):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        hdrs = {'Content-Type': 'application/json'} if payload is not None else {}
+        body = json.dumps(payload).encode('utf-8') if isinstance(payload, dict) else payload
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def _wait_for_port_file(path, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file():
+            txt = path.read_text(encoding='utf-8').strip()
+            if txt.isdigit() and int(txt) > 0:
+                return int(txt)
+        time.sleep(0.02)
+    raise AssertionError(f'Timed out waiting for port file {path}')
+
+
+def _wait_until(pred, timeout=5.0, interval=0.05, msg='condition not met'):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = pred()
+        if last:
+            return last
+        time.sleep(interval)
+    raise AssertionError(f'Timed out ({timeout}s): {msg} (last={last!r})')
+
+
+class MeshCoreCTests(unittest.TestCase):
+    """Compile and run tests/mesh_check.c under strict GCC -Wstack-usage=16384 and ASAN+UBSAN."""
+
+    @unittest.skipUnless(CC, 'no C compiler')
+    def test_mesh_c_unit_strict_and_asan(self):
+        sources = [
+            ROOT / 'tests/mesh_check.c',
+            MESH_SRC / 'crypto.c',
+            MESH_SRC / 'proto.c',
+            MESH_SRC / 'cluster.c',
+            NETD_SRC / 'mdns.c',
+        ]
+        with tempfile.TemporaryDirectory(prefix='w1700k-mesh-c-') as td:
+            td = Path(td)
+            strict_exe = td / 'mesh_check_strict'
+            cmd = [
+                CC, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-Wstack-usage=16384',
+                f'-I{MESH_SRC}', f'-I{NETD_SRC}',
+                *[str(s) for s in sources], '-o', str(strict_exe),
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f'strict compile failed:\n{r.stderr}')
+            run = subprocess.run([str(strict_exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f'strict run failed:\n{run.stderr}\n{run.stdout}')
+            self.assertIn('ALL mesh_check C tests passed!', run.stdout)
+
+            # ASAN + UBSAN build & run
+            asan_exe = td / 'mesh_check_asan'
+            cmd_asan = [
+                CC, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                f'-I{MESH_SRC}', f'-I{NETD_SRC}',
+                *[str(s) for s in sources], '-o', str(asan_exe),
+            ]
+            ra = subprocess.run(cmd_asan, capture_output=True, text=True)
+            if ra.returncode == 0:
+                run_a = subprocess.run([str(asan_exe)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(run_a.returncode, 0, f'ASAN/UBSAN failed:\n{run_a.stderr}\n{run_a.stdout}')
+                self.assertIn('ALL mesh_check C tests passed!', run_a.stdout)
+
+
+@unittest.skipUnless(CC, 'no C compiler')
+class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        env = dict(os.environ, CC=CC, CFLAGS='-Os -Wall -Wextra -Werror -Wstack-usage=16384')
+        subprocess.run([sys.executable, str(MESH_BUILD), 'host'], check=True, env=env)
+        subprocess.run([sys.executable, str(HUB_BUILD), 'host'], check=True, env=env)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-mesh-int-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.procs = []
+        self.addCleanup(self._stop_all)
+
+    def _stop_all(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            if p.stdout:
+                p.stdout.close()
+            if p.stderr:
+                p.stderr.close()
+
+    def _spawn_node(self, node_id, mac, udp_port, peer_ports, hub_port=80, prio=100):
+        ndir = self.tmp / f'node-{node_id}'
+        ndir.mkdir()
+        role_log = ndir / 'roles.log'
+        role_script = ndir / 'role-ctl'
+        role_script.write_text(
+            '#!/bin/sh\n'
+            f'echo "$*" >> "{role_log}"\n'
+            'exit 0\n',
+            encoding='utf-8',
+        )
+        role_script.chmod(0o755)
+        port_file = ndir / 'http.port'
+        peers_csv = ','.join(f'127.0.0.1:{p}' for p in peer_ports)
+        cmd = [
+            str(MESH_BIN),
+            '--run-dir', str(ndir),
+            '--node-id', node_id,
+            '--mac', mac,
+            '--advertise-ip', '127.0.0.1',
+            '--hub-port', str(hub_port),
+            '--udp-bind', '127.0.0.1',
+            '--udp-port', str(udp_port),
+            '--no-mcast',
+            '--peers', peers_csv,
+            '--http-listen', '127.0.0.1',
+            '--http-port', '0',
+            '--http-port-file', str(port_file),
+            '--role-script', str(role_script),
+            '--net-state', str(ndir / 'no-net.json'),
+            '--radio-state', str(ndir / 'no-radio.json'),
+            '--prio', str(prio),
+            '--beacon-ms', '150',
+            '--lease-ms', '800',
+            '--stepdown-ms', '3000',
+        ]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        http_port = _wait_for_port_file(port_file)
+        return {
+            'id': node_id,
+            'dir': ndir,
+            'proc': p,
+            'udp_port': udp_port,
+            'http_port': http_port,
+            'role_log': role_log,
+            'leader_file': ndir / 'leader.state',
+            'state_file': ndir / 'state.json',
+        }
+
+    def test_three_node_discovery_hmac_pairing_election_partition_and_failover(self):
+        u1, u2, u3 = _free_udp_port(), _free_udp_port(), _free_udp_port()
+        na = self._spawn_node('node-a', '02:00:00:00:00:01', u1, [u2, u3], hub_port=18081)
+        nb = self._spawn_node('node-b', '02:00:00:00:00:02', u2, [u1, u3], hub_port=18082)
+        nc = self._spawn_node('node-c', '02:00:00:00:00:03', u3, [u1, u2], hub_port=18083)
+
+        # 1. Before pairing: each node discovers others as UNPAIRED and stays standalone leader
+        def seen_unpaired():
+            _, _, raw = _http_req(na['http_port'], 'GET', '/api/state')
+            st = json.loads(raw)
+            return st if st['unpaired_count'] == 2 and st['cluster_size'] == 1 else None
+
+        st_unpaired = _wait_until(seen_unpaired, timeout=4.0, msg='unpaired discovery')
+        self.assertTrue(st_unpaired['is_leader'])
+        # Unpaired peer role assignment MUST be rejected
+        code, _, _ = _http_req(na['http_port'], 'POST', '/api/role', {'node_id': 'node-b', 'role': 'droneid'})
+        self.assertEqual(code, 404)
+
+        # 2. HMAC-SHA256 Pairing: fetch token from node-a and join node-b & node-c
+        code, _, raw = _http_req(na['http_port'], 'POST', '/api/pair/token', {})
+        self.assertEqual(code, 200)
+        tok_resp = json.loads(raw)
+        token = tok_resp['token']
+        self.assertEqual(len(token), 64)
+
+        for node in (nb, nc):
+            code_j, _, raw_j = _http_req(node['http_port'], 'POST', '/api/pair/join', {'token': token})
+            self.assertEqual(code_j, 200, raw_j)
+            self.assertEqual(json.loads(raw_j)['fingerprint'], tok_resp['fingerprint'])
+
+        # Invalid pairing token rejected with 400
+        code_bad, _, _ = _http_req(nb['http_port'], 'POST', '/api/pair/join', {'token': 'not-hex'})
+        self.assertEqual(code_bad, 400)
+
+        # 3. Deterministic Leader Election: node-a (lowest MAC) wins across all 3 nodes
+        def converged_on_a():
+            states = []
+            for n in (na, nb, nc):
+                _, _, r = _http_req(n['http_port'], 'GET', '/api/state')
+                states.append(json.loads(r))
+            if all(s['cluster_size'] == 3 and s['leader']['node_id'] == 'node-a' for s in states):
+                return states
+            return None
+
+        sa, sb, sc = _wait_until(converged_on_a, timeout=4.0, msg='3-node convergence on node-a')
+        self.assertTrue(sa['is_leader'] and sa['lease_valid'])
+        self.assertFalse(sb['is_leader'])
+        self.assertFalse(sc['is_leader'])
+
+        # Verify atomic leader.state files match w1700k-netd format
+        la = na['leader_file'].read_text(encoding='utf-8')
+        lb = nb['leader_file'].read_text(encoding='utf-8')
+        self.assertIn('role=leader\n', la)
+        self.assertIn('lease_valid=1\n', la)
+        self.assertIn('alias=w1700k\n', la)
+        self.assertIn('role=follower\n', lb)
+        self.assertIn('lease_valid=0\n', lb)
+
+        # 4. RF Role Partitioning: Counter-UAS preset dispatches distinct roles across A, B, C
+        code_p, _, raw_p = _http_req(na['http_port'], 'POST', '/api/partition', {'preset': 'counter-uas'})
+        self.assertEqual(code_p, 200, raw_p)
+        self.assertEqual(json.loads(raw_p)['assigned'], 3)
+
+        def all_roles_applied():
+            a_log = na['role_log'].read_text(encoding='utf-8') if na['role_log'].is_file() else ''
+            b_log = nb['role_log'].read_text(encoding='utf-8') if nb['role_log'].is_file() else ''
+            c_log = nc['role_log'].read_text(encoding='utf-8') if nc['role_log'].is_file() else ''
+            if ('apply-role sniffer+sigwatch' in a_log and
+                    'apply-role droneid' in b_log and
+                    'apply-role elrs' in c_log):
+                return True
+            return False
+
+        _wait_until(all_roles_applied, timeout=4.0, msg='distinct roles applied across 3 nodes')
+
+        # 5. Graceful Leader Step-Down: node-a steps down -> node-b promotes immediately
+        code_sd, _, _ = _http_req(na['http_port'], 'POST', '/api/stepdown', {})
+        self.assertEqual(code_sd, 200)
+
+        def converged_on_b():
+            _, _, ra = _http_req(na['http_port'], 'GET', '/api/state')
+            _, _, rb = _http_req(nb['http_port'], 'GET', '/api/state')
+            _, _, rc = _http_req(nc['http_port'], 'GET', '/api/state')
+            ja, jb, jc0 = json.loads(ra), json.loads(rb), json.loads(rc)
+            if (not ja['is_leader'] and jb['is_leader'] and jb['lease_valid'] and
+                    jc0['leader']['node_id'] == 'node-b' and jc0['epoch'] == jb['epoch']):
+                return ja, jb
+            return None
+
+        ja, jb = _wait_until(converged_on_b, timeout=4.0, msg='graceful handover to node-b')
+        self.assertIn('role=follower\n', na['leader_file'].read_text(encoding='utf-8'))
+        self.assertIn('role=leader\n', nb['leader_file'].read_text(encoding='utf-8'))
+        self.assertGreater(jb['epoch'], sa['epoch'])
+
+        # 6. Hard Crash Failover: SIGKILL node-b -> node-c promotes after lease timeout!
+        nb['proc'].kill()
+        nb['proc'].wait(timeout=3)
+
+        def failover_to_c():
+            _, _, rc = _http_req(nc['http_port'], 'GET', '/api/state')
+            jc = json.loads(rc)
+            return jc if jc['is_leader'] and jc['lease_valid'] else None
+
+        jc = _wait_until(failover_to_c, timeout=4.0, msg='crash failover to node-c')
+        self.assertIn('role=leader\n', nc['leader_file'].read_text(encoding='utf-8'))
+        self.assertGreater(jc['epoch'], jb['epoch'])
+
+    def test_hub_single_origin_proxy_sse_and_ssrf_protection(self):
+        # 1. Start mock local SPA (HTTP + streaming SSE) and an unlisted "secret" server
+        secret_hits = []
+
+        class SecretHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                secret_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'TOP_SECRET')
+
+            def log_message(self, *_args):
+                pass
+
+        class MockSpaHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith('/events'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.end_headers()
+                    for idx in range(3):
+                        self.wfile.write(f'data: tick-{idx}\n\n'.encode('utf-8'))
+                        self.wfile.flush()
+                        time.sleep(0.08)
+                    return
+                body = json.dumps({'spa': 'mock-spectrum', 'path': self.path}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        secret_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), SecretHandler)
+        spa_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), MockSpaHandler)
+        secret_port = secret_srv.server_address[1]
+        spa_port = spa_srv.server_address[1]
+        t_sec = threading.Thread(target=secret_srv.serve_forever, daemon=True)
+        t_spa = threading.Thread(target=spa_srv.serve_forever, daemon=True)
+        t_sec.start()
+        t_spa.start()
+        self.addCleanup(secret_srv.shutdown)
+        self.addCleanup(secret_srv.server_close)
+        self.addCleanup(spa_srv.shutdown)
+        self.addCleanup(spa_srv.server_close)
+
+        # 2. Spawn Peer (Follower) Hub with mock SPA wired to spectrum port
+        peer_pf = self.tmp / 'peer-hub.port'
+        peer_mesh_state = self.tmp / 'peer-mesh-state.json'
+        leader_pf = self.tmp / 'leader-hub.port'
+        leader_mesh_state = self.tmp / 'leader-mesh-state.json'
+
+        peer_hub = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--port-file', str(peer_pf),
+                '--state', str(self.tmp / 'p-radio.json'),
+                '--net-state', str(self.tmp / 'p-net.json'),
+                '--mesh-state', str(peer_mesh_state),
+                '--spectrum-port', str(spa_port),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.procs.append(peer_hub)
+        peer_hub_port = _wait_for_port_file(peer_pf)
+
+        # 3. Spawn live w1700k-meshd for Leader Hub's /api/mesh/* passthrough
+        u_solo = _free_udp_port()
+        mesh_node = self._spawn_node('node-a', '02:00:00:00:00:01', u_solo, [], hub_port=80)
+
+        leader_hub = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--port-file', str(leader_pf),
+                '--state', str(self.tmp / 'l-radio.json'),
+                '--net-state', str(self.tmp / 'l-net.json'),
+                '--mesh-state', str(leader_mesh_state),
+                '--mesh-host', '127.0.0.1',
+                '--mesh-port', str(mesh_node['http_port']),
+                '--spectrum-port', str(spa_port),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.procs.append(leader_hub)
+        leader_hub_port = _wait_for_port_file(leader_pf)
+
+        # Populate Leader Hub's mesh state with one PAIRED+ONLINE peer and one UNPAIRED peer pointing at secret_port!
+        leader_mesh_state.write_text(json.dumps({
+            'version': 1,
+            'trust_mode': 'paired',
+            'key_fingerprint': '0123456789abcdef',
+            'floating_host': 'w1700k.local',
+            'is_leader': True,
+            'lease_valid': True,
+            'epoch': 2,
+            'cluster_size': 2,
+            'unpaired_count': 1,
+            'leader': {'node_id': 'node-a', 'ip': '127.0.0.1', 'http_port': leader_hub_port, 'perm_host': 'w1700k-node-a.local'},
+            'self': {'node_id': 'node-a', 'ip': '127.0.0.1', 'http_port': leader_hub_port, 'is_leader': True, 'active_service': 'sniffer', 'assigned_role': 'sniffer'},
+            'peers': [
+                {
+                    'node_id': 'node-b', 'ip': '127.0.0.1', 'http_port': peer_hub_port,
+                    'paired': True, 'online': True, 'is_leader': False,
+                    'active_service': 'spectrum', 'assigned_role': 'spectrum',
+                },
+                {
+                    'node_id': 'unpaired-x', 'ip': '127.0.0.1', 'http_port': secret_port,
+                    'paired': False, 'online': True, 'is_leader': False,
+                },
+                {
+                    'node_id': 'offline-y', 'ip': '127.0.0.1', 'http_port': secret_port,
+                    'paired': True, 'online': False, 'is_leader': False,
+                },
+            ],
+        }), encoding='utf-8')
+
+        # Populate Follower Hub's mesh state pointing to Leader Hub for GET /cluster redirect check
+        peer_mesh_state.write_text(json.dumps({
+            'version': 1,
+            'is_leader': False,
+            'leader': {'node_id': 'node-a', 'ip': '127.0.0.1', 'http_port': leader_hub_port},
+            'peers': [],
+        }), encoding='utf-8')
+
+        # A) /api/services embeds mesh topology; /api/mesh/state proxies to live w1700k-meshd
+        c1, _, r1 = _http_req(leader_hub_port, 'GET', '/api/services')
+        self.assertEqual(c1, 200)
+        self.assertEqual(json.loads(r1)['mesh']['cluster_size'], 2)
+
+        c2, _, r2 = _http_req(leader_hub_port, 'GET', '/api/mesh/state')
+        self.assertEqual(c2, 200)
+        self.assertEqual(json.loads(r2)['self']['node_id'], 'node-a')
+
+        # B) Single-origin local SPA proxy (/svc/spectrum/...) preserves path + query string
+        c3, hdr3, _ = _http_req(leader_hub_port, 'GET', '/svc/spectrum')
+        self.assertEqual(c3, 302)
+        self.assertEqual(hdr3.get('Location'), '/svc/spectrum/')
+
+        c4, _, r4 = _http_req(leader_hub_port, 'GET', '/svc/spectrum/api/data?band=5g')
+        self.assertEqual(c4, 200)
+        self.assertEqual(json.loads(r4), {'spa': 'mock-spectrum', 'path': '/api/data?band=5g'})
+
+        # C) Streaming SSE over /svc/spectrum/events does NOT block concurrent /api/services!
+        sse_out = {}
+
+        def fetch_sse():
+            sse_out['res'] = _http_req(leader_hub_port, 'GET', '/svc/spectrum/events')
+
+        t_sse = threading.Thread(target=fetch_sse)
+        t_sse.start()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        c_nb, _, _ = _http_req(leader_hub_port, 'GET', '/api/services')
+        dt = time.monotonic() - t0
+        self.assertEqual(c_nb, 200)
+        self.assertLess(dt, 0.2, 'SSE proxy must not block Hub poll() loop')
+        t_sse.join(timeout=5)
+        self.assertEqual(sse_out['res'][0], 200)
+        self.assertIn(b'data: tick-2', sse_out['res'][2])
+
+        # D) Paired peer Hub & peer SPA proxy (/peer/node-b/... and /node/node-b/svc/spectrum/...)
+        cp1, _, rp1 = _http_req(leader_hub_port, 'GET', '/peer/node-b/api/services')
+        self.assertEqual(cp1, 200)
+        self.assertEqual(json.loads(rp1)['listen'], f'127.0.0.1:{peer_hub_port}')
+
+        cp2, _, rp2 = _http_req(leader_hub_port, 'GET', '/node/node-b/svc/spectrum/hello?via=fleet')
+        self.assertEqual(cp2, 200)
+        self.assertEqual(json.loads(rp2), {'spa': 'mock-spectrum', 'path': '/hello?via=fleet'})
+
+        # E) GET /cluster on Follower Hub redirects 302 to Leader Hub IP:port
+        cr, hr, _ = _http_req(peer_hub_port, 'GET', '/cluster')
+        self.assertEqual(cr, 302)
+        self.assertEqual(hr.get('Location'), f'http://127.0.0.1:{leader_hub_port}/')
+
+        # F) STRICT SSRF & PATH TRAVERSAL PROTECTION
+        ssrf_cases = [
+            ('/peer/unpaired-x/secret', 403),
+            ('/peer/offline-y/secret', 403),
+            ('/peer/unknown-id/secret', 403),
+            (f'/peer/127.0.0.1:{secret_port}/secret', 400),
+            ('/peer/node-b/../../etc/passwd', 400),
+            ('/peer/node-b/%2e%2e/secret', 400),
+            ('/peer/node-b/peer/node-a/', 403),
+            ('/node/node-b/node/node-a/', 403),
+            ('/svc/tx/secret', 404),
+            ('/svc/unknown/secret', 404),
+            ('/api/mesh/nonexistent', 404),
+            ('/api/mesh/../secret', 400),
+        ]
+        for bad_path, expected_code in ssrf_cases:
+            with self.subTest(path=bad_path):
+                cs, _, _ = _http_req(leader_hub_port, 'GET', bad_path)
+                self.assertEqual(cs, expected_code, f'{bad_path} returned {cs}, expected {expected_code}')
+
+        self.assertEqual(secret_hits, [], f'SSRF leak! Secret server was hit: {secret_hits}')
+
+
+class MeshWiringAndHygieneTest(unittest.TestCase):
+    def test_scripts_wiring_hygiene_and_zero_cdn(self):
+        # 1. Shell script syntax & args check
+        mesh_sh = OVERLAY / 'usr/sbin/w1700k-mesh'
+        hub_sh = OVERLAY / 'usr/sbin/w1700k-hub'
+        for sh in (mesh_sh, hub_sh):
+            r = subprocess.run(['sh', '-n', str(sh)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f'{sh.name}: {r.stderr}')
+
+        with tempfile.TemporaryDirectory(prefix='w1700k-mesh-sh-') as td:
+            td = Path(td)
+            mconf = td / 'mesh.conf'
+            mconf.write_text('MESH_TRUST=paired\nMESH_UDP_PORT=57031\nMESH_HTTP_PORT=57025\nMESH_PRIO=150\n', encoding='utf-8')
+            env = dict(os.environ, W1700K_MESH_CONF=str(mconf), W1700K_MESH_RUN=str(td / 'run'))
+            res = subprocess.run(['sh', str(mesh_sh), 'args'], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            args = res.stdout.splitlines()
+            self.assertEqual(args[args.index('--udp-port') + 1], '57031')
+            self.assertEqual(args[args.index('--http-port') + 1], '57025')
+            self.assertEqual(args[args.index('--prio') + 1], '150')
+
+            # Reject unknown role in apply-role
+            bad_role = subprocess.run(['sh', str(mesh_sh), 'apply-role', 'sniffer;id'], capture_output=True, text=True, env=env)
+            self.assertNotEqual(bad_role.returncode, 0)
+
+        # 2. Source hygiene: no += snprintf, system(), popen() in mesh & hub C sources
+        for src_dir in (MESH_SRC, HUB_SRC):
+            for path in sorted(src_dir.glob('*.c')):
+                txt = path.read_text(encoding='utf-8')
+                self.assertNotRegex(txt, r'\+=\s*snprintf\s*\(', path.name)
+                self.assertNotRegex(txt, r'\bsystem\s*\(', path.name)
+                self.assertNotRegex(txt, r'\bpopen\s*\(', path.name)
+
+        # 3. Zero external CDN URLs in Hub HTML
+        html = (ROOT / 'services/hub/web/index.html').read_text(encoding='utf-8')
+        self.assertNotIn('https://', html)
+        self.assertNotIn('cdn.', html)
+        self.assertIn('Fleet Mesh', html)
+        self.assertIn('./api/mesh/', html)
+
+        # 4. Inittab, build.py, sdr.py, rootfs/build.py, sandbox_deploy.py wiring + anti-brick
+        inittab = (OVERLAY / 'etc/inittab').read_text(encoding='utf-8').splitlines()
+        self.assertIn('::respawn:/usr/sbin/w1700k-mesh run', inittab)
+
+        sd = _load('sd_mesh_test', 'tools/sandbox_deploy.py')
+        self.assertIn('mesh', sd.RX_SERVICES)
+        self.assertIn('w1700k-mesh', sd.OVERLAY_SCRIPTS)
+        self.assertIn('mesh.conf', sd.OVERLAY_CONFS)
+        self.assertNotIn('network.conf', sd.OVERLAY_CONFS)
+        self.assertTrue(any(rel == 'etc/w1700k/network.conf' for rel, _, _ in sd.PROVISIONED_FILES))
+
+        build_mod = _load('build_mesh_test', 'build.py')
+        self.assertIn('mesh', build_mod.TARGETS)
+        self.assertIn('mesh', build_mod.TARGETS['all'][0])
+
+        sdr_mod = _load('sdr_mesh_test', 'platform/linux/sdr.py')
+        self.assertIn('mesh', sdr_mod.RX_STEPS)
+
+        rootfs_mod = _load('rootfs_mesh_test', 'platform/rootfs/build.py')
+        self.assertEqual(rootfs_mod.MESH.name, 'w1700k-meshd')
+
+
+if __name__ == '__main__':
+    unittest.main()

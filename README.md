@@ -17,7 +17,7 @@ This project was built with AI (Gemini Neon) on the [foundation](https://github.
 ## Features
 
 - **Open-Source MT7996 Tri-Band SDR Firmware:** No MediaTek firmware blobs loaded; receive-only by default, capturing 14-bit complex IQ at **40 / 80 / 160 / 320 Msps** across **2.4 GHz (MT7976)**, **5 GHz**, and **6 GHz (two MT7977s)** (`~2.08–2.75 GHz` and `4.65–7.58 GHz`), plus coherent 2-channel RX (`2 × 160 Msps`) and on-chip RISC-V DSP spectrum occupancy (`w1700k occupancy`).
-- **Always-On Control Hub & Plug-and-Play Networking (`http://w1700k.local/` or `http://10.77.0.1/`):** Single-page dashboard with 5-second aggregate/per-core CPU monitoring, live network status pill, exclusive MT7996 radio handoff, GPS & EFR32 BLE hardware power/boot switches, and one-click service control. Supervised by `w1700k-netd` (DHCP-client-first with ARP-guarded static + `udhcpd` fallback, MTU 1500 LAN safety, Rogue-DHCP Sentinel, `0.0.0.0` service binds, and built-in mDNS/LLMNR `w1700k.local` / `w1700k` responder).
+- **Always-On Control Hub, Multi-Unit Mesh & Plug-and-Play Networking (`http://w1700k.local/` or `http://10.77.0.1/`):** Single-page dashboard with 5-second aggregate/per-core CPU monitoring, live network & fleet mesh pills, exclusive MT7996 radio handoff, GPS & EFR32 BLE hardware power/boot switches, single-origin reverse proxy (`/svc/<id>/` & SSRF-allowlisted `/peer/<node_id>/`), and one-click service/fleet role partitioning. Supervised by `w1700k-netd` (DHCP-client-first with ARP-guarded static + `udhcpd` fallback, MTU 1500 LAN safety, Rogue-DHCP Sentinel, `0.0.0.0` service binds, and mDNS/LLMNR `w1700k.local` / `w1700k` responder) and `w1700k-meshd` (zero-config LAN discovery, HMAC-SHA256 pairing, deterministic leader election + floating `w1700k.local` failover, and multi-unit RF role partitioning).
 - **Tri-Band 802.11 Wi-Fi Sniffer (`TCP@10.77.0.1:57012`):** Simultaneous all-13-channel 2.4 GHz wideband IQ demodulation (802.11b/g/n) merged with 5 GHz (25 ch) and 6 GHz (15 PSC) hardware MAC management sweeping into a live GPS-tagged **pcapng** stream (PPI + Kismet GPS options) for Wireshark and Kismet.
 - **Counter-Surveillance — SigWatch (`http://10.77.0.1:57018/`):** Fuses tri-band 802.11 management frames with strictly passive **EFR32MG21 BLE** scanning (`/dev/ttyS1`, zero `SCAN_REQ` TX) to detect ALPR/Flock/Raven sensors, LE/Axon beacons, Ray-Ban Meta smart glasses, AirTag/FindMy/DULT trackers, ASTM F3411 Drone Remote ID, skimmers, RF attacks, and custom watchlists/allowlists with a decaying threat score.
 - **GNSS / GPS Viewer — WAAS, RTK & L1 Jamming (`http://10.77.0.1:57019/`):** Live **Airoha AG3352Q** telemetry SPA (polar skyplot, C/N0 bars, DOP/GST 1σ, static position-averaging survey), default volatile WAAS/SBAS, live **RTK RTCM3** MSM4/MSM7/Base streaming (`TCP :57020`) & browser `.rtcm3` capture download, simultaneous local clean NMEA mirror (`127.0.0.1:57021`) for all sniffers, **1 Hz L1 RF AGC** telemetry, **12-tone AIC** toggle, and an on-demand **10-sweep L1 Jamming Spectrum Scanner**.
@@ -84,8 +84,9 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 
 | Service | Endpoint / Port | Unit CLI | Description |
 | --- | --- | --- | --- |
-| **Control Hub** | `http://w1700k.local/` or `http://10.77.0.1/` | `w1700k-hub` | Service launcher, live status, network pill, 5 s CPU meter, GPS & EFR32 BLE power/boot controls, and radio release (`Stop All`) |
+| **Control Hub** | `http://w1700k.local/` or `http://10.77.0.1/` | `w1700k-hub` | Service launcher, Fleet Mesh panel, single-origin `/svc/<id>/` & `/peer/<id>/` reverse proxy, network pill, 5 s CPU meter, GPS & EFR32 BLE controls, and radio release (`Stop All`) |
 | **Network Supervisor** | `mDNS :5353`, `LLMNR :5355`, `/run/w1700k-net/state.json` | `w1700k-netd` | DHCP-client-first + ARP-guarded static/`udhcpd` fallback on `eth1`/`eth2`/`lan3`/`lan4`, Rogue-DHCP Sentinel, and floating `w1700k.local` / `w1700k` discovery |
+| **Multi-Unit Mesh** | `UDP 239.77.0.1:57030`, `127.0.0.1:57024`, `/run/w1700k-mesh/` | `w1700k-mesh` | Zero-config LAN discovery, HMAC-SHA256 pairing & replay protection, deterministic leader election (`leader.state` -> `w1700k.local` failover), and RF role partitioning |
 | **802.11 Wi-Fi Sniffer** | `TCP@10.77.0.1:57012` | `w1700k-sniffer` | Active at boot; simultaneous 2.4 GHz wideband IQ (Ch 1–13) + 5/6 GHz HW MAC sweep pcapng stream (PPI/radiotap + GPS) |
 | **Counter-Surveillance (SigWatch)** | `http://10.77.0.1:57018/` | `w1700k-sigwatch` | Companion to `sniffer` + passive EFR32MG21 BLE: ALPR/Flock, LE/Axon, smart glasses, AirTag/DULT, Drone Remote ID, skimmers & custom rules |
 | **GNSS / GPS Viewer** | `http://10.77.0.1:57019/`, `TCP :57020`, `127.0.0.1:57021` | `w1700k-gpsview` | Independent of MT7996: AG3352Q skyplot, survey, WAAS/SBAS, RTK RTCM3 streaming/download, NMEA mirror, 1 Hz AGC, AIC & L1 Jamming scanner |
@@ -166,8 +167,9 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── services/                    # On-unit user-space C11 daemons (cross-compiled to aarch64 musl)
 │   ├── manifest.json            #   Declarative package catalog, dependencies, profiles & SquashFS estimates
 │   ├── common/                  #   Shared radio, GPS, socket server, Viterbi, kissfft & minmea
-│   ├── hub/                     #   w1700k-hubd (Control Hub + CPU/network meter) & w1700k-sdrd
+│   ├── hub/                     #   w1700k-hubd (Control Hub + Fleet UI + reverse proxy) & w1700k-sdrd
 │   ├── netd/                    #   w1700k-netd (DHCP-first + fallback supervisor + mDNS/LLMNR responder)
+│   ├── mesh/                    #   w1700k-meshd (LAN discovery, HMAC-SHA256 pairing, leader election, role partitioning)
 │   ├── sniffer/                 #   w1700k-sniffd (Tri-band 802.11 Wi-Fi sniffer)
 │   ├── sigwatch/                #   w1700k-sigwatchd (Wi-Fi + passive EFR32 BLE counter-surveillance)
 │   ├── gps/                     #   w1700k-gpsd (AG3352Q GNSS, WAAS/RTK RTCM3 & L1 RF Jamming SPA)

@@ -41,6 +41,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "hub_proxy.h"
+
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
 
@@ -88,6 +90,9 @@ struct hub_cfg {
 	int port;
 	const char *state_file;
 	const char *net_state_file;
+	const char *mesh_state_file;
+	const char *mesh_host;
+	int mesh_port;
 	const char *status_file;
 	const char *port_file;
 	const char *gps_script;
@@ -98,7 +103,9 @@ struct hub_cfg {
 enum client_mode {
 	CLI_REQ = 0,
 	CLI_WAIT_ACTION,
-	CLI_RESP
+	CLI_RESP,
+	CLI_PROXY_CONNECT,
+	CLI_PROXY_STREAM
 };
 
 struct http_client {
@@ -106,10 +113,19 @@ struct http_client {
 	enum client_mode mode;
 	char req[REQ_BUF_MAX];
 	size_t req_len;
+	size_t body_len;
 	uint64_t mode_start_ms;
 	uint8_t *resp_heap;
 	const uint8_t *resp_ptr;
 	size_t resp_len, resp_sent;
+	/* Non-blocking reverse proxy state (allocated lazily while proxying) */
+	int up_fd;
+	uint8_t *up_tx;
+	size_t up_tx_len, up_tx_sent;
+	uint8_t *dn_buf;
+	size_t dn_len, dn_sent;
+	int up_eof;
+	uint64_t last_io_ms;
 };
 
 /* Non-blocking child-script job driven by the main poll() loop. */
@@ -173,6 +189,8 @@ struct hub_server {
 	char *radio_buf;
 	char *svc_buf;
 	char *resp_buf;
+	char *mesh_buf;
+	char *aux_buf;
 };
 
 struct sb {
@@ -725,8 +743,47 @@ static void close_client(struct hub_server *h, int idx)
 		h->job.client_idx = -1;
 	free(c->resp_heap);
 	c->resp_heap = NULL;
+	free(c->up_tx);
+	c->up_tx = NULL;
+	free(c->dn_buf);
+	c->dn_buf = NULL;
+	if (c->up_fd >= 0) {
+		close(c->up_fd);
+		c->up_fd = -1;
+	}
 	close(c->fd);
 	c->fd = -1;
+}
+
+static void set_redirect(struct http_client *c, const char *location)
+{
+	char hdr[512];
+	int hlen = snprintf(hdr, sizeof(hdr),
+			    "HTTP/1.1 302 Found\r\n"
+			    "Location: %s\r\n"
+			    "Content-Length: 0\r\n"
+			    "Cache-Control: no-cache\r\n"
+			    "Connection: close\r\n\r\n",
+			    location);
+
+	if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
+		c->resp_ptr = NULL;
+		c->resp_len = 0;
+		c->mode = CLI_RESP;
+		c->mode_start_ms = now_ms();
+		return;
+	}
+	uint8_t *buf = malloc((size_t)hlen);
+
+	if (buf)
+		memcpy(buf, hdr, (size_t)hlen);
+	free(c->resp_heap);
+	c->resp_heap = buf;
+	c->resp_ptr = buf;
+	c->resp_len = buf ? (size_t)hlen : 0;
+	c->resp_sent = 0;
+	c->mode = CLI_RESP;
+	c->mode_start_ms = now_ms();
 }
 
 static void set_response(struct http_client *c, int status, const char *status_text,
@@ -795,7 +852,7 @@ static void job_finish(struct hub_server *h)
 	if (cidx < 0 || cidx >= HTTP_CLIENTS_MAX || h->clients[cidx].fd < 0)
 		return;
 
-	char resp[8192];
+	char *resp = h->aux_buf;
 	struct sb sb;
 	int rc = j->any_fail;
 	const char *svc_name = j->is_gps ? "gps" : (j->is_efr32 ? "efr32" : (j->is_all ? "all" : h->cfg.svcs[j->svc_idx].id));
@@ -806,7 +863,7 @@ static void job_finish(struct hub_server *h)
 	else if (j->is_efr32)
 		efr32_hw_poll(h, 1);
 
-	sb_init(&sb, resp, sizeof(resp));
+	sb_init(&sb, resp, 8192);
 	sb_printf(&sb, "{\"ok\":%s,\"service\":", rc == 0 ? "true" : "false");
 	sb_put_json_str(&sb, svc_name);
 	sb_puts(&sb, ",\"action\":");
@@ -815,7 +872,7 @@ static void job_finish(struct hub_server *h)
 	sb_put_json_str(&sb, out_text);
 	sb_puts(&sb, "}\n");
 	if (sb.truncated) {
-		sb_init(&sb, resp, sizeof(resp));
+		sb_init(&sb, resp, 8192);
 		sb_printf(&sb, "{\"ok\":%s,\"service\":\"%s\",\"action\":\"%s\",\"exit_code\":%d,\"output\":\"(output truncated)\"}\n",
 			  rc == 0 ? "true" : "false", svc_name, j->cmd, rc);
 	}
@@ -1289,11 +1346,13 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 	} else {
 		sb_puts(&sb, ",\"efr32_hw\":{\"available\":false}");
 	}
-	char net_json[4096];
-	int have_net = read_json_object_file(h->cfg.net_state_file, net_json, sizeof(net_json));
+	int have_net = read_json_object_file(h->cfg.net_state_file, h->aux_buf, 8192);
+	int have_mesh = read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768);
 
-	sb_printf(&sb, ",\"network\":%s,\"requests\":%llu}\n",
-		  have_net ? net_json : "null", (unsigned long long)h->requests);
+	sb_printf(&sb, ",\"network\":%s,\"mesh\":%s,\"requests\":%llu}\n",
+		  have_net ? h->aux_buf : "null",
+		  have_mesh ? h->mesh_buf : "null",
+		  (unsigned long long)h->requests);
 
 	if (sb.truncated)
 		return 0;
@@ -1852,18 +1911,300 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	job_spawn_step(h);
 }
 
+/* ---- Non-blocking single-origin reverse proxy (/svc/<id>/, /peer/<id>/, /api/mesh/) ---------- */
+
+static int start_proxy(struct hub_server *h, struct http_client *c,
+		       const char *method, const struct hub_proxy_target *tgt,
+		       const char *hdr_end)
+{
+	if (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0 &&
+	    strcmp(method, "HEAD") != 0 && strcmp(method, "OPTIONS") != 0) {
+		const char *err = "{\"error\":\"method not allowed\"}\n";
+
+		set_response(c, 405, "Method Not Allowed", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 0;
+	}
+	size_t orig_hdr_len = (size_t)(hdr_end - c->req);
+	const char *body = hdr_end + 4;
+	size_t tx_len = 0;
+	uint8_t *tx = hub_proxy_build_request(method, tgt, c->req, orig_hdr_len,
+					      body, c->body_len, &tx_len);
+
+	if (!tx) {
+		const char *err = "{\"error\":\"proxy request build failed\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 0;
+	}
+	uint8_t *dn = malloc(HUB_PROXY_BUF_SIZE);
+
+	if (!dn) {
+		free(tx);
+		const char *err = "{\"error\":\"out of memory\"}\n";
+
+		set_response(c, 503, "Service Unavailable", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 0;
+	}
+
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0) {
+		free(tx);
+		free(dn);
+		const char *err = "{\"error\":\"upstream socket failed\"}\n";
+
+		set_response(c, 502, "Bad Gateway", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 0;
+	}
+	int one = 1;
+
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(tgt->dst_port);
+	sa.sin_addr.s_addr = tgt->dst_ip_be;
+
+	int r = connect(fd, (const struct sockaddr *)&sa, sizeof(sa));
+
+	if (r != 0 && errno != EINPROGRESS) {
+		close(fd);
+		free(tx);
+		free(dn);
+		const char *err = "{\"error\":\"upstream unreachable\"}\n";
+
+		set_response(c, 502, "Bad Gateway", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 0;
+	}
+	(void)h;
+	c->up_fd = fd;
+	c->up_tx = tx;
+	c->up_tx_len = tx_len;
+	c->up_tx_sent = 0;
+	c->dn_buf = dn;
+	c->dn_len = 0;
+	c->dn_sent = 0;
+	c->up_eof = 0;
+	c->mode = (r == 0) ? CLI_PROXY_STREAM : CLI_PROXY_CONNECT;
+	c->mode_start_ms = now_ms();
+	c->last_io_ms = c->mode_start_ms;
+	return 1;
+}
+
+static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
+			    const char *raw_target, const char *hdr_end)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	if (strncmp(raw_target, "/svc/", 5) != 0 &&
+	    strncmp(raw_target, "/peer/", 6) != 0 &&
+	    strncmp(raw_target, "/node/", 6) != 0 &&
+	    strncmp(raw_target, "/api/mesh/", 10) != 0)
+		return 0;
+
+	if (!hub_proxy_path_safe(raw_target)) {
+		const char *err = "{\"error\":\"invalid proxy path\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+
+	const char *q = strchr(raw_target, '?');
+	char path_only[512];
+	size_t plen = q ? (size_t)(q - raw_target) : strlen(raw_target);
+
+	if (plen >= sizeof(path_only)) {
+		const char *err = "{\"error\":\"proxy path too long\"}\n";
+
+		set_response(c, 414, "URI Too Long", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+	memcpy(path_only, raw_target, plen);
+	path_only[plen] = '\0';
+	const char *query = q ? q : "";
+
+	/* 1) Local mesh API proxy: /api/mesh/<subpath> -> 127.0.0.1:<mesh_port>/api/<subpath> */
+	if (strncmp(path_only, "/api/mesh/", 10) == 0) {
+		const char *sub = path_only + 10;
+
+		if (!hub_proxy_mesh_subpath_valid(sub) || h->cfg.mesh_port <= 0) {
+			const char *err = "{\"error\":\"unknown mesh endpoint\"}\n";
+
+			set_response(c, 404, "Not Found", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		struct hub_proxy_target tgt;
+		struct in_addr ma;
+
+		memset(&tgt, 0, sizeof(tgt));
+		if (inet_pton(AF_INET, h->cfg.mesh_host, &ma) != 1)
+			ma.s_addr = htonl(INADDR_LOOPBACK);
+		tgt.dst_ip_be = ma.s_addr;
+		snprintf(tgt.dst_ip_str, sizeof(tgt.dst_ip_str), "%s", h->cfg.mesh_host);
+		tgt.dst_port = (uint16_t)h->cfg.mesh_port;
+		snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "/api/%s%s", sub, query);
+		snprintf(tgt.prefix, sizeof(tgt.prefix), "/api/mesh");
+		start_proxy(h, c, method, &tgt, hdr_end);
+		return 1;
+	}
+
+	/* 2) Local SPA reverse proxy: /svc/<id>/... -> 127.0.0.1:<spa_port>/... */
+	if (strncmp(path_only, "/svc/", 5) == 0) {
+		const char *p = path_only + 5;
+		const char *slash = strchr(p, '/');
+
+		if (!slash) {
+			/* Redirect /svc/<id> -> /svc/<id>/ so relative SPA fetches resolve cleanly */
+			char loc[64];
+
+			if (strlen(p) == 0 || strlen(p) >= 24) {
+				const char *err = "{\"error\":\"unknown service\"}\n";
+
+				set_response(c, 404, "Not Found", "application/json",
+					     (const uint8_t *)err, strlen(err));
+				return 1;
+			}
+			snprintf(loc, sizeof(loc), "/svc/%.24s/", p);
+			set_redirect(c, loc);
+			return 1;
+		}
+		char svc_id[32];
+		size_t idlen = (size_t)(slash - p);
+
+		if (idlen == 0 || idlen >= sizeof(svc_id)) {
+			const char *err = "{\"error\":\"unknown service\"}\n";
+
+			set_response(c, 404, "Not Found", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		memcpy(svc_id, p, idlen);
+		svc_id[idlen] = '\0';
+
+		int spa_port = 0;
+
+		for (int i = 0; i < NUM_SERVICES; i++) {
+			if (i == SVC_TX)
+				continue; /* tx uses raw JSON TCP, not HTTP */
+			if (strcmp(svc_id, h->cfg.svcs[i].id) == 0 && h->cfg.svcs[i].spa_port > 0) {
+				spa_port = h->cfg.svcs[i].spa_port;
+				break;
+			}
+		}
+		if (spa_port <= 0) {
+			const char *err = "{\"error\":\"service has no HTTP SPA\"}\n";
+
+			set_response(c, 404, "Not Found", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		struct hub_proxy_target tgt;
+
+		memset(&tgt, 0, sizeof(tgt));
+		tgt.dst_ip_be = htonl(INADDR_LOOPBACK);
+		snprintf(tgt.dst_ip_str, sizeof(tgt.dst_ip_str), "127.0.0.1");
+		tgt.dst_port = (uint16_t)spa_port;
+		snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "%s%s", slash, query);
+		snprintf(tgt.prefix, sizeof(tgt.prefix), "/svc/%s", svc_id);
+		start_proxy(h, c, method, &tgt, hdr_end);
+		return 1;
+	}
+
+	/* 3) SSRF-safe Fleet Peer proxy: /peer/<node_id>/... or /node/<node_id>/... */
+	const char *base_pfx = (strncmp(path_only, "/peer/", 6) == 0) ? "/peer" : "/node";
+	const char *p = path_only + 6;
+	const char *slash = strchr(p, '/');
+
+	if (!slash) {
+		if (!hub_proxy_node_id_valid(p)) {
+			const char *err = "{\"error\":\"invalid node_id\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		char loc[64];
+
+		snprintf(loc, sizeof(loc), "%.8s/%.16s/", base_pfx, p);
+		set_redirect(c, loc);
+		return 1;
+	}
+	char node_id[16];
+	size_t idlen = (size_t)(slash - p);
+
+	if (idlen == 0 || idlen >= sizeof(node_id)) {
+		const char *err = "{\"error\":\"invalid node_id\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+	memcpy(node_id, p, idlen);
+	node_id[idlen] = '\0';
+	if (!hub_proxy_node_id_valid(node_id)) {
+		const char *err = "{\"error\":\"invalid node_id\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+
+	/* Anti-recursion: block nested /peer/ or /node/ proxying */
+	if (strncmp(slash, "/peer/", 6) == 0 || strcmp(slash, "/peer") == 0 ||
+	    strncmp(slash, "/node/", 6) == 0 || strcmp(slash, "/node") == 0) {
+		const char *err = "{\"error\":\"nested peer proxying is forbidden\"}\n";
+
+		set_response(c, 403, "Forbidden", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+
+	/* Strictly resolve node_id against paired+online peers in w1700k-meshd state.json */
+	struct hub_peer_entry peer;
+
+	if (!read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768) ||
+	    hub_mesh_lookup_peer(h->mesh_buf, node_id, &peer) != 0) {
+		const char *err = "{\"error\":\"peer not paired or not online\"}\n";
+
+		set_response(c, 403, "Forbidden", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
+
+	struct hub_proxy_target tgt;
+
+	memset(&tgt, 0, sizeof(tgt));
+	tgt.dst_ip_be = peer.ip_be;
+	snprintf(tgt.dst_ip_str, sizeof(tgt.dst_ip_str), "%s", peer.ip_str);
+	tgt.dst_port = peer.http_port;
+	snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "%s%s", slash, query);
+	snprintf(tgt.prefix, sizeof(tgt.prefix), "%s/%s", base_pfx, node_id);
+	start_proxy(h, c, method, &tgt, hdr_end);
+	return 1;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
-	char method[16] = "", path[256] = "";
+	char method[16] = "", raw_target[512] = "", path[512] = "";
 	const char *hdr_end = strstr(c->req, "\r\n\r\n");
 
 	if (!hdr_end)
 		return;
-	if (sscanf(c->req, "%15s %255s", method, path) != 2) {
+	if (sscanf(c->req, "%15s %511s", method, raw_target) != 2) {
 		set_response(c, 400, "Bad Request", "text/plain", (const uint8_t *)"bad request\n", 12);
 		return;
 	}
+	snprintf(path, sizeof(path), "%s", raw_target);
 	char *q = strchr(path, '?');
 
 	if (q)
@@ -1889,6 +2230,27 @@ static void handle_request(struct hub_server *h, int cidx)
 			memcpy(buf, resp, rlen);
 		c->mode = CLI_RESP;
 		c->mode_start_ms = now_ms();
+		return;
+	}
+
+	if (try_handle_proxy(h, cidx, method, raw_target, hdr_end))
+		return;
+
+	if (!strcmp(method, "GET") && !strcmp(path, "/cluster")) {
+		struct hub_leader_info li;
+
+		if (read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768) &&
+		    hub_mesh_parse_leader(h->mesh_buf, &li) == 0 && li.valid && !li.is_leader) {
+			char loc[64];
+
+			if (li.http_port == 80)
+				snprintf(loc, sizeof(loc), "http://%s/", li.ip_str);
+			else
+				snprintf(loc, sizeof(loc), "http://%s:%u/", li.ip_str, (unsigned)li.http_port);
+			set_redirect(c, loc);
+		} else {
+			set_redirect(c, "/");
+		}
 		return;
 	}
 
@@ -1924,9 +2286,26 @@ static void handle_request(struct hub_server *h, int cidx)
 	set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
 }
 
-static short step_client(struct hub_server *h, int cidx, uint64_t now)
+static void proxy_fail_502(struct http_client *c, const char *msg)
+{
+	if (c->up_fd >= 0) {
+		close(c->up_fd);
+		c->up_fd = -1;
+	}
+	free(c->up_tx);
+	c->up_tx = NULL;
+	free(c->dn_buf);
+	c->dn_buf = NULL;
+	set_response(c, 502, "Bad Gateway", "application/json",
+		     (const uint8_t *)msg, strlen(msg));
+}
+
+static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up_ev)
 {
 	struct http_client *c = &h->clients[cidx];
+
+	if (up_ev)
+		*up_ev = 0;
 
 	if (c->mode == CLI_REQ) {
 		if (now >= c->mode_start_ms && now - c->mode_start_ms >= REQ_TIMEOUT_MS) {
@@ -1958,6 +2337,7 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now)
 				} else if (have_body >= content_len) {
 					/* NUL-terminate strictly at Content-Length boundary (no pipelined bleed). */
 					c->req[hdr_len + content_len] = '\0';
+					c->body_len = content_len;
 					handle_request(h, cidx);
 				}
 			} else if (c->req_len >= sizeof(c->req) - 1) {
@@ -1973,6 +2353,118 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now)
 	if (c->mode == CLI_WAIT_ACTION)
 		return 0;	/* waiting for async job_step(); don't poll POLLIN/POLLOUT */
 
+	if (c->mode == CLI_PROXY_CONNECT) {
+		if (now >= c->mode_start_ms && now - c->mode_start_ms >= HUB_PROXY_CONNECT_MS) {
+			proxy_fail_502(c, "{\"error\":\"upstream connect timeout\"}\n");
+		} else {
+			struct pollfd p = { .fd = c->up_fd, .events = POLLOUT };
+			int pr = poll(&p, 1, 0);
+
+			if (pr > 0) {
+				int so_err = 0;
+				socklen_t slen = sizeof(so_err);
+
+				if (getsockopt(c->up_fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+					proxy_fail_502(c, "{\"error\":\"upstream connect failed\"}\n");
+				} else {
+					c->mode = CLI_PROXY_STREAM;
+					c->last_io_ms = now;
+				}
+			} else {
+				if (up_ev)
+					*up_ev = POLLOUT;
+				return POLLIN;
+			}
+		}
+	}
+
+	if (c->mode == CLI_PROXY_STREAM) {
+		if (now >= c->last_io_ms && now - c->last_io_ms >= HUB_PROXY_IDLE_MS) {
+			close_client(h, cidx);
+			return 0;
+		}
+		/* Check if downstream browser closed the connection (e.g. SSE tab closed) */
+		char peek_c;
+		ssize_t pk = recv(c->fd, &peek_c, 1, MSG_PEEK);
+
+		if (pk == 0 || (pk < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			close_client(h, cidx);
+			return 0;
+		}
+
+		/* 1. Push pending request bytes to upstream */
+		while (c->up_tx_sent < c->up_tx_len) {
+			ssize_t n = send(c->up_fd, c->up_tx + c->up_tx_sent,
+					 c->up_tx_len - c->up_tx_sent, MSG_NOSIGNAL);
+
+			if (n > 0) {
+				c->up_tx_sent += (size_t)n;
+				c->last_io_ms = now;
+			} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+				break;
+			} else {
+				if (c->dn_len == 0) {
+					proxy_fail_502(c, "{\"error\":\"upstream write failed\"}\n");
+					goto check_resp;
+				}
+				close_client(h, cidx);
+				return 0;
+			}
+		}
+
+		/* 2. Pump upstream -> downstream chunks (streaming SSE + regular HTTP) */
+		for (int iter = 0; iter < 8; iter++) {
+			if (c->dn_sent == c->dn_len && !c->up_eof) {
+				c->dn_sent = 0;
+				c->dn_len = 0;
+				ssize_t n = recv(c->up_fd, c->dn_buf, HUB_PROXY_BUF_SIZE, 0);
+
+				if (n > 0) {
+					c->dn_len = (size_t)n;
+					c->last_io_ms = now;
+				} else if (n == 0) {
+					c->up_eof = 1;
+				} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+					c->up_eof = 1;
+				}
+			}
+			if (c->dn_sent < c->dn_len) {
+				ssize_t n = send(c->fd, c->dn_buf + c->dn_sent,
+						 c->dn_len - c->dn_sent, MSG_NOSIGNAL);
+
+				if (n > 0) {
+					c->dn_sent += (size_t)n;
+					c->last_io_ms = now;
+				} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+					break;
+				} else {
+					close_client(h, cidx);
+					return 0;
+				}
+			} else {
+				break;
+			}
+		}
+
+		if (c->up_eof && c->dn_sent == c->dn_len) {
+			close_client(h, cidx);
+			return 0;
+		}
+		short cev = POLLIN;
+		short uev = 0;
+
+		if (c->dn_sent < c->dn_len)
+			cev |= POLLOUT;
+		if (c->up_tx_sent < c->up_tx_len)
+			uev |= POLLOUT;
+		if (c->dn_sent == c->dn_len && !c->up_eof)
+			uev |= POLLIN;
+		if (up_ev)
+			*up_ev = uev;
+		return cev;
+	}
+
+check_resp:
 	if (c->mode == CLI_RESP) {
 		if (now >= c->mode_start_ms && now - c->mode_start_ms >= RESP_TIMEOUT_MS) {
 			close_client(h, cidx);
@@ -2014,6 +2506,7 @@ static void accept_clients(struct hub_server *h)
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 		memset(c, 0, sizeof(*c));
 		c->fd = fd;
+		c->up_fd = -1;
 		c->mode = CLI_REQ;
 		c->mode_start_ms = now_ms();
 	}
@@ -2039,7 +2532,8 @@ static int parse_port(const char *opt, const char *v, int *out)
 static int usage(void)
 {
 	fprintf(stderr,
-		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--status FILE] [--port-file FILE]\n"
+		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--net-state FILE]\n"
+		"       [--mesh-state FILE] [--mesh-host ADDRESS] [--mesh-port N] [--status FILE] [--port-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
 		"       [--gps-script PATH] [--efr32-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
@@ -2076,6 +2570,19 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->state_file = v;
 		} else if (!strcmp(a, "--net-state")) {
 			c->net_state_file = v;
+		} else if (!strcmp(a, "--mesh-state")) {
+			c->mesh_state_file = v;
+		} else if (!strcmp(a, "--mesh-host")) {
+			struct in_addr maddr;
+
+			if (inet_pton(AF_INET, v, &maddr) != 1) {
+				say("--mesh-host: invalid IPv4 address '%s'", v);
+				return -1;
+			}
+			c->mesh_host = v;
+		} else if (!strcmp(a, "--mesh-port")) {
+			if (parse_port(a, v, &c->mesh_port))
+				return -1;
 		} else if (!strcmp(a, "--status")) {
 			c->status_file = v;
 		} else if (!strcmp(a, "--port-file")) {
@@ -2180,18 +2687,22 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 
 int main(int argc, char **argv)
 {
-	struct hub_server h;
+	struct hub_server *h = calloc(1, sizeof(*h));
 
-	memset(&h, 0, sizeof(h));
-	h.listener = -1;
-	h.job.pid = -1;
-	h.job.pipe_fd = -1;
-	h.job.client_idx = -1;
-	h.cfg = (struct hub_cfg){
+	if (!h)
+		return 1;
+	h->listener = -1;
+	h->job.pid = -1;
+	h->job.pipe_fd = -1;
+	h->job.client_idx = -1;
+	h->cfg = (struct hub_cfg){
 		.listen = "0.0.0.0",
 		.port = 80,
 		.state_file = "/tmp/w1700k-state.json",
 		.net_state_file = "/run/w1700k-net/state.json",
+		.mesh_state_file = "/run/w1700k-mesh/state.json",
+		.mesh_host = "127.0.0.1",
+		.mesh_port = 57024,
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.svcs = {
@@ -2308,23 +2819,34 @@ int main(int argc, char **argv)
 		},
 	};
 
-	if (parse_args(argc, argv, &h.cfg))
+	if (parse_args(argc, argv, &h->cfg)) {
+		free(h);
 		return usage();
+	}
 
-	h.addr.sin_family = AF_INET;
-	h.addr.sin_port = htons((uint16_t)h.cfg.port);
-	if (inet_pton(AF_INET, h.cfg.listen, &h.addr.sin_addr) != 1)
+	h->addr.sin_family = AF_INET;
+	h->addr.sin_port = htons((uint16_t)h->cfg.port);
+	if (inet_pton(AF_INET, h->cfg.listen, &h->addr.sin_addr) != 1) {
+		free(h);
 		return usage();
-	h.bound_port = h.cfg.port;
-	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
-		h.clients[i].fd = -1;
-	h.radio_buf = malloc(16384);
-	h.svc_buf = malloc(SVC_JSON_MAX);
-	h.resp_buf = malloc(RESP_BUF_MAX);
-	if (!h.radio_buf || !h.svc_buf || !h.resp_buf) {
-		free(h.radio_buf);
-		free(h.svc_buf);
-		free(h.resp_buf);
+	}
+	h->bound_port = h->cfg.port;
+	for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
+		h->clients[i].fd = -1;
+		h->clients[i].up_fd = -1;
+	}
+	h->radio_buf = malloc(16384);
+	h->svc_buf = malloc(SVC_JSON_MAX);
+	h->resp_buf = malloc(RESP_BUF_MAX);
+	h->mesh_buf = malloc(32768);
+	h->aux_buf = malloc(8192);
+	if (!h->radio_buf || !h->svc_buf || !h->resp_buf || !h->mesh_buf || !h->aux_buf) {
+		free(h->radio_buf);
+		free(h->svc_buf);
+		free(h->resp_buf);
+		free(h->mesh_buf);
+		free(h->aux_buf);
+		free(h);
 		return 1;
 	}
 
@@ -2335,58 +2857,64 @@ int main(int argc, char **argv)
 	sigaction(SIGHUP, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
-	listen_on(&h);
-	if (h.listener < 0)
-		write_hub_status(&h);
+	listen_on(h);
+	if (h->listener < 0)
+		write_hub_status(h);
 
 	uint64_t last_bind_ms = now_ms();
 
-	cpu_meter_sample(&h.cpu, last_bind_ms);
+	cpu_meter_sample(&h->cpu, last_bind_ms);
 
 	while (!stopping) {
-		struct pollfd fds[HTTP_CLIENTS_MAX + 2];
+		struct pollfd fds[HTTP_CLIENTS_MAX * 2 + 2];
 		int n = 0;
 		uint64_t now = now_ms();
 
-		cpu_meter_tick(&h.cpu, now);
+		cpu_meter_tick(&h->cpu, now);
 
-		if (h.listener < 0 && now - last_bind_ms >= REBIND_MS) {
-			listen_on(&h);
+		if (h->listener < 0 && now - last_bind_ms >= REBIND_MS) {
+			listen_on(h);
 			last_bind_ms = now;
 		}
-		if (h.job.active)
-			job_step(&h, now);
-		if (h.listener >= 0)
-			fds[n++] = (struct pollfd){ .fd = h.listener, .events = POLLIN };
-		if (h.job.active && h.job.pipe_fd >= 0)
-			fds[n++] = (struct pollfd){ .fd = h.job.pipe_fd, .events = POLLIN };
+		if (h->job.active)
+			job_step(h, now);
+		if (h->listener >= 0)
+			fds[n++] = (struct pollfd){ .fd = h->listener, .events = POLLIN };
+		if (h->job.active && h->job.pipe_fd >= 0)
+			fds[n++] = (struct pollfd){ .fd = h->job.pipe_fd, .events = POLLIN };
 		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
-			struct http_client *c = &h.clients[i];
+			struct http_client *c = &h->clients[i];
 
 			if (c->fd < 0)
 				continue;
-			short ev = step_client(&h, i, now);
+			short up_ev = 0;
+			short ev = step_client(h, i, now, &up_ev);
 
 			if (c->fd >= 0 && ev)
 				fds[n++] = (struct pollfd){ .fd = c->fd, .events = ev };
+			if (c->fd >= 0 && c->up_fd >= 0 && up_ev)
+				fds[n++] = (struct pollfd){ .fd = c->up_fd, .events = up_ev };
 		}
 		poll(fds, (nfds_t)n, TICK_MS);
-		if (h.listener >= 0)
-			accept_clients(&h);
+		if (h->listener >= 0)
+			accept_clients(h);
 	}
 
-	job_abort(&h);
+	job_abort(h);
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
-		if (h.clients[i].fd >= 0)
-			close_client(&h, i);
-	if (h.listener >= 0)
-		close(h.listener);
-	if (h.cfg.status_file)
-		unlink(h.cfg.status_file);
-	if (h.cfg.port_file)
-		unlink(h.cfg.port_file);
-	free(h.radio_buf);
-	free(h.svc_buf);
-	free(h.resp_buf);
+		if (h->clients[i].fd >= 0)
+			close_client(h, i);
+	if (h->listener >= 0)
+		close(h->listener);
+	if (h->cfg.status_file)
+		unlink(h->cfg.status_file);
+	if (h->cfg.port_file)
+		unlink(h->cfg.port_file);
+	free(h->radio_buf);
+	free(h->svc_buf);
+	free(h->resp_buf);
+	free(h->mesh_buf);
+	free(h->aux_buf);
+	free(h);
 	return 0;
 }
