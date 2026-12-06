@@ -487,10 +487,10 @@ static int start_dsp_thread(struct app_ctx *app)
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 1u << 20);
 	atomic_store(&app->dsp_stop, 0);
+	atomic_store_explicit(&app->dsp_reset_csi, 0, memory_order_relaxed);
 	int rc = pthread_create(&app->dsp_thr, &attr, dsp_thread_main, app);
 
 	pthread_attr_destroy(&attr);
-	atomic_store_explicit(&app->dsp_reset_csi, 0, memory_order_relaxed);
 	if (rc == 0)
 		app->dsp_started = 1;
 	return rc;
