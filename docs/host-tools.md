@@ -167,6 +167,20 @@ Hosts without native 10 GbE can use a Realtek **RTL8159** USB 3.2 adapter (`0bda
 - **Host setup:** Always run `sudo init/host/link keep IFACE 10.77.0.10/24 9216` — this persists MTU 9216 in NetworkManager, pins the USB controller IRQ to a dedicated CPU, enables RPS across other CPUs, grants `/dev/cpu_dma_latency` to prevent deep-idle drops at 40/80 Msps, and grants `hard nice -10` for `w1700k-stream`. Avoid running `ethtool -G` or `ethtool -C` while streaming.
 - **Benchmarks:** Use `uv run build.py sweep` (`tools/unit_sweep.py`), `uv run build.py bench` (`tools/host_bench.py`), and `tools/host_rx_trial`.
 
+### Read-Only Hardware Diagnostic Report (`tools/hardware_report.py`)
+
+Runs purely from the host over SSH without writing flash or disrupting the radio, collecting SoC/DT model, NAND MTD/UBI geometry, PCIe/MT7996, MDIO PHY, network links, thermal sensors, and system-update slot state into a redacted Markdown or JSON report suitable for bug reports and board bring-up diagnostics:
+
+```sh
+uv run tools/hardware_report.py                           # defaults to root@10.77.0.1
+uv run tools/hardware_report.py --host 192.168.1.1        # query over lan3
+uv run tools/hardware_report.py --key ~/.ssh/id_ed25519   # explicit SSH private key
+uv run tools/hardware_report.py --out hw-report.md        # save redacted Markdown report (UTF-8 LF)
+uv run tools/hardware_report.py --json                    # output structured JSON
+```
+
+Device serial numbers and MAC addresses are automatically redacted by default.
+
 ### MT7996 DSP MEM_DMA Harness (`tools/dsp/`)
 
 Standalone benchmark harness (`wm-dma.c`, `dma_bench.py`, `capture.py`, `build.py`, `load.py`) validating the MEM_DMA (`0x58000000`) copy path from the ICAP capture pool (`0xe0400000`) into DSP0 DTCM (`0x8620d000..0x8620efff`) — measured at **7.2–8.8 µs** per 8 KiB chunk vs 352 µs scalar copy. That path now powers production on-chip occupancy in `firmware/dsp/`. Always restore normal firmware via `host/bin/w1700k load --band 0` after running `tools/dsp/` trials.

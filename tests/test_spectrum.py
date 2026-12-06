@@ -216,6 +216,61 @@ class SpectrumDaemonTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_clean_shutdown_without_status_or_state_and_sse_eof(self):
+        """SIGTERM without --status/--state must not SIGSEGV, SSE EOF must return to idle,
+        and invalid /api/control must not partially mutate config."""
+        port = free_port()
+        proc = subprocess.Popen(
+            [str(SPEC_BIN), '--demo', '--listen', '127.0.0.1', '--port', str(port), '--bands', '2g4'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            base = f'http://127.0.0.1:{port}'
+            st0 = None
+            for _ in range(40):
+                try:
+                    code, st0 = http_json(base + '/api/status')
+                    if code == 200:
+                        break
+                except Exception:
+                    time.sleep(0.05)
+            self.assertIsNotNone(st0, 'specd failed to listen')
+
+            # Invalid control request must NOT partially mutate bands_mask
+            code, err = http_json(base + '/api/control', 'POST', {'bands_mask': 7, 'perf': 99})
+            self.assertEqual(code, 400)
+            self.assertFalse(err['ok'])
+            _, st = http_json(base + '/api/status')
+            self.assertEqual(st['config']['bands_mask'], 1)
+
+            # Open SSE client, confirm viewer increments, close cleanly, confirm viewers drops to 0
+            with urllib.request.urlopen(base + '/events', timeout=3) as resp:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    line = resp.readline().decode(errors='replace').strip()
+                    if line.startswith('data: '):
+                        break
+                _, st_on = http_json(base + '/api/status')
+                self.assertGreaterEqual(st_on['viewers'], 1)
+
+            deadline = time.monotonic() + 3.0
+            viewers = -1
+            while time.monotonic() < deadline:
+                _, st_off = http_json(base + '/api/status')
+                viewers = st_off['viewers']
+                if viewers == 0:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(viewers, 0, 'disconnected SSE client leaked viewer count')
+        finally:
+            proc.terminate()
+            rc = proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertEqual(rc, 0, f'expected clean exit 0 on SIGTERM without --status/--state, got {rc}')
+
     def test_control_script_args(self):
         out = subprocess.check_output(['sh', str(SPEC_SCRIPT), 'args'], text=True).splitlines()
         self.assertIn('--port', out)

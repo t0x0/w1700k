@@ -548,7 +548,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				char sink[64];
 				ssize_t n = recv(c->fd, sink, sizeof(sink), 0);
 
-				if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
 					close_client_locked(s, idx);
 					continue;
 				}

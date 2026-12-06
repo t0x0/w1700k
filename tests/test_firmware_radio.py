@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Our WM's radio code on the host: every module of firmware/radio/ (hal_wm.c aside) built natively
-with the free-running HAL mock (firmware/radio/tests/mock.c) and driven by tests/radio_smoke.c
-through a cold load, and the RF command builder against the host-built programs it replaced.
+"""Our WM's radio code on the host: every HAL-mocked module of firmware/radio/ (WM-hardware-only
+hal_wm.c and rdd_mon.c aside) built natively with the free-running HAL mock
+(firmware/radio/tests/mock.c) and driven by tests/radio_smoke.c through a cold load, and the RF
+command builder against the host-built programs it replaced.
 
 There is no EEPROM image in the repository (it is per-unit calibration), so the test writes a
 synthetic one (synthetic_eeprom). An all-zero image does not make the modules refuse: every band
@@ -29,7 +30,7 @@ sys.path.insert(0, str(ROOT / 'host'))
 from w1700k import radio, rf  # noqa: E402
 
 CC = shutil.which('cc')
-SOURCES = sorted(p for p in RADIO.glob('*.c') if p.name != 'hal_wm.c')
+SOURCES = sorted(p for p in RADIO.glob('*.c') if p.name not in ('hal_wm.c', 'rdd_mon.c'))
 
 # radio_cmd.h RADIO_STATE_*
 IDENTIFIED, PATCH_INIT, COMMON, POOL, POST, UP = 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 15, 1 << 16

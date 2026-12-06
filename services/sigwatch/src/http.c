@@ -5,12 +5,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -96,17 +98,20 @@ static void write_status_file(struct sw_engine *e, const struct sw_http_cfg *cfg
 	sw_sb_init(&sb, buf, cap);
 	sw_json_status(e, &sb, listen_s, cfg->wifi_src, cfg->ble_dev, cfg->dfs_dev, sse_clients);
 
-	char tmp[300];
+	char tmp[PATH_MAX];
 
-	snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->status_path);
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cfg->status_path, (long)getpid()) >= (int)sizeof(tmp))
+		return;
 	FILE *f = fopen(tmp, "w");
 
 	if (!f)
 		return;
-	fwrite(sb.buf, 1, sb.len, f);
-	fputc('\n', f);
-	fclose(f);
-	rename(tmp, cfg->status_path);
+	int ok = (fwrite(sb.buf, 1, sb.len, f) == sb.len) && (fputc('\n', f) != EOF);
+
+	if (fclose(f) == 0 && ok)
+		rename(tmp, cfg->status_path);
+	else
+		unlink(tmp);
 }
 
 /* Simple flat JSON field extractor for POST /api/rules & /api/allow */
@@ -581,18 +586,53 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 					if (hdr_end) {
 						size_t hdr_sz = (size_t)(hdr_end + 4 - c->req);
 						size_t clen = 0;
-						const char *cl = strstr(c->req, "Content-Length:");
+						const char *p = c->req;
+						int cl_bad = 0;
 
-						if (!cl)
-							cl = strstr(c->req, "content-length:");
-						if (cl && cl < hdr_end) {
-							errno = 0;
-							unsigned long v = strtoul(cl + 15, NULL, 10);
-							if (errno == ERANGE || v > sizeof(c->req) - 1 - hdr_sz) {
-								send_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10, 1);
-								continue;
+						while (p < hdr_end) {
+							const char *eol = strstr(p, "\r\n");
+
+							if (!eol || eol > hdr_end)
+								break;
+							if (strncasecmp(p, "Content-Length:", 15) == 0) {
+								const char *val = p + 15;
+
+								while (val < eol && (*val == ' ' || *val == '\t'))
+									val++;
+								if (val == eol || *val < '0' || *val > '9') {
+									cl_bad = 1;
+									break;
+								}
+								errno = 0;
+								char *end = NULL;
+								unsigned long v = strtoul(val, &end, 10);
+
+								if (errno == ERANGE || !end || end > eol) {
+									cl_bad = 2;
+									break;
+								}
+								while (end < eol && (*end == ' ' || *end == '\t'))
+									end++;
+								if (end != eol) {
+									cl_bad = 1;
+									break;
+								}
+								if (v > sizeof(c->req) - 1 - hdr_sz) {
+									cl_bad = 2;
+									break;
+								}
+								clen = (size_t)v;
+								break;
 							}
-							clen = (size_t)v;
+							p = eol + 2;
+						}
+						if (cl_bad == 1) {
+							send_resp(c, 400, "Bad Request", "text/plain", "bad content-length\n", 19, 1);
+							continue;
+						}
+						if (cl_bad == 2) {
+							send_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10, 1);
+							continue;
 						}
 						if (c->req_len >= hdr_sz + clen)
 							handle_request(e, cfg, c, work_buf, RESP_BUF_SZ, sse_cnt);

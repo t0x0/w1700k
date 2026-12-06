@@ -24,8 +24,9 @@ This project was built with AI (Gemini Neon) on the [foundation](https://github.
 - **ExpressLRS 2.4 GHz Passive Tracker (`http://10.77.0.1:57013/`):** Monitors all 80 ISM channels simultaneously (LoRa `L50–L500` & FLRC `F500/F1000/D250/D500`) without a binding phrase, automatically locking FHSS seeds and decoding CRSF/MAVLink telemetry.
 - **nRF24 / ESB / XN297 Sniffer & Live Video Monitor (`:57014`, `:57015`, `:57017`):** 126-channel 2.4 GHz GFSK (250k/1M/2M) sniffer with Wireshark dissector (`esb.lua`) plus an optional Go + Angular **ESB Video Monitor** reconstructing live 4:2:0 JPEG video walls and FHSS telemetry over `unix:///tmp/esb.sock`.
 - **DJI OcuSync DroneID Tracker (`http://10.77.0.1:57016/`):** Passive 2.4 GHz / 5.8 GHz auto-hopping OFDM + 3GPP LTE Turbo RemoteID decoder with live radar map and aircraft/pilot/home telemetry.
-- **On-Unit RF Spectrum & Waterfall Analyzer (`http://10.77.0.1:57022/`):** Viewer-gated, low-CPU multi-band ICAP0 snapshot sweeper across 2.4, 5, and 6 GHz with Wi-Fi channel guides, peak hold, occupancy %, and ~0% idle CPU when no browser is connected.
-- **Host Wideband SDR Suite & Optional Full-Duplex TX (`--with-tx`):** Adaptive 1 / 2.5 / 5 / 10 GbE IQ streaming (`w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, SoapySDR `driver=w1700k`), transactional SSH OTA updates with rollback & paperclip SSH key management, plus an opt-in `--with-tx` 3-band arbitrary-IQ TX service (boot-disabled, non-radiating loopback default).
+- **On-Unit RF Spectrum & Waterfall Analyzer (`http://10.77.0.1:57022/`):** Viewer-gated, low-CPU multi-band ICAP0 snapshot sweeper across 2.4, 5, and 6 GHz with 7-level performance slider (Eco to 4-core Max), Wi-Fi channel guides, peak hold, occupancy %, and ~0% idle CPU when no browser is connected.
+- **Wi-Fi / OFDM Micro-Doppler Radar (`http://10.77.0.1:57023/`):** Passive 2.4 / 5 / 6 GHz coherent dual-RX 52-subcarrier L-LTF CSI radar with signed radial velocity, condo-hardened NUFFT + Hampel motion detection, **Detail** mode (close micro-motion, PC1 respiration & resting heart rate), and **Range** mode (multi-AP spatial diversity & coincidence map).
+- **Host Wideband SDR Suite & Optional Full-Duplex TX (`--with-tx`):** Adaptive 1 / 2.5 / 5 / 10 GbE IQ streaming (`w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, SoapySDR `driver=w1700k`), read-only SSH hardware diagnostics (`tools/hardware_report.py`), transactional SSH OTA updates with rollback & paperclip SSH key management, plus an opt-in `--with-tx` 3-band arbitrary-IQ TX service (boot-disabled, non-radiating loopback default).
 
 ---
 
@@ -37,11 +38,11 @@ All project documentation is centralized under [`docs/`](docs/):
 | --- | --- |
 | [**Quickstart**](docs/quickstart.md) | End-to-end build, first-time install (Linux/macOS/Windows), SSH OTA updates, Control Hub, and Wideband IQ capture |
 | [**Architecture**](docs/architecture.md) | Hardware (AN7581 + MT7996 + MT7976/7977), bring-up, 1 GiB DMA ring, 10 GbE data path, control mailbox, and service coexistence |
-| [**On-Unit Services**](docs/services.md) | Complete reference for all on-unit daemons (`hub`, `sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, optional `tx`) and `services/common/` |
+| [**On-Unit Services**](docs/services.md) | Complete reference for all on-unit daemons (`hub`, `sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, optional `tx`) and `services/common/` |
 | [**AG3352 GNSS, RTK & RF Jamming**](docs/ag3352.md) | Airoha AG3352Q datasheet pinout, 1PPS hardware audit, `$PAIR` command set, WAAS/RTK/PPK RTCM3 streaming, 1 Hz AGC, AIC, and L1 Jamming scanner |
 | [**Full-Duplex 3-Band TX SDR**](docs/tx-sdr.md) | Opt-in `--with-tx` arbitrary-IQ TX architecture across 2.4 / 5 / 6 GHz (up to 17.78 Msps on the 3 DSP cores), loopback autocal, VNA, FMCW radar, relay, and `:7701`/`:7702` streaming API |
 | [**Wi-Fi Silicon Offload & Optimization**](docs/wifi-silicon-offload.md) | All-channel wardriving NEON/DSP optimizations, Hybrid HW-MAC + Wideband ICAP (Approach #1), zero-PLL subband switching (Approach #2), and DSP/NPU roadmap |
-| [**Host Tools & Utilities**](docs/host-tools.md) | `host/bin/w1700k`, `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, SoapySDR (`driver=w1700k`), RTL8159 5 GbE USB adapter, and DSP tools |
+| [**Host Tools & Utilities**](docs/host-tools.md) | `host/bin/w1700k`, `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, SoapySDR (`driver=w1700k`), `tools/hardware_report.py`, RTL8159 5 GbE USB adapter, and DSP tools |
 | [**Platform, Firmware & Provisioning**](docs/platform-and-firmware.md) | `build.py`, Buildroot/Linux/U-Boot, NAND/BMT layout, OTA root & dual-loader updates, paperclip SSH key, `w1700k_sdr` driver, MT7996 firmware, and `include/hw/` registers |
 | [**Front LED**](docs/led.md) | Animated status LED legend and paperclip reset-button feedback |
 | [**BLE/Zigbee & GPS**](docs/ble-zigbee-and-gps.md) | Enabling and forwarding the onboard EFR32MG21 radio and AG3352 GNSS receiver |
@@ -60,7 +61,7 @@ All project documentation is centralized under [`docs/`](docs/):
 | **Front End & DSP** | AGC or manual LNA/LPF gain; 20–320 MHz analog filter; on-chip MT7996 DSP core 0 spectrum occupancy (`w1700k occupancy`) beside a live stream |
 | **Adaptive Link Packing** | Automatic packing to fit 10, 5, 2.5, or 1 Gbit/s Ethernet (and optional 1500-byte MTU fragmentation) |
 | **Host Suite** | `w1700k-stream` (shared memory + zero-phase roll-off flattening), `w1700k-spectrum` (browser FFT/waterfall + live controls), `sdr-recv`, SoapySDR (`driver=w1700k`) |
-| **On-Unit Services & Hub** | Always-on Control Hub (`http://10.77.0.1/` with 5 s CPU meter) managing Tri-Band 802.11 Wi-Fi, Counter-Surveillance (`SigWatch`), GNSS/GPS Viewer (WAAS/RTK/L1 Jamming), ExpressLRS 2.4 GHz, nRF24/ESB/XN297, ESB 4:2:0 JPEG Video Monitor, DJI OcuSync DroneID, On-Unit RF Spectrum Analyzer, and Wideband SDR streaming |
+| **On-Unit Services & Hub** | Always-on Control Hub (`http://10.77.0.1/` with 5 s CPU meter) managing Tri-Band 802.11 Wi-Fi, Counter-Surveillance (`SigWatch`), GNSS/GPS Viewer (WAAS/RTK/L1 Jamming), ExpressLRS 2.4 GHz, nRF24/ESB/XN297, ESB 4:2:0 JPEG Video Monitor, DJI OcuSync DroneID, On-Unit RF Spectrum Analyzer, Wi-Fi Micro-Doppler Radar, and Wideband SDR streaming |
 | **Full-Duplex TX (`--with-tx`)** | Opt-in build path (`uv run build.py --with-tx`): arbitrary-IQ TX on 2.4 / 5 / 6 GHz via the 3 × 640 MHz DSP cores (up to 17.78 Msps), disabled at boot (`TX_ENABLE=0`) and defaulting to non-radiating on-die loopback (`TX_MODE=loopback`, ePA OFF) |
 | **Onboard Peripherals** | AG3352Q GNSS receiver (feeds UTC time, GPS coordinates, WAAS/RTK RTCM3 & L1 RF AGC/Jamming via `w1700k-gpsview`, sniffers, or host `pty`) and EFR32MG21 BLE/Zigbee/Thread radio (passive BLE scanning in `SigWatch` or host `pty`) — both hardware-off at boot until explicitly enabled |
 
@@ -92,6 +93,7 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 | **ESB Video Monitor** | `http://10.77.0.1:57017/` | `w1700k-esb-video` | Optional companion to `esb`: live 4:2:0 JPEG video wall & FHSS telemetry over `unix:///tmp/esb.sock` |
 | **DJI OcuSync DroneID** | `http://10.77.0.1:57016/` | `w1700k-droneid` | Passive 2.4 / 5.8 GHz OcuSync OFDM/Turbo RemoteID tracker + radar SPA |
 | **RF Spectrum Analyzer** | `http://10.77.0.1:57022/` | `w1700k-spectrum` | Viewer-gated 2.4 / 5 / 6 GHz ICAP0 snapshot sweeper, waterfall, peak hold & channel guides |
+| **Wi-Fi Micro-Doppler Radar** | `http://10.77.0.1:57023/` | `w1700k-radar` | Passive 2.4 / 5 / 6 GHz dual-RX OFDM CSI micro-Doppler, Detail PC1 vitals & Range multi-AP spatial sensing SPA |
 | **Wideband SDR Stream** | `UDP 10.77.0.10:7700` | `w1700k-sdr` | Launches 40–320 Msps IQ export for `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR |
 | **Full-Duplex TX SDR** *(opt-in `--with-tx`)* | `TCP/UDP :7701`, `TCP :7702` | `w1700k-tx` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; 3-band arbitrary-IQ TX, `autocal`, `vna`, `radar`, `relay`, `serve` |
 
@@ -171,6 +173,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 │   ├── esb-video/               #   w1700k-esb-videod (Go + Angular ESB JPEG video monitor)
 │   ├── droneid/                 #   w1700k-droneidd (DJI OcuSync 2.4/5.8 GHz DroneID tracker)
 │   ├── spectrum/                #   w1700k-specd (On-unit 2.4/5/6 GHz RF Spectrum & Waterfall SPA)
+│   ├── radar/                   #   w1700k-radard (Wi-Fi/OFDM Micro-Doppler Radar, Detail vitals & Range multi-AP SPA)
 │   └── tx/                      #   w1700k-txd (opt-in --with-tx 3-band full-duplex TX SDR + DSP firmware)
 ├── host/                        # Host SDR software (w1700k controller, stream, spectrum, recv, soapy)
 ├── firmware/                    # Our MT7996 RISC-V firmware (ROM patch, WM, WA, DSP occupancy)
@@ -178,7 +181,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── platform/                    # Buildroot rootfs overlay, Linux 6.18, U-Boot, BMT engine, Docker, images
 ├── init/                        # First-time install, SSH OTA flash, paperclip key, NAND backup/restore
 ├── include/                     # Hardware register datasheet headers (include/hw/) & UAPI ioctl ABI
-├── tools/                       # Build helpers, CI/test reporting, RTL8159 USB driver, DSP & RF benches
+├── tools/                       # Build helpers, hardware_report.py, sandbox_deploy.py, CI/test reporting, RTL8159, DSP & RF benches
 └── tests/                       # Automated unit, DSP, protocol, loader, and integration test suite
 ```
 

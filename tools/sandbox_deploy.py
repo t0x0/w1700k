@@ -89,6 +89,9 @@ TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'
 
 
 def default_key_path():
+    env_key = os.environ.get('W1700K_SSH_KEY')
+    if env_key:
+        return Path(env_key)
     for candidate in (ROOT / '.ssh/id_ed25519', ROOT.parent / '.ssh/id_ed25519'):
         if candidate.is_file():
             return candidate
@@ -379,11 +382,12 @@ def ssh_connect(ip, key_path, timeout=5):
 
 
 def ssh_run(c, cmd):
-    _, o, e = c.exec_command(cmd)
-    out = o.read().decode(errors='replace')
-    err = e.read().decode(errors='replace')
-    rc = o.channel.recv_exit_status()
-    return rc, out, err
+    ch = c.get_transport().open_session()
+    try:
+        ch.exec_command(cmd)
+        return _drain_channel(ch)
+    finally:
+        ch.close()
 
 
 def cmd_push(scratch, ip, key_path, no_reboot=False):

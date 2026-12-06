@@ -1127,7 +1127,7 @@ class UnitCoexistenceTest(unittest.TestCase):
         conf = self.tmp / 'esb.conf'
         net = self.tmp / 'network.conf'
         net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
-        conf.write_text('ESB_PAYLOADS=0\nESB_FILTER=320\nESB_XN297=1\nESB_XN297_CRC_INIT=0xB5D2\nESB_GPS=0\n')
+        conf.write_text('ESB_PAYLOADS=0\nESB_FILTER=320\nESB_XN297=1\nESB_XN297_CRC_INIT=0xB5D2\nESB_GPS=0\nESB_DUAL_RX=0\nESB_FOLLOW=0\n')
         res = self._run_sh(ESB_SCRIPT, 'args', env_extra={
             'W1700K_ESB_CONF': str(conf),
             'W1700K_NETWORK_CONF': str(net),
@@ -1142,6 +1142,8 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertIn('--no-payloads', lines)
         self.assertIn('--xn297', lines)
         self.assertIn('--xn297-crc-init', lines)
+        self.assertIn('--single-rx', lines)
+        self.assertIn('--no-follow', lines)
 
     def test_three_way_mutual_exclusion(self):
         """Starting any of w1700k-esb, w1700k-elrs, or w1700k-sniffer stops the other two."""

@@ -131,8 +131,10 @@ class Line(unittest.TestCase):
         self.assertNotIn('status', block, 'as built the port keeps the status the SoC include gives it: disabled')
         self.assertIn("DISABLED = ('pcie1', 'npu', 'uart2', ", (ROOT / 'platform/linux/board_check.py').read_text(),
                       'and the build refuses a tree in which it is not')
-        named = [path.name for path in overlay.rglob('*') if path.is_file() and b'ttyS1' in path.read_bytes()]
-        self.assertEqual(named, ['w1700k-efr32'], 'the owner\'s command is all that names the port')
+        named = sorted(path.name for path in overlay.rglob('*') if path.is_file() and b'ttyS1' in path.read_bytes())
+        self.assertEqual(named, ['sigwatch.conf', 'w1700k-efr32', 'w1700k-sigwatch'],
+                         'only w1700k-efr32 and the boot-disabled SigWatch companion name ttyS1')
+        self.assertIn('SIGWATCH_ENABLE=0', (overlay / 'etc/w1700k/sigwatch.conf').read_text())
 
 
 LINK_SOURCE = ROOT / 'kernel/w1700k_sdr/port_link.c'
