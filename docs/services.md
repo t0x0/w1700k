@@ -17,6 +17,7 @@ All on-unit user-space services live under [`services/`](../services/) and share
 | **DJI OcuSync DroneID** | [`services/droneid/`](../services/droneid/) | `w1700k-droneidd` | `w1700k-droneid` / `droneid.conf` | `http://10.77.0.1:57016/` | On-demand |
 | **RF Spectrum Analyzer** | [`services/spectrum/`](../services/spectrum/) | `w1700k-specd` | `w1700k-spectrum` / `spectrum.conf` | `http://10.77.0.1:57022/` | On-demand |
 | **Wi-Fi Micro-Doppler Radar** | [`services/radar/`](../services/radar/) | `w1700k-radard` | `w1700k-radar` / `radar.conf` | `http://10.77.0.1:57023/` | On-demand |
+| **1 GbE Narrowband DDC Exporter** | [`services/ddc/`](../services/ddc/) | `w1700k-ddcd` | `w1700k-ddc` / `ddc.conf` | `http://10.77.0.1:57025/`, VFO `:57026–57029`, `rtl_tcp :1234` | On-demand (`DDC_ENABLE=0`) |
 | **Full-Duplex TX SDR** *(`--with-tx`)* | [`services/tx/`](../services/tx/) | `w1700k-txd` | `w1700k-tx` / `tx.conf` | `TCP/UDP :7701` (IQ), `TCP :7702` (JSON) | Disabled (`TX_ENABLE=0`, loopback ePA OFF) |
 
 ---
@@ -71,7 +72,15 @@ Single-threaded `poll()` HTTP/1.1 portal listening on `http://10.77.0.1/` (confi
 Unit-side supervisor launched from the Hub's Wideband SDR card or `w1700k-sdr start` (configured via `/etc/w1700k/sdr.conf`):
 
 - Loads MT7996 firmware and calibration EEPROM, brings up all three bands (`0` = 2.4 GHz, `1` = 5 GHz, `2` = 6 GHz), selects optimal packing (`auto`, `raw`, `half`, `full`, `split`, `16`, `14`, `8`, `7`) from the negotiated `eth1` link speed and MTU, starts `mt7996-stream` exporting UDP IQ to `10.77.0.10:7700`, and writes a controller-compatible `/tmp/w1700k-state.json`.
-- Host tools (`w1700k-stream`, `w1700k-spectrum`, `sdr-recv` with optional `--sigmf <prefix>` + `--gps-url` / `--freq-hz` / `--rate-hz` / `--gain` / `--lat` / `--lon` / `--alt` GPS-tagged SigMF v1.x export, `driver=w1700k`, and `host/bin/w1700k tune|band|stop`) attach seamlessly to a Hub-launched stream.
+- Host tools (`w1700k-stream` with optional `--decimate 1|2|4|8|16|32` + `--offset-hz` cascading half-band FIR decimator, `w1700k-spectrum`, `sdr-recv` with optional `--sigmf <prefix>` + `--gps-url` / `--freq-hz` / `--rate-hz` / `--gain` / `--lat` / `--lon` / `--alt` GPS-tagged SigMF v1.x export, `driver=w1700k`, and `host/bin/w1700k tune|band|stop`) attach seamlessly to a Hub-launched stream.
+
+### 1 GbE Narrowband DDC Exporter (`services/ddc/`, `w1700k-ddcd`, `T1-07`)
+
+On-demand radio-owning service (`DDC_ENABLE=0` at boot; configured via `/etc/w1700k/ddc.conf` and `/usr/sbin/w1700k-ddc`) that downconverts wideband 40–160 Msps MT7996 IQ directly on the Cortex-A53 using cascading half-band FIR stages (`services/common/src/ddc_taps.h`, >55 dB stopband rejection) so standard 1 GbE laptops can consume narrowband `1.25–20 Msps` IQ streams:
+
+- **4 Independent VFO Channels (`TCP :57026..57029` + optional unicast UDP):** Independently tuned NCO frequency offset (`--offset-hz` or `POST /api/vfo`), power-of-2 decimation (`1..128`), and `CS16` / `CF32` / `CU8` output packing.
+- **`rtl_tcp` Compatibility Server (`TCP :1234`):** Emits the standard 12-byte `RTL0` dongle header (`R820T`, 29 gains), parses 5-byte big-endian tuning/rate/gain/ppm commands (`0x01`–`0x0d`), and streams `CU8` IQ straight to SDR++, GNU Radio (`osmosdr`), and Gqrx.
+- **Control & Status API (`http://10.77.0.1:57025/` or Hub `/svc/ddc/`):** Zero-CDN SPA using relative `./api/...` paths (`GET /api/status`, `POST /api/vfo`, `POST /api/radio`). Also supports hardware-free `--input-file <path>` and `--synth-tone-hz <hz>` modes for host/CI testing.
 
 ---
 

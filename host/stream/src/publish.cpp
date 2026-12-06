@@ -120,14 +120,21 @@ struct Publisher::Worker {
     std::vector<int16_t *> targets;  // ... and where each of its sample slots' output goes (nullptr: lost)
 };
 
-Publisher::Publisher(const SampleRing &raw, Ingest &ingest, w1700k_stream_header *out, unsigned workers)
-    : raw_(raw), ingest_(ingest), out_(out), worker_count_(std::max(1u, workers))
+Publisher::Publisher(const SampleRing &raw, Ingest &ingest, w1700k_stream_header *out, unsigned workers,
+                     unsigned decimate, double offset_hz)
+    : raw_(raw), ingest_(ingest), out_(out), worker_count_(std::max(1u, workers)),
+      decimate_(w1700k_stream::StreamDecimator::valid_factor(decimate) ? decimate : 1u),
+      offset_hz_(offset_hz)
 {
 }
 
 void Publisher::start()
 {
     if (scheduler_.joinable()) return;
+    if (decimate_ > 1u || offset_hz_ != 0.0) {
+        scheduler_ = std::thread([this] { schedule_decimated(); });
+        return;
+    }
     for (unsigned i = 0; i < worker_count_; ++i) workers_.push_back(std::make_unique<Worker>());
     for (auto &w : workers_) w->thread = std::thread([this, p = w.get()] { work(*p); });
     scheduler_ = std::thread([this] { schedule(); });
@@ -554,4 +561,167 @@ void Publisher::process(Worker &w, const Job &job)
     if (overruns) overruns_ += overruns;
     if (flat) flattened_ += flat;
     if (clipped) saturated_ += clipped;
+}
+
+void Publisher::schedule_decimated()
+{
+    uint64_t run = 0, resolved = 0, out_index = 0, reported = 0;
+    uint64_t restarts = load(&out_->restart_requests);
+    uint64_t late_since = 0, late_newest = 0;
+    auto wanted_channels = [&] { return load(&out_->radio_channels) == 2 ? 2u : 1u; };
+    unsigned channels = 1, wanted = wanted_channels();
+
+    w1700k_stream::StreamDecimator dec0, dec1;
+    const double init_fs = load(&out_->radio_sample_rate) ? double(load(&out_->radio_sample_rate)) : 160e6;
+    dec0.configure(decimate_, offset_hz_, init_fs);
+    dec1.configure(decimate_, offset_hz_, init_fs);
+
+    std::vector<int16_t> in0(W1700K_STREAM_SLICE * 2), in1(W1700K_STREAM_SLICE * 2);
+    std::vector<int16_t> tmp0(W1700K_STREAM_SLICE * 2), tmp1(W1700K_STREAM_SLICE * 2);
+    std::vector<int16_t> acc0(W1700K_STREAM_SLICE * 2), acc1(W1700K_STREAM_SLICE * 2);
+    size_t acc_count = 0;
+
+    uint64_t *tags = w1700k_stream_tags(out_);
+    const uint64_t mask = out_->ring_slices - 1;
+
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) return;
+        }
+        const uint64_t t = w1700k_stream_now_ns();
+        if (t - reported >= kReportNs) {
+            report();
+            reported = t;
+        }
+        const uint64_t sr = load(&out_->radio_sample_rate);
+        if (sr > 0) {
+            dec0.set_fs_in(double(sr));
+            dec1.set_fs_in(double(sr));
+        }
+        const uint64_t requests = load(&out_->restart_requests);
+        const unsigned now_wanted = wanted_channels();
+        if (requests != restarts || now_wanted != wanted) {
+            restarts = requests;
+            wanted = now_wanted;
+            ingest_.restart_run();
+        }
+
+        const Ingest::Position p = ingest_.position();
+        if (p.run != run) {
+            run = p.run;
+            channels = wanted;
+            resolved = out_index = 0;
+            acc_count = 0;
+            late_since = 0;
+            dec0.reset();
+            dec1.reset();
+            publish_position(run, 0, channels);
+        }
+
+        if (p.newest > resolved + 2 * raw_.capacity_slices()) {
+            const uint64_t to = p.newest - raw_.capacity_slices() / 2;
+            lost_ += to - resolved;
+            resolved = to;
+            acc_count = 0;
+            late_since = 0;
+            dec0.reset();
+            dec1.reset();
+        }
+
+        bool overdue = false;
+        uint64_t prev_resolved = resolved;
+        while (resolved < p.newest) {
+            const uint64_t tag = raw_.tag(resolved);
+            if (tag == SampleRing::tag_of(run, resolved) || tag == SampleRing::event_tag_of(run, resolved)) {
+                ++resolved;
+                continue;
+            }
+            if (p.newest <= resolved + kHorizon) break;
+            if (p.newest > resolved + raw_.capacity_slices() / 2) {
+                ++resolved;
+                continue;
+            }
+            overdue = true;
+            if (!late_since) {
+                late_since = t;
+                late_newest = p.newest;
+            }
+            if (t - late_since < kLateNs) break;
+            if (late_newest > resolved + kHorizon) {
+                ++resolved;
+                continue;
+            }
+            late_since = t;
+            late_newest = p.newest;
+            break;
+        }
+        if (!overdue) late_since = 0;
+
+        if (resolved == prev_resolved) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            continue;
+        }
+
+        const size_t per_ch = W1700K_STREAM_SLICE / (channels == 2 ? 2u : 1u);
+        uint64_t clipped = 0, lost = 0, overruns = 0;
+        bool moved = false;
+        for (uint64_t s = prev_resolved; s < resolved; ++s) {
+            const Slot kind = classify(run, s, false);
+            if (kind == Slot::Event) {
+                __atomic_store_n(&tags[out_index & mask], w1700k_stream_tag(run, out_index) | W1700K_STREAM_TAG_EVENT,
+                                 __ATOMIC_RELEASE);
+                ++out_index;
+                moved = true;
+                continue;
+            }
+            bool ok = false;
+            if (kind == Slot::Data) {
+                if (channels == 2)
+                    words_to_int16_2ch(raw_.slice(s), kSliceSamples / 4, in0.data(), in1.data());
+                else
+                    words_to_int16(raw_.slice(s), kSliceSamples, in0.data());
+                ok = (raw_.tag(s) == SampleRing::tag_of(run, s));
+            }
+            if (!ok) {
+                std::memset(in0.data(), 0, per_ch * 2 * sizeof(int16_t));
+                if (channels == 2) std::memset(in1.data(), 0, per_ch * 2 * sizeof(int16_t));
+                ++lost;
+                if (overrun(run, s)) ++overruns;
+            }
+            const size_t n0 = dec0.process(in0.data(), per_ch, tmp0.data(), per_ch, &clipped);
+            if (channels == 2) (void)dec1.process(in1.data(), per_ch, tmp1.data(), per_ch, &clipped);
+
+            size_t off = 0;
+            while (off < n0) {
+                const size_t take = std::min(n0 - off, per_ch - acc_count);
+                std::memcpy(acc0.data() + 2 * acc_count, tmp0.data() + 2 * off, take * 2 * sizeof(int16_t));
+                if (channels == 2)
+                    std::memcpy(acc1.data() + 2 * acc_count, tmp1.data() + 2 * off, take * 2 * sizeof(int16_t));
+                acc_count += take;
+                off += take;
+                if (acc_count == per_ch) {
+                    __atomic_store_n(&tags[out_index & mask], uint64_t(0), __ATOMIC_RELAXED);
+                    std::atomic_thread_fence(std::memory_order_release);
+                    if (channels == 2) {
+                        std::memcpy(w1700k_stream_channel(out_, out_index, 0, 2), acc0.data(),
+                                    per_ch * 2 * sizeof(int16_t));
+                        std::memcpy(w1700k_stream_channel(out_, out_index, 1, 2), acc1.data(),
+                                    per_ch * 2 * sizeof(int16_t));
+                    } else {
+                        std::memcpy(w1700k_stream_slice(out_, out_index), acc0.data(),
+                                    per_ch * 2 * sizeof(int16_t));
+                    }
+                    __atomic_store_n(&tags[out_index & mask], w1700k_stream_tag(run, out_index), __ATOMIC_RELEASE);
+                    ++out_index;
+                    acc_count = 0;
+                    moved = true;
+                }
+            }
+        }
+        if (lost) lost_ += lost;
+        if (overruns) overruns_ += overruns;
+        if (clipped) saturated_ += clipped;
+        if (moved) publish_position(run, out_index, channels);
+    }
 }

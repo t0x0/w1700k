@@ -170,6 +170,14 @@ def mesh():
     return ROOT / 'services/mesh/build/unit/w1700k-meshd'
 
 
+def ddc():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/ddc/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the DDC exporter daemon did not build')
+    return ROOT / 'services/ddc/build/unit/w1700k-ddcd'
+
+
 def tx():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -178,10 +186,10 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
-TARGET_TO_STEP = {'esb-video': 'esb_video'}
+TARGET_TO_STEP = {'esb-video': 'esb_video', 'ddcd': 'ddc'}
 
 
 def _selected_default_steps(with_tx=False):

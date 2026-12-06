@@ -34,11 +34,11 @@ DEFAULT_SCRATCH = Path(
 
 SANDBOX_UNIT_TARGETS = (
     'firmware', 'netd', 'mesh', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'radar',
-    'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx',
+    'ddc', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx',
 )
 HOST_SERVICE_TARGETS = (
     'netd', 'mesh', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video',
-    'droneid', 'spectrum', 'radar', 'hub', 'tx',
+    'droneid', 'spectrum', 'radar', 'ddc', 'hub', 'tx',
 )
 FULL_BUILD_PRESETS = (
     ('all', 'All (images, dumper, restorer, firmware, host, services)'),

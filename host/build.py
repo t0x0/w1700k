@@ -88,7 +88,7 @@ def _write_if_changed(path, text):
 
 def stream(install=False):
     here = HERE / 'stream'
-    flags = _cxxflags(f'-I{here / "include"}', f'-I{ROOT / "include"}')
+    flags = _cxxflags(f'-I{here / "include"}', f'-I{ROOT / "include"}', f'-I{ROOT / "services/common/src"}')
     objects = cbuild.compile_all(_cxx(), flags, sorted((here / 'src').glob('*.cpp')), here / 'build')
     out = here / 'build/w1700k-stream'
     cbuild.link(_cxx(), cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), '-pthread', '-lfftw3f', '-lrt'], out)

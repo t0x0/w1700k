@@ -4,7 +4,7 @@
 #
 #   w1700k-sdr run       what init runs (inittab): w1700k-sdrd in the foreground, or a wait
 #   w1700k-sdr start     stop all on-unit sniffers and start wideband SDR IQ streaming
-#   w1700k-sdr stop      stop w1700k-sdrd and any running mt7996-stream, freeing the radio
+#   w1700k-sdr stop      stop w1700k-sdrd and any running w1700k-ddcd mt7996-stream, freeing the radio
 #   w1700k-sdr status    what it is doing, as JSON; exit status 0 when streaming
 #   w1700k-sdr args      print the command line `run` would use
 set -u
@@ -21,6 +21,7 @@ DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
 RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
+DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
 STREAM_BIN=${W1700K_STREAM_BIN:-/usr/sbin/mt7996-stream}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
@@ -177,6 +178,9 @@ start() {
 	fi
 	if [ -x "$TX" ]; then
 		"$TX" stop || die "could not stop $TX"
+	fi
+	if [ -x "$DDC" ]; then
+		"$DDC" stop || die "could not stop $DDC"
 	fi
 	# Stop any previous SDR stream before starting with (possibly updated) settings.
 	if running; then

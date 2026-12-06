@@ -537,20 +537,20 @@
     {
       "id": "ddcd",
       "name": "1 GbE Narrowband DDC Exporter",
-      "description": "Roadmap (T1-07): Multi-VFO wideband-to-narrowband digital downconverter exporting 1-20 Msps CS16/CF32/rtl_tcp streams over 1 GbE.",
+      "description": "Multi-VFO wideband-to-narrowband digital downconverter exporting 1.25-20 Msps CS16/CF32/CU8 and rtl_tcp streams over 1 GbE (T1-07).",
       "category": "sdr",
       "required": false,
-      "default_selected": false,
+      "default_selected": true,
       "radio_owner": true,
       "opt_in": false,
-      "status": "planned",
+      "status": "implemented",
       "roadmap_id": "T1-07",
-      "ports": [57025],
+      "ports": [57025, 57026, 1234],
       "binaries": [
         "usr/sbin/w1700k-ddcd"
       ],
       "built_artifacts": [
-        "services/ddcd/build/unit/w1700k-ddcd"
+        "services/ddc/build/unit/w1700k-ddcd"
       ],
       "overlay_files": [
         "usr/sbin/w1700k-ddc",
@@ -559,12 +559,12 @@
       "inittab_entries": [
         "::respawn:/usr/sbin/w1700k-ddc run"
       ],
-      "build_target": "ddcd",
-      "build_script": "services/ddcd/build.py",
+      "build_target": "ddc",
+      "build_script": "services/ddc/build.py",
       "depends_on": ["base"],
       "recommends": [],
       "conflicts_with": [],
-      "est_squashfs_bytes": 85000
+      "est_squashfs_bytes": 65000
     },
     {
       "id": "auracastd",
@@ -656,7 +656,8 @@
         "esb-video",
         "droneid",
         "spectrum",
-        "radar"
+        "radar",
+        "ddcd"
       ]
     },
     {
@@ -704,7 +705,8 @@
         "sigwatch",
         "gps",
         "spectrum",
-        "radar"
+        "radar",
+        "ddcd"
       ]
     },
     {
@@ -726,6 +728,7 @@
         "droneid",
         "spectrum",
         "radar",
+        "ddcd",
         "tx"
       ]
     }

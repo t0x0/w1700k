@@ -60,7 +60,7 @@ All project documentation is centralized under [`docs/`](docs/):
 | **Coherent Dual-Channel** | Chains 0 and 1 sampled simultaneously up to 2 × 160 Msps (`w1700k start --channels 2`), with phase-preserving retune and automated phase alignment |
 | **Front End & DSP** | AGC or manual LNA/LPF gain; 20–320 MHz analog filter; on-chip MT7996 DSP core 0 spectrum occupancy (`w1700k occupancy`) beside a live stream |
 | **Adaptive Link Packing** | Automatic packing to fit 10, 5, 2.5, or 1 Gbit/s Ethernet (and optional 1500-byte MTU fragmentation) |
-| **Host Suite** | `w1700k-stream` (shared memory + zero-phase roll-off flattening), `w1700k-spectrum` (browser FFT/waterfall + live controls), `sdr-recv` (raw + GPS-tagged SigMF v1.x export), SoapySDR (`driver=w1700k`) |
+| **Host Suite** | `w1700k-stream` (shared memory, zero-phase roll-off flattening, optional `--decimate 1..32` & `--offset-hz` FIR DDC), `w1700k-spectrum` (browser FFT/waterfall + live controls), `sdr-recv` (raw + GPS-tagged SigMF v1.x export), SoapySDR (`driver=w1700k`) |
 | **On-Unit Services & Hub** | Always-on Control Hub (`http://10.77.0.1/` with 5 s CPU meter) managing Tri-Band 802.11 Wi-Fi, Counter-Surveillance (`SigWatch`), GNSS/GPS Viewer (WAAS/RTK/L1 Jamming), ExpressLRS 2.4 GHz, nRF24/ESB/XN297, ESB 4:2:0 JPEG Video Monitor, DJI OcuSync DroneID, On-Unit RF Spectrum Analyzer, Wi-Fi Micro-Doppler Radar, and Wideband SDR streaming |
 | **Full-Duplex TX (`--with-tx`)** | Opt-in build path (`uv run build.py --with-tx`): arbitrary-IQ TX on 2.4 / 5 / 6 GHz via the 3 × 640 MHz DSP cores (up to 17.78 Msps), disabled at boot (`TX_ENABLE=0`) and defaulting to non-radiating on-die loopback (`TX_MODE=loopback`, ePA OFF) |
 | **Onboard Peripherals** | AG3352Q GNSS receiver (feeds UTC time, GPS coordinates, WAAS/RTK RTCM3 & L1 RF AGC/Jamming via `w1700k-gpsview`, sniffers, or host `pty`) and EFR32MG21 BLE/Zigbee/Thread radio (passive BLE scanning in `SigWatch` or host `pty`) — both hardware-off at boot until explicitly enabled |
@@ -96,6 +96,7 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 | **DJI OcuSync DroneID** | `http://10.77.0.1:57016/` | `w1700k-droneid` | Passive 2.4 / 5.8 GHz OcuSync OFDM/Turbo RemoteID tracker + radar SPA |
 | **RF Spectrum Analyzer** | `http://10.77.0.1:57022/` | `w1700k-spectrum` | Viewer-gated 2.4 / 5 / 6 GHz ICAP0 snapshot sweeper, waterfall, peak hold & channel guides |
 | **Wi-Fi Micro-Doppler Radar** | `http://10.77.0.1:57023/` | `w1700k-radar` | Passive 2.4 / 5 / 6 GHz dual-RX OFDM CSI micro-Doppler, Detail PC1 vitals & Range multi-AP spatial sensing SPA |
+| **1 GbE Narrowband DDC Exporter** | `http://10.77.0.1:57025/`, `TCP :57026–57029`, `rtl_tcp :1234` | `w1700k-ddc` | 4 independent digitally-tuned narrowband VFOs (`1.25–20 Msps` `CS16`/`CF32`/`CU8` TCP/UDP) + `rtl_tcp` server over plain 1 GbE |
 | **Wideband SDR Stream** | `UDP 10.77.0.10:7700` | `w1700k-sdr` | Launches 40–320 Msps IQ export for `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR |
 | **Full-Duplex TX SDR** *(opt-in `--with-tx`)* | `TCP/UDP :7701`, `TCP :7702` | `w1700k-tx` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; 3-band arbitrary-IQ TX, `autocal`, `vna`, `radar`, `relay`, `serve` |
 

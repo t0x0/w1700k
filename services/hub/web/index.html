@@ -304,6 +304,14 @@ function serviceMetrics(s, radio) {
         ['SPA', ':' + (s.spa_port || 57023)],
       ];
     }
+    if (s.id === 'ddc') {
+      return [
+        ['State', s.state],
+        ['VFOs / Formats', '4 ch · CS16 / CF32 / CU8'],
+        ['Rates', '1.25–20 Msps (1 GbE)'],
+        ['SPA / rtl_tcp', ':' + (s.spa_port || 57025) + ' / :' + (s.pcap_port || 1234)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -419,6 +427,15 @@ function serviceMetrics(s, radio) {
       ['RF Link State', st.rf_state ?? 'ambient'],
       ['Drones Active', st.drones_active ?? 0],
       ['Packets', st.packets ?? 0],
+    ];
+  }
+  if (s.id === 'ddc') {
+    const rt = st.rtltcp || {};
+    return [
+      ['RF Input', rate + ' @ ' + lo],
+      ['Active VFOs', (st.active_vfos ?? 0) + ' / 4'],
+      ['rtl_tcp', (rt.connected ? 'connected' : 'ready') + ' :' + (rt.port || s.pcap_port || 1234)],
+      ['Clients', st.clients ?? 0],
     ];
   }
   if (s.id === 'tx') {
@@ -833,6 +850,13 @@ function render(data) {
           <code>RTKLIB: ${esc(rtkCmd)}</code>
           <button type="button" data-copy="${esc(rtkCmd)}">Copy</button>
         </div>`;
+    } else if (s.id === 'ddc') {
+      const rtlCmd = `rtl_tcp=${ncHost()}:${s.pcap_port || 1234}`;
+      extraHtml = `
+        <div class="pcap-box">
+          <code>SDR++ / GNU Radio: ${esc(rtlCmd)}</code>
+          <button type="button" data-copy="${esc(rtlCmd)}">Copy</button>
+        </div>`;
     } else if (s.pcap_port) {
       const pcapCmd = `nc ${ncHost()} ${s.pcap_port} | wireshark -k -i -`;
       let gpsHtml = '';
@@ -983,7 +1007,7 @@ function render(data) {
   $('last-upd').textContent = 'Last update: ' + new Date().toLocaleTimeString();
 }
 
-const MESH_ROLES = ['idle','sniffer','sigwatch','sniffer+sigwatch','droneid','spectrum','elrs','esb','esb-video','radar','sdr','gpsview'];
+const MESH_ROLES = ['idle','sniffer','sigwatch','sniffer+sigwatch','droneid','spectrum','elrs','esb','esb-video','radar','ddc','sdr','gpsview'];
 let failoverSince = 0;
 
 function validIpv4(s) {

@@ -17,6 +17,7 @@ console::respawn:/bin/sh
 ::respawn:/usr/sbin/w1700k-droneid run
 ::respawn:/usr/sbin/w1700k-spectrum run
 ::respawn:/usr/sbin/w1700k-radar run
+::respawn:/usr/sbin/w1700k-ddc run
 ::respawn:/usr/sbin/w1700k-tx run
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r

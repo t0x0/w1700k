@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>w1700k 1 GbE DDC Exporter</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 18px;background:var(--card);border-bottom:1px solid var(--bd)}
+h1{margin:0;font-size:16px;color:var(--acc)}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:12px;border:1px solid var(--bd);font-size:12px}
+.ok{border-color:var(--ok);color:var(--ok)}.warn{border-color:var(--warn);color:var(--warn)}.bad{border-color:var(--bad);color:var(--bad)}.dim{color:var(--dim)}
+main{display:grid;gap:14px;padding:16px 18px;max-width:1180px;margin:0 auto}
+.card{display:flex;flex-direction:column;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:14px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}
+label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--dim)}
+input,select{background:#0b0f14;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:5px 7px;font:inherit;font-size:12px}
+button,a.btn{background:#21262d;color:var(--fg);border:1px solid var(--bd);border-radius:5px;padding:6px 11px;font:inherit;font-size:12px;text-decoration:none;cursor:pointer}
+button.primary{background:#1f6feb;border-color:#388bfd;color:#fff;font-weight:600}
+.cmd{background:#090c10;border:1px solid #21262d;border-radius:5px;padding:6px 9px;font-size:11.5px;color:#c9d1d9;overflow-x:auto}
+.toast{display:none;padding:8px 12px;border-radius:6px;border:1px solid var(--bd);background:#1c222b}
+.toast.show{display:block}.toast.ok{border-color:var(--ok);color:var(--ok)}.toast.bad{border-color:var(--bad);color:var(--bad)}
+</style>
+</head>
+<body>
+<header>
+  <div class="row" style="align-items:center">
+    <h1>w1700k 1 GbE DDC Exporter</h1>
+    <span id="st-pill" class="pill dim">connecting</span>
+    <span id="rf-pill" class="pill dim">LO: —</span>
+  </div>
+  <a class="btn" href="../../">Control Hub</a>
+</header>
+<main>
+  <div id="toast" class="toast"></div>
+  <section class="card">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <strong>rtl_tcp Compatibility Server (SDR++ / GNU Radio / Gqrx)</strong>
+      <span id="rtl-pill" class="pill dim">—</span>
+    </div>
+    <div id="rtl-cmd" class="cmd">rtl_tcp=10.77.0.1:1234</div>
+    <div class="row">
+      <label>Radio Center LO (MHz)
+        <input id="inp-lo" type="number" step="0.1" value="2442.0" style="width:130px">
+      </label>
+      <button id="btn-lo" type="button" class="primary">Tune LO</button>
+    </div>
+  </section>
+  <div id="vfos" class="grid"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const DECIMS = [1, 2, 4, 8, 16, 32, 64, 128];
+const FMTS = ['cs16', 'cf32', 'cu8'];
+
+function toast(msg, ok) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast show ' + (ok ? 'ok' : 'bad');
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => { t.className = 'toast'; }, 4000);
+}
+
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MiB';
+  if (b >= 1024) return (b / 1024).toFixed(1) + ' KiB';
+  return b + ' B';
+}
+
+async function postJson(path, payload) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}
+
+function render(d) {
+  const st = $('st-pill');
+  st.textContent = (d.state || 'idle') + ' (' + (d.mode || 'radio') + ')';
+  st.className = 'pill ' + (d.state === 'streaming' ? 'ok' : d.state === 'error' ? 'bad' : 'warn');
+  $('rf-pill').textContent = 'Band ' + (d.band ?? 0) + ' · ' + ((d.lo_hz || 0) / 1e6).toFixed(3) + ' MHz · ' + ((d.fs_in || 0) / 1e6).toFixed(0) + ' Msps';
+  const host = window.location.hostname || '10.77.0.1';
+  if (d.rtltcp) {
+    const rt = d.rtltcp;
+    $('rtl-pill').textContent = (rt.connected ? 'CONNECTED' : 'Listening') + ' :' + rt.port + ' · ' + (rt.center_hz / 1e6).toFixed(3) + ' MHz @ ' + (rt.sample_rate_hz / 1e6).toFixed(2) + ' Msps · ' + fmtBytes(rt.bytes_tx);
+    $('rtl-pill').className = 'pill ' + (rt.connected ? 'ok' : 'dim');
+    $('rtl-cmd').textContent = 'SDR++ / GNU Radio osmocom: rtl_tcp=' + host + ':' + rt.port;
+  }
+  const active = document.activeElement;
+  const wrap = $('vfos');
+  if (active && wrap.contains(active) && (active.tagName === 'INPUT' || active.tagName === 'SELECT')) return;
+  wrap.textContent = '';
+  for (const v of (d.vfos || [])) {
+    const card = document.createElement('section');
+    card.className = 'card';
+    const head = document.createElement('div');
+    head.className = 'row';
+    head.style.justifyContent = 'space-between';
+    const title = document.createElement('strong');
+    title.textContent = 'VFO ' + v.id + ' · TCP :' + v.tcp_port;
+    const pill = document.createElement('span');
+    pill.className = 'pill ' + (v.enabled ? 'ok' : 'dim');
+    pill.textContent = (v.enabled ? 'ON' : 'OFF') + ' · ' + (v.out_rate_hz / 1e6).toFixed(2) + ' Msps · ' + v.clients + ' cli · ' + fmtBytes(v.bytes_tx);
+    head.appendChild(title);
+    head.appendChild(pill);
+    card.appendChild(head);
+
+    const form = document.createElement('div');
+    form.className = 'row';
+
+    const lEn = document.createElement('label');
+    lEn.textContent = 'State';
+    const sEn = document.createElement('select');
+    for (const [val, txt] of [['1', 'Enabled'], ['0', 'Disabled']]) {
+      const o = document.createElement('option');
+      o.value = val; o.textContent = txt;
+      if ((v.enabled ? '1' : '0') === val) o.selected = true;
+      sEn.appendChild(o);
+    }
+    lEn.appendChild(sEn);
+    form.appendChild(lEn);
+
+    const lOff = document.createElement('label');
+    lOff.textContent = 'Offset (MHz)';
+    const iOff = document.createElement('input');
+    iOff.type = 'number'; iOff.step = '0.01'; iOff.style.width = '104px';
+    iOff.value = ((v.offset_hz || 0) / 1e6).toFixed(3);
+    lOff.appendChild(iOff);
+    form.appendChild(lOff);
+
+    const lDec = document.createElement('label');
+    lDec.textContent = 'Decimate';
+    const sDec = document.createElement('select');
+    for (const dec of DECIMS) {
+      const o = document.createElement('option');
+      o.value = String(dec);
+      o.textContent = '/' + dec + ' (' + ((d.fs_in / dec) / 1e6).toFixed(2) + 'M)';
+      if (v.decim === dec) o.selected = true;
+      sDec.appendChild(o);
+    }
+    lDec.appendChild(sDec);
+    form.appendChild(lDec);
+
+    const lFmt = document.createElement('label');
+    lFmt.textContent = 'Format';
+    const sFmt = document.createElement('select');
+    for (const f of FMTS) {
+      const o = document.createElement('option');
+      o.value = f; o.textContent = f.toUpperCase();
+      if (v.format === f) o.selected = true;
+      sFmt.appendChild(o);
+    }
+    lFmt.appendChild(sFmt);
+    form.appendChild(lFmt);
+
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'primary'; btn.textContent = 'Apply';
+    btn.addEventListener('click', async () => {
+      try {
+        await postJson('./api/vfo', {
+          vfo: v.id,
+          enabled: sEn.value === '1',
+          offset_hz: Math.round((parseFloat(iOff.value) || 0) * 1e6),
+          decim: parseInt(sDec.value, 10),
+          format: sFmt.value,
+        });
+        toast('Updated VFO ' + v.id, true);
+        poll();
+      } catch (e) {
+        toast('VFO ' + v.id + ' error: ' + e.message, false);
+      }
+    });
+    form.appendChild(btn);
+    card.appendChild(form);
+
+    const cmd = document.createElement('div');
+    cmd.className = 'cmd';
+    cmd.textContent = 'nc ' + host + ' ' + v.tcp_port + ' > vfo' + v.id + '.' + v.format + '  # ' + ((v.center_hz || 0) / 1e6).toFixed(3) + ' MHz @ ' + (v.out_rate_hz / 1e6).toFixed(2) + ' Msps';
+    card.appendChild(cmd);
+    wrap.appendChild(card);
+  }
+}
+
+$('btn-lo').addEventListener('click', async () => {
+  try {
+    const mhz = parseFloat($('inp-lo').value);
+    await postJson('./api/radio', {lo_hz: Math.round(mhz * 1e6)});
+    toast('Tuned LO to ' + mhz.toFixed(3) + ' MHz', true);
+    poll();
+  } catch (e) {
+    toast('Tune failed: ' + e.message, false);
+  }
+});
+
+async function poll() {
+  try {
+    const r = await fetch('./api/status', {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    render(await r.json());
+  } catch (_) {
+    $('st-pill').textContent = 'offline';
+    $('st-pill').className = 'pill bad';
+  }
+}
+poll();
+setInterval(poll, 1500);
+</script>
+</body>
+</html>

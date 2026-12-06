@@ -59,7 +59,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 11
+#define NUM_SERVICES 12
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -71,8 +71,9 @@ enum svc_idx {
 	SVC_ESB = 6,
 	SVC_ESB_VIDEO = 7,
 	SVC_DRONEID = 8,
-	SVC_SDR = 9,
-	SVC_TX = 10
+	SVC_DDC = 9,
+	SVC_SDR = 10,
+	SVC_TX = 11
 };
 
 struct service_cfg {
@@ -1842,7 +1843,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2899,6 +2900,7 @@ static int usage(void)
 		"       [--droneid-script PATH] [--droneid-run DIR] [--droneid-port N]\n"
 		"       [--spectrum-script PATH] [--spectrum-run DIR] [--spectrum-port N]\n"
 		"       [--radar-script PATH] [--radar-run DIR] [--radar-port N]\n"
+		"       [--ddc-script PATH] [--ddc-run DIR] [--ddc-port N] [--ddc-rtltcp-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n");
@@ -3016,6 +3018,16 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_RADAR].run_dir = v;
 		} else if (!strcmp(a, "--radar-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_RADAR].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--ddc-script")) {
+			c->svcs[SVC_DDC].script = v;
+		} else if (!strcmp(a, "--ddc-run")) {
+			c->svcs[SVC_DDC].run_dir = v;
+		} else if (!strcmp(a, "--ddc-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_DDC].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--ddc-rtltcp-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_DDC].pcap_port))
 				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
@@ -3177,6 +3189,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-droneid",
 				.spa_port = 57016,
 				.pcap_port = 0,
+			},
+			[SVC_DDC] = {
+				.id = "ddc",
+				.name = "1 GbE Narrowband DDC Exporter",
+				.daemon = "w1700k-ddcd",
+				.description = "4-VFO wideband-to-narrowband digital downconverter exporting 1.25–20 Msps CS16/CF32/CU8 over TCP/UDP plus rtl_tcp (:1234) over plain 1 GbE",
+				.script = "/usr/sbin/w1700k-ddc",
+				.run_dir = "/run/w1700k-ddc",
+				.spa_port = 57025,
+				.pcap_port = 1234,
 			},
 			[SVC_SDR] = {
 				.id = "sdr",

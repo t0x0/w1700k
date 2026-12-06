@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "decimate.h"
 #include "flatten.h"
 #include "ingest.h"
 #include "w1700k_stream.h"
@@ -40,7 +41,8 @@ private:
 
 class Publisher {
 public:
-    Publisher(const SampleRing &raw, Ingest &ingest, w1700k_stream_header *out, unsigned workers);
+    Publisher(const SampleRing &raw, Ingest &ingest, w1700k_stream_header *out, unsigned workers,
+              unsigned decimate = 1, double offset_hz = 0.0);
     ~Publisher();
     Publisher(const Publisher &) = delete;
     Publisher &operator=(const Publisher &) = delete;
@@ -59,6 +61,7 @@ private:
     struct Worker;
 
     void schedule();
+    void schedule_decimated();
     void work(Worker &w);
     void process(Worker &w, const Job &job);
     enum class Slot { Data, Event, Lost };
@@ -72,6 +75,8 @@ private:
     Ingest &ingest_;
     w1700k_stream_header *out_;
     unsigned worker_count_;
+    unsigned decimate_ = 1;
+    double offset_hz_ = 0.0;
 
     std::mutex mutex_;
     std::condition_variable work_ready_, job_done_;

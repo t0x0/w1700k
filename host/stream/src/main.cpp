@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -57,6 +58,8 @@ void usage()
                  "  --receive-mib N   the reorder ring, a power of two (default 1024: a late slice is waited\n"
                  "                    for 250 ms, never past half of the ring)\n"
                  "  --name NAME       the shared-memory object (default /w1700k-stream)\n"
+                 "  --decimate D      cascading half-band FIR decimation factor: 1|2|4|8|16|32 (default 1)\n"
+                 "  --offset-hz HZ    NCO frequency shift in Hz before decimation (default 0)\n"
                  "  --report S        a JSON status line every S seconds (default 0: none)\n"
                  "  --share-irq-cpu   run also on the CPU that takes the interface's packets (default: where\n"
                  "                    one CPU takes them all, as with a USB adapter, stay off it)\n"
@@ -83,12 +86,28 @@ unsigned positive(const std::string &option, const std::string &text, unsigned l
     return unsigned(v);
 }
 
+double signed_number(const std::string &option, const std::string &text)
+{
+    size_t used = 0;
+    double v = 0.0;
+    try {
+        v = std::stod(text, &used);
+    } catch (const std::logic_error &) {
+        used = 0;
+    }
+    if (!used || used != text.size() || !std::isfinite(v))
+        throw std::runtime_error(option + " needs a finite number, not \"" + text + "\"");
+    return v;
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
 {
     std::string bind = "10.77.0.10", name = W1700K_STREAM_NAME, unit;
     unsigned port = 7700, rx_threads = 8, workers = 6, ring_mib = 512, receive_mib = kReceiveMib, report = 0;
+    unsigned decimate = 1;
+    double offset_hz = 0.0;
     bool share_irq_cpu = false, deep_idle = false, own_priority = false, measure_plans = false;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -105,6 +124,8 @@ int main(int argc, char **argv)
             else if (arg == "--ring-mib") ring_mib = positive(arg, value(), 1u << 16);
             else if (arg == "--receive-mib") receive_mib = positive(arg, value(), 1u << 14);
             else if (arg == "--name") name = value();
+            else if (arg == "--decimate") decimate = positive(arg, value(), 32);
+            else if (arg == "--offset-hz") offset_hz = signed_number(arg, value());
             else if (arg == "--report") report = positive(arg, value(), 3600);
             else if (arg == "--share-irq-cpu") share_irq_cpu = true;
             else if (arg == "--deep-idle") deep_idle = true;
@@ -117,6 +138,8 @@ int main(int argc, char **argv)
                 throw std::runtime_error("unknown option " + arg);
             }
         }
+        if (!w1700k_stream::StreamDecimator::valid_factor(decimate))
+            throw std::runtime_error("--decimate must be 1, 2, 4, 8, 16, or 32");
         if (ring_mib & (ring_mib - 1)) throw std::runtime_error("--ring-mib must be a power of two");
         if (receive_mib & (receive_mib - 1) || receive_mib < 64)
             throw std::runtime_error("--receive-mib must be a power of two, at least 64");
@@ -176,12 +199,16 @@ int main(int argc, char **argv)
         SharedRing shared(name, ring_mib * 128);
         SampleRing received(receive_mib * 128);
         Ingest ingest(received, bind, port, rx_threads, unit);
-        Publisher publisher(received, ingest, shared.header(), workers);
+        Publisher publisher(received, ingest, shared.header(), workers, decimate, offset_hz);
         if (deep_idle) awake::state.store(awake::kRefused, std::memory_order_relaxed);  // as if it could not ask
         publisher.start();
         ingest.start();
         shared.ready();
-        std::fprintf(stderr, "w1700k-stream: serving %s:%u as %s (%u MiB)\n", bind.c_str(), port, name.c_str(), ring_mib);
+        if (decimate > 1u || offset_hz != 0.0)
+            std::fprintf(stderr, "w1700k-stream: serving %s:%u as %s (%u MiB, decimate=%u, offset=%.1f Hz)\n",
+                         bind.c_str(), port, name.c_str(), ring_mib, decimate, offset_hz);
+        else
+            std::fprintf(stderr, "w1700k-stream: serving %s:%u as %s (%u MiB)\n", bind.c_str(), port, name.c_str(), ring_mib);
         auto last = std::chrono::steady_clock::now();
         // Looked at again every two seconds: the interface may appear, or its interrupt be
         // moved, after this service started.

@@ -39,9 +39,9 @@ class ManifestValidationTest(unittest.TestCase):
 
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
-            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'tx',
+            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'tx',
         }
-        expected_planned = {'fpvd', 'ddcd', 'auracastd', 'tapd'}
+        expected_planned = {'fpvd', 'auracastd', 'tapd'}
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
         all_ids = {p.id for p in pm.list_packages(mf, include_planned=True)}
         self.assertEqual(impl_ids, expected_impl)
@@ -71,9 +71,13 @@ class ManifestValidationTest(unittest.TestCase):
             if pkg.build_target:
                 self.assertIn(pkg.build_target, build_mod.TARGETS, f'{pkg.id}: unknown build target {pkg.build_target}')
 
-        # Every service target in sandbox_deploy.SERVICES must have a manifest entry
+        # Every service target in sandbox_deploy.SERVICES must match a manifest package or build_target
+        manifest_targets = {p.build_target for p in mf.packages.values() if p.build_target}
         for svc_name in sd_mod.SERVICES:
-            self.assertIn(svc_name, mf.packages, f'sandbox_deploy service {svc_name} missing from manifest')
+            self.assertTrue(
+                svc_name in mf.packages or svc_name in manifest_targets,
+                f'sandbox_deploy service {svc_name} missing from manifest',
+            )
 
     def test_all_builtin_profiles_fit_under_hard_cap_with_zero_conflicts(self):
         mf = pm.load_manifest()
