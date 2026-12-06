@@ -212,6 +212,8 @@ static uint8_t freq_to_chan(uint16_t freq)
 		return (uint8_t)((freq - 2407) / 5);
 	if (freq >= 5180 && freq <= 5885)
 		return (uint8_t)((freq - 5000) / 5);
+	if (freq == 5935)
+		return 2;
 	if (freq >= 5955 && freq <= 7115)
 		return (uint8_t)((freq - 5950) / 5);
 	return 0;
@@ -397,24 +399,46 @@ int sw_wifi_parse_packet(const uint8_t *pkt, size_t len, uint32_t linktype,
 	const uint8_t *f = pkt + hdr_len;
 	size_t flen = len - hdr_len;
 
-	/* Minimum 802.11 management frame header is 24 bytes (excluding optional 4-byte FCS). */
-	if (flen < 24)
+	/* Minimum 802.11 frame is 10 bytes (Control ACK/CTS: FC+Dur+RA). */
+	if (flen < 10)
 		return 0;
 
 	uint8_t fc0 = f[0];
+	uint8_t fc1 = f[1];
 	uint8_t ftype = (fc0 >> 2) & 0x03u;
 	uint8_t subtype = (fc0 >> 4) & 0x0fu;
 
-	if (ftype != 0)
-		return 0; /* Management frames only */
+	if (ftype > 2)
+		return 0; /* Reserved frame type */
 
+	out->frame_type = ftype;
 	out->subtype = subtype;
+	out->ds_flags = fc1 & 0x03u;
 	out->band = freq_to_band(out->freq_mhz);
 	out->channel = freq_to_chan(out->freq_mhz);
+
+	if (ftype == 1) {
+		/* Control frame (ACK/CTS=10B+FCS, RTS/PS-Poll/BA/BAR>=16B+FCS) */
+		memcpy(out->da, f + 4, 6);
+		if (flen >= 16 && subtype != 0x0cu && subtype != 0x0du) {
+			memcpy(out->sa, f + 10, 6);
+			out->has_ta = 1;
+		}
+		return 1;
+	}
+
+	/* Management (0) and Data (2) frames require at least a 24-byte MAC header. */
+	if (flen < 24)
+		return 0;
+
 	out->seq_num = (uint16_t)(rd_le16(f + 22) >> 4);
 	out->has_seq = 1;
+	memcpy(out->da, f + 4, 6);
 	memcpy(out->sa, f + 10, 6);
 	memcpy(out->bssid, f + 16, 6);
+
+	if (ftype == 2)
+		return 1; /* Data / QoS Data frame: ToDS/FromDS resolved in airspace.c */
 
 	/* Strip 4-byte FCS if present (w1700k-sniffd always includes FCS on valid frames). */
 	size_t body_end = flen >= 28 ? flen - 4 : flen;

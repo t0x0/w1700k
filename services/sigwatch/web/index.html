@@ -66,6 +66,9 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
 .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;padding:10px 12px;border-bottom:1px solid var(--bd);background:#11161d}
 .form-grid label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--dim)}
 .rid-box{margin-top:3px;padding:3px 6px;background:#0b1320;border:1px solid #1f3a5f;border-radius:4px;font-size:10.5px;color:#9ecbff}
+.air-canvas{display:block;width:100%;background:#0b0f16;cursor:crosshair}
+.air-legend{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:11px;color:var(--dim)}
+.air-dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;vertical-align:middle}
 .hidden{display:none}
 </style>
 </head>
@@ -84,6 +87,7 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
   <div class="row">
     <div class="tabs">
       <button class="tab active" id="tab-scope">Live Scope</button>
+      <button class="tab" id="tab-airspace">Airspace</button>
       <button class="tab" id="tab-audit">Posture Audit</button>
       <button class="tab" id="tab-dfs">DFS / RDD</button>
       <button class="tab" id="tab-rules">Rules &amp; Allowlist</button>
@@ -146,6 +150,84 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
           <span id="alert-count" class="dim">0 alerts</span>
         </div>
         <div class="scroll" id="alert-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-airspace" class="hidden">
+    <div class="audit-bar">
+      <div class="row">
+        <div class="cats" id="air-band-bar">
+          <button class="cat-btn active" data-aband="ALL">All Bands</button>
+          <button class="cat-btn" data-aband="2g4">2.4 GHz</button>
+          <button class="cat-btn" data-aband="5g">5 GHz</button>
+          <button class="cat-btn" data-aband="6g">6 GHz</button>
+        </div>
+        <div id="air-pills" class="row"></div>
+      </div>
+      <div class="row">
+        <button id="btn-air-refresh" class="primary">Refresh</button>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-bottom:12px">
+      <div class="panel-head">
+        <h2>Tri-Band Channel Activity &amp; Heatmap (2.4 / 5 / 6 GHz)</h2>
+        <div class="air-legend">
+          <span><i class="air-dot" style="background:#58a6ff"></i>Mgmt</span>
+          <span><i class="air-dot" style="background:#3fb950"></i>Data</span>
+          <span><i class="air-dot" style="background:#d29922"></i>Ctrl</span>
+          <span id="air-heat-info">Hover a channel for details</span>
+        </div>
+      </div>
+      <canvas id="air-heat-canvas" class="air-canvas" height="220"></canvas>
+    </div>
+
+    <div class="split">
+      <div style="display:grid;gap:12px;align-content:start">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Client &harr; AP Relationship Graph</h2>
+            <span id="air-graph-info" class="dim">Hover or click a node</span>
+          </div>
+          <canvas id="air-graph-canvas" class="air-canvas" height="300"></canvas>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Client &harr; AP Association &amp; Traffic Links</h2>
+            <span id="air-link-count" class="dim">0 links</span>
+          </div>
+          <div class="scroll" style="max-height:280px">
+            <table>
+              <thead>
+                <tr><th>Client MAC</th><th>AP (SSID / BSSID)</th><th>Band / Ch</th><th>Frames (TX / RX)</th><th>Type</th><th>RSSI</th><th>Age</th></tr>
+              </thead>
+              <tbody id="tbody-air-links"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Live Probe / SSID Ticker</h2>
+          <span id="air-probe-count" class="dim">0 probes</span>
+        </div>
+        <div class="controls" style="border:0;border-bottom:1px solid var(--bd);border-radius:0">
+          <label class="row" style="gap:4px;font-size:11.5px;color:var(--dim)">
+            <input type="checkbox" id="air-probe-dir"> Directed SSIDs only
+          </label>
+          <input id="air-probe-q" type="text" placeholder="Filter client / SSID..." style="width:170px">
+        </div>
+        <div class="scroll" style="max-height:560px">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Band / Ch</th><th>Client MAC</th><th>Requested SSID</th><th>RSSI</th><th>Hits</th></tr>
+            </thead>
+            <tbody id="tbody-air-probes"></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </section>
@@ -318,6 +400,11 @@ const CATS = ['ALL','ALPR','LE_GEAR','GLASSES_CAM','TRACKER','DRONE_RID','SKIMME
 let curCat = 'ALL';
 let lastStatus = null;
 let lastAudit = null;
+let lastAirspace = null;
+let curAirBand = 'ALL';
+let airHeatHits = [];
+let airGraphNodes = [];
+let airSelectedNode = null;
 let alertsBuf = [];
 
 const HUB_URL = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? location.pathname.replace(/\/svc\/.*$/, '/') : (/^\/svc\//.test(location.pathname) ? '/' : (location.protocol + '//' + (window.location.hostname || '10.77.0.1') + '/'));
@@ -754,19 +841,483 @@ function exportRedactedCsv() {
   downloadBlob('w1700k-posture-audit-redacted.csv', 'text/csv;charset=utf-8', csv);
 }
 
+function safeText(s) {
+  return String(s == null ? '' : s).replace(/[\x00-\x1f\x7f]/g, '?');
+}
+
+function airBandMatches(bandLabel) {
+  if (curAirBand === 'ALL') return true;
+  if (curAirBand === '2g4') return bandLabel === '2.4G';
+  if (curAirBand === '5g') return bandLabel === '5G';
+  if (curAirBand === '6g') return bandLabel === '6G';
+  return true;
+}
+
+function airFilteredChannels(d) {
+  const chs = (d && d.channels) || {};
+  const list = [];
+  if (curAirBand === 'ALL' || curAirBand === '2g4') (chs['2g4'] || []).forEach(c => list.push(c));
+  if (curAirBand === 'ALL' || curAirBand === '5g') (chs['5g'] || []).forEach(c => list.push(c));
+  if (curAirBand === 'ALL' || curAirBand === '6g') (chs['6g'] || []).forEach(c => list.push(c));
+  return list;
+}
+
+function heatColor(ratio) {
+  if (ratio <= 0) return '#161b22';
+  if (ratio < 0.25) return '#1d4ed8';
+  if (ratio < 0.55) return '#2ea043';
+  if (ratio < 0.8) return '#d29922';
+  return '#f85149';
+}
+
+function drawAirspaceHeatmap(d, hoverIdx) {
+  const canvas = $('air-heat-canvas');
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(320, Math.floor(rect.width || 900));
+  const cssH = 220;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(cssW * dpr);
+  canvas.height = Math.floor(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0b0f16';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const chans = airFilteredChannels(d);
+  airHeatHits = [];
+  if (!chans.length) {
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '12px ui-monospace,monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('Listening for tri-band 2.4 / 5 / 6 GHz 802.11 frames from w1700k-sniffd (:57012)...', cssW / 2, cssH / 2);
+    return;
+  }
+
+  const padL = 42, padR = 12, padT = 10, heatH = 66, gapY = 8, barH = 88;
+  const barTop = padT + heatH + gapY;
+  const plotW = Math.max(80, cssW - padL - padR);
+  const colW = Math.max(24, Math.min(56, plotW / chans.length));
+  const totalW = colW * chans.length;
+  const startX = padL + Math.max(0, (plotW - totalW) / 2);
+
+  let maxHist = 1;
+  let maxMetric = 1;
+  chans.forEach(c => {
+    (c.history || []).forEach(v => { if (v > maxHist) maxHist = v; });
+    const m = (c.fps > 0) ? c.fps : c.frames;
+    if (m > maxMetric) maxMetric = m;
+  });
+
+  ctx.fillStyle = '#8b949e';
+  ctx.font = '10px ui-monospace,monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText('16s', padL - 6, padT + 12);
+  ctx.fillText('now', padL - 6, padT + heatH - 2);
+  ctx.fillText(maxMetric.toFixed(0), padL - 6, barTop + 9);
+  ctx.fillText('0', padL - 6, barTop + barH);
+
+  ctx.strokeStyle = '#21262d';
+  ctx.beginPath();
+  ctx.moveTo(padL, barTop + barH);
+  ctx.lineTo(cssW - padR, barTop + barH);
+  ctx.stroke();
+
+  chans.forEach((c, idx) => {
+    const x = startX + idx * colW;
+    const innerX = x + 3;
+    const innerW = Math.max(8, colW - 6);
+    airHeatHits.push({ x, y: padT, w: colW, h: cssH - padT, chan: c, idx });
+
+    if (hoverIdx === idx) {
+      ctx.fillStyle = 'rgba(88,166,255,0.12)';
+      ctx.fillRect(x, padT - 2, colW, cssH - padT - 2);
+    }
+
+    const hist = c.history || [];
+    const bins = hist.length || 16;
+    const cellH = heatH / bins;
+    for (let b = 0; b < bins; b++) {
+      const v = hist[b] || 0;
+      const ratio = v > 0 ? Math.min(1, Math.log2(v + 1) / Math.log2(maxHist + 1)) : 0;
+      ctx.fillStyle = heatColor(ratio);
+      ctx.fillRect(innerX, padT + b * cellH, innerW, Math.max(1, cellH - 1));
+    }
+
+    const useFps = c.fps > 0;
+    const tot = useFps ? c.fps : c.frames;
+    const mVal = useFps ? c.mgmt_fps : c.mgmt;
+    const dVal = useFps ? c.data_fps : c.data;
+    const kVal = useFps ? c.ctrl_fps : c.ctrl;
+    const hTot = tot > 0 ? Math.max(3, (tot / maxMetric) * barH) : 0;
+    const sumParts = Math.max(1e-6, mVal + dVal + kVal);
+    const hM = hTot * (mVal / sumParts);
+    const hD = hTot * (dVal / sumParts);
+    const hK = hTot * (kVal / sumParts);
+
+    let yCur = barTop + barH;
+    if (hM > 0) { ctx.fillStyle = '#58a6ff'; ctx.fillRect(innerX, yCur - hM, innerW, hM); yCur -= hM; }
+    if (hD > 0) { ctx.fillStyle = '#3fb950'; ctx.fillRect(innerX, yCur - hD, innerW, hD); yCur -= hD; }
+    if (hK > 0) { ctx.fillStyle = '#d29922'; ctx.fillRect(innerX, yCur - hK, innerW, hK); }
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#e6edf3';
+    ctx.font = '10.5px ui-monospace,monospace';
+    ctx.fillText(String(c.channel), x + colW / 2, barTop + barH + 14);
+
+    ctx.fillStyle = c.band === '6G' ? '#bc8cff' : (c.band === '5G' ? '#58a6ff' : '#3fb950');
+    ctx.font = '9.5px ui-monospace,monospace';
+    ctx.fillText(c.band, x + colW / 2, barTop + barH + 26);
+
+    ctx.fillStyle = '#8b949e';
+    ctx.fillText(c.ap_count + 'A/' + c.client_count + 'C', x + colW / 2, barTop + barH + 38);
+  });
+}
+
+function shortMac(mac) {
+  const s = String(mac || '');
+  return s.length >= 8 ? s.slice(-8) : s;
+}
+
+function drawAirspaceGraph(d, activeKey) {
+  const canvas = $('air-graph-canvas');
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(320, Math.floor(rect.width || 640));
+  const cssH = 300;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(cssW * dpr);
+  canvas.height = Math.floor(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0b0f16';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const links = ((d && d.links) || []).filter(lk => airBandMatches(lk.band)).slice(0, 48);
+  airGraphNodes = [];
+  if (!links.length) {
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '12px ui-monospace,monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('No Client \u2194 AP Data/Auth/Assoc relationships observed yet in selected band.', cssW / 2, cssH / 2);
+    return;
+  }
+
+  const apMap = new Map();
+  const clMap = new Map();
+  links.forEach(lk => {
+    if (!apMap.has(lk.ap_bssid)) {
+      apMap.set(lk.ap_bssid, {
+        key: 'ap:' + lk.ap_bssid, kind: 'ap', mac: lk.ap_bssid,
+        label: safeText(lk.ap_ssid || shortMac(lk.ap_bssid)),
+        band: lk.band, channel: lk.channel, rssi: lk.rssi_ap, frames: 0, peers: 0
+      });
+    }
+    const apN = apMap.get(lk.ap_bssid);
+    apN.frames += lk.total_frames;
+    apN.peers++;
+    if (lk.rssi_ap > -128) apN.rssi = lk.rssi_ap;
+
+    if (!clMap.has(lk.client_mac)) {
+      clMap.set(lk.client_mac, {
+        key: 'cl:' + lk.client_mac, kind: 'client', mac: lk.client_mac,
+        label: shortMac(lk.client_mac),
+        band: lk.band, channel: lk.channel, rssi: lk.rssi_client > -128 ? lk.rssi_client : lk.rssi, frames: 0, peers: 0
+      });
+    }
+    const clN = clMap.get(lk.client_mac);
+    clN.frames += lk.total_frames;
+    clN.peers++;
+    if (lk.rssi_client > -128) clN.rssi = lk.rssi_client;
+  });
+
+  const aps = Array.from(apMap.values()).slice(0, 16);
+  const cls = Array.from(clMap.values()).slice(0, 24);
+  const pos = new Map();
+
+  /* Clean deterministic bipartite/tiered layout with gentle horizontal distribution */
+  const apY = 64;
+  const clY = cssH - 64;
+  const padX = 56;
+  const spanX = Math.max(60, cssW - padX * 2);
+
+  aps.forEach((n, i) => {
+    const x = aps.length === 1 ? cssW / 2 : (padX + (i / (aps.length - 1)) * spanX);
+    const y = apY + (aps.length > 6 ? ((i % 2) * 26 - 13) : 0);
+    n.x = x; n.y = y; n.r = 16;
+    pos.set(n.key, n);
+    airGraphNodes.push(n);
+  });
+  cls.forEach((n, i) => {
+    const x = cls.length === 1 ? cssW / 2 : (padX + (i / (cls.length - 1)) * spanX);
+    const y = clY + (cls.length > 8 ? ((i % 2) * 26 - 13) : 0);
+    n.x = x; n.y = y; n.r = 12;
+    pos.set(n.key, n);
+    airGraphNodes.push(n);
+  });
+
+  /* Draw Client <-> AP edges */
+  links.forEach(lk => {
+    const a = pos.get('ap:' + lk.ap_bssid);
+    const c = pos.get('cl:' + lk.client_mac);
+    if (!a || !c) return;
+    const isHi = activeKey && (activeKey === a.key || activeKey === c.key);
+    ctx.save();
+    ctx.lineWidth = Math.min(5, 1 + Math.log2(lk.total_frames + 1) * 0.65);
+    ctx.strokeStyle = isHi ? '#58a6ff' : (lk.data_seen ? 'rgba(63,185,80,0.62)' : 'rgba(210,153,34,0.65)');
+    if (!lk.data_seen) ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y + a.r);
+    const midY = (a.y + c.y) / 2;
+    ctx.bezierCurveTo(a.x, midY, c.x, midY, c.x, c.y - c.r);
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  /* Draw AP nodes (rounded rectangles) */
+  ctx.font = '10px ui-monospace,monospace';
+  ctx.textAlign = 'center';
+  aps.forEach(n => {
+    const isHi = activeKey === n.key;
+    const w = 86, h = 28;
+    ctx.fillStyle = isHi ? '#1f3a5f' : '#161b22';
+    ctx.strokeStyle = isHi ? '#79c0ff' : '#58a6ff';
+    ctx.lineWidth = isHi ? 2 : 1.3;
+    ctx.beginPath();
+    ctx.rect(n.x - w / 2, n.y - h / 2, w, h);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#e6edf3';
+    const lbl = n.label.length > 12 ? (n.label.slice(0, 11) + '\u2026') : n.label;
+    ctx.fillText(lbl, n.x, n.y - 1);
+    ctx.fillStyle = '#8b949e';
+    ctx.fillText(n.band + ' ch' + n.channel + ' (' + n.peers + ')', n.x, n.y + 10);
+  });
+
+  /* Draw Client nodes (circles) */
+  cls.forEach(n => {
+    const isHi = activeKey === n.key;
+    ctx.fillStyle = isHi ? '#224433' : '#161b22';
+    ctx.strokeStyle = isHi ? '#7ee787' : '#3fb950';
+    ctx.lineWidth = isHi ? 2 : 1.3;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#e6edf3';
+    ctx.fillText('STA', n.x, n.y + 3);
+    ctx.fillStyle = '#8b949e';
+    ctx.fillText(n.label, n.x, n.y + n.r + 12);
+  });
+}
+
+function renderAirspaceProbes(d) {
+  const dirOnly = $('air-probe-dir').checked;
+  const q = $('air-probe-q').value.trim().toLowerCase();
+  const rows = ((d && d.probes) || []).filter(p => {
+    if (!airBandMatches(p.band)) return false;
+    if (dirOnly && p.wildcard) return false;
+    if (q) {
+      const hay = (p.client_mac + ' ' + (p.ssid || '') + ' ' + p.band + ' ch' + p.channel).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $('air-probe-count').textContent = rows.length + ' shown';
+  const tb = $('tbody-air-probes');
+  tb.replaceChildren();
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    const td = mkEl('td', 'dim', 'No 802.11 Probe Requests captured yet...');
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+
+  rows.forEach(p => {
+    const tr = document.createElement('tr');
+    const tStr = p.ts_ms ? new Date(p.ts_ms).toLocaleTimeString() : '—';
+    const tdTime = mkEl('td', 'dim', tStr);
+    tdTime.appendChild(mkEl('div', 'dim', p.age_s.toFixed(0) + 's ago'));
+    tr.appendChild(tdTime);
+
+    const tdBand = document.createElement('td');
+    tdBand.appendChild(mkEl('b', '', p.band));
+    tdBand.appendChild(mkEl('div', 'dim', 'ch ' + p.channel + ' · ' + p.freq_mhz + 'M'));
+    tr.appendChild(tdBand);
+
+    tr.appendChild(mkEl('td', '', p.client_mac));
+
+    const tdSsid = document.createElement('td');
+    if (p.wildcard || !p.ssid) {
+      tdSsid.appendChild(mkEl('span', 'tag tag-AMBIENT', '<wildcard>'));
+    } else {
+      tdSsid.appendChild(mkEl('b', '', safeText(p.ssid)));
+    }
+    tr.appendChild(tdSsid);
+
+    const tdRssi = document.createElement('td');
+    const bar = mkEl('span', 'rssi-bar');
+    const fill = mkEl('span', 'rssi-fill');
+    fill.style.width = rssiPct(p.rssi) + '%';
+    bar.appendChild(fill);
+    tdRssi.appendChild(bar);
+    tdRssi.appendChild(document.createTextNode(p.rssi > -128 ? (p.rssi + ' dBm') : '—'));
+    tr.appendChild(tdRssi);
+
+    tr.appendChild(mkEl('td', 'dim', 'x' + (p.count || 1)));
+    tb.appendChild(tr);
+  });
+}
+
+function renderAirspaceLinks(d) {
+  const rows = ((d && d.links) || []).filter(lk => airBandMatches(lk.band));
+  $('air-link-count').textContent = rows.length + ' links';
+  const tb = $('tbody-air-links');
+  tb.replaceChildren();
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    const td = mkEl('td', 'dim', 'No Client \u2194 AP links observed yet in selected band.');
+    td.colSpan = 7;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+
+  rows.slice(0, 120).forEach(lk => {
+    const tr = document.createElement('tr');
+    tr.appendChild(mkEl('td', '', lk.client_mac));
+
+    const tdAp = document.createElement('td');
+    tdAp.appendChild(mkEl('b', '', lk.ap_ssid ? safeText(lk.ap_ssid) : '<hidden>'));
+    tdAp.appendChild(mkEl('div', 'dim', lk.ap_bssid));
+    tr.appendChild(tdAp);
+
+    const tdCh = document.createElement('td');
+    tdCh.appendChild(mkEl('span', '', lk.band + ' · ch ' + lk.channel));
+    tdCh.appendChild(mkEl('div', 'dim', lk.freq_mhz + ' MHz'));
+    tr.appendChild(tdCh);
+
+    const tdFr = document.createElement('td');
+    tdFr.appendChild(mkEl('b', '', String(lk.total_frames)));
+    tdFr.appendChild(mkEl('div', 'dim', 'TX ' + lk.tx_frames + ' / RX ' + lk.rx_frames));
+    tr.appendChild(tdFr);
+
+    const tdTy = document.createElement('td');
+    if (lk.data_seen) {
+      tdTy.appendChild(mkEl('span', 'tag tag-LOW', 'DATA'));
+      tdTy.appendChild(document.createTextNode(' '));
+    }
+    if (lk.assoc_seen) tdTy.appendChild(mkEl('span', 'tag tag-MEDIUM', 'ASSOC'));
+    tr.appendChild(tdTy);
+
+    tr.appendChild(mkEl('td', '', lk.rssi > -128 ? (lk.rssi + ' dBm') : '—'));
+    tr.appendChild(mkEl('td', 'dim', lk.age_s.toFixed(0) + 's'));
+    tb.appendChild(tr);
+  });
+}
+
+function renderAirspace(d) {
+  lastAirspace = d;
+  const sum = (d && d.summary) || {};
+  const pills = $('air-pills');
+  pills.replaceChildren();
+  [
+    ['Ch 2.4/5/6G: ' + (sum.channels_2g4 || 0) + '/' + (sum.channels_5g || 0) + '/' + (sum.channels_6g || 0), 'ok'],
+    ['APs ' + (sum.aps || 0), 'dim'],
+    ['Clients ' + (sum.clients || 0), 'dim'],
+    ['Links ' + (sum.links || 0), (sum.links || 0) > 0 ? 'ok' : 'dim'],
+    ['M/D/C: ' + (sum.mgmt_frames || 0) + '/' + (sum.data_frames || 0) + '/' + (sum.ctrl_frames || 0), 'dim'],
+    ['Probes ' + (sum.probes_total || 0) + ' (' + (sum.probes_directed || 0) + ' dir)', 'purp'],
+  ].forEach(([txt, cls]) => pills.appendChild(mkEl('span', 'pill ' + cls, txt)));
+
+  drawAirspaceHeatmap(d, -1);
+  drawAirspaceGraph(d, airSelectedNode);
+  renderAirspaceLinks(d);
+  renderAirspaceProbes(d);
+}
+
+async function refreshAirspace() {
+  const r = await fetch('./api/airspace', {cache:'no-store'});
+  if (!r.ok) return;
+  renderAirspace(await r.json());
+}
+
 function setTab(which) {
-  ['scope','audit','dfs','rules'].forEach(k => {
+  ['scope','airspace','audit','dfs','rules'].forEach(k => {
     $('tab-' + k).classList.toggle('active', k === which);
     $('view-' + k).classList.toggle('hidden', k !== which);
   });
+  if (which === 'airspace') refreshAirspace();
   if (which === 'audit') refreshAudit();
   if (which === 'dfs') refreshDfs();
   if (which === 'rules') refreshRules();
 }
 $('tab-scope').onclick = () => setTab('scope');
+$('tab-airspace').onclick = () => setTab('airspace');
 $('tab-audit').onclick = () => setTab('audit');
 $('tab-dfs').onclick = () => setTab('dfs');
 $('tab-rules').onclick = () => setTab('rules');
+$('btn-air-refresh').onclick = refreshAirspace;
+$('air-probe-dir').onchange = () => { if (lastAirspace) renderAirspaceProbes(lastAirspace); };
+$('air-probe-q').oninput = () => { if (lastAirspace) renderAirspaceProbes(lastAirspace); };
+$('air-band-bar').querySelectorAll('button[data-aband]').forEach(b => {
+  b.onclick = () => {
+    curAirBand = b.dataset.aband;
+    $('air-band-bar').querySelectorAll('button[data-aband]').forEach(x => x.classList.toggle('active', x === b));
+    if (lastAirspace) renderAirspace(lastAirspace);
+  };
+});
+$('air-heat-canvas').addEventListener('mousemove', ev => {
+  if (!lastAirspace || !airHeatHits.length) return;
+  const rect = ev.target.getBoundingClientRect();
+  const mx = ev.clientX - rect.left;
+  const hit = airHeatHits.find(h => mx >= h.x && mx <= h.x + h.w);
+  if (hit) {
+    const c = hit.chan;
+    const pk = c.rssi_peak > -128 ? (c.rssi_peak + ' dBm') : '—';
+    const av = c.rssi_avg > -128 ? (c.rssi_avg + ' dBm') : '—';
+    $('air-heat-info').textContent = c.band + ' ch ' + c.channel + ' (' + c.freq_mhz + ' MHz) · ' +
+      c.fps.toFixed(1) + ' fps (M:' + c.mgmt + ' D:' + c.data + ' C:' + c.ctrl + ') · ' +
+      c.ap_count + ' AP / ' + c.client_count + ' STA · peak ' + pk + ' avg ' + av;
+    drawAirspaceHeatmap(lastAirspace, hit.idx);
+  }
+});
+$('air-heat-canvas').addEventListener('mouseleave', () => {
+  $('air-heat-info').textContent = 'Hover a channel for details';
+  if (lastAirspace) drawAirspaceHeatmap(lastAirspace, -1);
+});
+function pickAirGraphNode(ev) {
+  const rect = ev.target.getBoundingClientRect();
+  const mx = ev.clientX - rect.left;
+  const my = ev.clientY - rect.top;
+  return airGraphNodes.find(n => {
+    if (n.kind === 'ap') return Math.abs(mx - n.x) <= 44 && Math.abs(my - n.y) <= 16;
+    const dx = mx - n.x, dy = my - n.y;
+    return (dx * dx + dy * dy) <= (n.r + 6) * (n.r + 6);
+  });
+}
+$('air-graph-canvas').addEventListener('mousemove', ev => {
+  if (!lastAirspace || !airGraphNodes.length) return;
+  const n = pickAirGraphNode(ev);
+  if (n) {
+    const rs = n.rssi > -128 ? (n.rssi + ' dBm') : '—';
+    $('air-graph-info').textContent = (n.kind === 'ap' ? 'AP ' : 'Client ') + n.label + ' [' + n.mac + '] · ' +
+      n.band + ' ch ' + n.channel + ' · ' + n.frames + ' frames · ' + n.peers + ' link(s) · RSSI ' + rs;
+    drawAirspaceGraph(lastAirspace, n.key);
+  } else {
+    $('air-graph-info').textContent = 'Hover or click a node';
+    drawAirspaceGraph(lastAirspace, airSelectedNode);
+  }
+});
+$('air-graph-canvas').addEventListener('click', ev => {
+  if (!lastAirspace || !airGraphNodes.length) return;
+  const n = pickAirGraphNode(ev);
+  airSelectedNode = (n && airSelectedNode !== n.key) ? n.key : null;
+  drawAirspaceGraph(lastAirspace, airSelectedNode);
+});
 $('btn-audit-refresh').onclick = refreshAudit;
 $('btn-export-json').onclick = exportRedactedJson;
 $('btn-export-csv').onclick = exportRedactedCsv;
@@ -784,8 +1335,10 @@ $('btn-dfs-test').onclick = async () => {
 $('btn-clear').onclick = async () => {
   await fetch('./api/clear', {method:'POST'});
   alertsBuf = [];
+  airSelectedNode = null;
   renderAlerts();
   refreshSightings();
+  refreshAirspace();
   refreshAudit();
   refreshDfs();
 };
@@ -827,6 +1380,7 @@ $('f-q').oninput = refreshSightings;
   });
   setInterval(() => {
     refreshSightings();
+    if (!$('view-airspace').classList.contains('hidden')) refreshAirspace();
     if (!$('view-audit').classList.contains('hidden')) refreshAudit();
     if (!$('view-dfs').classList.contains('hidden')) refreshDfs();
   }, 2000);

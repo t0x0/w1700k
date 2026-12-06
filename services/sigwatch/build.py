@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-sigwatchd'
-SOURCES = ('main.c', 'engine.c', 'audit.c', 'rid.c', 'wifi_ingest.c', 'ble_ingest.c', 'dfs_ingest.c', 'http.c')
+SOURCES = ('main.c', 'engine.c', 'audit.c', 'airspace.c', 'rid.c', 'wifi_ingest.c', 'ble_ingest.c', 'dfs_ingest.c', 'http.c')
 CFLAGS = ('-std=gnu11', '-O3', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'

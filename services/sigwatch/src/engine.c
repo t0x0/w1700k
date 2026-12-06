@@ -209,7 +209,7 @@ void sw_sb_put_json_str(struct sw_sb *sb, const char *s)
 			sw_sb_puts(sb, "\\r");
 		else if (*p == '\t')
 			sw_sb_puts(sb, "\\t");
-		else if (*p < 0x20 || *p == 0x7f)
+		else if (*p < 0x20 || *p >= 0x7f)
 			sw_sb_printf(sb, "\\u%04x", (unsigned)*p);
 		else if (sb->len + 1 < sb->cap) {
 			sb->buf[sb->len++] = (char)*p;
@@ -788,6 +788,15 @@ void sw_engine_on_wifi(struct sw_engine *e, const struct sw_wifi_frame *f)
 		e->last_gps_ms = f->ts_ms;
 	}
 
+	/* Live Tri-Band Wi-Fi Airspace Explorer (mgmt + data + ctrl frames) */
+	sw_airspace_on_wifi_locked(e, f);
+
+	/* Surveillance signature engine & passive AP posture audit operate on 802.11 Management frames */
+	if (f->frame_type != 0) {
+		pthread_mutex_unlock(&e->lock);
+		return;
+	}
+
 	/* Wi-Fi Deauth / Disassoc flood behavioral detection */
 	if (f->subtype == 0x0c || f->subtype == 0x0a) {
 		e->st.deauth_frames++;
@@ -1303,6 +1312,7 @@ void sw_engine_tick(struct sw_engine *e, uint64_t now_ms)
 {
 	pthread_mutex_lock(&e->lock);
 	apply_decay_locked(e, now_ms);
+	sw_airspace_tick_locked(e, now_ms);
 	pthread_mutex_unlock(&e->lock);
 	sw_audit_poll_esb_status(e, now_ms);
 }
@@ -1337,6 +1347,7 @@ void sw_engine_clear(struct sw_engine *e)
 	e->dfs_last_radar_ms = 0;
 	e->dfs_last_radar_freq = 0;
 	sw_audit_clear_locked(e);
+	sw_airspace_clear_locked(e);
 	pthread_mutex_unlock(&e->lock);
 }
 
@@ -1690,6 +1701,7 @@ void sw_engine_init(struct sw_engine *e, const char *rules_path)
 	load_builtin_rules(e);
 	hash_rebuild_locked(e);
 	rebuild_rule_index_locked(e);
+	sw_airspace_init_locked(e);
 	if (e->rules_path[0])
 		sw_engine_load_rules_file(e, e->rules_path);
 }
@@ -1775,13 +1787,19 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 	else
 		sw_sb_puts(sb, "{\"valid\":false}");
 	struct sw_audit_summary asum;
+	struct sw_air_summary airsum;
 
 	sw_audit_compute_summary_locked(e, &asum);
+	sw_airspace_summary_locked(e, &airsum);
 	sw_sb_printf(sb,
 		     ",\"audit\":{\"score\":%d,\"grade\":\"%s\",\"audited_aps\":%d,"
-		     "\"weak_aps\":%d,\"evil_twin_aps\":%d,\"esb_mousejack\":%d}",
+		     "\"weak_aps\":%d,\"evil_twin_aps\":%d,\"esb_mousejack\":%d}"
+		     ",\"airspace\":{\"channels\":%d,\"aps\":%d,\"clients\":%d,\"links\":%d,\"probes\":%llu}",
 		     asum.score, asum.grade, asum.audited_aps,
-		     asum.weak_aps, asum.evil_twin_aps, asum.esb.mousejack_exposed);
+		     asum.weak_aps, asum.evil_twin_aps, asum.esb.mousejack_exposed,
+		     airsum.channels_2g4 + airsum.channels_5g + airsum.channels_6g,
+		     airsum.aps, airsum.clients, airsum.links,
+		     (unsigned long long)airsum.probes_total);
 	sw_sb_puts(sb, "}");
 	pthread_mutex_unlock(&e->lock);
 }

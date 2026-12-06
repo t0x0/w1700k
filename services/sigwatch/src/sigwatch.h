@@ -168,14 +168,17 @@ struct sw_remote_id {
 	char transport[12];		/* "BLE", "Beacon", "NAN" */
 };
 
-/* Decoded 802.11 management frame passed from wifi_ingest -> engine */
+/* Decoded 802.11 frame (mgmt/ctrl/data) passed from wifi_ingest -> engine */
 struct sw_wifi_frame {
 	uint64_t ts_ms;
 	enum sw_band band;
 	uint16_t freq_mhz;
 	uint8_t channel;
 	int8_t rssi_dbm;
-	uint8_t subtype;		/* 802.11 mgmt subtype: 0x04 probe req, 0x05 resp, 0x08 beacon, 0x0a disassoc, 0x0c deauth, 0x0d action */
+	uint8_t frame_type;		/* 0=mgmt, 1=ctrl, 2=data */
+	uint8_t subtype;		/* 802.11 subtype (e.g. mgmt: 0x04 probe req, 0x05 resp, 0x08 beacon, 0x0a disassoc, 0x0c deauth, 0x0d action) */
+	uint8_t ds_flags;		/* FC byte 1 bits [1:0]: bit0=ToDS, bit1=FromDS */
+	uint8_t has_ta;			/* 1 for control frames carrying Addr2 (TA) */
 	uint8_t has_seq;
 	uint16_t seq_num;		/* 12-bit 802.11 MAC sequence number */
 	uint8_t has_ap_meta;		/* 1 for Beacon (0x08) / ProbeResp (0x05) with fixed params */
@@ -190,8 +193,9 @@ struct sw_wifi_frame {
 	uint8_t has_rf_fp;		/* Optional physical RF/CSI/CFO fingerprint metadata */
 	float cfo_hz;
 	float csi_delta;		/* Normalized CSI vector distance in [0, 1] */
-	uint8_t sa[6];			/* source address */
-	uint8_t bssid[6];
+	uint8_t da[6];			/* Addr1: RA / DA (or BSSID when Data ToDS=1,FromDS=0) */
+	uint8_t sa[6];			/* Addr2: TA / SA (or BSSID when Data ToDS=0,FromDS=1) */
+	uint8_t bssid[6];		/* Addr3: BSSID in mgmt, DA/SA in data */
 	char ssid[36];
 	int ssid_len;			/* -1 if no SSID IE present, 0 if wildcard/empty */
 	struct sw_gps gps;
@@ -429,6 +433,8 @@ struct sw_sb {
 	int truncated;
 };
 
+#include "airspace.h"
+
 struct sw_engine {
 	pthread_mutex_t lock;
 	struct sw_rule rules[SW_MAX_RULES];
@@ -513,6 +519,9 @@ struct sw_engine {
 	struct sw_audit_ap audit_aps[SW_MAX_AUDIT_APS];
 	struct sw_esb_audit esb_audit;
 	char esb_status_path[256];
+
+	/* Live tri-band Wi-Fi Airspace Explorer state (airspace.c) */
+	struct sw_airspace airspace;
 };
 
 /* Helpers */
