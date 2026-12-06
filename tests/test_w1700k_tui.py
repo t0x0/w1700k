@@ -1036,6 +1036,39 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(pkg_list.render_line(sniffer_idx).text.startswith('[ ] sniffer'))
                 self.assertTrue(pkg_list.render_line(sigwatch_idx).text.startswith('[ ] sigwatch'))
 
+        # Verify :ansi mode (16-color / non-truecolor SSH) & ANSI themes never render invisible fg==bg checkboxes
+        for theme, ansi_flag in (
+            ('textual-dark', True),
+            ('textual-light', True),
+            ('ansi-dark', True),
+            ('ansi-light', True),
+        ):
+            app = W1700KTuiApp(root=ROOT, serial_ports_override=[])
+            app.theme = theme
+            app.ansi_color = ansi_flag
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                pkg_list = app.query_one('#pkg-list', PackageSelectionList)
+                idx_by_id = {pkg.id: idx for idx, pkg in enumerate(app.catalog.list_packages())}
+                req_seg = list(pkg_list.render_line(idx_by_id['base']))[0]
+                sel_seg = list(pkg_list.render_line(idx_by_id['sdr']))[0]
+                unsel_seg = list(pkg_list.render_line(idx_by_id['tx']))[0]
+                pkg_list.highlighted = idx_by_id['tx']
+                await pilot.pause()
+                unsel_hi_seg = list(pkg_list.render_line(idx_by_id['tx']))[0]
+
+                self.assertEqual(req_seg.text, '[✓]')
+                self.assertEqual(sel_seg.text, '[✓]')
+                self.assertEqual(unsel_seg.text, '[ ]')
+                self.assertEqual(unsel_hi_seg.text, '[ ]')
+                self.assertNotEqual(req_seg.style.color, sel_seg.style.color)
+                for seg in (req_seg, sel_seg, unsel_seg, unsel_hi_seg):
+                    self.assertIsNotNone(seg.style)
+                    fg, bg = seg.style.color, seg.style.bgcolor
+                    # On non-default colors (e.g. textual-dark/light with ansi_color=True), fg MUST != bg
+                    if fg is not None and not fg.is_default:
+                        self.assertNotEqual(fg, bg, f'Invisible checkbox on {theme} ansi={ansi_flag}: {seg}')
+
     async def test_spacebar_toggle_packages_required_guard_and_select_lists(self):
         """Regression for TUI-FIX-01 #3: Spacebar toggles optional items, guards required packages, preserves cursor/focus, and selects in dropdown lists."""
         app = W1700KTuiApp(root=ROOT, serial_ports_override=[])

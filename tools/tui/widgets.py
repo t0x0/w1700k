@@ -111,23 +111,28 @@ class PackageSelectionList(SelectionList[str]):
         text-style: bold;
     }
     PackageSelectionList > .selection-list--button-required {
-        color: $text-accent;
+        color: $text-warning;
         background: $panel;
         text-style: bold;
     }
     PackageSelectionList:ansi > .selection-list--button {
-        color: $ansi-foreground;
-        background: $ansi-background;
+        color: $text;
+        background: $panel;
+    }
+    PackageSelectionList:ansi > .selection-list--button-highlighted {
+        color: $text;
+        background: $panel;
+        text-style: bold;
     }
     PackageSelectionList:ansi > .selection-list--button-selected,
     PackageSelectionList:ansi > .selection-list--button-selected-highlighted {
         color: $success;
-        background: $ansi-background;
+        background: $panel;
         text-style: bold;
     }
     PackageSelectionList:ansi > .selection-list--button-required {
         color: $warning;
-        background: $ansi-background;
+        background: $panel;
         text-style: bold;
     }
     """
