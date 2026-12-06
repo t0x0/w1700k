@@ -791,10 +791,12 @@ class HubUnitAndSourceTest(unittest.TestCase):
         self.assertEqual(d4['transport'], 'send')
         self.assertIn('--piece', d4['argv'])
 
-        # Invalid band / rate / LO / iface / link-mbps -> exit 2
+        # Invalid band / rate / LO / iface (incl. traversal, leading-dash, lo) / link-mbps -> exit 2
         for bad in (
             ['--band', '3'], ['--rate', '100'], ['--band', '0', '--lo', '5250e6'],
-            ['--iface', 'bad;if'], ['--link-mbps', '5'], ['--link-mbps', '-1'], ['--link-mbps', 'bogus'],
+            ['--iface', 'bad;if'], ['--iface', '..'], ['--iface', '.'], ['--iface', '-x'],
+            ['--iface', 'lo'], ['--iface', 'eth..1'],
+            ['--link-mbps', '5'], ['--link-mbps', '-1'], ['--link-mbps', 'bogus'],
         ):
             self.assertEqual(run_sdrd_cli(*bad, '--dry-run').returncode, 2, bad)
 
@@ -880,10 +882,25 @@ class HubUnitAndSourceTest(unittest.TestCase):
                 {'service': 'sdr', 'action': 'start', 'link_mbps': -10},
                 {'service': 'sdr', 'action': 'start', 'link_mbps': 'bogus'},
                 {'service': 'sdr', 'action': 'start', 'iface': 'eth1;id'},
+                {'service': 'sdr', 'action': 'start', 'iface': '..'},
+                {'service': 'sdr', 'action': 'start', 'iface': '.'},
+                {'service': 'sdr', 'action': 'start', 'iface': '-x'},
+                {'service': 'sdr', 'action': 'start', 'iface': 'lo'},
+                {'service': 'sdr', 'action': 'start', 'iface': 'eth..1'},
                 {'service': 'sdr', 'action': 'start', 'iface': 123},
             ):
                 code, err = post_action(bad_payload)
                 self.assertEqual(code, 400, f'expected 400 for {bad_payload}, got {code}: {err}')
+
+            # Omitting link_mbps must NOT emit SDR_LINK_MBPS= (preserves persistent /etc/w1700k/sdr.conf)
+            code, ok_no_cap = post_action({
+                'service': 'sdr', 'action': 'start',
+                'band': 1, 'rate': 160, 'packing': 'auto', 'dst_ip': '10.77.0.10',
+            })
+            self.assertEqual(code, 200, ok_no_cap)
+            ov_no_cap = (sdr_run / 'override.conf').read_text()
+            self.assertIn('SDR_PACKING=auto\n', ov_no_cap)
+            self.assertNotIn('SDR_LINK_MBPS=', ov_no_cap)
 
             code, ok = post_action({
                 'service': 'sdr', 'action': 'start',
@@ -896,10 +913,12 @@ class HubUnitAndSourceTest(unittest.TestCase):
             self.assertIn('SDR_LINK_MBPS=2500\n', ov)
             self.assertIn('SDR_IFACE=eth2\n', ov)
 
-            # Verify SPA syncs sdrForm.packing ONLY from packing_req (never resolved packing)
+            # Verify SPA syncs sdrForm.packing ONLY from packing_req and omits blank link_mbps
             hub_html = (ROOT / 'services/hub/web/index.html').read_text()
             self.assertIn('s.status.packing_req', hub_html)
             self.assertNotIn('if (s.status.packing) sdrForm.packing', hub_html)
+            self.assertNotIn('out.link_mbps = 0', hub_html)
+            self.assertIn('/^\\d+$/.test(lmRaw)', hub_html)
         finally:
             proc.terminate()
             proc.wait(timeout=5)

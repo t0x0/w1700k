@@ -21,8 +21,8 @@
 
 static int valid_iface_name(const char *name)
 {
-	if (!name || !*name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-	    strcmp(name, "lo") == 0)
+	if (!name || !*name || !isalnum((unsigned char)name[0]) ||
+	    strcmp(name, "lo") == 0 || strstr(name, "..") != NULL)
 		return 0;
 	size_t n = strlen(name);
 

@@ -626,10 +626,7 @@ function collectSdrPayload() {
   if (!Number.isNaN(lo) && lo > 0) out.lo_hz = Math.round(lo * 1e6);
   const lmRaw = String(sdrForm.link_mbps || '').trim();
   if (lmRaw) {
-    const lm = parseInt(lmRaw, 10);
-    if (!Number.isNaN(lm) && lm >= 0) out.link_mbps = lm;
-  } else {
-    out.link_mbps = 0;
+    out.link_mbps = /^\d+$/.test(lmRaw) ? parseInt(lmRaw, 10) : lmRaw;
   }
   if (sdrForm.dst_ip.trim()) out.dst_ip = sdrForm.dst_ip.trim();
   return out;

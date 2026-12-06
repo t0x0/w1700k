@@ -1259,8 +1259,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		int has_status = 0;
 		char state[32] = "not running";
 
-		snprintf(status_path, sizeof(status_path), "%s/status.json", sc->run_dir);
-		if (running && read_json_object_file(status_path, svc_json, SVC_JSON_MAX))
+		if (running && sc->run_dir && sc->run_dir[0] &&
+		    snprintf(status_path, sizeof(status_path), "%s/status.json", sc->run_dir) < (int)sizeof(status_path) &&
+		    read_json_object_file(status_path, svc_json, SVC_JSON_MAX))
 			has_status = 1;
 
 		if (running) {
@@ -1448,7 +1449,7 @@ static int valid_sdr_iface(const char *s)
 		return 1; /* empty clears override */
 	size_t n = strlen(s);
 
-	if (n > 15)
+	if (n > 15 || !isalnum((unsigned char)s[0]) || strcmp(s, "lo") == 0 || strstr(s, "..") != NULL)
 		return 0;
 	for (size_t i = 0; i < n; i++) {
 		unsigned char c = (unsigned char)s[i];

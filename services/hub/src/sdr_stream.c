@@ -879,7 +879,8 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 		} else if (!strcmp(a, "--iface")) {
 			size_t ilen = strlen(v);
 
-			if (ilen < 1 || ilen > 15)
+			if (ilen < 1 || ilen > 15 || !isalnum((unsigned char)v[0]) ||
+			    strcmp(v, "lo") == 0 || strstr(v, "..") != NULL)
 				return -1;
 			for (size_t k = 0; k < ilen; k++) {
 				unsigned char ch = (unsigned char)v[k];
