@@ -601,21 +601,19 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	}
 	free(eeprom);
 
-	/* Also set up Band 1 (5.8 GHz) with gain/AGC & lock check so 5.8G <-> 2.4G switch is instant */
+	/* Also set up Band 1 (5.8 GHz) with post-setup gain/AGC & Band 1 lock check */
 	uint64_t b1_lo = (app->band == 1) ? ((uint64_t)app->freq_mhz * 1000000ull) : 5769000000ull;
 	uint32_t lock_outs[MT7996_PROBE_CTL_RF_OUT_MAX];
 
 	memset(lock_outs, 0, sizeof(lock_outs));
-	int b1_gain_rc = app->gain_auto
-		? radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, &rerr)
-		: radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, (uint32_t)app->lna, (uint32_t)app->lpf, NULL, &rerr);
-
-	if (b1_gain_rc < 0 ||
-	    radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1u, 20u, 0, NULL, &rerr) < 0 ||
+	if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1u, 20u, 0, NULL, &rerr) < 0 ||
 	    radio_cmd(&io, "setup-b1", RADIO_OP_SETUP, 1u, (uint32_t)b1_lo, (uint32_t)(b1_lo >> 32), bw, 60000, &rerr) ||
 	    radio_cmd(&io, "capture-b1", RADIO_OP_CAPTURE, 1u, bw, 0, 0, 60000, &rerr) ||
+	    (app->gain_auto
+		? radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, &rerr)
+		: radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, (uint32_t)app->lna, (uint32_t)app->lpf, NULL, &rerr)) < 0 ||
 	    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, 1u, 0, 0, lock_outs, &rerr) < 0 ||
-	    (lock_outs[0] & 3u) != 0 ||
+	    (lock_outs[1] & 3u) != 0 ||
 	    radio_cmd(&io, "select", RADIO_OP_SELECT, (uint32_t)app->band, 0, 0, 0, 60000, &rerr)) {
 		snprintf(app->error_str, sizeof(app->error_str), "%.159s",
 			 rerr.text[0] ? rerr.text : "band1 setup/lock failed");
