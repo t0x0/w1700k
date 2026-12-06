@@ -740,13 +740,16 @@ static int feed_one_locked(struct rc_classifier *rc, const struct rc_burst_obs *
 				}
 			}
 		} else if (dslot == 1) {
-			best_t->anchor_t_us += best_err * 0.10;
-			double new_per = best_t->period_us + (best_err / 32.0) * 0.02;
+			/* Pivot anchor around best_slot so period updates keep loop gain
+			 * invariant with slot count (stable indefinitely across hours). */
+			double old_per = best_t->period_us;
+			double new_per = old_per + (best_err / 32.0) * 0.02;
 
 			if (new_per < lo_per)
 				new_per = lo_per;
 			else if (new_per > hi_per)
 				new_per = hi_per;
+			best_t->anchor_t_us += best_err * 0.10 - (double)best_slot * (new_per - old_per);
 			best_t->period_us = new_per;
 		}
 		double d_dur = fabs(obs->dur_us - best_t->dur_ema_us);

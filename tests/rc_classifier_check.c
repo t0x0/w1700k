@@ -496,6 +496,59 @@ static void test_real_rc_link_inside_dense_clutter(void)
 	rc_clf_free(rc);
 }
 
+static void test_long_duration_pll_stability(void)
+{
+	/* 30 s continuous-tracking crystal-offset regression test (15,000 hops @ 500 Hz Ghost,
+	 * +20 ppm crystal offset = 2000.04 us, +/-30 us jitter): verifies pivoted steady-state
+	 * PLL stays rock-solid with active_links == 1, family == "irc_ghost", and 0 drops
+	 * after initial confirmation (catches unpivoted anchor divergence past slot ~3200). */
+	struct rc_classifier *rc = rc_clf_new(10000.0);
+	char *json = malloc(8192);
+
+	assert(rc != NULL && json != NULL);
+
+	const double t0 = 50000.0;
+	const double period_us = 2000.04; /* +20 ppm crystal offset */
+	int confirmed_once = 0;
+
+	for (int i = 0; i < 15000; i++) {
+		double t_us = t0 + (double)i * period_us + (rand_u01() - 0.5) * 60.0;
+		struct rc_burst_obs obs = {
+			.t_us = t_us,
+			.time_ns = (uint64_t)(t_us * 1000.0),
+			.dur_us = 800.0 + (rand_u01() - 0.5) * 30.0,
+			.channel = (3 + i * 11) % 80,
+			.bw_khz = 812.5f + (float)((rand_u01() - 0.5) * 20.0),
+			.rssi_db = -66.0f + (float)((rand_u01() - 0.5) * 3.0),
+			.snr_db = 16.0f,
+			.mod = RC_MOD_FLRC,
+		};
+		rc_clf_feed(rc, &obs);
+		if ((i & 63) == 0)
+			rc_clf_expire(rc, t_us);
+		int act = rc_clf_active_count(rc);
+
+		if (act == 1)
+			confirmed_once = 1;
+		if (confirmed_once)
+			assert(act == 1);
+	}
+	assert(confirmed_once == 1);
+	assert(rc_clf_active_count(rc) == 1);
+	rc_clf_json(rc, json, 8192);
+	assert_valid_closed_json(json, 0);
+	assert(strstr(json, "\"family\":\"irc_ghost\"") != NULL);
+	const char *hc = strstr(json, "\"hops_confirmed\":");
+
+	assert(hc != NULL);
+	long hops = strtol(hc + 17, NULL, 10);
+
+	assert(hops >= 14950);
+
+	free(json);
+	rc_clf_free(rc);
+}
+
 static void test_json_truncation_rollback(void)
 {
 	struct rc_classifier *rc = rc_clf_new(10000.0);
@@ -527,6 +580,7 @@ int main(void)
 	test_all_four_rc_protocols();
 	test_strict_gate_and_zero_false_positives();
 	test_real_rc_link_inside_dense_clutter();
+	test_long_duration_pll_stability();
 	test_json_truncation_rollback();
 	printf("rc_classifier_check: ALL PASS\n");
 	return 0;
