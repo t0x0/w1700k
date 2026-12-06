@@ -273,9 +273,6 @@ class W1700KTuiApp(App[None]):
                             yield Label('Clean first')
                             yield Switch(value=False, id='build-clean')
                         with Horizontal(classes='switch-pair'):
-                            yield Label('--no-cache')
-                            yield Switch(value=False, id='build-no-cache')
-                        with Horizontal(classes='switch-pair'):
                             yield Label('Dry-run')
                             yield Switch(value=False, id='build-dry-run')
                     yield Static('', id='build-pkg-summary', classes='feedback-box')
@@ -470,7 +467,10 @@ class W1700KTuiApp(App[None]):
             sel_mark = '[REQ]' if pkg.required else ('[x]' if selected else '[ ]')
             req_badge = 'REQ' if pkg.required else ('OPT-IN' if pkg.opt_in else 'opt')
             radio_badge = 'RF' if pkg.radio_owner else '—'
-            size_val = per_pkg.get(pkg.id, pkg.est_squashfs_bytes)
+            size_val = (
+                self.budget_report.base_bytes if pkg.id == 'base'
+                else per_pkg.get(pkg.id, pkg.est_squashfs_bytes)
+            )
             table.add_row(
                 sel_mark,
                 pkg.id,
@@ -480,7 +480,7 @@ class W1700KTuiApp(App[None]):
                 radio_badge,
                 pkg.ports_display,
                 pkg.depends_display,
-                format_bytes(size_val) if size_val else 'base',
+                format_bytes(size_val) if size_val else '0 B',
                 key=pkg.id,
             )
         if table.row_count:
@@ -493,6 +493,9 @@ class W1700KTuiApp(App[None]):
         self.active_profile = profile_id
         self.selection_result = self.catalog.resolve_selection(profile=profile_id)
         self.selected_ids = set(self.selection_result.resolved_ids)
+        prof_select = self.query_one('#pkg-profile-select', Select)
+        with prof_select.prevent(Select.Changed):
+            prof_select.value = profile_id
         notes = [f'Applied profile "{profile_id}" ({len(self.selected_ids)} packages).']
         if self.selection_result.auto_added:
             notes.append(f'Auto-added dependencies: {", ".join(self.selection_result.auto_added)}.')
@@ -614,9 +617,7 @@ class W1700KTuiApp(App[None]):
         jobs = validate_optional_int(self.query_one('#build-jobs', Input).value, '--jobs', 1, 256)
         with_tx = self.query_one('#build-with-tx', Switch).value
         clean_first = self.query_one('#build-clean', Switch).value
-        no_cache = self.query_one('#build-no-cache', Switch).value
         scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
-        scratch = Path(scratch_raw) if scratch_raw else None
         return build_command(
             mode,
             selected_targets=self.catalog.build_targets_for(self.selection_result.resolved_ids),
@@ -627,9 +628,8 @@ class W1700KTuiApp(App[None]):
             jobs=jobs,
             container_mode=container,
             clean_first=clean_first,
-            no_cache=no_cache,
             supports_pkg_flags=self.supports_pkg_flags,
-            scratch=scratch,
+            scratch=scratch_raw or None,
             root=self.root,
         )
 
@@ -849,6 +849,12 @@ class W1700KTuiApp(App[None]):
                 'fail',
                 f'BLOCKED: Projected SquashFS ({self.budget_report.projected_bytes:,} B) '
                 f'exceeds {self.budget_report.hard_limit:,} B NAND UBI cap.',
+            )
+            return
+        if self.selection_result.conflicts:
+            banner.set_state(
+                'fail',
+                f'BLOCKED: Unresolved package conflicts: {"; ".join(self.selection_result.conflicts)}',
             )
             return
         try:

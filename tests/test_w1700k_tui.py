@@ -181,7 +181,12 @@ def _make_fake_pkg_manager():
     mod.list_profiles = lambda m=None: list((m or manifest).profiles.values())
 
     def _resolve(selected_ids=None, profile=None, exclude_ids=None, *, manifest=manifest, with_tx=None):
-        req = list(manifest.profiles[profile].packages) if profile else list(selected_ids or [])
+        if profile:
+            req = list(manifest.profiles[profile].packages)
+        elif selected_ids is None:
+            req = list(manifest.profiles['default'].packages)
+        else:
+            req = list(selected_ids)
         working = set(req) | {'base', 'hub'}
         auto_added = []
         if 'sigwatch' in working and 'sniffer' not in working:
@@ -290,10 +295,111 @@ class TuiCoreLogicTest(unittest.TestCase):
         self.assertEqual(res.resolved_ids, ('base', 'hub', 'sniffer', 'sigwatch'))
         self.assertEqual(res.auto_added, ('sniffer',))
 
+        # Regression: empty [] must NOT be coerced to None (which would pull default profile)
+        res_empty = cat.resolve_selection([])
+        self.assertEqual(res_empty.resolved_ids, ('base', 'hub'))
+
         budget = cat.estimate_squashfs_budget(res.resolved_ids)
         self.assertEqual(budget.projected_bytes, 3_550_000 + 100_000 + 250_000 + 150_000)
         self.assertEqual(budget.status, 'ok')
         self.assertEqual(cat.build_targets_for(res.resolved_ids), ['firmware', 'hub', 'sniffer', 'sigwatch'])
+
+    def test_dynamic_pkg_manager_load_python312_dataclass_and_manifest_no_double_count(self):
+        import json as _json
+
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-tui-pm-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / 'tools').mkdir()
+        (tmp / 'services').mkdir()
+
+        # 1. Regression for Blocker #2: manifest.json storing base size on base.est_squashfs_bytes
+        manifest_data = {
+            'schema_version': 1,
+            'rootfs_hard_cap_bytes': 7_618_560,
+            'rollback_safe_bytes': 5_500_000,
+            'packages': [
+                {
+                    'id': 'base', 'name': 'Base', 'description': 'Base OS', 'category': 'core',
+                    'required': True, 'default_selected': True, 'est_squashfs_bytes': 3_550_000,
+                },
+                {
+                    'id': 'hub', 'name': 'Hub', 'description': 'Hub', 'category': 'core',
+                    'required': True, 'default_selected': True, 'est_squashfs_bytes': 110_000,
+                },
+                {
+                    'id': 'sdr', 'name': 'SDR', 'description': 'SDR', 'category': 'sdr',
+                    'required': False, 'default_selected': True, 'est_squashfs_bytes': 50_000,
+                },
+            ],
+            'profiles': {
+                'minimal': {'name': 'Minimal', 'description': 'Min', 'packages': ['base', 'hub', 'sdr']},
+                'default': {'name': 'Default', 'description': 'Def', 'packages': ['base', 'hub', 'sdr']},
+            },
+        }
+        (tmp / 'services/manifest.json').write_text(_json.dumps(manifest_data), encoding='utf-8')
+        cat_json = CatalogAdapter(root=tmp)
+        self.assertEqual(cat_json.source, 'manifest.json')
+        self.assertEqual(cat_json.base_bytes, 3_550_000)
+        b_min = cat_json.estimate_squashfs_budget(['base', 'hub', 'sdr'])
+        # Must NOT double-count base (3,550,000 + 110,000 + 50,000 = 3,710,000; NOT 7,260,000)
+        self.assertEqual(b_min.projected_bytes, 3_710_000)
+        self.assertEqual(b_min.packages_bytes, 160_000)
+        self.assertEqual(b_min.status, 'ok')
+
+        # 2. Regression for Blocker #1: loading real tools/pkg_manager.py with future annotations + @dataclass
+        (tmp / 'tools/pkg_manager.py').write_text(
+            'from __future__ import annotations\n'
+            'from dataclasses import dataclass\n'
+            'ROOTFS_HARD_CAP_BYTES = 7_618_560\n'
+            'ROLLBACK_SAFE_BYTES = 5_500_000\n'
+            'DEFAULT_BASE_BYTES = 3_550_000\n'
+            '@dataclass(frozen=True)\n'
+            'class PackageSpec:\n'
+            '    id: str\n'
+            '    name: str\n'
+            '    description: str = ""\n'
+            '    category: str = "core"\n'
+            '    required: bool = True\n'
+            '    default_selected: bool = True\n'
+            '    radio_owner: bool = False\n'
+            '    ports: tuple[int, ...] = ()\n'
+            '    binaries: tuple[str, ...] = ()\n'
+            '    overlay_files: tuple[str, ...] = ()\n'
+            '    built_artifacts: tuple[str, ...] = ()\n'
+            '    build_target: str | None = None\n'
+            '    depends_on: tuple[str, ...] = ()\n'
+            '    recommends: tuple[str, ...] = ()\n'
+            '    conflicts_with: tuple[str, ...] = ()\n'
+            '    est_squashfs_bytes: int = 0\n'
+            '    opt_in: bool = False\n'
+            '    status: str = "implemented"\n'
+            '@dataclass(frozen=True)\n'
+            'class ProfileSpec:\n'
+            '    id: str\n'
+            '    name: str\n'
+            '    description: str\n'
+            '    packages: tuple[str, ...]\n'
+            '@dataclass(frozen=True)\n'
+            'class PackageManifest:\n'
+            '    schema_version: int\n'
+            '    rootfs_hard_cap_bytes: int\n'
+            '    rollback_safe_bytes: int\n'
+            '    packages: dict[str, PackageSpec]\n'
+            '    profiles: dict[str, ProfileSpec]\n'
+            'def load_manifest(path=None):\n'
+            '    pkgs = {"base": PackageSpec("base", "Base"), "hub": PackageSpec("hub", "Hub", est_squashfs_bytes=95000)}\n'
+            '    profs = {"default": ProfileSpec("default", "Default", "Def", ("base", "hub"))}\n'
+            '    return PackageManifest(1, 7_618_560, 5_500_000, pkgs, profs)\n'
+            'def list_packages(manifest=None, *, include_planned=False, category=None):\n'
+            '    return list((manifest or load_manifest()).packages.values())\n'
+            'def list_profiles(manifest=None):\n'
+            '    return list((manifest or load_manifest()).profiles.values())\n',
+            encoding='utf-8',
+        )
+        cat_pm = CatalogAdapter(root=tmp)
+        self.assertTrue(cat_pm.has_pkg_manager)
+        self.assertEqual(cat_pm.source, 'pkg_manager')
+        self.assertEqual([p.id for p in cat_pm.list_packages()], ['base', 'hub'])
 
     def test_command_construction_build_ota_serial(self):
         # Unit cross-build (legacy target list vs pkg_manager flags)
@@ -405,14 +511,23 @@ class TuiCoreLogicTest(unittest.TestCase):
             'install',
             uart='auto',
             backup_only=True,
+            accept_untested=True,
             enable_ble=True,
             enable_gps=True,
         )
         self.assertEqual(c_install.argv[:3], ('uv', 'run', 'init/install.py'))
         self.assertIn('--backup-only', c_install.argv)
+        self.assertIn('--i-dont-care-about-nand-corruption', c_install.argv)
         self.assertIn('--enable-ble', c_install.argv)
         self.assertIn('--enable-gps', c_install.argv)
         self.assertFalse(c_install.dangerous)
+
+        # Verify flag matches init/initkit/nand.py UNTESTED_FLAG verbatim
+        init_dir = str(ROOT / 'init')
+        if init_dir not in sys.path:
+            sys.path.insert(0, init_dir)
+        from initkit import nand as init_nand
+        self.assertIn(init_nand.UNTESTED_FLAG, c_install.argv)
 
         c_prov = serial_command('provision', unit='UNIT1234', no_login_key=True)
         self.assertEqual(c_prov.argv, ('uv', 'run', 'init/provision', '--unit', 'UNIT1234', '--no-login-key'))
@@ -427,6 +542,17 @@ class TuiCoreLogicTest(unittest.TestCase):
         for bad in ('SER;id', '../etc', '-flag'):
             with self.assertRaises(ValueError):
                 validate_unit_serial(bad)
+
+        # Leading '-' and control-char argument injection must be rejected on paths & scratch
+        for bad_path in ('-evil', '--with-tx', '/tmp/a\nb', '/tmp/a\x00b'):
+            with self.assertRaises(ValueError):
+                build_command('unit', scratch=bad_path)
+            with self.assertRaises(ValueError):
+                ota_command('pack', scratch=bad_path)
+            with self.assertRaises(ValueError):
+                ota_command('push', key_path=bad_path)
+            with self.assertRaises(ValueError):
+                serial_command('flash', flash_action='bundle', bundle_path=bad_path)
 
         # Static AST audit: ensure ZERO shell=True or os.system calls across all TUI code
         tui_files = [ROOT / 'tools/w1700k_tui.py', *sorted((ROOT / 'tools/tui').glob('*.py'))]
@@ -585,12 +711,51 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             app.apply_profile('full')
             await pilot.pause()
             self.assertIn('tx', app.selected_ids)
+            self.assertEqual(app.query_one('#pkg-profile-select', Select).value, 'full')
             self.assertTrue(app.query_one('#build-with-tx', Switch).value)
             self.assertTrue(app.query_one('#ota-with-tx', Switch).value)
+
+            # Clicking Reset Default must sync both selection AND #pkg-profile-select dropdown
+            await pilot.click('#btn-pkg-reset')
+            await pilot.pause()
+            self.assertEqual(app.active_profile, 'default')
+            self.assertEqual(app.query_one('#pkg-profile-select', Select).value, 'default')
+            self.assertNotIn('tx', app.selected_ids)
 
             # DataTable reflects every catalog package
             table = app.query_one('#pkg-table', DataTable)
             self.assertEqual(table.row_count, len(app.catalog.list_packages()))
+
+    async def test_conflict_blocks_ota_trigger(self):
+        executed: list[CommandSpec] = []
+
+        async def fake_runner(spec: CommandSpec, on_line):
+            executed.append(spec)
+            return RunResult(returncode=0, command=spec.argv)
+
+        conflict_manifest = {
+            'schema_version': 1,
+            'rootfs_hard_cap_bytes': ROOTFS_HARD_CAP,
+            'rollback_safe_bytes': ROLLBACK_SAFE_THRESHOLD,
+            'packages': [
+                {'id': 'base', 'name': 'Base', 'description': 'Base', 'required': True, 'est_squashfs_bytes': 3_550_000},
+                {'id': 'hub', 'name': 'Hub', 'description': 'Hub', 'required': True, 'est_squashfs_bytes': 100_000},
+                {'id': 'alpha', 'name': 'Alpha', 'description': 'A', 'conflicts_with': ['beta'], 'est_squashfs_bytes': 50_000},
+                {'id': 'beta', 'name': 'Beta', 'description': 'B', 'conflicts_with': ['alpha'], 'est_squashfs_bytes': 50_000},
+            ],
+            'profiles': {
+                'default': {'name': 'Conflict', 'description': 'C', 'packages': ['base', 'hub', 'alpha', 'beta']},
+            },
+        }
+        cat = CatalogAdapter(root=ROOT, manifest_override=conflict_manifest)
+        app = W1700KTuiApp(root=ROOT, catalog=cat, runner_override=fake_runner, serial_ports_override=[])
+        async with app.run_test(size=(140, 45)) as pilot:
+            self.assertTrue(app.selection_result.conflicts)
+            self.assertTrue(app.query_one('#btn-ota-pack', Button).disabled)
+            await app._trigger_ota('pack')
+            await pilot.pause()
+            self.assertEqual(executed, [])
+            self.assertTrue(app.query_one('#ota-banner', StatusBanner).has_class('status-fail'))
 
     async def test_squashfs_budget_bar_rollback_warn_and_over_cap_blocking(self):
         # Custom manifest with a huge optional package to test rollback_warn and >7,618,560 B blocking

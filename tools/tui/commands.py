@@ -113,8 +113,8 @@ def validate_optional_path(path_str: str, field_name: str = 'Path') -> str | Non
     value = path_str.strip()
     if not value:
         return None
-    if '\x00' in value or '\n' in value or '\r' in value:
-        raise ValueError(f'Invalid {field_name}')
+    if '\x00' in value or '\n' in value or '\r' in value or value.startswith('-'):
+        raise ValueError(f'Invalid {field_name}: {value!r}')
     return value
 
 
@@ -304,22 +304,19 @@ def build_command(
     jobs: int | None = None,
     container_mode: str = 'auto',  # 'auto' | 'docker' | 'native'
     clean_first: bool = False,
-    no_cache: bool = False,
     supports_pkg_flags: bool = False,
-    scratch: Path | None = None,
+    scratch: str | Path | None = None,
     root: Path = ROOT,
 ) -> CommandSpec:
     """Build a safe argv list for Unit, Host, or Full builds."""
     targets_list = [t for t in selected_targets if t]
     pkg_list = [p for p in selected_packages if p]
-    env_overrides: dict[str, str] = {}
-    if no_cache:
-        env_overrides['W1700K_NO_CACHE'] = '1'
 
     if mode == 'unit':
         argv: list[str] = ['uv', 'run', 'tools/sandbox_deploy.py']
-        if scratch is not None and Path(scratch) != DEFAULT_SCRATCH:
-            argv += ['--scratch', str(scratch)]
+        clean_scratch = validate_optional_path(str(scratch) if scratch is not None else '', 'Scratch path')
+        if clean_scratch and Path(clean_scratch) != DEFAULT_SCRATCH:
+            argv += ['--scratch', clean_scratch]
         argv.append('--with-tx' if with_tx else '--without-tx')
         argv.append('build')
         if supports_pkg_flags and profile and profile != 'custom':
@@ -338,7 +335,6 @@ def build_command(
             label='Unit Cross-Build (sandbox_deploy.py)',
             dangerous=False,
             summary='Cross-compile selected AArch64 unit binaries via zig cc',
-            env_overrides=env_overrides,
         )
 
     if mode == 'host':
@@ -362,7 +358,6 @@ def build_command(
             label='Host Tools & Service Decoders Build',
             dangerous=False,
             summary='Compile host IQ tools and selected host-side protocol decoders',
-            env_overrides=env_overrides,
         )
 
     if mode == 'full':
@@ -395,7 +390,6 @@ def build_command(
             label='Full Buildroot / Kernel / Rootfs Build',
             dangerous=False,
             summary='Run build.py for full firmware, kernel, rootfs, and image targets',
-            env_overrides=env_overrides,
         )
 
     raise ValueError(f'Unknown build mode: {mode!r}')
@@ -422,8 +416,9 @@ def ota_command(
 
     host = validate_host(target_ip, 'Target host')
     argv: list[str] = ['uv', 'run', 'tools/sandbox_deploy.py']
-    if scratch is not None and str(scratch).strip():
-        argv += ['--scratch', str(scratch).strip()]
+    clean_scratch = validate_optional_path(str(scratch) if scratch is not None else '', 'Scratch path')
+    if clean_scratch:
+        argv += ['--scratch', clean_scratch]
     argv += ['--ip', host]
     clean_key = validate_optional_path(key_path or '', 'SSH key path')
     if clean_key:
@@ -644,7 +639,7 @@ def serial_command(
         if force:
             argv.append('--force')
         if accept_untested:
-            argv.append('--i-accept-untested-nand')
+            argv.append('--i-dont-care-about-nand-corruption')
         if enable_ble:
             argv.append('--enable-ble')
         if enable_gps:

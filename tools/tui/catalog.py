@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import importlib.util
 import json
 from pathlib import Path
+import sys
 from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -512,13 +513,20 @@ def _load_pkg_manager_module(root: Path) -> Any | None:
     path = root / 'tools/pkg_manager.py'
     if not path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location('w1700k_pkg_manager', path)
+    mod_name = 'w1700k_pkg_manager'
+    spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
+    prev = sys.modules.get(mod_name)
+    sys.modules[mod_name] = mod
     try:
         spec.loader.exec_module(mod)
     except Exception:
+        if prev is None:
+            sys.modules.pop(mod_name, None)
+        else:
+            sys.modules[mod_name] = prev
         return None
     return mod
 
@@ -634,7 +642,13 @@ class CatalogAdapter:
             data.get('rootfs_hard_cap_bytes', data.get('rootfs_limit_bytes', ROOTFS_HARD_CAP))
         )
         self.rollback_threshold = int(data.get('rollback_safe_bytes', ROLLBACK_SAFE_THRESHOLD))
-        self.base_bytes = int(data.get('base_squashfs_bytes', DEFAULT_BASE_SQUASHFS_BYTES))
+        base_pkg = self._packages_by_id.get('base')
+        if data.get('base_squashfs_bytes') is not None:
+            self.base_bytes = int(data['base_squashfs_bytes'])
+        elif base_pkg is not None and base_pkg.est_squashfs_bytes > 0:
+            self.base_bytes = int(base_pkg.est_squashfs_bytes)
+        else:
+            self.base_bytes = DEFAULT_BASE_SQUASHFS_BYTES
 
     def list_packages(self) -> list[PackageInfo]:
         return list(self._packages)
@@ -660,8 +674,8 @@ class CatalogAdapter:
         exclude_ids: Iterable[str] | None = None,
         with_tx: bool | None = None,
     ) -> SelectionResult:
-        sel = list(selected_ids) if selected_ids is not None else []
-        exc = list(exclude_ids) if exclude_ids is not None else []
+        sel: list[str] | None = None if selected_ids is None else list(selected_ids)
+        exc: list[str] | None = None if exclude_ids is None else list(exclude_ids)
 
         if self._pkg_mgr is not None and hasattr(self._pkg_mgr, 'resolve_selection'):
             try:
@@ -675,18 +689,18 @@ class CatalogAdapter:
 
     def _call_pkg_mgr_resolve(
         self,
-        selected_ids: list[str],
+        selected_ids: list[str] | None,
         profile: str | None,
-        exclude_ids: list[str],
+        exclude_ids: list[str] | None,
         with_tx: bool | None,
     ) -> SelectionResult | None:
         pm = self._pkg_mgr
         fn = pm.resolve_selection
         try:
             raw = fn(
-                selected_ids or None,
+                selected_ids,
                 profile=profile,
-                exclude_ids=exclude_ids or None,
+                exclude_ids=exclude_ids,
                 manifest=self._manifest,
                 with_tx=with_tx,
             )
@@ -699,7 +713,7 @@ class CatalogAdapter:
             or _get_field(raw, 'packages')
             or ()
         )
-        requested = _as_str_tuple(_get_field(raw, 'requested', selected_ids))
+        requested = _as_str_tuple(_get_field(raw, 'requested', selected_ids or ()))
         auto_added = _as_str_tuple(_get_field(raw, 'auto_added', ()))
         required_kept = tuple(
             pid for pid in resolved
@@ -722,9 +736,9 @@ class CatalogAdapter:
 
     def _fallback_resolve(
         self,
-        selected_ids: list[str],
+        selected_ids: list[str] | None,
         profile: str | None,
-        exclude_ids: list[str],
+        exclude_ids: list[str] | None,
         with_tx: bool | None,
     ) -> SelectionResult:
         requested: list[str] = []
@@ -735,16 +749,20 @@ class CatalogAdapter:
                 warnings.append(f'Unknown profile: {profile}')
             else:
                 requested.extend(prof.packages)
-        for pid in selected_ids:
-            if pid not in self._packages_by_id:
-                warnings.append(f'Unknown package ignored: {pid}')
-                continue
-            if pid not in requested:
-                requested.append(pid)
+        if selected_ids is None:
+            if not profile:
+                requested.extend(self.default_selection())
+        else:
+            for pid in selected_ids:
+                if pid not in self._packages_by_id:
+                    warnings.append(f'Unknown package ignored: {pid}')
+                    continue
+                if pid not in requested:
+                    requested.append(pid)
         if with_tx is True and 'tx' in self._packages_by_id and 'tx' not in requested:
             requested.append('tx')
 
-        exclude_set = set(exclude_ids)
+        exclude_set = set(exclude_ids or ())
         if with_tx is False:
             exclude_set.add('tx')
 
@@ -912,6 +930,9 @@ class CatalogAdapter:
             seen.add(pid)
             pkg = self._packages_by_id.get(pid)
             if pkg is None:
+                continue
+            if pid == 'base':
+                per_pkg['base'] = b_bytes
                 continue
             est, measured = self._package_estimated_bytes(pkg, search_root)
             if measured:

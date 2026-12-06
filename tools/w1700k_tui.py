@@ -42,12 +42,23 @@ def _run_ota_verify(ip: str, key_path: Path, confirm: bool) -> int:
     """Delegate post-boot OTA status/confirm strictly to tools/sandbox_deploy.py's Paramiko helpers."""
     host = validate_host(ip, 'Target host')
     sd_path = ROOT / 'tools/sandbox_deploy.py'
-    spec = importlib.util.spec_from_file_location('w1700k_sandbox_deploy', sd_path)
+    mod_name = 'w1700k_sandbox_deploy'
+    spec = importlib.util.spec_from_file_location(mod_name, sd_path)
     if spec is None or spec.loader is None:
         print(f'ERROR: cannot load {sd_path}', file=sys.stderr)
         return 1
     sd = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sd)
+    prev = sys.modules.get(mod_name)
+    sys.modules[mod_name] = sd
+    try:
+        spec.loader.exec_module(sd)
+    except BaseException as exc:
+        if prev is None:
+            sys.modules.pop(mod_name, None)
+        else:
+            sys.modules[mod_name] = prev
+        print(f'ERROR: failed to load {sd_path}: {exc}', file=sys.stderr)
+        return 1
     try:
         client = sd.ssh_connect(host, key_path)
     except BaseException as exc:
