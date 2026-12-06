@@ -45,7 +45,7 @@ arguments() {
 		--rate "${DDC_RATE:-80}" --filter "${DDC_FILTER:-80}" \
 		--decim "${DDC_DECIM:-16}" --offset-hz "${DDC_OFFSET_HZ:-0}" \
 		--format "${DDC_FORMAT:-cs16}" --pump-cpu "${DDC_PUMP_CPU:-1}" \
-		--eeprom "$SNIFFER_RUN/eeprom.bin" \
+		--load "$SNIFFER load" --eeprom "$SNIFFER_RUN/eeprom.bin" \
 		--status "$RUN/status.json" --state "$STATE"
 	if [ -n "${DDC_EXTRA:-}" ]; then
 		set -f

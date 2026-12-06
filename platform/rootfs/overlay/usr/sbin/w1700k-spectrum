@@ -118,7 +118,7 @@ stop() {
 }
 
 start() {
-	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$RADAR" "$SDR" "$TX"; do
+	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$RADAR" "$SDR" "$TX" "$DDC"; do
 		if [ -x "$svc" ]; then
 			"$svc" stop || die "could not stop $svc"
 		fi

@@ -37,6 +37,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -153,37 +154,6 @@ static int open_tcp_listener(const char *addr_str, int port, int *bound_port_out
 	return fd;
 }
 
-static void send_nonblock_all_or_drop(int *fd_ptr, const uint8_t *buf, size_t len,
-				      uint64_t *bytes_tx, uint64_t *drops)
-{
-	int fd = *fd_ptr;
-
-	if (fd < 0 || len == 0)
-		return;
-	size_t sent = 0;
-
-	while (sent < len) {
-		ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
-
-		if (n > 0) {
-			sent += (size_t)n;
-			if (bytes_tx)
-				*bytes_tx += (uint64_t)n;
-		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-			/* Never stall the SDR pipeline for a slow TCP client; drop tail */
-			if (drops)
-				*drops += 1;
-			break;
-		} else if (n < 0 && errno == EINTR) {
-			continue;
-		} else {
-			close(fd);
-			*fd_ptr = -1;
-			break;
-		}
-	}
-}
-
 static void accept_and_service_clients(struct ddc_app *app)
 {
 	int one = 1;
@@ -203,7 +173,7 @@ static void accept_and_service_clients(struct ddc_app *app)
 			int slot = -1;
 
 			for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++) {
-				if (v->client_fds[c] < 0) {
+				if (v->clients[c].fd < 0) {
 					slot = c;
 					break;
 				}
@@ -216,7 +186,7 @@ static void accept_and_service_clients(struct ddc_app *app)
 			int sndbuf = 262144;
 
 			setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-			v->client_fds[slot] = cfd;
+			ddc_tcp_client_reset(&v->clients[slot], cfd);
 			v->enabled = 1;
 		}
 	}
@@ -230,27 +200,28 @@ static void accept_and_service_clients(struct ddc_app *app)
 
 			if (cfd < 0)
 				break;
-			if (rt->client_fd >= 0) {
+			if (rt->client.fd >= 0) {
 				/* Replace stale client or reject if active: replace cleanly like rtl_tcp */
-				close(rt->client_fd);
-				rt->client_fd = -1;
+				ddc_tcp_client_close(&rt->client);
 			}
 			setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 			int sndbuf = 262144;
 
 			setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-			rt->client_fd = cfd;
+			ddc_tcp_client_reset(&rt->client, cfd);
 			rt->rx_used = 0;
-			uint8_t hdr[RTLTCP_HDR_BYTES];
-
-			rtltcp_build_header(hdr, RTLTCP_TUNER_R820T, RTLTCP_GAIN_COUNT);
-			send_nonblock_all_or_drop(&rt->client_fd, hdr, sizeof(hdr), &rt->bytes_tx, &rt->drops);
+			/* Queue 12-byte RTL0 header in alignment buffer so it is guaranteed
+			 * to finish cleanly before any CU8 IQ sample is transmitted. */
+			rtltcp_build_header(rt->client.rem, RTLTCP_TUNER_R820T, RTLTCP_GAIN_COUNT);
+			rt->client.rem_len = RTLTCP_HDR_BYTES;
+			(void)ddc_tcp_send_aligned(&rt->client, NULL, 0, RTLTCP_HDR_BYTES,
+						   &rt->bytes_tx, &rt->drops);
 		}
 	}
 
-	if (rt->client_fd >= 0) {
-		for (int iter = 0; iter < 16 && rt->client_fd >= 0; iter++) {
-			ssize_t n = recv(rt->client_fd, rt->rx_buf + rt->rx_used,
+	if (rt->client.fd >= 0) {
+		for (int iter = 0; iter < 16 && rt->client.fd >= 0; iter++) {
+			ssize_t n = recv(rt->client.fd, rt->rx_buf + rt->rx_used,
 					 RTLTCP_CMD_BYTES - rt->rx_used, 0);
 
 			if (n > 0) {
@@ -262,7 +233,7 @@ static void accept_and_service_clients(struct ddc_app *app)
 
 					rtltcp_decode_cmd(rt->rx_buf, &cmd);
 					rt->rx_used = 0;
-					rtltcp_apply_cmd(rt, &cmd, app->lo_hz, app->fs_in,
+					rtltcp_apply_cmd(rt, &cmd, app->band, app->lo_hz, app->fs_in,
 							 &want_retune, &new_lo);
 					if (want_retune && app->src_mode == DDC_SRC_RADIO) {
 						app->radio_tune_lo_hz = new_lo;
@@ -272,16 +243,14 @@ static void accept_and_service_clients(struct ddc_app *app)
 					}
 				}
 			} else if (n == 0) {
-				close(rt->client_fd);
-				rt->client_fd = -1;
+				ddc_tcp_client_close(&rt->client);
 				break;
 			} else {
 				if (errno == EAGAIN || errno == EWOULDBLOCK)
 					break;
 				if (errno == EINTR)
 					continue;
-				close(rt->client_fd);
-				rt->client_fd = -1;
+				ddc_tcp_client_close(&rt->client);
 				break;
 			}
 		}
@@ -302,7 +271,7 @@ static void process_iq_block(struct ddc_app *app, const int16_t *in_iq, size_t n
 		int any_cli = v->udp_enabled ? 1 : 0;
 
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO && !any_cli; c++)
-			if (v->client_fds[c] >= 0)
+			if (v->clients[c].fd >= 0)
 				any_cli = 1;
 		if (!any_cli)
 			continue;
@@ -312,11 +281,13 @@ static void process_iq_block(struct ddc_app *app, const int16_t *in_iq, size_t n
 
 		if (n_bytes == 0)
 			continue;
+		size_t unit = ddc_fmt_sample_bytes(v->fmt);
+
 		v->samples_tx += (uint64_t)n_samp;
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++) {
-			if (v->client_fds[c] >= 0)
-				send_nonblock_all_or_drop(&v->client_fds[c], out_buf, n_bytes,
-							  &v->bytes_tx, &v->drops);
+			if (v->clients[c].fd >= 0)
+				(void)ddc_tcp_send_aligned(&v->clients[c], out_buf, n_bytes, unit,
+							   &v->bytes_tx, &v->drops);
 		}
 		if (v->udp_enabled && v->udp_fd >= 0 && v->udp_port >= 1024) {
 			/* Chunk UDP payloads to safe 1400-byte MTU frames */
@@ -336,13 +307,14 @@ static void process_iq_block(struct ddc_app *app, const int16_t *in_iq, size_t n
 		}
 	}
 
-	if (app->rtltcp.client_fd >= 0) {
+	if (app->rtltcp.client.fd >= 0) {
 		size_t n_samp = 0;
 		size_t n_bytes = ddc_dsp_process_ci16(&app->rtltcp.dsp, in_iq, n_in, out_buf, out_cap, &n_samp);
 
 		if (n_bytes > 0)
-			send_nonblock_all_or_drop(&app->rtltcp.client_fd, out_buf, n_bytes,
-						  &app->rtltcp.bytes_tx, &app->rtltcp.drops);
+			(void)ddc_tcp_send_aligned(&app->rtltcp.client, out_buf, n_bytes,
+						   ddc_fmt_sample_bytes(DDC_FMT_CU8),
+						   &app->rtltcp.bytes_tx, &app->rtltcp.drops);
 	}
 	pthread_mutex_unlock(&app->cfg_lock);
 }
@@ -418,17 +390,66 @@ static void *pump_main(void *arg)
 	return NULL;
 }
 
+static int run_load_cmd(const char *cmd)
+{
+	if (!cmd || !*cmd)
+		return 0;
+	int st = system(cmd);
+
+	if (st < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		say("load command failed (%s)", cmd);
+		return -1;
+	}
+	return 0;
+}
+
+static int read_eeprom_strict(const char *path, uint8_t *buf)
+{
+	if (!path || !*path)
+		return -1;
+	FILE *ef = fopen(path, "rb");
+
+	if (!ef)
+		return -1;
+	size_t got = fread(buf, 1, RADIO_EEPROM_BYTES, ef);
+
+	fclose(ef);
+	return (got == RADIO_EEPROM_BYTES) ? 0 : -1;
+}
+
 static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf, size_t out_cap)
 {
 	struct ddc_device dev;
 
 	memset(&dev, 0, sizeof(dev));
+	if (run_load_cmd(app->load_cmd) < 0) {
+		snprintf(app->error_str, sizeof(app->error_str), "firmware load failed (%.96s)", app->load_cmd);
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		write_status_file(app);
+		return 1;
+	}
+
+	uint8_t *eeprom = calloc(1, RADIO_EEPROM_BYTES);
+
+	if (!eeprom)
+		return 1;
+	if (read_eeprom_strict(app->eeprom_path, eeprom) < 0) {
+		snprintf(app->error_str, sizeof(app->error_str),
+			 "eeprom missing or short: %.96s",
+			 app->eeprom_path[0] ? app->eeprom_path : "(unset)");
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		write_status_file(app);
+		free(eeprom);
+		return 1;
+	}
+
 	dev.fd = open(app->dev_path, O_RDWR | O_CLOEXEC);
 	dev.cpu = app->pump_cpu;
 	if (dev.fd < 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "open %s: %s", app->dev_path, strerror(errno));
+		snprintf(app->error_str, sizeof(app->error_str), "open %.80s: %.48s", app->dev_path, strerror(errno));
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		write_status_file(app);
+		free(eeprom);
 		return 1;
 	}
 	struct w1700k_sdr_info info;
@@ -438,30 +459,17 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 		snprintf(app->error_str, sizeof(app->error_str), "driver ABI mismatch");
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		write_status_file(app);
+		free(eeprom);
 		close(dev.fd);
 		return 1;
 	}
 	if (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		snprintf(app->error_str, sizeof(app->error_str), "acquire host: %s", strerror(errno));
+		snprintf(app->error_str, sizeof(app->error_str), "acquire host: %.96s", strerror(errno));
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		write_status_file(app);
+		free(eeprom);
 		close(dev.fd);
 		return 1;
-	}
-
-	uint8_t *eeprom = calloc(1, RADIO_EEPROM_BYTES);
-
-	if (!eeprom) {
-		close(dev.fd);
-		return 1;
-	}
-	if (app->eeprom_path[0]) {
-		FILE *ef = fopen(app->eeprom_path, "rb");
-
-		if (ef) {
-			(void)fread(eeprom, 1, RADIO_EEPROM_BYTES, ef);
-			fclose(ef);
-		}
 	}
 
 	struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = &dev };
@@ -603,8 +611,11 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 			usleep(500);
 			continue;
 		}
-		if (comp - seq > dev.n_slices - dev.slots - 16u) {
-			uint64_t skip = (comp - seq) - 64u;
+		uint64_t lag = comp - seq;
+		uint64_t lim = (dev.n_slices > dev.slots + 16u) ? (uint64_t)(dev.n_slices - dev.slots - 16u) : 64u;
+
+		if (lag > 64u && lag > lim) {
+			uint64_t skip = lag - 64u;
 
 			seq += skip;
 			pthread_mutex_lock(&app->cfg_lock);
@@ -729,6 +740,7 @@ static int usage(void)
 		"  --offset-hz HZ        default VFO0 offset in Hz (default 0)\n"
 		"  --format FMT          default VFO0 format: cs16|cf32|cu8 (default cs16)\n"
 		"  --pump-cpu N          CPU core for DMA pump thread (default 1)\n"
+		"  --load CMD            firmware load command run before radio bring-up\n"
 		"  --eeprom PATH         calibration EEPROM file\n"
 		"  --status PATH         status JSON file\n"
 		"  --state PATH          shared radio state JSON file\n"
@@ -880,7 +892,7 @@ int main(int argc, char **argv)
 		v->listen_fd = -1;
 		v->udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++)
-			v->client_fds[c] = -1;
+			ddc_tcp_client_reset(&v->clients[c], -1);
 		ddc_dsp_init(&v->dsp, app->fs_in, v->offset_hz, v->decim, v->fmt);
 		int req_p = (app->vfo_base_port > 0) ? (app->vfo_base_port + i) : 0;
 		int bound_p = 0;
@@ -891,7 +903,7 @@ int main(int argc, char **argv)
 
 	/* Initialize rtl_tcp listener */
 	app->rtltcp.listen_fd = -1;
-	app->rtltcp.client_fd = -1;
+	ddc_tcp_client_reset(&app->rtltcp.client, -1);
 	app->rtltcp.center_hz = (uint64_t)llround(app->lo_hz);
 	unsigned rtl_dec = rtltcp_pick_decim(app->fs_in, 2500000u);
 
@@ -929,13 +941,11 @@ int main(int argc, char **argv)
 		if (app->vfos[i].udp_fd >= 0)
 			close(app->vfos[i].udp_fd);
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++)
-			if (app->vfos[i].client_fds[c] >= 0)
-				close(app->vfos[i].client_fds[c]);
+			ddc_tcp_client_close(&app->vfos[i].clients[c]);
 	}
 	if (app->rtltcp.listen_fd >= 0)
 		close(app->rtltcp.listen_fd);
-	if (app->rtltcp.client_fd >= 0)
-		close(app->rtltcp.client_fd);
+	ddc_tcp_client_close(&app->rtltcp.client);
 	if (app->status_file[0])
 		unlink(app->status_file);
 	if (app->port_file[0])

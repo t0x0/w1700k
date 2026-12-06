@@ -314,6 +314,33 @@ class DdcDaemonIntegrationTest(unittest.TestCase):
         c, _ = http_req(http_port, 'POST', '/api/radio', json.dumps({'lo_hz': 5250e6}).encode())
         self.assertEqual(c, 400)
 
+        # 5. Clearing udp_host ("") must automatically disable udp_enabled
+        c, _ = http_req(http_port, 'POST', '/api/vfo',
+                        json.dumps({'vfo': 2, 'udp_host': '127.0.0.1', 'udp_port': 59999, 'udp_enabled': True}).encode())
+        self.assertEqual(c, 200)
+        _, raw = http_req(http_port, 'GET', '/api/status')
+        self.assertTrue(json.loads(raw)['vfos'][2]['udp_enabled'])
+        c, _ = http_req(http_port, 'POST', '/api/vfo',
+                        json.dumps({'vfo': 2, 'udp_host': ''}).encode())
+        self.assertEqual(c, 200)
+        _, raw = http_req(http_port, 'GET', '/api/status')
+        v2 = json.loads(raw)['vfos'][2]
+        self.assertFalse(v2['udp_enabled'])
+        self.assertEqual(v2['udp_host'], '')
+
+        # 6. Oversized / invalid Content-Length returns 413 Payload Too Large immediately
+        for bad_cl in ('999999', '4096', '-5'):
+            raw_req = (
+                f'POST /api/vfo HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n'
+                f'Content-Type: application/json\r\nContent-Length: {bad_cl}\r\n'
+                f'Connection: close\r\n\r\n{{}}'
+            ).encode()
+            with socket.create_connection(('127.0.0.1', http_port), timeout=5) as s:
+                s.sendall(raw_req)
+                resp = s.recv(4096)
+            status_line = resp.split(b'\r\n', 1)[0].decode('latin-1')
+            self.assertIn(' 413 ', status_line, f'bad_cl={bad_cl} got {status_line!r}')
+
     def test_offline_input_file_replay_and_overlay_script(self):
         tmp = Path(tempfile.mkdtemp(prefix='w1700k-ddc-file-'))
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -342,6 +369,18 @@ class DdcDaemonIntegrationTest(unittest.TestCase):
         self.assertEqual(args[args.index('--http-port') + 1], '57025')
         self.assertEqual(args[args.index('--vfo-base-port') + 1], '57026')
         self.assertEqual(args[args.index('--rtltcp-port') + 1], '1234')
+        self.assertIn('--load', args)
+        self.assertIn('--eeprom', args)
+
+        # Verify single-radio mutual exclusion across all competing radio wrappers
+        for name in ('w1700k-sniffer', 'w1700k-elrs', 'w1700k-esb', 'w1700k-droneid',
+                     'w1700k-spectrum', 'w1700k-radar', 'w1700k-sdr', 'w1700k-tx'):
+            p = ROOT / 'platform/rootfs/overlay/usr/sbin' / name
+            txt = p.read_text(encoding='utf-8')
+            self.assertEqual(subprocess.run(['sh', '-n', str(p)], capture_output=True).returncode, 0, name)
+            self.assertIn('w1700k-ddcd', txt, name)
+            self.assertIn('"ddc"', txt, name)
+            self.assertIn('"$DDC"', txt, name)
 
         # Verify SPA JS syntax
         if shutil.which('node'):

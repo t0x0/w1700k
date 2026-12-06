@@ -15,8 +15,11 @@
 #define _GNU_SOURCE
 #include "ddc.h"
 
+#include <errno.h>
 #include <math.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static void put_be32(uint8_t *p, uint32_t v)
 {
@@ -73,7 +76,8 @@ unsigned rtltcp_pick_decim(double fs_in, uint32_t req_rate_hz)
 }
 
 void rtltcp_apply_cmd(struct rtltcp_state *rt, const struct rtltcp_cmd *c,
-		      double lo_hz, double fs_in, int *want_retune_out, double *new_lo_out)
+		      int band, double lo_hz, double fs_in,
+		      int *want_retune_out, double *new_lo_out)
 {
 	if (want_retune_out)
 		*want_retune_out = 0;
@@ -84,8 +88,9 @@ void rtltcp_apply_cmd(struct rtltcp_state *rt, const struct rtltcp_cmd *c,
 	switch (c->cmd) {
 	case RTLTCP_CMD_SET_FREQ: {
 		/* rtl_tcp carries 32-bit Hz (up to ~4.29 GHz, covering all of 2.4 GHz band).
-		 * If the requested frequency lies within ±0.4 * fs_in of current LO, tune digitally
-		 * via NCO with zero PLL re-lock; otherwise request an LO retune if in valid W1700K band. */
+		 * If the requested frequency lies within ±0.45 * fs_in of current LO, tune digitally
+		 * via NCO with zero PLL re-lock; otherwise request an LO retune only if valid for
+		 * the currently active RF band. */
 		double req_hz = (double)c->param;
 		double offset = req_hz - lo_hz;
 		double max_off = fs_in * 0.45;
@@ -93,14 +98,14 @@ void rtltcp_apply_cmd(struct rtltcp_state *rt, const struct rtltcp_cmd *c,
 		rt->center_hz = (uint64_t)c->param;
 		if (fabs(offset) <= max_off) {
 			ddc_dsp_init(&rt->dsp, fs_in, offset, rt->dsp.decim, DDC_FMT_CU8);
-		} else if (req_hz >= 2070e6 && req_hz <= 2750e6) {
+		} else if (ddc_valid_lo_for_band(band, req_hz)) {
 			if (want_retune_out)
 				*want_retune_out = 1;
 			if (new_lo_out)
 				*new_lo_out = req_hz;
 			ddc_dsp_init(&rt->dsp, fs_in, 0.0, rt->dsp.decim, DDC_FMT_CU8);
 		} else {
-			/* Clamp digital offset inside Nyquist if frequency is outside 2.4 GHz band */
+			/* Clamp digital offset inside Nyquist if frequency is outside active band */
 			if (offset > max_off)
 				offset = max_off;
 			if (offset < -max_off)
@@ -134,4 +139,114 @@ void rtltcp_apply_cmd(struct rtltcp_state *rt, const struct rtltcp_cmd *c,
 	default:
 		break;
 	}
+}
+
+void ddc_tcp_client_reset(struct ddc_tcp_client *cli, int fd)
+{
+	if (!cli)
+		return;
+	cli->fd = fd;
+	cli->rem_len = 0;
+	memset(cli->rem, 0, sizeof(cli->rem));
+}
+
+void ddc_tcp_client_close(struct ddc_tcp_client *cli)
+{
+	if (!cli)
+		return;
+	if (cli->fd >= 0)
+		close(cli->fd);
+	ddc_tcp_client_reset(cli, -1);
+}
+
+static ssize_t default_tcp_send(int fd, const void *buf, size_t len, void *ctx)
+{
+	(void)ctx;
+	return send(fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
+int ddc_tcp_send_aligned_fn(struct ddc_tcp_client *cli, const uint8_t *buf, size_t len,
+			    size_t unit_bytes, uint64_t *bytes_tx, uint64_t *drops,
+			    ddc_send_fn send_fn, void *ctx)
+{
+	if (!cli || cli->fd < 0 || !send_fn)
+		return 0;
+
+	/* 1. Flush any pending alignment tail (partial sample or partial RTL0 header) first. */
+	while (cli->rem_len > 0) {
+		ssize_t n = send_fn(cli->fd, cli->rem, cli->rem_len, ctx);
+
+		if (n > 0) {
+			size_t un = (size_t)n;
+
+			if (bytes_tx)
+				*bytes_tx += (uint64_t)un;
+			if (un >= cli->rem_len) {
+				cli->rem_len = 0;
+			} else {
+				memmove(cli->rem, cli->rem + un, cli->rem_len - un);
+				cli->rem_len = (uint8_t)(cli->rem_len - un);
+			}
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			/* Still blocked on previous partial unit; drop the new whole block. */
+			if (drops && len > 0)
+				*drops += 1;
+			return 0;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			return -1;
+		}
+	}
+
+	if (!buf || len == 0)
+		return 1;
+	if (unit_bytes == 0 || unit_bytes > DDC_TCP_REM_MAX)
+		unit_bytes = 1u;
+
+	/* 2. Send the new block; if EAGAIN interrupts mid-sample, stash only the remaining
+	 *    bytes of the interrupted sample in cli->rem so the stream stays byte-aligned. */
+	size_t sent = 0;
+
+	while (sent < len) {
+		ssize_t n = send_fn(cli->fd, buf + sent, len - sent, ctx);
+
+		if (n > 0) {
+			sent += (size_t)n;
+			if (bytes_tx)
+				*bytes_tx += (uint64_t)n;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (drops)
+				*drops += 1;
+			if (unit_bytes > 1u && sent > 0 && sent < len) {
+				size_t mod = sent % unit_bytes;
+
+				if (mod != 0u) {
+					size_t need = unit_bytes - mod;
+
+					if (need <= len - sent && need <= DDC_TCP_REM_MAX) {
+						memcpy(cli->rem, buf + sent, need);
+						cli->rem_len = (uint8_t)need;
+					}
+				}
+			}
+			return 0;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			return -1;
+		}
+	}
+	return 1;
+}
+
+int ddc_tcp_send_aligned(struct ddc_tcp_client *cli, const uint8_t *buf, size_t len,
+			 size_t unit_bytes, uint64_t *bytes_tx, uint64_t *drops)
+{
+	int rc = ddc_tcp_send_aligned_fn(cli, buf, len, unit_bytes, bytes_tx, drops,
+					 default_tcp_send, NULL);
+
+	if (rc < 0)
+		ddc_tcp_client_close(cli);
+	return rc;
 }

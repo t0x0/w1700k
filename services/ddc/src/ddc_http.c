@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 extern const unsigned char ddc_web_index_html[];
@@ -30,6 +31,15 @@ extern const size_t ddc_web_index_html_len;
 
 #define HTTP_MAX_CLIENTS 16
 #define HTTP_REQ_CAP 4096
+#define HTTP_IDLE_TIMEOUT_MS 10000ull
+
+static uint64_t http_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
 
 struct ddc_sb {
 	char *buf;
@@ -269,14 +279,14 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 
 	const char *mode_s = app->src_mode == DDC_SRC_FILE ? "file"
 			   : app->src_mode == DDC_SRC_SYNTH ? "synth" : "radio";
-	int total_clients = (app->rtltcp.client_fd >= 0) ? 1 : 0;
+	int total_clients = (app->rtltcp.client.fd >= 0) ? 1 : 0;
 	int active_vfos = 0;
 
 	for (int i = 0; i < DDC_MAX_VFOS; i++) {
 		if (app->vfos[i].enabled)
 			active_vfos++;
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++)
-			if (app->vfos[i].client_fds[c] >= 0)
+			if (app->vfos[i].clients[c].fd >= 0)
 				total_clients++;
 	}
 
@@ -298,7 +308,7 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 			",\"sample_rate_hz\":%u,\"decim\":%u,\"gain_mode\":%d,"
 			"\"gain_tenth_db\":%d,\"ppm\":%d,\"cmds_rx\":%" PRIu64
 			",\"bytes_tx\":%" PRIu64 ",\"drops\":%" PRIu64 "}",
-		   app->rtltcp.port, app->rtltcp.client_fd >= 0 ? "true" : "false",
+		   app->rtltcp.port, app->rtltcp.client.fd >= 0 ? "true" : "false",
 		   app->rtltcp.center_hz, app->rtltcp.sample_rate_hz,
 		   app->rtltcp.dsp.decim ? app->rtltcp.dsp.decim : 32u,
 		   app->rtltcp.gain_mode, app->rtltcp.gain_tenth_db, app->rtltcp.ppm,
@@ -310,7 +320,7 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 		int ncli = 0;
 
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++)
-			if (v->client_fds[c] >= 0)
+			if (v->clients[c].fd >= 0)
 				ncli++;
 		if (i > 0)
 			dsb_puts(&sb, ",");
@@ -342,6 +352,7 @@ struct http_conn {
 	size_t resp_len;
 	size_t resp_sent;
 	int sending;
+	uint64_t last_io_ms;
 };
 
 static void send_http(struct http_conn *c, int code, const char *reason,
@@ -492,6 +503,8 @@ static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char
 		snprintf(v->udp_host, sizeof(v->udp_host), "%s", udp_host);
 		v->udp_addr.sin_family = AF_INET;
 		v->udp_addr.sin_addr = ua;
+		if (!udp_host[0])
+			v->udp_enabled = 0;
 	}
 	if (have_udp_port) {
 		v->udp_port = (int)udp_port;
@@ -499,14 +512,20 @@ static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char
 	}
 	if (have_udp_en)
 		v->udp_enabled = (udp_en && v->udp_host[0] && v->udp_port >= 1024) ? 1 : 0;
+
+	int r_id = v->id;
+	int r_en = v->enabled;
+	double r_off = v->offset_hz;
+	unsigned r_dec = v->decim;
+	enum ddc_fmt r_fmt = v->fmt;
 	pthread_mutex_unlock(&app->cfg_lock);
 
 	char ok_buf[256];
 	int n = snprintf(ok_buf, sizeof(ok_buf),
 			 "{\"ok\":true,\"vfo\":%d,\"enabled\":%s,\"offset_hz\":%.1f,"
 			 "\"decim\":%u,\"format\":\"%s\"}\n",
-			 v->id, v->enabled ? "true" : "false", v->offset_hz,
-			 v->decim, ddc_fmt_name(v->fmt));
+			 r_id, r_en ? "true" : "false", r_off,
+			 r_dec, ddc_fmt_name(r_fmt));
 
 	send_http(c, 200, "OK", "application/json", ok_buf, n > 0 ? (size_t)n : 0);
 }
@@ -598,9 +617,11 @@ static void dispatch_http(struct ddc_app *app, struct http_conn *c, const char *
 	send_http(c, 404, "Not Found", "application/json", nf, strlen(nf));
 }
 
-static size_t parse_cl(const char *req, const char *hdr_end)
+static ssize_t parse_cl(const char *req, const char *hdr_end)
 {
 	const char *p = strstr(req, "\r\n");
+	int seen_cl = 0;
+	ssize_t cl_val = 0;
 
 	while (p && p < hdr_end) {
 		p += 2;
@@ -610,18 +631,39 @@ static size_t parse_cl(const char *req, const char *hdr_end)
 
 		if (!eol || eol > hdr_end)
 			eol = hdr_end;
-		if ((size_t)(eol - p) >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+		size_t llen = (size_t)(eol - p);
+
+		if (llen >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0)
+			return -1;
+		if (llen >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+			if (seen_cl)
+				return -1;
 			const char *v = p + 15;
 
 			while (v < eol && (*v == ' ' || *v == '\t'))
 				v++;
-			long val = strtol(v, NULL, 10);
+			if (v >= eol || !isdigit((unsigned char)*v))
+				return -1;
+			unsigned long val = 0;
 
-			return (val > 0 && val < HTTP_REQ_CAP) ? (size_t)val : 0;
+			while (v < eol && isdigit((unsigned char)*v)) {
+				if (val > (unsigned long)HTTP_REQ_CAP)
+					return -2;
+				val = val * 10ul + (unsigned long)(*v - '0');
+				v++;
+			}
+			while (v < eol && (*v == ' ' || *v == '\t'))
+				v++;
+			if (v != eol)
+				return -1;
+			if (val >= (unsigned long)HTTP_REQ_CAP)
+				return -2;
+			seen_cl = 1;
+			cl_val = (ssize_t)val;
 		}
 		p = eol;
 	}
-	return 0;
+	return cl_val;
 }
 
 void *ddc_http_thread(void *arg)
@@ -686,88 +728,108 @@ void *ddc_http_thread(void *arg)
 			};
 			map[nfds++] = i;
 		}
-		if (poll(fds, (nfds_t)nfds, 50) <= 0)
-			continue;
+		int pr = poll(fds, (nfds_t)nfds, 50);
+		uint64_t now = http_now_ms();
 
-		if (fds[0].revents & POLLIN) {
-			for (;;) {
-				int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		if (pr > 0) {
+			if (fds[0].revents & POLLIN) {
+				for (;;) {
+					int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 
-				if (cfd < 0)
-					break;
-				int slot = -1;
-
-				for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
-					if (conns[i].fd < 0) {
-						slot = i;
+					if (cfd < 0)
 						break;
+					int slot = -1;
+
+					for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
+						if (conns[i].fd < 0) {
+							slot = i;
+							break;
+						}
+					}
+					if (slot < 0) {
+						close(cfd);
+						continue;
+					}
+					setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+					memset(&conns[slot], 0, sizeof(conns[slot]));
+					conns[slot].fd = cfd;
+					conns[slot].last_io_ms = now;
+				}
+			}
+
+			for (int k = 1; k < nfds; k++) {
+				int idx = map[k];
+				struct http_conn *c = &conns[idx];
+
+				if (c->fd < 0)
+					continue;
+				if (!c->sending && (fds[k].revents & (POLLIN | POLLHUP | POLLERR))) {
+					ssize_t n = recv(c->fd, c->req + c->req_len,
+							 sizeof(c->req) - 1 - c->req_len, 0);
+
+					if (n > 0) {
+						c->last_io_ms = now;
+						c->req_len += (size_t)n;
+						c->req[c->req_len] = '\0';
+						const char *hend = strstr(c->req, "\r\n\r\n");
+
+						if (hend) {
+							ssize_t cl = parse_cl(c->req, hend);
+							size_t hlen = (size_t)((hend + 4) - c->req);
+
+							if (cl < 0 || hlen + (size_t)cl >= sizeof(c->req)) {
+								const char *e = "{\"error\":\"request too large\"}\n";
+
+								send_http(c, 413, "Payload Too Large",
+									  "application/json", e, strlen(e));
+							} else if (c->req_len >= hlen + (size_t)cl) {
+								c->req[hlen + (size_t)cl] = '\0';
+								dispatch_http(app, c, hend);
+							}
+						} else if (c->req_len >= sizeof(c->req) - 1) {
+							const char *e = "{\"error\":\"request too large\"}\n";
+
+							send_http(c, 413, "Payload Too Large",
+								  "application/json", e, strlen(e));
+						}
+					} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+						close(c->fd);
+						free(c->resp);
+						c->resp = NULL;
+						c->fd = -1;
 					}
 				}
-				if (slot < 0) {
-					close(cfd);
-					continue;
+				if (c->fd >= 0 && c->sending) {
+					while (c->resp_sent < c->resp_len) {
+						ssize_t n = send(c->fd, c->resp + c->resp_sent,
+								 c->resp_len - c->resp_sent, MSG_NOSIGNAL);
+
+						if (n > 0) {
+							c->last_io_ms = now;
+							c->resp_sent += (size_t)n;
+						} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+							break;
+						} else {
+							c->resp_sent = c->resp_len;
+							break;
+						}
+					}
+					if (c->resp_sent >= c->resp_len) {
+						close(c->fd);
+						free(c->resp);
+						c->resp = NULL;
+						c->fd = -1;
+					}
 				}
-				setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-				memset(&conns[slot], 0, sizeof(conns[slot]));
-				conns[slot].fd = cfd;
 			}
 		}
 
-		for (int k = 1; k < nfds; k++) {
-			int idx = map[k];
-			struct http_conn *c = &conns[idx];
-
-			if (c->fd < 0)
-				continue;
-			if (!c->sending && (fds[k].revents & (POLLIN | POLLHUP | POLLERR))) {
-				ssize_t n = recv(c->fd, c->req + c->req_len,
-						 sizeof(c->req) - 1 - c->req_len, 0);
-
-				if (n > 0) {
-					c->req_len += (size_t)n;
-					c->req[c->req_len] = '\0';
-					const char *hend = strstr(c->req, "\r\n\r\n");
-
-					if (hend) {
-						size_t cl = parse_cl(c->req, hend);
-						size_t hlen = (size_t)((hend + 4) - c->req);
-
-						if (c->req_len >= hlen + cl) {
-							c->req[hlen + cl] = '\0';
-							dispatch_http(app, c, hend);
-						}
-					} else if (c->req_len >= sizeof(c->req) - 1) {
-						const char *e = "{\"error\":\"request too large\"}\n";
-
-						send_http(c, 413, "Payload Too Large", "application/json", e, strlen(e));
-					}
-				} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-					close(c->fd);
-					free(c->resp);
-					c->resp = NULL;
-					c->fd = -1;
-				}
-			}
-			if (c->fd >= 0 && c->sending) {
-				while (c->resp_sent < c->resp_len) {
-					ssize_t n = send(c->fd, c->resp + c->resp_sent,
-							 c->resp_len - c->resp_sent, MSG_NOSIGNAL);
-
-					if (n > 0) {
-						c->resp_sent += (size_t)n;
-					} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-						break;
-					} else {
-						c->resp_sent = c->resp_len;
-						break;
-					}
-				}
-				if (c->resp_sent >= c->resp_len) {
-					close(c->fd);
-					free(c->resp);
-					c->resp = NULL;
-					c->fd = -1;
-				}
+		for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
+			if (conns[i].fd >= 0 && now - conns[i].last_io_ms >= HTTP_IDLE_TIMEOUT_MS) {
+				close(conns[i].fd);
+				free(conns[i].resp);
+				conns[i].resp = NULL;
+				conns[i].fd = -1;
 			}
 		}
 	}

@@ -12,6 +12,7 @@
 #include "ddc.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -185,7 +186,7 @@ static void test_rtltcp_protocol_and_validators(void)
 	struct rtltcp_state rt;
 
 	memset(&rt, 0, sizeof(rt));
-	rt.client_fd = -1;
+	ddc_tcp_client_reset(&rt.client, -1);
 	ddc_dsp_init(&rt.dsp, 80e6, 0.0, 32u, DDC_FMT_CU8);
 
 	/* SET_FREQ inside ±0.45 * 80 MHz -> digital NCO shift, no LO retune */
@@ -196,19 +197,32 @@ static void test_rtltcp_protocol_and_validators(void)
 
 	rtltcp_decode_cmd(c_freq, &cmd);
 	assert(cmd.cmd == RTLTCP_CMD_SET_FREQ && cmd.param == 2446901376u);
-	rtltcp_apply_cmd(&rt, &cmd, 2442e6, 80e6, &want_retune, &new_lo);
+	rtltcp_apply_cmd(&rt, &cmd, 0, 2442e6, 80e6, &want_retune, &new_lo);
 	assert(want_retune == 0);
 	assert(fabs(rt.dsp.offset_hz - (2446901376.0 - 2442e6)) < 1.0);
 
-	/* SET_FREQ outside ±36 MHz (2500 MHz) -> requests LO retune */
+	/* SET_FREQ outside ±36 MHz (2500 MHz) on Band 0 -> requests LO retune */
 	uint32_t f2500 = 2500000000u;
 	uint8_t c_freq2[5] = {
 		RTLTCP_CMD_SET_FREQ,
 		(uint8_t)(f2500 >> 24), (uint8_t)(f2500 >> 16), (uint8_t)(f2500 >> 8), (uint8_t)f2500
 	};
 	rtltcp_decode_cmd(c_freq2, &cmd);
-	rtltcp_apply_cmd(&rt, &cmd, 2442e6, 80e6, &want_retune, &new_lo);
+	rtltcp_apply_cmd(&rt, &cmd, 0, 2442e6, 80e6, &want_retune, &new_lo);
 	assert(want_retune == 1 && fabs(new_lo - 2500e6) < 1.0);
+
+	/* Same 2.5 GHz SET_FREQ on Band 1 (5 GHz) MUST NOT request out-of-band LO retune */
+	want_retune = -1;
+	new_lo = 0.0;
+	rtltcp_apply_cmd(&rt, &cmd, 1, 5250e6, 80e6, &want_retune, &new_lo);
+	assert(want_retune == 0);
+	assert(fabs(rt.dsp.offset_hz - (-80e6 * 0.45)) < 1.0);
+
+	/* Same 2.5 GHz SET_FREQ on Band 2 (6 GHz) MUST NOT request out-of-band LO retune */
+	want_retune = -1;
+	rtltcp_apply_cmd(&rt, &cmd, 2, 6105e6, 80e6, &want_retune, &new_lo);
+	assert(want_retune == 0);
+	assert(fabs(rt.dsp.offset_hz - (-80e6 * 0.45)) < 1.0);
 
 	/* SET_SAMPLE_RATE 5 Msps at 80 Msps -> decim 16 */
 	uint32_t r5m = 5000000u;
@@ -217,7 +231,7 @@ static void test_rtltcp_protocol_and_validators(void)
 		(uint8_t)(r5m >> 24), (uint8_t)(r5m >> 16), (uint8_t)(r5m >> 8), (uint8_t)r5m
 	};
 	rtltcp_decode_cmd(c_rate, &cmd);
-	rtltcp_apply_cmd(&rt, &cmd, 2442e6, 80e6, &want_retune, &new_lo);
+	rtltcp_apply_cmd(&rt, &cmd, 0, 2442e6, 80e6, &want_retune, &new_lo);
 	assert(rt.dsp.decim == 16u && rt.sample_rate_hz == 5000000u);
 
 	/* SET_GAIN_MODE, SET_GAIN, SET_FREQ_CORR (-12 ppm) */
@@ -226,12 +240,12 @@ static void test_rtltcp_protocol_and_validators(void)
 	uint8_t c_ppm[5] = { RTLTCP_CMD_SET_FREQ_CORR, 0xff, 0xff, 0xff, 0xf4 }; /* -12 */
 
 	rtltcp_decode_cmd(c_gm, &cmd);
-	rtltcp_apply_cmd(&rt, &cmd, 2442e6, 80e6, NULL, NULL);
+	rtltcp_apply_cmd(&rt, &cmd, 0, 2442e6, 80e6, NULL, NULL);
 	rtltcp_decode_cmd(c_g, &cmd);
-	rtltcp_apply_cmd(&rt, &cmd, 2442e6, 80e6, NULL, NULL);
+	rtltcp_apply_cmd(&rt, &cmd, 0, 2442e6, 80e6, NULL, NULL);
 	rtltcp_decode_cmd(c_ppm, &cmd);
-	rtltcp_apply_cmd(&rt, &cmd, 2442e6, 80e6, NULL, NULL);
-	assert(rt.gain_mode == 1 && rt.gain_tenth_db == 300 && rt.ppm == -12 && rt.cmds_rx == 6);
+	rtltcp_apply_cmd(&rt, &cmd, 0, 2442e6, 80e6, NULL, NULL);
+	assert(rt.gain_mode == 1 && rt.gain_tenth_db == 300 && rt.ppm == -12 && rt.cmds_rx == 8);
 
 	/* Band LO & unicast IPv4 validators */
 	assert(ddc_valid_lo_for_band(0, 2442e6) == 1);
@@ -248,11 +262,144 @@ static void test_rtltcp_protocol_and_validators(void)
 	assert(ddc_valid_unicast_ipv4("not-an-ip", NULL) == 0);
 }
 
+struct mock_sink {
+	uint8_t wire[1024];
+	size_t wire_len;
+	int quota;		/* >0 bytes allowed before EAGAIN, 0 = EAGAIN, -1 = EPIPE */
+};
+
+static ssize_t mock_send(int fd, const void *buf, size_t len, void *ctx)
+{
+	(void)fd;
+	struct mock_sink *ms = (struct mock_sink *)ctx;
+
+	if (ms->quota < 0) {
+		errno = EPIPE;
+		return -1;
+	}
+	if (ms->quota == 0) {
+		errno = EAGAIN;
+		return -1;
+	}
+	size_t take = len;
+
+	if ((size_t)ms->quota < take)
+		take = (size_t)ms->quota;
+	assert(ms->wire_len + take <= sizeof(ms->wire));
+	memcpy(ms->wire + ms->wire_len, buf, take);
+	ms->wire_len += take;
+	ms->quota -= (int)take;
+	return (ssize_t)take;
+}
+
+static void test_tcp_alignment_preservation(void)
+{
+	/* 1) CS16 (4 B/sample): partial writes at 5 B (1 B into sample 1), then EAGAIN during rem flush,
+	 *    then full flush + next block. Every received 4-byte sample must be intact [tag, tag+1, tag+2, tag+3]. */
+	struct ddc_tcp_client cli;
+	struct mock_sink sink;
+	uint64_t bytes_tx = 0, drops = 0;
+
+	memset(&sink, 0, sizeof(sink));
+	ddc_tcp_client_reset(&cli, 42);
+
+	uint8_t blk1[16], blk2[16], blk3[16];
+
+	for (uint8_t i = 0; i < 4; i++) {
+		blk1[i * 4 + 0] = (uint8_t)(0x10 + i);
+		blk1[i * 4 + 1] = 0xa1;
+		blk1[i * 4 + 2] = 0xb2;
+		blk1[i * 4 + 3] = (uint8_t)(0xf0 + i);
+
+		blk2[i * 4 + 0] = (uint8_t)(0x20 + i);
+		blk2[i * 4 + 1] = 0xa1;
+		blk2[i * 4 + 2] = 0xb2;
+		blk2[i * 4 + 3] = (uint8_t)(0xe0 + i);
+
+		blk3[i * 4 + 0] = (uint8_t)(0x30 + i);
+		blk3[i * 4 + 1] = 0xa1;
+		blk3[i * 4 + 2] = 0xb2;
+		blk3[i * 4 + 3] = (uint8_t)(0xd0 + i);
+	}
+
+	sink.quota = 5;		/* sends sample 0 (4 B) + 1st byte of sample 1, then EAGAIN */
+	assert(ddc_tcp_send_aligned_fn(&cli, blk1, sizeof(blk1), 4u, &bytes_tx, &drops, mock_send, &sink) == 0);
+	assert(cli.rem_len == 3 && drops == 1);
+
+	sink.quota = 2;		/* flushes 2 of 3 rem bytes, hits EAGAIN -> blk2 dropped cleanly */
+	assert(ddc_tcp_send_aligned_fn(&cli, blk2, sizeof(blk2), 4u, &bytes_tx, &drops, mock_send, &sink) == 0);
+	assert(cli.rem_len == 1 && drops == 2);
+
+	sink.quota = 100;	/* finishes last 1 rem byte + sends all of blk3 */
+	assert(ddc_tcp_send_aligned_fn(&cli, blk3, sizeof(blk3), 4u, &bytes_tx, &drops, mock_send, &sink) == 1);
+	assert(cli.rem_len == 0);
+	assert(sink.wire_len == 8u + 16u);
+	assert(sink.wire_len % 4u == 0u);
+	assert(memcmp(sink.wire, blk1, 8u) == 0);
+	assert(memcmp(sink.wire + 8u, blk3, 16u) == 0);
+
+	/* 2) CF32 (8 B/sample): split at 11 B (3 B into sample 1) -> stashes 5 B tail */
+	memset(&sink, 0, sizeof(sink));
+	ddc_tcp_client_reset(&cli, 42);
+	uint8_t fblk1[24], fblk2[16];
+
+	for (size_t i = 0; i < sizeof(fblk1); i++)
+		fblk1[i] = (uint8_t)(0x40 + i);
+	for (size_t i = 0; i < sizeof(fblk2); i++)
+		fblk2[i] = (uint8_t)(0x80 + i);
+
+	sink.quota = 11;
+	assert(ddc_tcp_send_aligned_fn(&cli, fblk1, sizeof(fblk1), 8u, &bytes_tx, &drops, mock_send, &sink) == 0);
+	assert(cli.rem_len == 5);
+	sink.quota = 100;
+	assert(ddc_tcp_send_aligned_fn(&cli, fblk2, sizeof(fblk2), 8u, &bytes_tx, &drops, mock_send, &sink) == 1);
+	assert(cli.rem_len == 0 && sink.wire_len == 16u + 16u);
+	assert(memcmp(sink.wire, fblk1, 16u) == 0);
+	assert(memcmp(sink.wire + 16u, fblk2, 16u) == 0);
+
+	/* 3) RTL0 12-byte header pre-loaded in rem + CU8 (2 B/sample) split at 0 B, 5 B, then 3 B */
+	memset(&sink, 0, sizeof(sink));
+	ddc_tcp_client_reset(&cli, 42);
+	uint8_t hdr[RTLTCP_HDR_BYTES];
+
+	rtltcp_build_header(hdr, RTLTCP_TUNER_R820T, RTLTCP_GAIN_COUNT);
+	memcpy(cli.rem, hdr, RTLTCP_HDR_BYTES);
+	cli.rem_len = RTLTCP_HDR_BYTES;
+
+	sink.quota = 0;		/* immediate EAGAIN on connect: header MUST stay queued */
+	assert(ddc_tcp_send_aligned_fn(&cli, NULL, 0, RTLTCP_HDR_BYTES, &bytes_tx, &drops, mock_send, &sink) == 0);
+	assert(cli.rem_len == RTLTCP_HDR_BYTES);
+
+	uint8_t cu8_1[6] = { 10, 20, 30, 40, 50, 60 };
+	uint8_t cu8_2[4] = { 70, 80, 90, 100 };
+
+	sink.quota = 5;		/* sends 5 B of RTL0 header, drops cu8_1 */
+	assert(ddc_tcp_send_aligned_fn(&cli, cu8_1, sizeof(cu8_1), 2u, &bytes_tx, &drops, mock_send, &sink) == 0);
+	assert(cli.rem_len == 7);
+
+	sink.quota = 10;	/* finishes remaining 7 B of RTL0 + 3 B of cu8_1 (1.5 samples -> 1 B rem) */
+	assert(ddc_tcp_send_aligned_fn(&cli, cu8_1, sizeof(cu8_1), 2u, &bytes_tx, &drops, mock_send, &sink) == 0);
+	assert(cli.rem_len == 1);
+
+	sink.quota = 100;	/* finishes 4th byte of cu8_1 + all of cu8_2 */
+	assert(ddc_tcp_send_aligned_fn(&cli, cu8_2, sizeof(cu8_2), 2u, &bytes_tx, &drops, mock_send, &sink) == 1);
+	assert(cli.rem_len == 0);
+	assert(sink.wire_len == 12u + 4u + 4u);
+	assert(memcmp(sink.wire, hdr, 12u) == 0);
+	assert(memcmp(sink.wire + 12u, cu8_1, 4u) == 0);
+	assert(memcmp(sink.wire + 16u, cu8_2, 4u) == 0);
+
+	/* 4) Fatal error returns -1 */
+	sink.quota = -1;
+	assert(ddc_tcp_send_aligned_fn(&cli, cu8_2, sizeof(cu8_2), 2u, &bytes_tx, &drops, mock_send, &sink) == -1);
+}
+
 int main(void)
 {
 	test_nco_and_halfband_stopband();
 	test_unpack_and_packing();
 	test_rtltcp_protocol_and_validators();
+	test_tcp_alignment_preservation();
 	puts("ddc_check: ALL PASS");
 	return 0;
 }

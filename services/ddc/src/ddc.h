@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define DDC_MAX_VFOS 4
 #define DDC_MAX_STAGES 7		/* up to 128x decimation (160 Msps -> 1.25 Msps) */
@@ -24,6 +25,7 @@
 #define DDC_SLICE_SAMPLES 2048u
 #define DDC_SLICE_BYTES 8192u
 #define DDC_MAX_CLIENTS_PER_VFO 4
+#define DDC_TCP_REM_MAX 12u		/* max unit: 12 B RTL0 header, 8 B CF32, 4 B CS16, 2 B CU8 */
 #define DDC_DEFAULT_HTTP_PORT 57025
 #define DDC_DEFAULT_VFO_BASE_PORT 57026
 #define DDC_DEFAULT_RTLTCP_PORT 1234
@@ -89,6 +91,12 @@ struct ddc_dsp {
 	struct ddc_hb_stage stages[DDC_MAX_STAGES];
 };
 
+struct ddc_tcp_client {
+	int fd;
+	uint8_t rem[DDC_TCP_REM_MAX];
+	uint8_t rem_len;
+};
+
 struct rtltcp_cmd {
 	uint8_t cmd;
 	uint32_t param;
@@ -97,7 +105,7 @@ struct rtltcp_cmd {
 struct rtltcp_state {
 	int listen_fd;
 	int port;
-	int client_fd;
+	struct ddc_tcp_client client;
 	uint8_t rx_buf[RTLTCP_CMD_BYTES];
 	size_t rx_used;
 	uint64_t center_hz;
@@ -118,7 +126,7 @@ struct ddc_vfo_chan {
 	int enabled;
 	int listen_fd;
 	int tcp_port;
-	int client_fds[DDC_MAX_CLIENTS_PER_VFO];
+	struct ddc_tcp_client clients[DDC_MAX_CLIENTS_PER_VFO];
 	int udp_fd;
 	int udp_enabled;
 	char udp_host[32];
@@ -207,7 +215,19 @@ unsigned rtltcp_pick_decim(double fs_in, uint32_t req_rate_hz);
 
 /* Apply decoded rtl_tcp command to state (caller holds app->cfg_lock if app != NULL). */
 void rtltcp_apply_cmd(struct rtltcp_state *rt, const struct rtltcp_cmd *c,
-		      double lo_hz, double fs_in, int *want_retune_out, double *new_lo_out);
+		      int band, double lo_hz, double fs_in,
+		      int *want_retune_out, double *new_lo_out);
+
+/* Non-blocking TCP stream sender preserving sample/header byte-boundary alignment on partial EAGAIN. */
+typedef ssize_t (*ddc_send_fn)(int fd, const void *buf, size_t len, void *ctx);
+
+void ddc_tcp_client_reset(struct ddc_tcp_client *cli, int fd);
+void ddc_tcp_client_close(struct ddc_tcp_client *cli);
+int ddc_tcp_send_aligned_fn(struct ddc_tcp_client *cli, const uint8_t *buf, size_t len,
+			    size_t unit_bytes, uint64_t *bytes_tx, uint64_t *drops,
+			    ddc_send_fn send_fn, void *ctx);
+int ddc_tcp_send_aligned(struct ddc_tcp_client *cli, const uint8_t *buf, size_t len,
+			 size_t unit_bytes, uint64_t *bytes_tx, uint64_t *drops);
 
 /* ---- HTTP & status helpers (ddc_http.c) ------------------------------------------------------ */
 
