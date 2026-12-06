@@ -350,6 +350,46 @@ static void test_tracker_and_json_integration(void)
 	assert(strstr(buf, "\"rc\":{\"protocol\":\"Bayang\"") != NULL);
 	assert(strstr(buf, "\"rth\"") != NULL);
 
+	/* Out-of-order worker packets: delayed older sticks must NOT overwrite newer sticks,
+	 * while delayed older VBat telemetry backfills missing VBat on a new device. */
+	struct esb_packet pkt2 = pkt;
+	struct esb_rx_meta meta2 = meta;
+
+	pkt2.addr[4] = 0x66;
+	/* Newer control packet arrives first at t=2000ms (throttle=1023 -> 1.000) */
+	make_bayang_sticks(pkt2.payload, 512, 512, 1023, 512, 0x00u, 0x00u, 0x00u);
+	meta2.t_ns = 2000000000ull;
+	assert(esb_track_add(trk, &pkt2, &meta2) == 0);
+	meta2.t_ns = 2020000000ull;
+	assert(esb_track_add(trk, &pkt2, &meta2) == 1);
+
+	/* Older delayed control packet at t=1500ms (throttle=0 -> 0.000) must NOT revert throttle */
+	make_bayang_sticks(pkt2.payload, 512, 512, 0, 512, 0x08u, 0x00u, 0x00u);
+	meta2.t_ns = 1500000000ull;
+	assert(esb_track_add(trk, &pkt2, &meta2) == 2);
+
+	/* Older delayed telemetry packet at t=1600ms backfills missing vbat_mv=3760 */
+	make_bayang_tlm(pkt2.payload, 376, 90);
+	meta2.t_ns = 1600000000ull;
+	assert(esb_track_add(trk, &pkt2, &meta2) == 2);
+
+	int n4 = esb_track_rc_json(trk, buf, 16384, 0);
+
+	assert(n4 > 20);
+	const char *p66 = strstr(buf, "\"addr\":\"1122334466\"");
+
+	assert(p66 != NULL);
+	assert(strstr(p66, "\"throttle\":1.000") != NULL);
+	assert(strstr(p66, "\"vbat_mv\":3760") != NULL);
+
+	/* Expiry count consistency: expire via esb_track_rc_json -> count drops to 0 matching [] */
+	uint64_t far_future_ns = 2020000000ull + (uint64_t)(cfg.expire_ms * 1e6) + 1000000000ull;
+	int n5 = esb_track_rc_json(trk, buf, 16384, far_future_ns);
+
+	assert(n5 == 2 && strcmp(buf, "[]") == 0);
+	esb_track_rc_counts(trk, &rc_devs);
+	assert(rc_devs == 0);
+
 	free(buf);
 	esb_track_free(trk);
 }

@@ -768,8 +768,8 @@ static int build_devices_json(struct app_ctx *app, char *buf, size_t cap)
 	strcpy(arr, "[]");
 	pthread_mutex_lock(&app->lock);
 	if (app->pipe) {
-		esb_pipe_stats(app->pipe, &st);
 		esb_pipe_devices_json(app->pipe, arr, 65536);
+		esb_pipe_stats(app->pipe, &st);
 	}
 	pthread_mutex_unlock(&app->lock);
 
@@ -791,8 +791,8 @@ static int build_rc_json(struct app_ctx *app, char *buf, size_t cap)
 	strcpy(arr, "[]");
 	pthread_mutex_lock(&app->lock);
 	if (app->pipe) {
-		esb_pipe_stats(app->pipe, &st);
 		esb_pipe_rc_json(app->pipe, arr, 32768);
+		esb_pipe_stats(app->pipe, &st);
 	}
 	pthread_mutex_unlock(&app->lock);
 
@@ -842,9 +842,9 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	snprintf(state, sizeof(state), "%s", app->state);
 	snprintf(error, sizeof(error), "%s", app->error);
 	if (p) {
-		esb_pipe_stats(p, &st);
 		esb_pipe_devices_json(p, devs, 65536);
 		esb_pipe_rc_json(p, rc_arr, 32768);
+		esb_pipe_stats(p, &st);
 		if (esb_pipe_get_aoa_last(p, &aoa_est) == 0 && aoa_est.valid)
 			have_aoa_est = 1;
 	}

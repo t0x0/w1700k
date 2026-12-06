@@ -182,6 +182,8 @@ class EsbRcCoreCTest(unittest.TestCase):
         self.assertIn('id="rc-panel"', html)
         self.assertIn('id="rc-gimbals"', html)
         self.assertIn("new EventSource('./events')", html)
+        self.assertIn('if(!msg || !msg.confirmed || !msg.rc || !msg.addr) return;', html)
+        self.assertIn('if(msg.rc.has_sticks)', html)
         self.assertNotIn("EventSource('/events')", html)
         self.assertNotRegex(html, r'https?://(cdn\.|unpkg\.|cdnjs\.|fonts\.googleapis)')
         if shutil.which('node'):

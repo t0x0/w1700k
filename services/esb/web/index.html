@@ -579,14 +579,30 @@ try {
   es.onmessage = ev => {
     try {
       const msg = JSON.parse(ev.data);
-      if(msg && msg.rc && msg.addr){
-        const prev = rcMap.get(msg.addr);
-        const merged = prev && prev.rc ? Object.assign({}, prev.rc, msg.rc) : msg.rc;
-        if(prev && prev.rc && prev.rc.vbat_mv && !msg.rc.vbat_mv) merged.vbat_mv = prev.rc.vbat_mv;
-        if(prev && prev.rc && prev.rc.pkt_rate_hz && !msg.rc.pkt_rate_hz) merged.pkt_rate_hz = prev.rc.pkt_rate_hz;
-        rcMap.set(msg.addr, {addr: msg.addr, channel: msg.channel, rc: merged, _sseMs: Date.now()});
-        renderRcPanel();
+      if(!msg || !msg.confirmed || !msg.rc || !msg.addr) return;
+      const prev = rcMap.get(msg.addr);
+      let merged;
+      if(prev && prev.rc && prev.rc.protocol === msg.rc.protocol){
+        merged = Object.assign({}, prev.rc);
+        if(msg.rc.has_sticks){
+          merged.has_sticks = true;
+          merged.throttle = msg.rc.throttle;
+          merged.yaw = msg.rc.yaw;
+          merged.pitch = msg.rc.pitch;
+          merged.roll = msg.rc.roll;
+          merged.flags = msg.rc.flags;
+          if(msg.rc.trims) merged.trims = msg.rc.trims;
+        }
+        if(msg.rc.vbat_mv > 0){
+          merged.vbat_mv = msg.rc.vbat_mv;
+          if(msg.rc.vbat_v != null) merged.vbat_v = msg.rc.vbat_v;
+          if(msg.rc.rx_lqi != null) merged.rx_lqi = msg.rc.rx_lqi;
+        }
+      } else {
+        merged = Object.assign({}, msg.rc);
       }
+      rcMap.set(msg.addr, {addr: msg.addr, channel: msg.channel, rc: merged, _sseMs: Date.now()});
+      renderRcPanel();
     } catch(_){}
   };
 } catch(_){}

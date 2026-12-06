@@ -486,24 +486,50 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 				d->rc_packets = 1;
 				d->rc_pkt_rate_hz = 0.0f;
 			} else {
-				esb_rc_merge(&d->rc, &rcf);
 				d->rc_packets++;
-				if (m->t_ns > d->rc_last_ns) {
-					uint64_t dt_ns = m->t_ns - d->rc_last_ns;
+				if (m->t_ns < d->rc_first_ns)
+					d->rc_first_ns = m->t_ns;
+				if (m->t_ns >= d->rc_last_ns) {
+					esb_rc_merge(&d->rc, &rcf);
+					if (m->t_ns > d->rc_last_ns) {
+						uint64_t dt_ns = m->t_ns - d->rc_last_ns;
 
-					if (dt_ns >= 1000000ull && dt_ns <= 5000000000ull) {
-						float inst = (float)(1e9 / (double)dt_ns);
+						if (dt_ns >= 1000000ull && dt_ns <= 5000000000ull) {
+							float inst = (float)(1e9 / (double)dt_ns);
 
-						d->rc_pkt_rate_hz = (d->rc_pkt_rate_hz > 0.0f)
-								    ? (d->rc_pkt_rate_hz * 0.75f + inst * 0.25f)
-								    : inst;
-					} else if (m->t_ns > d->rc_first_ns) {
-						double span = (double)(m->t_ns - d->rc_first_ns) * 1e-9;
+							d->rc_pkt_rate_hz = (d->rc_pkt_rate_hz > 0.0f)
+									    ? (d->rc_pkt_rate_hz * 0.75f + inst * 0.25f)
+									    : inst;
+						} else if (m->t_ns > d->rc_first_ns) {
+							double span = (double)(m->t_ns - d->rc_first_ns) * 1e-9;
 
-						if (span > 0.001)
-							d->rc_pkt_rate_hz = (float)((double)(d->rc_packets - 1) / span);
+							if (span > 0.001)
+								d->rc_pkt_rate_hz = (float)((double)(d->rc_packets - 1) / span);
+						}
+						d->rc_last_ns = m->t_ns;
 					}
-					d->rc_last_ns = m->t_ns;
+				} else if (d->rc.proto == rcf.proto) {
+					/* Delayed older packet: never overwrite newer sticks/VBat, only backfill missing. */
+					if (!d->rc.has_sticks && rcf.has_sticks) {
+						d->rc.has_sticks = 1;
+						d->rc.is_telemetry = 0;
+						d->rc.throttle = rcf.throttle;
+						d->rc.yaw = rcf.yaw;
+						d->rc.pitch = rcf.pitch;
+						d->rc.roll = rcf.roll;
+						d->rc.flags = rcf.flags;
+						if (rcf.has_trims) {
+							d->rc.has_trims = 1;
+							d->rc.trim_roll = rcf.trim_roll;
+							d->rc.trim_pitch = rcf.trim_pitch;
+							d->rc.trim_yaw = rcf.trim_yaw;
+						}
+					}
+					if (!d->rc.has_vbat && rcf.has_vbat) {
+						d->rc.has_vbat = 1;
+						d->rc.vbat_mv = rcf.vbat_mv;
+						d->rc.rx_lqi = rcf.rx_lqi;
+					}
 				}
 			}
 		}
