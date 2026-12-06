@@ -29,6 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "audio_demod.h"
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
@@ -74,6 +75,18 @@ struct app_state {
 	uint64_t last_emit_ms;
 	char state_str[32];
 	char error_str[256];
+
+	/* Narrowband waterfall audio demodulator (T2-03) */
+	struct audio_demod *audio;
+	pthread_mutex_t audio_lock;
+	_Atomic int audio_enabled_flag;
+	int audio_enabled;
+	int audio_band;
+	double audio_freq_mhz;
+	double audio_offset_hz;
+	struct audio_params audio_p;
+	uint64_t audio_frames_out;
+	uint64_t audio_last_tick_ms;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -552,6 +565,442 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 	return 0;
 }
 
+/* ---- Audio Demodulator API (/api/audio, /api/audio/pcm) & Strict JSON Helpers ---------------- */
+
+static int is_audio_active(const struct app_state *app)
+{
+	if (!app || !app->audio || !app->http)
+		return 0;
+	return atomic_load_explicit(&app->audio_enabled_flag, memory_order_relaxed) != 0 &&
+	       spec_http_audio_client_count(app->http) > 0;
+}
+
+static int compute_audio_step_offset(int band, double freq_mhz, double *out_offset_hz, double *out_fs_hz)
+{
+	const struct spec_band_plan *pl = spec_band_plan((uint32_t)band);
+
+	if (!pl)
+		return -1;
+	for (uint32_t s = 0; s < pl->n_steps; s++) {
+		const struct spec_step *st = &pl->steps[s];
+
+		if (freq_mhz >= st->use_start_mhz && freq_mhz <= st->use_stop_mhz) {
+			*out_offset_hz = freq_mhz * 1e6 - (double)st->lo_hz;
+			*out_fs_hz = pl->fs_hz;
+			return 0;
+		}
+	}
+	/* Fallback to nearest step center inside band */
+	const struct spec_step *best = &pl->steps[0];
+	double best_d = fabs(freq_mhz * 1e6 - (double)best->lo_hz);
+
+	for (uint32_t s = 1; s < pl->n_steps; s++) {
+		double d = fabs(freq_mhz * 1e6 - (double)pl->steps[s].lo_hz);
+
+		if (d < best_d) {
+			best_d = d;
+			best = &pl->steps[s];
+		}
+	}
+	*out_offset_hz = freq_mhz * 1e6 - (double)best->lo_hz;
+	*out_fs_hz = pl->fs_hz;
+	return 0;
+}
+
+/* Find top-level JSON value pointer for key; returns NULL if absent. */
+static const char *json_find_top_val(const char *body, const char *key)
+{
+	if (!body || !key)
+		return NULL;
+	size_t klen = strlen(key);
+	const char *p = body;
+	int depth = 0;
+
+	while (*p) {
+		if (*p == '{' || *p == '[') {
+			depth++;
+			p++;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			depth--;
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			const char *start = p + 1;
+			const char *q = start;
+
+			while (*q && *q != '"') {
+				if (*q == '\\' && q[1])
+					q += 2;
+				else
+					q++;
+			}
+			size_t slen = (size_t)(q - start);
+			const char *after = (*q == '"') ? (q + 1) : q;
+
+			if (depth == 1 && slen == klen && memcmp(start, key, klen) == 0) {
+				while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')
+					after++;
+				if (*after == ':') {
+					after++;
+					while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')
+						after++;
+					return after;
+				}
+			}
+			p = after;
+			continue;
+		}
+		p++;
+	}
+	return NULL;
+}
+
+static int json_delim_ok(char c)
+{
+	return c == '\0' || c == ',' || c == '}' || c == ']' ||
+	       c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int json_parse_bool_val(const char *v, int *out)
+{
+	if (!v)
+		return -1;
+	if (!strncmp(v, "true", 4) && json_delim_ok(v[4])) {
+		*out = 1;
+		return 0;
+	}
+	if (!strncmp(v, "false", 5) && json_delim_ok(v[5])) {
+		*out = 0;
+		return 0;
+	}
+	return -1;
+}
+
+static int json_parse_double_val(const char *v, double *out)
+{
+	if (!v)
+		return -1;
+	if (!((*v >= '0' && *v <= '9') || *v == '-'))
+		return -1;
+	char *end = NULL;
+	double x = strtod(v, &end);
+
+	if (end == v || !json_delim_ok(*end) || !isfinite(x))
+		return -1;
+	*out = x;
+	return 0;
+}
+
+static int json_parse_int_val(const char *v, int *out)
+{
+	if (!v)
+		return -1;
+	if (!((*v >= '0' && *v <= '9') || *v == '-'))
+		return -1;
+	char *end = NULL;
+	long x = strtol(v, &end, 10);
+
+	if (end == v || !json_delim_ok(*end) || x < INT_MIN || x > INT_MAX)
+		return -1;
+	*out = (int)x;
+	return 0;
+}
+
+static int json_parse_str_val(const char *v, char *out, size_t cap)
+{
+	if (!v || *v != '"' || cap == 0u)
+		return -1;
+	v++;
+	size_t i = 0;
+
+	while (*v && *v != '"') {
+		if (*v == '\\') {
+			if (!v[1])
+				return -1;
+			v++;
+		}
+		if (i + 1u >= cap)
+			return -1;
+		out[i++] = *v++;
+	}
+	if (*v != '"')
+		return -1;
+	out[i] = '\0';
+	return 0;
+}
+
+static int format_audio_json(struct app_state *app, int include_ok, char *buf, size_t cap)
+{
+	struct audio_telemetry tel;
+	int enabled, band;
+	double freq_mhz, offset_hz;
+	struct audio_params ap;
+	uint64_t frames_out;
+
+	pthread_mutex_lock(&app->audio_lock);
+	enabled = app->audio_enabled;
+	band = app->audio_band;
+	freq_mhz = app->audio_freq_mhz;
+	offset_hz = app->audio_offset_hz;
+	ap = app->audio_p;
+	frames_out = app->audio_frames_out;
+	audio_demod_telemetry(app->audio, &tel);
+	pthread_mutex_unlock(&app->audio_lock);
+
+	int clients = spec_http_audio_client_count(app->http);
+	uint64_t drops = spec_http_audio_drops(app->http);
+	int n = snprintf(buf, cap,
+			 "{%s\"enabled\":%s,\"band\":%d,\"freq_mhz\":%.4f,\"offset_hz\":%.1f,"
+			 "\"mode\":\"%s\",\"bw_hz\":%.0f,\"squelch_db\":%.1f,\"squelch_open\":%s,"
+			 "\"rssi_db\":%.1f,\"agc\":%s,\"deemph_us\":%d,\"gain\":%.2f,"
+			 "\"sample_rate\":%u,\"clients\":%d,\"frames_out\":%llu,\"drops\":%llu}\n",
+			 include_ok ? "\"ok\":true," : "",
+			 enabled ? "true" : "false", band, freq_mhz, offset_hz,
+			 audio_mode_name(ap.mode), ap.bw_hz, (double)ap.squelch_db,
+			 tel.squelch_open ? "true" : "false",
+			 (double)tel.rssi_db, ap.agc ? "true" : "false", ap.deemph_us,
+			 (double)ap.gain, (unsigned)AUDIO_SAMPLE_RATE, clients,
+			 (unsigned long long)frames_out, (unsigned long long)drops);
+
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	return n;
+}
+
+static int on_audio_get(void *ctx, char *buf, size_t cap)
+{
+	return format_audio_json((struct app_state *)ctx, 0, buf, cap);
+}
+
+static int on_audio_post(void *ctx, const char *body, char *resp, size_t resp_cap)
+{
+	struct app_state *app = ctx;
+	const char *p = body ? body : "";
+
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != '{') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected JSON object\"}\n");
+		return -1;
+	}
+	/* Verify balanced top-level JSON object braces (reject truncated payloads). */
+	{
+		int depth = 0, in_str = 0;
+		const char *scan = p;
+
+		while (*scan) {
+			if (in_str) {
+				if (*scan == '\\' && scan[1])
+					scan += 2;
+				else if (*scan == '"') {
+					in_str = 0;
+					scan++;
+				} else {
+					scan++;
+				}
+				continue;
+			}
+			if (*scan == '"') {
+				in_str = 1;
+			} else if (*scan == '{') {
+				depth++;
+			} else if (*scan == '}') {
+				depth--;
+				if (depth < 0)
+					break;
+			}
+			scan++;
+		}
+		if (in_str || depth != 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+			return -1;
+		}
+	}
+
+	pthread_mutex_lock(&app->audio_lock);
+	int nc_enabled = app->audio_enabled;
+	int nc_band = app->audio_band;
+	double nc_freq_mhz = app->audio_freq_mhz;
+	struct audio_params nc_p = app->audio_p;
+	pthread_mutex_unlock(&app->audio_lock);
+
+	int mode_changed = 0;
+	int bw_specified = 0;
+	const char *v;
+
+	if ((v = json_find_top_val(p, "enabled")) != NULL) {
+		if (json_parse_bool_val(v, &nc_enabled) < 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"enabled must be boolean\"}\n");
+			return -1;
+		}
+	}
+	if ((v = json_find_top_val(p, "freq_mhz")) != NULL) {
+		double f = 0.0;
+
+		if (json_parse_double_val(v, &f) < 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"freq_mhz must be finite number\"}\n");
+			return -1;
+		}
+		int b = audio_freq_band(f);
+
+		if (b < 0) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"freq_mhz outside 2.4/5/6 GHz spectrum bands\"}\n");
+			return -1;
+		}
+		nc_freq_mhz = f;
+		nc_band = b;
+	}
+	if ((v = json_find_top_val(p, "mode")) != NULL) {
+		char mstr[24];
+		enum audio_mode m;
+
+		if (json_parse_str_val(v, mstr, sizeof(mstr)) < 0 || audio_mode_parse(mstr, &m) < 0) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"mode must be am|nbfm|wbfm|usb|lsb|cw|sonify\"}\n");
+			return -1;
+		}
+		if (m != nc_p.mode)
+			mode_changed = 1;
+		nc_p.mode = m;
+	}
+	if ((v = json_find_top_val(p, "bw_hz")) != NULL) {
+		double bw = 0.0;
+
+		if (json_parse_double_val(v, &bw) < 0 || bw < AUDIO_MIN_BW_HZ || bw > AUDIO_MAX_BW_HZ) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"bw_hz must be 100..250000\"}\n");
+			return -1;
+		}
+		nc_p.bw_hz = audio_bw_clamp(nc_p.mode, bw);
+		bw_specified = 1;
+	} else if (mode_changed) {
+		nc_p.bw_hz = audio_mode_default_bw(nc_p.mode);
+	}
+	if ((v = json_find_top_val(p, "squelch_db")) != NULL) {
+		double sq = 0.0;
+
+		if (json_parse_double_val(v, &sq) < 0 ||
+		    sq < (double)AUDIO_MIN_SQUELCH_DB || sq > (double)AUDIO_MAX_SQUELCH_DB) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"squelch_db must be -140..10\"}\n");
+			return -1;
+		}
+		nc_p.squelch_db = (float)sq;
+	}
+	if ((v = json_find_top_val(p, "agc")) != NULL) {
+		if (json_parse_bool_val(v, &nc_p.agc) < 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"agc must be boolean\"}\n");
+			return -1;
+		}
+	}
+	if ((v = json_find_top_val(p, "deemph_us")) != NULL) {
+		int de = -1;
+
+		if (json_parse_int_val(v, &de) < 0 || (de != 0 && de != 50 && de != 75)) {
+			snprintf(resp, resp_cap,
+				 "{\"ok\":false,\"error\":\"deemph_us must be 0, 50, or 75\"}\n");
+			return -1;
+		}
+		nc_p.deemph_us = de;
+	}
+	if ((v = json_find_top_val(p, "gain")) != NULL) {
+		double g = 0.0;
+
+		if (json_parse_double_val(v, &g) < 0 ||
+		    g < (double)AUDIO_MIN_GAIN || g > (double)AUDIO_MAX_GAIN) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be 0..10\"}\n");
+			return -1;
+		}
+		nc_p.gain = (float)g;
+	}
+
+	double offset_hz = 0.0, fs_hz = 160e6;
+
+	if (compute_audio_step_offset(nc_band, nc_freq_mhz, &offset_hz, &fs_hz) < 0 ||
+	    !audio_offset_valid(offset_hz, fs_hz)) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"frequency offset outside Nyquist span\"}\n");
+		return -1;
+	}
+	(void)bw_specified;
+
+	pthread_mutex_lock(&app->audio_lock);
+	if (audio_demod_configure(app->audio, fs_hz, offset_hz, &nc_p) < 0) {
+		pthread_mutex_unlock(&app->audio_lock);
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"audio configure rejected\"}\n");
+		return -1;
+	}
+	app->audio_enabled = nc_enabled;
+	app->audio_band = nc_band;
+	app->audio_freq_mhz = nc_freq_mhz;
+	app->audio_offset_hz = offset_hz;
+	app->audio_p = nc_p;
+	atomic_store_explicit(&app->audio_enabled_flag, nc_enabled ? 1 : 0, memory_order_release);
+	pthread_mutex_unlock(&app->audio_lock);
+
+	/* Ensure the tuned band is swept while audio is enabled. */
+	if (nc_enabled) {
+		pthread_mutex_lock(&app->lock);
+		app->cfg.bands_mask |= (1u << (uint32_t)nc_band);
+		pthread_mutex_unlock(&app->lock);
+	}
+
+	if (format_audio_json(app, 1, resp, resp_cap) < 0) {
+		snprintf(resp, resp_cap, "{\"ok\":true}\n");
+	}
+	return 0;
+}
+
+static void audio_tap_step(struct app_state *app, const struct spec_band_plan *pl,
+			   const struct spec_step *st, const uint32_t *words, uint32_t n_words)
+{
+	if (!is_audio_active(app) || !pl || !st || !words || n_words == 0u)
+		return;
+	pthread_mutex_lock(&app->audio_lock);
+	if (app->audio_enabled && (uint32_t)app->audio_band == pl->band &&
+	    app->audio_freq_mhz >= st->use_start_mhz &&
+	    app->audio_freq_mhz <= st->use_stop_mhz) {
+		double off = app->audio_freq_mhz * 1e6 - (double)st->lo_hz;
+
+		app->audio_offset_hz = off;
+		audio_demod_ingest_snapshot(app->audio, words, n_words, pl->fs_hz, off);
+	}
+	pthread_mutex_unlock(&app->audio_lock);
+}
+
+static void pump_audio_frames(struct app_state *app)
+{
+	uint64_t now = now_ms();
+
+	if (!is_audio_active(app)) {
+		app->audio_last_tick_ms = 0;
+		return;
+	}
+	if (app->audio_last_tick_ms == 0 || now < app->audio_last_tick_ms)
+		app->audio_last_tick_ms = now;
+
+	int emitted = 0;
+	int16_t pcm[AUDIO_FRAME_SAMPLES];
+
+	while (now - app->audio_last_tick_ms >= 20ull && emitted < 3) {
+		app->audio_last_tick_ms += 20ull;
+		pthread_mutex_lock(&app->audio_lock);
+		size_t n = audio_demod_render_frame(app->audio, pcm, AUDIO_FRAME_SAMPLES);
+
+		if (n > 0u)
+			app->audio_frames_out++;
+		pthread_mutex_unlock(&app->audio_lock);
+		if (n > 0u)
+			spec_http_broadcast_pcm(app->http, pcm, n);
+		emitted++;
+	}
+	if (now - app->audio_last_tick_ms >= 100ull)
+		app->audio_last_tick_ms = now;
+}
+
 /* ---- Multi-Core Per-Frequency Capture -> DSP / Stitch / SSE Pipeline ------------------------- */
 
 #define PIPE_BAND_SLOTS 4u
@@ -665,6 +1114,7 @@ static void *pipe_worker_main(void *arg)
 		/* Compute FFT for this frequency step on this worker core (zero contention). */
 		spec_dsp_psd_slot(p->app->dsp, wid, sj->iq, sj->n_words,
 				  sj->fft_n, sj->overlap, sj->step_db);
+		audio_tap_step(p->app, sj->plan, sj->step, sj->iq, sj->n_words);
 
 		/* Merge into band_db and check if this was the final frequency step for this band. */
 		int finalize_now = 0;
@@ -894,6 +1344,7 @@ static void *sweep_main(void *arg)
 
 	while (!g_stop) {
 		int viewers = spec_http_client_count(app->http);
+		int audio_on = is_audio_active(app);
 
 		pthread_mutex_lock(&app->lock);
 		struct spec_config cfg = app->cfg;
@@ -912,8 +1363,8 @@ static void *sweep_main(void *arg)
 			}
 		}
 
-		/* Zero-CPU idle sleep when no browser is viewing or sweep is paused. */
-		if (cfg.paused || viewers <= 0) {
+		/* Zero-CPU idle sleep when no browser is viewing, no audio listener is active, or paused. */
+		if (cfg.paused || (viewers <= 0 && !audio_on)) {
 			pipe_drain(app->pipe);
 			pthread_mutex_lock(&app->lock);
 			snprintf(app->state_str, sizeof(app->state_str), cfg.paused ? "paused" : "idle");
@@ -1017,6 +1468,7 @@ static void *sweep_main(void *arg)
 				spec_dsp_psd_slot(app->dsp, 0u, iq_buf, n_words, fft_n,
 						  prof->overlap, step_db);
 				spec_dsp_stitch_step(pl, st, fft_n, out_bins, step_db, band_db);
+				audio_tap_step(app, pl, st, iq_buf, n_words);
 			}
 			if (g_stop)
 				break;
@@ -1204,11 +1656,28 @@ int main(int argc, char **argv)
 	memset(&app, 0, sizeof(app));
 	app.dev.fd = -1;
 	pthread_mutex_init(&app.lock, NULL);
+	pthread_mutex_init(&app.audio_lock, NULL);
+	atomic_init(&app.audio_enabled_flag, 0);
+	app.audio_enabled = 0;
+	app.audio_band = 0;
+	app.audio_freq_mhz = 2437.0;
+	app.audio_offset_hz = -11000000.0;
+	app.audio_p = (struct audio_params){
+		.mode = AUDIO_MODE_NBFM,
+		.bw_hz = 12500.0,
+		.squelch_db = -95.0f,
+		.agc = 1,
+		.deemph_us = 75,
+		.gain = 1.0f,
+	};
 
 	int prc = parse_args(argc, argv, &app.o);
 
-	if (prc != 0)
+	if (prc != 0) {
+		pthread_mutex_destroy(&app.audio_lock);
+		pthread_mutex_destroy(&app.lock);
 		return prc > 0 ? 0 : 2;
+	}
 	app.cfg = app.o.cfg;
 	snprintf(app.state_str, sizeof(app.state_str), "starting");
 
@@ -1217,24 +1686,37 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	app.dsp = spec_dsp_new();
-	if (!app.dsp) {
-		say("out of memory allocating FFT");
+	app.audio = audio_demod_new();
+	if (!app.dsp || !app.audio) {
+		say("out of memory allocating DSP");
+		audio_demod_free(app.audio);
+		spec_dsp_free(app.dsp);
+		pthread_mutex_destroy(&app.audio_lock);
+		pthread_mutex_destroy(&app.lock);
 		return 1;
 	}
+	audio_demod_configure(app.audio, 160e6, app.audio_offset_hz, &app.audio_p);
 
 	app.http = spec_http_new(app.o.listen, app.o.port, build_status_json, on_control, &app);
 	if (!app.http) {
 		say("could not bind %s:%d (%s)", app.o.listen, app.o.port, strerror(errno));
+		audio_demod_free(app.audio);
 		spec_dsp_free(app.dsp);
+		pthread_mutex_destroy(&app.audio_lock);
+		pthread_mutex_destroy(&app.lock);
 		return 1;
 	}
+	spec_http_set_audio_cbs(app.http, on_audio_get, on_audio_post);
 	say("listening on http://%s:%d/ (%s mode)", app.o.listen, spec_http_bound_port(app.http),
 	    app.o.demo ? "demo" : "hardware");
 
 	if (!app.o.demo) {
 		if (dev_open(&app.dev, app.o.device) < 0) {
 			spec_http_free(app.http);
+			audio_demod_free(app.audio);
 			spec_dsp_free(app.dsp);
+			pthread_mutex_destroy(&app.audio_lock);
+			pthread_mutex_destroy(&app.lock);
 			return 1;
 		}
 		app.io = (struct radio_io){ .ctl = dev_ctl, .nap = dev_nap, .ctx = &app.dev };
@@ -1248,7 +1730,10 @@ int main(int argc, char **argv)
 			write_status_and_state(&app);
 			close(app.dev.fd);
 			spec_http_free(app.http);
+			audio_demod_free(app.audio);
 			spec_dsp_free(app.dsp);
+			pthread_mutex_destroy(&app.audio_lock);
+			pthread_mutex_destroy(&app.lock);
 			return 1;
 		}
 	} else {
@@ -1265,7 +1750,10 @@ int main(int argc, char **argv)
 	uint64_t last_stat = now_ms();
 
 	while (!g_stop) {
-		spec_http_poll(app.http, 100);
+		int active_audio = is_audio_active(&app);
+
+		spec_http_poll(app.http, active_audio ? 10 : 100);
+		pump_audio_frames(&app);
 		uint64_t now = now_ms();
 
 		if (now - last_stat >= 1000) {
@@ -1289,7 +1777,9 @@ int main(int argc, char **argv)
 	if (app.dev.fd >= 0)
 		close(app.dev.fd);
 	spec_http_free(app.http);
+	audio_demod_free(app.audio);
 	spec_dsp_free(app.dsp);
+	pthread_mutex_destroy(&app.audio_lock);
 	pthread_mutex_destroy(&app.lock);
 	return 0;
 }

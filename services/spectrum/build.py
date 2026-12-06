@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-specd'
-SOURCES = ('spec_dsp.c', 'spec_capture.c', 'spec_http.c', 'main.c')
+SOURCES = ('spec_dsp.c', 'spec_capture.c', 'spec_http.c', 'audio_demod.c', 'main.c')
 COMMON_SOURCES = (
     COMMON / 'src' / 'radio.c',
     COMMON / 'third_party' / 'kissfft' / 'kiss_fft.c',

@@ -23,17 +23,20 @@
 extern const unsigned char spec_web_index_html[];
 extern const size_t spec_web_index_html_len;
 
-#define HTTP_MAX_CLIENTS   16
-#define HTTP_REQ_MAX       4096
-#define HTTP_SSE_BUF_CAP   65536
-#define HTTP_FRAME_MSG_CAP 8192
-#define HTTP_FRAME_B64_CAP 4096
-#define HTTP_JSON_BUF_CAP  16384
-#define HTTP_PING_MS       15000
+#define HTTP_MAX_CLIENTS       16
+#define HTTP_MAX_AUDIO_CLIENTS 4
+#define HTTP_REQ_MAX           4096
+#define HTTP_SSE_BUF_CAP       65536
+#define HTTP_AUDIO_RING_CAP    65536
+#define HTTP_FRAME_MSG_CAP     8192
+#define HTTP_FRAME_B64_CAP     4096
+#define HTTP_JSON_BUF_CAP      16384
+#define HTTP_PING_MS           15000
 
 struct http_client {
 	int fd;
 	int is_sse;
+	int is_audio;
 	int use_b64;
 	char req[HTTP_REQ_MAX];
 	size_t req_len;
@@ -43,6 +46,10 @@ struct http_client {
 	size_t out_sent;
 	char *sse_buf;
 	size_t sse_len;
+	uint8_t *audio_ring;
+	size_t audio_head;
+	size_t audio_tail;
+	size_t audio_len;
 	uint64_t last_tx_ms;
 };
 
@@ -52,13 +59,18 @@ struct spec_http {
 	int wake_pipe[2];
 	spec_status_cb on_status;
 	spec_control_cb on_control;
+	spec_audio_get_cb on_audio_get;
+	spec_audio_post_cb on_audio_post;
 	void *cb_ctx;
 	pthread_mutex_t lock;
 	pthread_mutex_t fmt_lock;
 	struct http_client cli[HTTP_MAX_CLIENTS];
 	int sse_count;
+	int audio_count;
+	uint64_t audio_drops;
 	char *frame_buf;
 	char *frame_buf_b64;
+	char *json_buf;
 };
 
 static uint64_t mono_ms(void)
@@ -90,8 +102,14 @@ static void close_client_locked(struct spec_http *s, int idx)
 		if (__atomic_load_n(&s->sse_count, __ATOMIC_RELAXED) > 0)
 			__atomic_sub_fetch(&s->sse_count, 1, __ATOMIC_RELAXED);
 	}
+	if (c->is_audio) {
+		c->is_audio = 0;
+		if (__atomic_load_n(&s->audio_count, __ATOMIC_RELAXED) > 0)
+			__atomic_sub_fetch(&s->audio_count, 1, __ATOMIC_RELAXED);
+	}
 	free(c->heap_buf);
 	free(c->sse_buf);
+	free(c->audio_ring);
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
 }
@@ -114,7 +132,8 @@ struct spec_http *spec_http_new(const char *listen_ip, int port,
 		s->cli[i].fd = -1;
 	s->frame_buf = malloc(HTTP_FRAME_MSG_CAP);
 	s->frame_buf_b64 = malloc(HTTP_FRAME_B64_CAP);
-	if (!s->frame_buf || !s->frame_buf_b64)
+	s->json_buf = malloc(HTTP_JSON_BUF_CAP);
+	if (!s->frame_buf || !s->frame_buf_b64 || !s->json_buf)
 		goto fail;
 	if (pipe(s->wake_pipe) == 0) {
 		set_nonblock(s->wake_pipe[0]);
@@ -175,6 +194,7 @@ void spec_http_free(struct spec_http *s)
 		close(s->wake_pipe[1]);
 	pthread_mutex_destroy(&s->fmt_lock);
 	pthread_mutex_destroy(&s->lock);
+	free(s->json_buf);
 	free(s->frame_buf_b64);
 	free(s->frame_buf);
 	free(s);
@@ -190,6 +210,32 @@ int spec_http_client_count(const struct spec_http *s)
 	if (!s)
 		return 0;
 	return __atomic_load_n(&s->sse_count, __ATOMIC_RELAXED);
+}
+
+int spec_http_audio_client_count(const struct spec_http *s)
+{
+	if (!s)
+		return 0;
+	return __atomic_load_n(&s->audio_count, __ATOMIC_RELAXED);
+}
+
+uint64_t spec_http_audio_drops(const struct spec_http *s)
+{
+	if (!s)
+		return 0u;
+	return __atomic_load_n(&s->audio_drops, __ATOMIC_RELAXED);
+}
+
+void spec_http_set_audio_cbs(struct spec_http *s,
+			     spec_audio_get_cb on_audio_get,
+			     spec_audio_post_cb on_audio_post)
+{
+	if (!s)
+		return;
+	pthread_mutex_lock(&s->lock);
+	s->on_audio_get = on_audio_get;
+	s->on_audio_post = on_audio_post;
+	pthread_mutex_unlock(&s->lock);
 }
 
 static void queue_static_resp(struct http_client *c, int code, const char *status,
@@ -358,6 +404,62 @@ void spec_http_broadcast_frame(struct spec_http *s, const struct spec_frame *f)
 	}
 }
 
+static void audio_ring_push_locked(struct spec_http *s, struct http_client *c,
+				   const uint8_t *data, size_t n_bytes)
+{
+	if (!c->audio_ring || n_bytes == 0u)
+		return;
+	/* Drop-newest on slow listeners: never stalls IQ capture and preserves 2-byte PCM alignment. */
+	if (c->audio_len + n_bytes > HTTP_AUDIO_RING_CAP) {
+		__atomic_add_fetch(&s->audio_drops, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	size_t first = HTTP_AUDIO_RING_CAP - c->audio_tail;
+
+	if (first > n_bytes)
+		first = n_bytes;
+	memcpy(c->audio_ring + c->audio_tail, data, first);
+	if (n_bytes > first)
+		memcpy(c->audio_ring, data + first, n_bytes - first);
+	c->audio_tail = (c->audio_tail + n_bytes) % HTTP_AUDIO_RING_CAP;
+	c->audio_len += n_bytes;
+}
+
+void spec_http_broadcast_pcm(struct spec_http *s, const int16_t *pcm, size_t n_samples)
+{
+	if (!s || !pcm || n_samples == 0u || spec_http_audio_client_count(s) == 0)
+		return;
+	uint8_t le_buf[2048];
+	size_t off = 0u;
+
+	while (off < n_samples) {
+		size_t chunk = n_samples - off;
+
+		if (chunk > sizeof(le_buf) / 2u)
+			chunk = sizeof(le_buf) / 2u;
+		for (size_t i = 0; i < chunk; i++) {
+			uint16_t v = (uint16_t)pcm[off + i];
+
+			le_buf[2u * i] = (uint8_t)(v & 0xffu);
+			le_buf[2u * i + 1u] = (uint8_t)((v >> 8) & 0xffu);
+		}
+		size_t n_bytes = chunk * 2u;
+
+		pthread_mutex_lock(&s->lock);
+		for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
+			if (s->cli[i].fd >= 0 && s->cli[i].is_audio)
+				audio_ring_push_locked(s, &s->cli[i], le_buf, n_bytes);
+		}
+		pthread_mutex_unlock(&s->lock);
+		off += chunk;
+	}
+	if (s->wake_pipe[1] >= 0) {
+		char b = 1;
+
+		(void)!write(s->wake_pipe[1], &b, 1);
+	}
+}
+
 static void handle_request(struct spec_http *s, int idx)
 {
 	struct http_client *c = &s->cli[idx];
@@ -384,14 +486,90 @@ static void handle_request(struct spec_http *s, int idx)
 		return;
 	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/status")) {
-		char body[HTTP_JSON_BUF_CAP];
-		int n = s->on_status ? s->on_status(s->cb_ctx, body, sizeof(body)) : -1;
+		int n = s->on_status ? s->on_status(s->cb_ctx, s->json_buf, HTTP_JSON_BUF_CAP) : -1;
 
 		if (n > 0)
-			queue_static_resp(c, 200, "OK", "application/json", body, (size_t)n);
+			queue_static_resp(c, 200, "OK", "application/json", s->json_buf, (size_t)n);
 		else
 			queue_static_resp(c, 500, "Internal Server Error", "application/json",
 					  "{\"error\":\"status failed\"}\n", 26);
+		return;
+	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/audio")) {
+		int n = s->on_audio_get ? s->on_audio_get(s->cb_ctx, s->json_buf, HTTP_JSON_BUF_CAP) : -1;
+
+		if (n > 0)
+			queue_static_resp(c, 200, "OK", "application/json", s->json_buf, (size_t)n);
+		else
+			queue_static_resp(c, 500, "Internal Server Error", "application/json",
+					  "{\"error\":\"audio status failed\"}\n", 32);
+		return;
+	}
+	if (!strcmp(method, "POST") && !strcmp(path, "/api/audio")) {
+		const char *body = strstr(c->req, "\r\n\r\n");
+
+		body = body ? body + 4 : "";
+		char resp[1024];
+
+		resp[0] = '\0';
+		int rc = s->on_audio_post ? s->on_audio_post(s->cb_ctx, body, resp, sizeof(resp)) : -1;
+
+		if (rc == 0)
+			queue_static_resp(c, 200, "OK", "application/json", resp, strlen(resp));
+		else
+			queue_static_resp(c, 400, "Bad Request", "application/json",
+					  resp[0] ? resp : "{\"ok\":false}\n",
+					  resp[0] ? strlen(resp) : 13);
+		return;
+	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/audio/pcm")) {
+		static const char pcm_hdr[] =
+			"HTTP/1.1 200 OK\r\n"
+			"Content-Type: audio/L16; rate=48000; channels=1\r\n"
+			"Cache-Control: no-store\r\n"
+			"Access-Control-Allow-Origin: *\r\n"
+			"X-Audio-Sample-Rate: 48000\r\n"
+			"X-Audio-Channels: 1\r\n"
+			"X-Audio-Format: s16le\r\n"
+			"Connection: close\r\n\r\n";
+
+		if (spec_http_audio_client_count(s) >= HTTP_MAX_AUDIO_CLIENTS) {
+			queue_static_resp(c, 503, "Service Unavailable", "application/json",
+					  "{\"error\":\"too many audio listeners\"}\n", 37);
+			return;
+		}
+		uint8_t *ring = malloc(HTTP_AUDIO_RING_CAP);
+		uint8_t *hdr_copy = malloc(sizeof(pcm_hdr) - 1u);
+
+		pthread_mutex_lock(&s->lock);
+		if (!ring || !hdr_copy || spec_http_audio_client_count(s) >= HTTP_MAX_AUDIO_CLIENTS) {
+			int oom = (!ring || !hdr_copy);
+
+			free(ring);
+			free(hdr_copy);
+			if (!oom) {
+				pthread_mutex_unlock(&s->lock);
+				queue_static_resp(c, 503, "Service Unavailable", "application/json",
+						  "{\"error\":\"too many audio listeners\"}\n", 37);
+				return;
+			}
+			close_client_locked(s, idx);
+			pthread_mutex_unlock(&s->lock);
+			return;
+		}
+		memcpy(hdr_copy, pcm_hdr, sizeof(pcm_hdr) - 1u);
+		free(c->heap_buf);
+		c->heap_buf = hdr_copy;
+		c->static_ptr = hdr_copy;
+		c->out_len = sizeof(pcm_hdr) - 1u;
+		c->out_sent = 0u;
+		c->audio_ring = ring;
+		c->audio_head = 0u;
+		c->audio_tail = 0u;
+		c->audio_len = 0u;
+		c->is_audio = 1;
+		__atomic_add_fetch(&s->audio_count, 1, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&s->lock);
 		return;
 	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/events")) {
@@ -482,7 +660,9 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 			sse_append_locked(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
 
-		if ((!c->is_sse && c->out_sent < c->out_len) || (c->is_sse && c->sse_len > 0))
+		if ((!c->is_sse && c->out_sent < c->out_len) ||
+		    (c->is_sse && c->sse_len > 0) ||
+		    (c->is_audio && c->audio_len > 0))
 			ev |= POLLOUT;
 		pfds[nfds].fd = c->fd;
 		pfds[nfds].events = ev;
@@ -544,7 +724,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 			continue;
 		}
 		if (pfds[k].revents & POLLIN) {
-			if (c->is_sse) {
+			if (c->is_sse || c->is_audio) {
 				char sink[64];
 				ssize_t n = recv(c->fd, sink, sizeof(sink), 0);
 
@@ -585,7 +765,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				}
 			}
 		}
-		if (c->fd >= 0 && ((pfds[k].revents & POLLOUT) || c->out_len > 0 || c->sse_len > 0)) {
+		if (c->fd >= 0 && ((pfds[k].revents & POLLOUT) || c->out_sent < c->out_len || c->sse_len > 0 || c->audio_len > 0)) {
 			if (c->is_sse && c->sse_len > 0) {
 				ssize_t n = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
@@ -595,6 +775,31 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 					c->sse_len -= (size_t)n;
 				} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
 					close_client_locked(s, idx);
+				}
+			} else if (c->is_audio) {
+				if (c->out_sent < c->out_len) {
+					ssize_t n = send(c->fd, c->static_ptr + c->out_sent,
+							 c->out_len - c->out_sent, MSG_NOSIGNAL);
+
+					if (n > 0)
+						c->out_sent += (size_t)n;
+					else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+						close_client_locked(s, idx);
+				}
+				if (c->fd >= 0 && c->out_sent >= c->out_len && c->audio_len > 0) {
+					size_t chunk = HTTP_AUDIO_RING_CAP - c->audio_head;
+
+					if (chunk > c->audio_len)
+						chunk = c->audio_len;
+					ssize_t n = send(c->fd, c->audio_ring + c->audio_head,
+							 chunk, MSG_NOSIGNAL);
+
+					if (n > 0) {
+						c->audio_head = (c->audio_head + (size_t)n) % HTTP_AUDIO_RING_CAP;
+						c->audio_len -= (size_t)n;
+					} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+						close_client_locked(s, idx);
+					}
 				}
 			} else if (!c->is_sse && c->out_sent < c->out_len) {
 				ssize_t n = send(c->fd, c->static_ptr + c->out_sent,

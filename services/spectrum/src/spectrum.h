@@ -177,13 +177,21 @@ struct spec_http;
 
 typedef int (*spec_control_cb)(void *ctx, const char *body, char *resp, size_t resp_cap);
 typedef int (*spec_status_cb)(void *ctx, char *buf, size_t cap);
+typedef int (*spec_audio_get_cb)(void *ctx, char *buf, size_t cap);
+typedef int (*spec_audio_post_cb)(void *ctx, const char *body, char *resp, size_t resp_cap);
 
 struct spec_http *spec_http_new(const char *listen_ip, int port,
 				spec_status_cb on_status, spec_control_cb on_control, void *cb_ctx);
+void spec_http_set_audio_cbs(struct spec_http *s,
+			     spec_audio_get_cb on_audio_get,
+			     spec_audio_post_cb on_audio_post);
 void spec_http_free(struct spec_http *s);
 int spec_http_poll(struct spec_http *s, int timeout_ms);
 void spec_http_broadcast_frame(struct spec_http *s, const struct spec_frame *f);
+void spec_http_broadcast_pcm(struct spec_http *s, const int16_t *pcm, size_t n_samples);
 int spec_http_client_count(const struct spec_http *s);
+int spec_http_audio_client_count(const struct spec_http *s);
+uint64_t spec_http_audio_drops(const struct spec_http *s);
 int spec_http_bound_port(const struct spec_http *s);
 
 #endif
