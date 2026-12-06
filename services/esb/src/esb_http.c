@@ -69,7 +69,7 @@ struct esb_http {
 	pthread_t thread;
 	int listener, started;
 	atomic_int listening, stopping, bound_port, flush_ms;
-	esb_json_fn on_status, on_devices;
+	esb_json_fn on_status, on_devices, on_rc;
 	esb_control_fn on_control;
 	esb_control_fn on_aoa;
 	void *ctx;
@@ -121,6 +121,12 @@ void esb_http_set_aoa_cb(struct esb_http *h, esb_control_fn on_aoa)
 {
 	if (h)
 		h->on_aoa = on_aoa;
+}
+
+void esb_http_set_rc_cb(struct esb_http *h, esb_json_fn on_rc)
+{
+	if (h)
+		h->on_rc = on_rc;
 }
 
 int esb_http_has_clients(const struct esb_http *h)
@@ -308,6 +314,11 @@ static void handle_request(struct esb_http *h, struct http_client *c)
 
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/devices")) {
 		serve_json_cb(c, h->on_devices, h->ctx);
+		return;
+	}
+
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/rc")) {
+		serve_json_cb(c, h->on_rc, h->ctx);
 		return;
 	}
 

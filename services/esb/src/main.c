@@ -780,12 +780,35 @@ static int build_devices_json(struct app_ctx *app, char *buf, size_t cap)
 	return (int)sb.len;
 }
 
+static int build_rc_json(struct app_ctx *app, char *buf, size_t cap)
+{
+	char *arr = malloc(32768);
+	struct esb_pipe_stats st = { 0 };
+	struct esb_sb sb;
+
+	if (!arr)
+		return 0;
+	strcpy(arr, "[]");
+	pthread_mutex_lock(&app->lock);
+	if (app->pipe) {
+		esb_pipe_stats(app->pipe, &st);
+		esb_pipe_rc_json(app->pipe, arr, 32768);
+	}
+	pthread_mutex_unlock(&app->lock);
+
+	esb_sb_init(&sb, buf, cap);
+	esb_sb_printf(&sb, "{\"count\":%d,\"controllers\":%s}\n", st.rc_devices, arr);
+	free(arr);
+	return (int)sb.len;
+}
+
 static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 {
 	struct esb_pipe_stats st = { 0 };
 	struct esb_http_stats hs = { 0 };
 	struct server_stats ps = { 0 };
 	char *devs = malloc(65536);
+	char *rc_arr = malloc(32768);
 	char gps_buf[384] = "{}";
 	char aoa_buf[512] = "{}";
 	int rung, gain_mode, lna, lpf, filter_mhz, file_err = 0;
@@ -797,9 +820,13 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	struct esb_sb sb;
 
 	memset(&aoa_est, 0, sizeof(aoa_est));
-	if (!devs)
+	if (!devs || !rc_arr) {
+		free(devs);
+		free(rc_arr);
 		return 0;
+	}
 	strcpy(devs, "[]");
+	strcpy(rc_arr, "[]");
 	pthread_mutex_lock(&app->lock);
 	struct esb_pipe *p = app->pipe;
 	rung = app->rung;
@@ -817,6 +844,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	if (p) {
 		esb_pipe_stats(p, &st);
 		esb_pipe_devices_json(p, devs, 65536);
+		esb_pipe_rc_json(p, rc_arr, 32768);
 		if (esb_pipe_get_aoa_last(p, &aoa_est) == 0 && aoa_est.valid)
 			have_aoa_est = 1;
 	}
@@ -931,8 +959,11 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	}
 	esb_sb_printf(&sb,
 		      "],\"hid_audit\":{\"hid_devices\":%d,\"unencrypted_devices\":%d,\"mousejack_exposed\":%d},"
+		      "\"rc_devices\":%d,\"rc\":%s,"
 		      "\"aoa\":%s,\"gps\":%s,\"devices\":%s}\n",
-		      st.hid_devices, st.hid_unencrypted, st.mousejack_exposed, aoa_buf, gps_buf, devs);
+		      st.hid_devices, st.hid_unencrypted, st.mousejack_exposed,
+		      st.rc_devices, rc_arr, aoa_buf, gps_buf, devs);
+	free(rc_arr);
 	free(devs);
 	return (int)sb.len;
 }
@@ -945,6 +976,11 @@ static int on_http_status(void *ctx, char *buf, size_t cap)
 static int on_http_devices(void *ctx, char *buf, size_t cap)
 {
 	return build_devices_json((struct app_ctx *)ctx, buf, cap);
+}
+
+static int on_http_rc(void *ctx, char *buf, size_t cap)
+{
+	return build_rc_json((struct app_ctx *)ctx, buf, cap);
 }
 
 static const char *json_find_val(const char *body, const char *key)
@@ -1558,6 +1594,13 @@ static int replay(struct app_ctx *app)
 		}
 		free(jbuf);
 	}
+	if (o->status) {
+		char *sbuf = malloc(131072);
+
+		if (sbuf && build_status_json(app, sbuf, 131072) > 0)
+			(void)write_text_file(o->status, sbuf);
+		free(sbuf);
+	}
 
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,\"images\":%llu,"
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
@@ -2082,8 +2125,10 @@ static int start_servers(struct options *o, struct sink *sink, struct app_ctx *a
 	}
 	sink->http = esb_http_new(o->listen, o->http_port, HTTP_RING_BYTES,
 				  on_http_status, on_http_devices, on_http_control, app);
-	if (sink->http)
+	if (sink->http) {
 		esb_http_set_aoa_cb(sink->http, on_http_aoa);
+		esb_http_set_rc_cb(sink->http, on_http_rc);
+	}
 	if (!sink->http || esb_http_start(sink->http)) {
 		say("cannot serve HTTP on %s:%d", o->listen, o->http_port);
 		return -1;

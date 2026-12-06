@@ -26,7 +26,7 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-esbd'
 SOURCES = ('main.c', 'esb_pipe.c', 'esb_detect.c', 'esb_ddc.c', 'esb_demod.c',
-           'esb_proto.c', 'esb_track.c', 'esb_capture.c', 'esb_http.c')
+           'esb_proto.c', 'esb_rc.c', 'esb_track.c', 'esb_capture.c', 'esb_http.c')
 SHARED_COMMON = ('services/common/src/radio.c', 'services/common/src/gps.c', 'services/common/src/server.c',
                  'services/common/src/aoa.c')
 VENDORED = ('services/common/third_party/minmea/minmea.c',)

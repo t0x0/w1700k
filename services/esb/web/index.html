@@ -39,6 +39,15 @@ tbody tr.sel{background:#16243a}
 .dim{color:var(--dim)}
 .navlink{color:var(--dim);text-decoration:none;border:1px solid var(--bd);border-radius:4px;padding:2px 7px;font-size:12px}
 .navlink:hover{border-color:var(--acc);color:var(--fg)}
+.rc-grid{display:grid;grid-template-columns:330px 1fr;gap:12px;align-items:center}
+@media(max-width:860px){.rc-grid{grid-template-columns:1fr}}
+canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;border:1px solid var(--bd);border-radius:6px;display:block}
+.rc-bars{display:grid;gap:6px}
+.rc-row{display:grid;grid-template-columns:40px 1fr 56px;gap:8px;align-items:center;font-size:11.5px}
+.rc-track{position:relative;height:10px;background:#21262d;border-radius:5px;overflow:hidden}
+.rc-fill{position:absolute;top:0;bottom:0;background:var(--acc);border-radius:5px}
+.rc-mid{position:absolute;top:0;bottom:0;left:50%;width:1px;background:#6e7681}
+.rc-flags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}
 </style>
 </head>
 <body>
@@ -87,6 +96,30 @@ tbody tr.sel{background:#16243a}
     <div id="ch-grid" class="grid"></div>
   </section>
 
+  <section class="card" id="rc-panel">
+    <h2>
+      <span>RC Micro-Drone Sticks (Bayang · SymaX · Hubsan · CX-10 · H8)</span>
+      <span class="controls">
+        <select id="rc-sel" style="display:none"></select>
+        <span id="rc-proto" class="pill">no RC link</span>
+        <span id="rc-rate" class="pill dim" style="display:none"></span>
+        <span id="rc-vbat" class="pill ok" style="display:none"></span>
+      </span>
+    </h2>
+    <div class="rc-grid">
+      <canvas id="rc-gimbals" width="330" height="156"></canvas>
+      <div>
+        <div class="rc-bars">
+          <div class="rc-row"><span>THR</span><div class="rc-track"><div id="rc-bar-thr" class="rc-fill" style="left:0;width:0%"></div></div><span id="rc-val-thr" class="dim">0%</span></div>
+          <div class="rc-row"><span>YAW</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-yaw" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-yaw" class="dim">0%</span></div>
+          <div class="rc-row"><span>PIT</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-pit" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-pit" class="dim">0%</span></div>
+          <div class="rc-row"><span>ROL</span><div class="rc-track"><div class="rc-mid"></div><div id="rc-bar-rol" class="rc-fill" style="left:50%;width:0%"></div></div><span id="rc-val-rol" class="dim">0%</span></div>
+        </div>
+        <div id="rc-flags" class="rc-flags"><span class="dim" style="font-size:11px">Waiting for Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…</span></div>
+      </div>
+    </div>
+  </section>
+
   <section class="split">
     <div class="card aoa-box">
       <h2>
@@ -127,8 +160,10 @@ const ROSE_COLS = ['#3fb950','#58a6ff','#d29922','#bc8cff','#f778ba','#79c0ff'];
 let syncing = false;
 let polling = false;
 let selectedAddr = '';
+let selectedRcAddr = '';
 let lastAoa = null;
 let lastDevs = [];
+let rcMap = new Map();
 
 (function buildGrid(){
   const g = $('ch-grid');
@@ -270,7 +305,184 @@ function renderStatus(s){
   syncing = false;
   renderAoa(s.aoa);
   renderDevices(s.devices || []);
+  syncRcList(s.rc || []);
   drawPolarRose(lastDevs, s.aoa);
+}
+
+function clamp(v, lo, hi){ return Math.max(lo, Math.min(hi, Number(v) || 0)); }
+
+function drawRcGimbals(rc){
+  const cv = $('rc-gimbals');
+  if(!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.fillStyle = '#090d13';
+  ctx.fillRect(0, 0, W, H);
+  const thr = rc ? clamp(rc.throttle, 0, 1) : 0;
+  const yaw = rc ? clamp(rc.yaw, -1, 1) : 0;
+  const pit = rc ? clamp(rc.pitch, -1, 1) : 0;
+  const rol = rc ? clamp(rc.roll, -1, 1) : 0;
+  const boxes = [
+    {x: 16, y: 20, s: 120, lbl: 'LEFT (THR / YAW)', sx: yaw, sy: thr * 2 - 1},
+    {x: 194, y: 20, s: 120, lbl: 'RIGHT (PIT / ROL)', sx: rol, sy: pit},
+  ];
+  for(const b of boxes){
+    const cx = b.x + b.s / 2, cy = b.y + b.s / 2, r = b.s / 2 - 8;
+    ctx.strokeStyle = '#30363d';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(b.x, b.y, b.s, b.s);
+    ctx.beginPath();
+    ctx.moveTo(b.x, cy); ctx.lineTo(b.x + b.s, cy);
+    ctx.moveTo(cx, b.y); ctx.lineTo(cx, b.y + b.s);
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(b.lbl, cx, b.y - 6);
+    const px = cx + b.sx * r;
+    const py = cy - b.sy * r;
+    ctx.strokeStyle = rc ? '#58a6ff' : '#30363d';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(px, py); ctx.stroke();
+    ctx.fillStyle = rc ? '#3fb950' : '#484f58';
+    ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function setBiBar(barId, valId, v){
+  const c = clamp(v, -1, 1);
+  const el = $(barId);
+  if(el){
+    const pct = Math.abs(c) * 50;
+    el.style.left = (c >= 0 ? 50 : 50 - pct).toFixed(1) + '%';
+    el.style.width = pct.toFixed(1) + '%';
+  }
+  const vl = $(valId);
+  if(vl) vl.textContent = (c >= 0 ? '+' : '') + Math.round(c * 100) + '%';
+}
+
+function renderRcPanel(){
+  const sel = $('rc-sel');
+  const keys = Array.from(rcMap.keys());
+  if(sel && document.activeElement !== sel){
+    if(keys.length > 1){
+      sel.style.display = 'inline-block';
+      const cur = Array.from(sel.options).map(o => o.value).join(',');
+      if(cur !== keys.join(',')){
+        sel.textContent = '';
+        for(const k of keys){
+          const item = rcMap.get(k);
+          const opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = (item.rc && item.rc.protocol ? item.rc.protocol + ' ' : '') + k;
+          sel.appendChild(opt);
+        }
+      }
+      if(!selectedRcAddr || !rcMap.has(selectedRcAddr)) selectedRcAddr = keys[0];
+      sel.value = selectedRcAddr;
+    } else {
+      sel.style.display = 'none';
+      selectedRcAddr = keys[0] || '';
+    }
+  }
+  const entry = selectedRcAddr ? rcMap.get(selectedRcAddr) : null;
+  const rc = entry ? entry.rc : null;
+  const protoEl = $('rc-proto');
+  const rateEl = $('rc-rate');
+  const vbatEl = $('rc-vbat');
+  const flagsEl = $('rc-flags');
+
+  drawRcGimbals(rc);
+  if(!rc){
+    if(protoEl){ protoEl.textContent = 'no RC link'; protoEl.className = 'pill'; }
+    if(rateEl) rateEl.style.display = 'none';
+    if(vbatEl) vbatEl.style.display = 'none';
+    if($('rc-bar-thr')) $('rc-bar-thr').style.width = '0%';
+    if($('rc-val-thr')) $('rc-val-thr').textContent = '0%';
+    setBiBar('rc-bar-yaw', 'rc-val-yaw', 0);
+    setBiBar('rc-bar-pit', 'rc-val-pit', 0);
+    setBiBar('rc-bar-rol', 'rc-val-rol', 0);
+    if(flagsEl){
+      flagsEl.textContent = '';
+      const sp = document.createElement('span');
+      sp.className = 'dim';
+      sp.style.fontSize = '11px';
+      sp.textContent = 'Waiting for Bayang, SymaX, Hubsan, CX-10, or H8 controller packets…';
+      flagsEl.appendChild(sp);
+    }
+    return;
+  }
+  if(protoEl){
+    protoEl.textContent = (rc.protocol || 'RC') + ' · ' + entry.addr + (entry.channel != null ? ' · ch ' + entry.channel : '');
+    protoEl.className = 'pill ok';
+  }
+  if(rateEl){
+    if(rc.pkt_rate_hz > 0){
+      rateEl.style.display = 'inline-block';
+      rateEl.textContent = Number(rc.pkt_rate_hz).toFixed(1) + ' Hz (' + (rc.rc_packets || 0) + ' pkts)';
+    } else {
+      rateEl.style.display = 'none';
+    }
+  }
+  if(vbatEl){
+    if(rc.vbat_mv > 0){
+      vbatEl.style.display = 'inline-block';
+      vbatEl.textContent = 'VBat ' + (rc.vbat_mv / 1000).toFixed(2) + ' V';
+      vbatEl.className = 'pill ' + (rc.vbat_mv < 3500 ? 'bad' : rc.vbat_mv < 3700 ? 'warn' : 'ok');
+    } else {
+      vbatEl.style.display = 'none';
+    }
+  }
+  const thr = clamp(rc.throttle, 0, 1);
+  if($('rc-bar-thr')){
+    $('rc-bar-thr').style.width = (thr * 100).toFixed(1) + '%';
+    $('rc-bar-thr').style.background = thr > 0.85 ? 'var(--warn)' : 'var(--ok)';
+  }
+  if($('rc-val-thr')) $('rc-val-thr').textContent = Math.round(thr * 100) + '%';
+  setBiBar('rc-bar-yaw', 'rc-val-yaw', rc.yaw);
+  setBiBar('rc-bar-pit', 'rc-val-pit', rc.pitch);
+  setBiBar('rc-bar-rol', 'rc-val-rol', rc.roll);
+
+  if(flagsEl){
+    flagsEl.textContent = '';
+    const fl = Array.isArray(rc.flags) ? rc.flags : [];
+    if(fl.length === 0){
+      const sp = document.createElement('span');
+      sp.className = 'pill dim';
+      sp.textContent = 'FLAGS: none';
+      flagsEl.appendChild(sp);
+    } else {
+      for(const f of fl){
+        const b = document.createElement('span');
+        b.className = 'pill ' + (f === 'rth' || f === 'flip' ? 'warn' : 'ok');
+        b.textContent = String(f).toUpperCase();
+        flagsEl.appendChild(b);
+      }
+    }
+    if(rc.trims){
+      const tr = document.createElement('span');
+      tr.className = 'dim';
+      tr.style.fontSize = '11px';
+      tr.textContent = `trims R:${rc.trims.roll} P:${rc.trims.pitch} Y:${rc.trims.yaw}`;
+      flagsEl.appendChild(tr);
+    }
+  }
+}
+
+function syncRcList(list){
+  const seen = new Set();
+  const now = Date.now();
+  for(const item of list){
+    if(!item || !item.addr || !item.rc) continue;
+    seen.add(item.addr);
+    rcMap.set(item.addr, item);
+  }
+  for(const k of Array.from(rcMap.keys())){
+    const cur = rcMap.get(k);
+    if(!seen.has(k) && (list.length === 0 || (now - (cur._sseMs || 0)) > 2000)) rcMap.delete(k);
+  }
+  renderRcPanel();
 }
 
 function renderDevices(devs){
@@ -360,7 +572,26 @@ $('b-aoa-cal').onclick = () => {
   postAoa(payload);
 };
 $('b-aoa-rst').onclick = () => postAoa({reset: true, reset_spacing: true});
+if($('rc-sel')) $('rc-sel').onchange = e => { selectedRcAddr = e.target.value; renderRcPanel(); };
 
+try {
+  const es = new EventSource('./events');
+  es.onmessage = ev => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if(msg && msg.rc && msg.addr){
+        const prev = rcMap.get(msg.addr);
+        const merged = prev && prev.rc ? Object.assign({}, prev.rc, msg.rc) : msg.rc;
+        if(prev && prev.rc && prev.rc.vbat_mv && !msg.rc.vbat_mv) merged.vbat_mv = prev.rc.vbat_mv;
+        if(prev && prev.rc && prev.rc.pkt_rate_hz && !msg.rc.pkt_rate_hz) merged.pkt_rate_hz = prev.rc.pkt_rate_hz;
+        rcMap.set(msg.addr, {addr: msg.addr, channel: msg.channel, rc: merged, _sseMs: Date.now()});
+        renderRcPanel();
+      }
+    } catch(_){}
+  };
+} catch(_){}
+
+drawRcGimbals(null);
 async function pollStatus(){
   if(polling) return;
   polling = true;

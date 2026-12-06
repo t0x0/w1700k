@@ -47,6 +47,11 @@ struct esb_device {
 	int hid_unencrypted;
 	int mousejack_exposure;
 	char hid_vendor[24];
+	int has_rc;
+	struct esb_rc_frame rc;
+	uint64_t rc_packets;
+	uint64_t rc_first_ns, rc_last_ns;
+	float rc_pkt_rate_hz;
 };
 
 #define TRACK_HTAB_SIZE 2048
@@ -469,6 +474,41 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 			d->mousejack_exposure = 1;
 	}
 
+	{
+		struct esb_rc_frame rcf;
+
+		if (esb_rc_decode(p->payload, p->payload_len, &rcf)) {
+			if (!d->has_rc) {
+				d->has_rc = 1;
+				d->rc = rcf;
+				d->rc_first_ns = m->t_ns;
+				d->rc_last_ns = m->t_ns;
+				d->rc_packets = 1;
+				d->rc_pkt_rate_hz = 0.0f;
+			} else {
+				esb_rc_merge(&d->rc, &rcf);
+				d->rc_packets++;
+				if (m->t_ns > d->rc_last_ns) {
+					uint64_t dt_ns = m->t_ns - d->rc_last_ns;
+
+					if (dt_ns >= 1000000ull && dt_ns <= 5000000000ull) {
+						float inst = (float)(1e9 / (double)dt_ns);
+
+						d->rc_pkt_rate_hz = (d->rc_pkt_rate_hz > 0.0f)
+								    ? (d->rc_pkt_rate_hz * 0.75f + inst * 0.25f)
+								    : inst;
+					} else if (m->t_ns > d->rc_first_ns) {
+						double span = (double)(m->t_ns - d->rc_first_ns) * 1e-9;
+
+						if (span > 0.001)
+							d->rc_pkt_rate_hz = (float)((double)(d->rc_packets - 1) / span);
+					}
+					d->rc_last_ns = m->t_ns;
+				}
+			}
+		}
+	}
+
 	int need = ((p->kind == ESB_ENHANCED || p->kind == ESB_EXT9) && p->crc_len == 2 && p->addr_len >= 4)
 			   ? t->cfg.confirm_crc16
 			   : t->cfg.confirm_other;
@@ -578,6 +618,24 @@ void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs,
 		*mousejack_devs = mj;
 }
 
+void esb_track_rc_counts(struct esb_tracker *t, int *rc_devs)
+{
+	int rc = 0;
+
+	if (t) {
+		pthread_mutex_lock(&t->lock);
+		for (int i = 0; i < ESB_TRACK_MAX; i++) {
+			const struct esb_device *d = &t->devs[i];
+
+			if (d->used && d->confirmed && d->has_rc)
+				rc++;
+		}
+		pthread_mutex_unlock(&t->lock);
+	}
+	if (rc_devs)
+		*rc_devs = rc;
+}
+
 static void sb_put_hex(struct esb_sb *sb, const uint8_t *bytes, int len)
 {
 	static const char hex[] = "0123456789abcdef";
@@ -664,7 +722,7 @@ int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *b
 
 	for (int i = 0; i < ESB_TRACK_MAX; i++) {
 		const struct esb_device *d = &t->devs[i];
-		char item[1536];
+		char item[2048];
 		struct esb_sb isb;
 
 		if (!d->used || !d->confirmed)
@@ -720,6 +778,10 @@ int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *b
 			esb_sb_puts(&isb, ",\"hid_vendor\":");
 			esb_sb_put_json_str(&isb, d->hid_vendor);
 		}
+		if (d->has_rc) {
+			esb_sb_puts(&isb, ",\"rc\":");
+			esb_rc_format_json(&d->rc, d->rc_pkt_rate_hz, d->rc_packets, &isb);
+		}
 		if (keep_payload && d->last_payload_len > 0) {
 			esb_sb_puts(&isb, ",\"last_payload\":");
 			sb_put_hex(&isb, d->last_payload, d->last_payload_len);
@@ -749,6 +811,54 @@ int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *b
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns)
 {
 	return esb_track_json_aoa(t, NULL, buf, cap, now_ns);
+}
+
+int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns)
+{
+	struct esb_sb sb;
+
+	esb_sb_init(&sb, buf, cap);
+	esb_sb_puts(&sb, "[");
+	if (!t) {
+		esb_sb_puts(&sb, "]");
+		return (int)sb.len;
+	}
+	pthread_mutex_lock(&t->lock);
+	if (now_ns)
+		expire_locked(t, now_ns);
+	int first = 1;
+
+	for (int i = 0; i < ESB_TRACK_MAX; i++) {
+		const struct esb_device *d = &t->devs[i];
+		char item[768];
+		struct esb_sb isb;
+
+		if (!d->used || !d->confirmed || !d->has_rc)
+			continue;
+		esb_sb_init(&isb, item, sizeof(item));
+		if (!first)
+			esb_sb_puts(&isb, ",");
+		esb_sb_puts(&isb, "{\"addr\":");
+		sb_put_hex(&isb, d->addr, d->addr_len);
+		esb_sb_printf(&isb,
+			      ",\"kind\":\"%s\",\"rate_bps\":%d,\"channel\":%d,\"hits\":%llu,"
+			      "\"rssi_dbfs\":%.1f,\"last_ns\":%llu",
+			      kind_name(d->kind), d->rate_bps, d->last_channel,
+			      (unsigned long long)d->hits, (double)d->rssi_dbfs,
+			      (unsigned long long)d->last_ns);
+		if (d->have_dbm)
+			esb_sb_printf(&isb, ",\"rssi_dbm\":%.1f", (double)d->rssi_dbm);
+		esb_sb_puts(&isb, ",\"rc\":");
+		esb_rc_format_json(&d->rc, d->rc_pkt_rate_hz, d->rc_packets, &isb);
+		esb_sb_puts(&isb, "}");
+		if (isb.truncated || sb.len + isb.len + 2 >= sb.cap)
+			break;
+		esb_sb_puts(&sb, isb.buf);
+		first = 0;
+	}
+	pthread_mutex_unlock(&t->lock);
+	esb_sb_puts(&sb, "]");
+	return (int)sb.len;
 }
 
 int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int confirmed,
@@ -792,6 +902,14 @@ int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int
 		if (hi.detected && hi.vendor && hi.vendor[0]) {
 			esb_sb_puts(&sb, ",\"hid_vendor\":");
 			esb_sb_put_json_str(&sb, hi.vendor);
+		}
+	}
+	{
+		struct esb_rc_frame rcf;
+
+		if (esb_rc_decode(p->payload, p->payload_len, &rcf)) {
+			esb_sb_puts(&sb, ",\"rc\":");
+			esb_rc_format_json(&rcf, 0.0f, 0, &sb);
 		}
 	}
 	if (include_payload && p->payload_len > 0) {

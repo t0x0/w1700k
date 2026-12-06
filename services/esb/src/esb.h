@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "aoa.h"
+#include "esb_rc.h"
 #include "gps.h"
 
 typedef float _Complex cf;
@@ -302,6 +303,8 @@ int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int add
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
 void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs, int *mousejack_devs);
+void esb_track_rc_counts(struct esb_tracker *t, int *rc_devs);
+int esb_track_rc_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns);
 int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
@@ -355,6 +358,7 @@ struct esb_pipe_stats {
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
 	int hid_devices, hid_unencrypted, mousejack_exposed;
+	int rc_devices;
 	int tracking, tracked_channels;
 	uint64_t ddc_fast, ddc_mrc, ddc_batched;
 	float floor_dbfs[ESB_NCHAN];
@@ -382,6 +386,7 @@ int64_t esb_pipe_newest(struct esb_pipe *p);
 void esb_pipe_gain(struct esb_pipe *p, int64_t at, float less_db);
 uint64_t esb_pipe_time_ns(struct esb_pipe *p, int64_t sample);
 int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap);
+int esb_pipe_rc_json(struct esb_pipe *p, char *dst, size_t cap);
 void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
@@ -408,6 +413,7 @@ struct esb_http *esb_http_new(const char *address, int port, size_t ring_bytes,
 			      esb_json_fn on_status, esb_json_fn on_devices,
 			      esb_control_fn on_control, void *ctx);
 void esb_http_set_aoa_cb(struct esb_http *h, esb_control_fn on_aoa);
+void esb_http_set_rc_cb(struct esb_http *h, esb_json_fn on_rc);
 int esb_http_start(struct esb_http *h);
 void esb_http_stop(struct esb_http *h, int flush_ms);
 void esb_http_emit(struct esb_http *h, const char *json, size_t len);

@@ -566,7 +566,7 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 		it.json = NULL;
 		it.json_len = 0;
 		if (want_ev) {
-			char jtmp[1024];
+			char jtmp[1536];
 			int jlen = esb_packet_json(pkt, &meta, conf_state > 0, inc_pay, jtmp, sizeof(jtmp));
 
 			if (jlen > 0) {
@@ -1585,6 +1585,7 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 
 	esb_track_counts(p->trk, &out->devices_total, &out->devices_confirmed);
 	esb_track_hid_counts(p->trk, &out->hid_devices, &out->hid_unencrypted, &out->mousejack_exposed);
+	esb_track_rc_counts(p->trk, &out->rc_devices);
 	for (int c = 0; c < ESB_NCHAN; c++) {
 		out->floor_dbfs[c] = (float)pwr_to_dbfs((double)esb_detect_floor(p->det, c));
 		out->ch_bursts[c] = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
@@ -1687,6 +1688,20 @@ int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap)
 	cal = p->aoa_cal;
 	pthread_mutex_unlock(&p->meta_lock);
 	return esb_track_json_aoa(p->trk, &cal, dst, cap, now_ns);
+}
+
+int esb_pipe_rc_json(struct esb_pipe *p, char *dst, size_t cap)
+{
+	if (!p || !p->trk) {
+		struct esb_sb sb;
+
+		esb_sb_init(&sb, dst, cap);
+		esb_sb_puts(&sb, "[]");
+		return (int)sb.len;
+	}
+	uint64_t now_ns = p->view.final ? 0 : esb_pipe_time_ns(p, esb_pipe_newest(p));
+
+	return esb_track_rc_json(p->trk, dst, cap, now_ns);
 }
 
 void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal)
