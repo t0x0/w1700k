@@ -164,10 +164,18 @@ class W1700KTuiApp(App[None]):
     }
     .tab-controls {
         height: auto;
-        max-height: 62%;
+        max-height: 56%;
         width: 100%;
         overflow-x: hidden;
         margin-bottom: 0;
+    }
+    #ota-controls {
+        max-height: 54%;
+    }
+    .pinned-actions {
+        height: auto;
+        width: 100%;
+        margin: 0;
     }
     .tab-output {
         height: 1fr;
@@ -298,33 +306,6 @@ class W1700KTuiApp(App[None]):
         min-width: 0;
         width: auto;
         margin-right: 1;
-    }
-    StatusBanner {
-        border: none;
-        border-left: thick $panel;
-        padding: 0 1;
-        margin: 0;
-        height: auto;
-    }
-    StatusBanner.status-idle {
-        border: none;
-        border-left: thick $panel;
-    }
-    StatusBanner.status-running {
-        border: none;
-        border-left: thick $accent;
-    }
-    StatusBanner.status-ok {
-        border: none;
-        border-left: thick $success;
-    }
-    StatusBanner.status-warn {
-        border: none;
-        border-left: thick $warning;
-    }
-    StatusBanner.status-fail {
-        border: none;
-        border-left: thick $error;
     }
     RichLog {
         height: 1fr;
@@ -516,12 +497,12 @@ class W1700KTuiApp(App[None]):
                             yield Label('Preview only (dry-run)')
                     yield Static('', id='build-pkg-summary', classes='feedback-inline')
                     yield Static('', id='build-cmd-preview', classes='cmd-preview')
-                    with Horizontal(classes='action-bar'):
-                        yield Button('Run Build', variant='success', compact=True, id='btn-build-run')
-                        yield Button('Cancel', variant='error', compact=True, id='btn-build-cancel', disabled=True)
-                        yield Button('Next: OTA Deploy →', variant='primary', compact=True, id='btn-build-next-ota')
+                with Horizontal(id='build-actions', classes='action-bar'):
+                    yield Button('Run Build', variant='success', compact=True, id='btn-build-run')
+                    yield Button('Cancel', variant='error', compact=True, id='btn-build-cancel', disabled=True)
+                    yield Button('Next: OTA Deploy →', variant='primary', compact=True, id='btn-build-next-ota')
                 with Vertical(id='build-output', classes='tab-output'):
-                    yield StatusBanner('Ready — configure build options and press Run Build.', id='build-banner')
+                    yield StatusBanner('Ready — configure options and press Run Build.', id='build-banner')
                     yield RichLog(id='build-log', highlight=True, markup=False, wrap=True)
 
             # 3. OTA DEPLOY TAB
@@ -570,6 +551,7 @@ class W1700KTuiApp(App[None]):
                             yield Label('Preview only (dry-run)')
                     yield Static('', id='ota-prune-warn', classes='prune-warn')
                     yield Static('', id='ota-cmd-preview', classes='cmd-preview')
+                with Vertical(id='ota-actions', classes='pinned-actions'):
                     with Horizontal(classes='action-bar'):
                         yield Button('Pack SquashFS', variant='primary', compact=True, id='btn-ota-pack')
                         yield Button('Push OTA', variant='warning', compact=True, id='btn-ota-push')
@@ -581,7 +563,7 @@ class W1700KTuiApp(App[None]):
                         yield Button('Refresh Gates', variant='default', compact=True, id='btn-ota-refresh')
                 with Vertical(id='ota-output', classes='tab-output'):
                     yield StatusBanner(
-                        'Ready — strictly delegates to `uv run tools/sandbox_deploy.py`.',
+                        'Ready — delegates to uv run tools/sandbox_deploy.py.',
                         id='ota-banner',
                     )
                     yield RichLog(id='ota-log', highlight=True, markup=False, wrap=True)
@@ -723,12 +705,12 @@ class W1700KTuiApp(App[None]):
                             yield Switch(value=True, id='serial-dry-run')
                             yield Label('Preview only (dry-run)')
                     yield Static('', id='serial-cmd-preview', classes='cmd-preview')
-                    with Horizontal(classes='action-bar'):
-                        yield Button('Run Serial Op', variant='warning', compact=True, id='btn-serial-run')
-                        yield Button('Cancel', variant='error', compact=True, id='btn-serial-cancel', disabled=True)
+                with Horizontal(id='serial-actions', classes='action-bar'):
+                    yield Button('Run Serial Op', variant='warning', compact=True, id='btn-serial-run')
+                    yield Button('Cancel', variant='error', compact=True, id='btn-serial-cancel', disabled=True)
                 with Vertical(id='serial-output', classes='tab-output'):
                     yield StatusBanner(
-                        'Ready — Dry-run is enabled by default; live runs require confirmation.',
+                        'Ready — Dry-run ON by default; live runs require confirmation.',
                         id='serial-banner',
                     )
                     yield RichLog(id='serial-log', highlight=True, markup=False, wrap=True)
@@ -759,7 +741,7 @@ class W1700KTuiApp(App[None]):
     def _apply_responsive_classes(self, width: int) -> None:
         if not self.screen_stack:
             return
-        self.screen.set_class(width < 110, 'compact')
+        self.screen.set_class(width < 118, 'compact')
         self.screen.set_class(width < 78, 'narrow')
 
     def _compute_pkg_row_width(self, screen_width: int | None = None) -> int:
@@ -787,18 +769,19 @@ class W1700KTuiApp(App[None]):
             if self.focused is not None and pane in self.focused.ancestors_with_self:
                 return
             self.screen.scroll_y = 0
+            target = None
             if tab_id == 'tab-packages':
-                self.query_one('#pkg-list', PackageSelectionList).focus()
+                target = self.query_one('#pkg-list', PackageSelectionList)
             elif tab_id == 'tab-build':
-                self.query_one('#build-mode-select', Select).focus()
+                target = self.query_one('#build-mode-select', Select)
             elif tab_id == 'tab-ota':
                 pack_btn = self.query_one('#btn-ota-pack', Button)
-                if not pack_btn.disabled:
-                    pack_btn.focus()
-                else:
-                    self.query_one('#ota-host', Input).focus()
+                target = pack_btn if not pack_btn.disabled else self.query_one('#ota-host', Input)
             elif tab_id == 'tab-serial':
-                self.query_one('#serial-tool-select', Select).focus()
+                target = self.query_one('#serial-tool-select', Select)
+            if target is not None:
+                target.focus()
+                target.scroll_visible(animate=False)
         except Exception:
             pass
 

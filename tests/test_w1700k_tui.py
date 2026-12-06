@@ -39,7 +39,8 @@ from tools.tui.runner import AsyncCommandRunner, RunResult  # noqa: E402
 
 try:
     import textual  # noqa: F401
-    from textual.widgets import Button, Footer, Input, ProgressBar, RichLog, Select, SelectionList, Static, Switch, TabbedContent, Tabs
+    from textual.containers import VerticalScroll
+    from textual.widgets import Button, Footer, Input, Label, ProgressBar, RichLog, Select, SelectionList, Static, Switch, TabbedContent, Tabs
     from textual.widgets._progress_bar import Bar as ProgressBarInner
     from tools.tui.app import W1700KTuiApp
     from tools.tui.commands import SafetyGateStatus
@@ -1666,6 +1667,73 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press('4')
             await pilot.pause()
             self.assertIn('0 USB UARTs', app.query_one('#serial-port-hint', Static).render_line(0).text)
+
+    async def test_pinned_action_buttons_single_row_banner_and_110col_switch_labels(self):
+        """Regression for reviewer-24 #475: pinned on-screen action buttons, height-1 StatusBanner, and unclipped 110-col switch labels."""
+        def _assert_onscreen(widget, screen_w: int, screen_h: int, ctx: str) -> None:
+            reg = widget.region
+            self.assertGreaterEqual(reg.y, 0, f'{ctx}: clipped top {reg}')
+            self.assertLessEqual(reg.bottom, screen_h - 1, f'{ctx}: clipped bottom {reg} vs h={screen_h}')
+            self.assertGreaterEqual(reg.x, 0, f'{ctx}: clipped left {reg}')
+            self.assertLessEqual(reg.right, screen_w, f'{ctx}: clipped right {reg} vs w={screen_w}')
+            for anc in widget.ancestors:
+                if isinstance(anc, VerticalScroll):
+                    areg = anc.region
+                    self.assertGreaterEqual(reg.y, areg.y, f'{ctx}: clipped above {anc.id} {areg}')
+                    self.assertLessEqual(reg.bottom, areg.bottom, f'{ctx}: clipped below {anc.id} {areg}')
+
+        for size in ((80, 24), (100, 30), (120, 36), (160, 45)):
+            app = W1700KTuiApp(root=ROOT, serial_ports_override=[('/dev/ttyUSB0', 'FT232R', True)])
+            async with app.run_test(size=size) as pilot:
+                await pilot.pause()
+
+                # Build: pinned actions & 1-row StatusBanner
+                await pilot.press('2')
+                await pilot.pause()
+                for bid in ('#btn-build-run', '#btn-build-cancel', '#btn-build-next-ota'):
+                    _assert_onscreen(app.query_one(bid, Button), *size, f'{size} build {bid}')
+                self.assertEqual(app.query_one('#build-banner', StatusBanner).region.height, 1)
+
+                # OTA: focused #btn-ota-pack + all 7 OTA action buttons visibly on-screen & 1-row StatusBanner
+                await pilot.press('3')
+                await pilot.pause()
+                pack_btn = app.query_one('#btn-ota-pack', Button)
+                self.assertIs(app.focused, pack_btn)
+                for bid in (
+                    '#btn-ota-pack', '#btn-ota-push', '#btn-ota-all', '#btn-ota-cancel',
+                    '#btn-ota-verify', '#btn-ota-confirm', '#btn-ota-refresh',
+                ):
+                    _assert_onscreen(app.query_one(bid, Button), *size, f'{size} ota {bid}')
+                self.assertEqual(app.query_one('#ota-banner', StatusBanner).region.height, 1)
+
+                # Serial (flash & install): pinned action buttons & 1-row StatusBanner
+                await pilot.press('4')
+                await pilot.pause()
+                for mode in ('flash', 'install'):
+                    app.query_one('#serial-tool-select', Select).value = mode
+                    await pilot.pause()
+                    for bid in ('#btn-serial-run', '#btn-serial-cancel'):
+                        _assert_onscreen(app.query_one(bid, Button), *size, f'{size} serial/{mode} {bid}')
+                    self.assertEqual(app.query_one('#serial-banner', StatusBanner).region.height, 1)
+
+        # Zero switch label wrapping/clipping at breakpoint widths 110 & 118 (Serial install & OTA)
+        for size in ((110, 32), (118, 32)):
+            app = W1700KTuiApp(root=ROOT, serial_ports_override=[])
+            async with app.run_test(size=size) as pilot:
+                await pilot.press('3')
+                await pilot.pause()
+                for pair in app.query('#tab-ota .switch-pair'):
+                    if pair.display:
+                        lbl = pair.query_one(Label)
+                        self.assertEqual(lbl.render_line(0).text.strip(), str(lbl.render()).strip())
+
+                await pilot.press('4')
+                app.query_one('#serial-tool-select', Select).value = 'install'
+                await pilot.pause()
+                for pair in app.query('#tab-serial .switch-pair'):
+                    if pair.display:
+                        lbl = pair.query_one(Label)
+                        self.assertEqual(lbl.render_line(0).text.strip(), str(lbl.render()).strip())
 
 
 class AsyncRunnerCancellationTest(unittest.IsolatedAsyncioTestCase):

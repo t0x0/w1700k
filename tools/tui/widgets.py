@@ -474,30 +474,36 @@ class StatusBanner(Static):
         height: auto;
         padding: 0 1;
         margin: 0;
-        border: solid $panel;
+        border: none;
+        border-left: thick $panel;
         background: $surface;
     }
     StatusBanner.status-idle {
-        border: solid $panel;
+        border: none;
+        border-left: thick $panel;
         color: $text-muted;
     }
     StatusBanner.status-running {
-        border: solid $accent;
+        border: none;
+        border-left: thick $accent;
         color: $accent;
         text-style: bold;
     }
     StatusBanner.status-ok {
-        border: solid $success;
+        border: none;
+        border-left: thick $success;
         color: $success;
         text-style: bold;
     }
     StatusBanner.status-warn {
-        border: solid $warning;
+        border: none;
+        border-left: thick $warning;
         color: $warning;
         text-style: bold;
     }
     StatusBanner.status-fail {
-        border: solid $error;
+        border: none;
+        border-left: thick $error;
         color: $error;
         text-style: bold;
     }
