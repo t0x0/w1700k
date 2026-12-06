@@ -84,7 +84,7 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 
 | Service | Endpoint / Port | Unit CLI | Description |
 | --- | --- | --- | --- |
-| **Control Hub** | `http://w1700k.local/` or `http://10.77.0.1/` | `w1700k-hub` | Service launcher, Fleet Mesh panel, `/work/captures/` RAM burst recorder (512 MiB cap, zero NAND wear), single-origin `/svc/<id>/` & `/peer/<id>/` reverse proxy, network pill, 5 s CPU meter, GPS & EFR32 BLE controls, and radio release (`Stop All`) |
+| **Control Hub** | `http://w1700k.local/` or `http://10.77.0.1/` | `w1700k-hub` | Service launcher, **Patrol Mode** single-radio mission scheduler with sticky dwell (`counter-uas`, `ism-audit`, `full-sweep`), Fleet Mesh panel, `/work/captures/` RAM burst recorder (512 MiB cap, zero NAND wear), single-origin `/svc/<id>/` & `/peer/<id>/` reverse proxy, network pill, 5 s CPU meter, GPS & EFR32 BLE controls, and radio release (`Stop All`) |
 | **Network Supervisor** | `mDNS :5353`, `LLMNR :5355`, `/run/w1700k-net/state.json` | `w1700k-netd` | DHCP-client-first + ARP-guarded static/`udhcpd` fallback on `eth1`/`eth2`/`lan3`/`lan4`, Rogue-DHCP Sentinel, and floating `w1700k.local` / `w1700k` discovery |
 | **Multi-Unit Mesh** | `UDP 239.77.0.1:57030`, `127.0.0.1:57024`, `/run/w1700k-mesh/` | `w1700k-mesh` | Zero-config LAN discovery, HMAC-SHA256 pairing & replay protection, deterministic leader election (`leader.state` -> `w1700k.local` failover), and RF role partitioning |
 | **802.11 Wi-Fi Sniffer** | `TCP@10.77.0.1:57012` | `w1700k-sniffer` | Active at boot; simultaneous 2.4 GHz wideband IQ (Ch 1–13) + 5/6 GHz HW MAC sweep pcapng stream (PPI/radiotap + GPS) |

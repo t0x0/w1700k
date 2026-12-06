@@ -43,6 +43,7 @@
 
 #include "captures.h"
 #include "hub_proxy.h"
+#include "patrol.h"
 
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
@@ -102,6 +103,7 @@ struct hub_cfg {
 	const char *efr32_script;
 	const char *captures_dir;
 	uint64_t captures_limit_bytes;
+	const char *missions_file;
 	struct service_cfg svcs[NUM_SERVICES];
 };
 
@@ -143,6 +145,7 @@ struct action_job {
 	int is_all;
 	int is_gps;
 	int is_efr32;		/* 1 when running w1700k-efr32 on|off [--keep] */
+	int is_patrol;		/* 1 when driven asynchronously by Patrol Mode */
 	int svc_idx;		/* single service index, or current index in all-stop */
 	const char *cmd;	/* "start", "stop", "on", or "off" */
 	const char *arg2;	/* optional second arg (e.g. "--keep" for w1700k-gps) */
@@ -194,6 +197,10 @@ struct hub_server {
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
 	struct hub_capture_mgr captures;
+	struct patrol_mgr patrol;
+	struct patrol_step_plan patrol_plan;
+	int patrol_primary_ok;
+	char patrol_primary_err[128];
 	uint64_t requests;
 	char *radio_buf;
 	char *svc_buf;
@@ -857,18 +864,25 @@ static void job_append_agg(struct action_job *j, const char *svc_id, const char 
 	j->agg_used = sb.len;
 }
 
+static void hub_patrol_on_job_done(struct hub_server *h, int rc, const char *err_text);
+
 static void job_finish(struct hub_server *h)
 {
 	struct action_job *j = &h->job;
 	int cidx = j->client_idx;
+	int was_patrol = j->is_patrol;
+	int rc = j->any_fail;
 
 	j->active = 0;
+	if (was_patrol) {
+		hub_patrol_on_job_done(h, rc, j->step_out);
+		return;
+	}
 	if (cidx < 0 || cidx >= HTTP_CLIENTS_MAX || h->clients[cidx].fd < 0)
 		return;
 
 	char *resp = h->aux_buf;
 	struct sb sb;
-	int rc = j->any_fail;
 	const char *svc_name = j->is_gps ? "gps" : (j->is_efr32 ? "efr32" : (j->is_all ? "all" : h->cfg.svcs[j->svc_idx].id));
 	const char *out_text = j->is_all ? j->agg_out : j->step_out;
 
@@ -1734,12 +1748,51 @@ static int parse_headers(const char *req, const char *hdr_end, size_t *out_len)
 	return 0;
 }
 
+static int find_svc_idx(const struct hub_server *h, const char *id)
+{
+	if (!h || !id || !id[0])
+		return -1;
+	for (int i = 0; i < NUM_SERVICES; i++) {
+		if (strcmp(id, h->cfg.svcs[i].id) == 0)
+			return i;
+	}
+	return -1;
+}
+
+static int svc_is_radio_owner(int idx)
+{
+	if (idx < 0 || idx >= NUM_SERVICES)
+		return 0;
+	return idx != SVC_SIGWATCH && idx != SVC_GPSVIEW && idx != SVC_ESB_VIDEO;
+}
+
+static void hub_patrol_manual_override(struct hub_server *h, const char *svc, const char *action)
+{
+	if (!h || h->patrol.state == PATROL_IDLE)
+		return;
+	char detail[96];
+
+	snprintf(detail, sizeof(detail), "manual action: %s %s",
+		 svc ? svc : "?", action ? action : "?");
+	patrol_stop(&h->patrol, now_ms(), PATROL_REASON_MANUAL_STOP, detail);
+	memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
+}
+
 static void handle_action(struct hub_server *h, int cidx, const char *body)
 {
 	struct http_client *c = &h->clients[cidx];
 	char svc[32] = "", action[32] = "";
 
 	if (h->job.active) {
+		/* If a patrol transition is currently in flight and the operator targets a radio service,
+		 * immediately cancel Patrol Mode so the operator's retry never fights Patrol. */
+		if (h->job.is_patrol && json_get_str(body, "service", svc, sizeof(svc)) &&
+		    json_get_str(body, "action", action, sizeof(action))) {
+			int ridx = find_svc_idx(h, svc);
+
+			if (strcmp(svc, "all") == 0 || svc_is_radio_owner(ridx))
+				hub_patrol_manual_override(h, svc, action);
+		}
 		const char *err = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
 
 		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
@@ -1821,6 +1874,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 			return;
 		}
+		hub_patrol_manual_override(h, "all", "stop");
 		memset(&h->job, 0, sizeof(h->job));
 		h->job.active = 1;
 		h->job.client_idx = cidx;
@@ -1911,6 +1965,9 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 			return;
 		}
 	}
+
+	if (svc_is_radio_owner(idx))
+		hub_patrol_manual_override(h, svc, action);
 
 	memset(&h->job, 0, sizeof(h->job));
 	h->job.active = 1;
@@ -2473,6 +2530,339 @@ static int try_handle_captures(struct hub_server *h, struct http_client *c,
 	return 0;
 }
 
+/* ---- Single-Radio Patrol Mode scheduler wiring & REST API (T1-08) ---------------------------- */
+
+static int hub_patrol_is_installed(const char *svc_id, void *ctx)
+{
+	const struct hub_server *h = (const struct hub_server *)ctx;
+	int idx = find_svc_idx(h, svc_id);
+
+	if (idx < 0 || !h->cfg.svcs[idx].script)
+		return 0;
+	return access(h->cfg.svcs[idx].script, X_OK) == 0 ? 1 : 0;
+}
+
+static void hub_patrol_queue_plan(struct hub_server *h, const struct patrol_step_plan *plan)
+{
+	if (!plan || plan->count <= 0) {
+		memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
+		return;
+	}
+	h->patrol_plan = *plan;
+	h->patrol_plan.cur = 0;
+	h->patrol_primary_ok = 1;
+	h->patrol_primary_err[0] = '\0';
+}
+
+static void hub_patrol_spawn_next(struct hub_server *h)
+{
+	while (!h->job.active && h->patrol_plan.cur < h->patrol_plan.count) {
+		const struct patrol_plan_step *step = &h->patrol_plan.steps[h->patrol_plan.cur];
+		int idx = find_svc_idx(h, step->service);
+
+		if (idx < 0) {
+			if (step->is_primary) {
+				h->patrol_primary_ok = 0;
+				snprintf(h->patrol_primary_err, sizeof(h->patrol_primary_err),
+					 "unknown service %s", step->service);
+			}
+			h->patrol_plan.cur++;
+			continue;
+		}
+		memset(&h->job, 0, sizeof(h->job));
+		h->job.active = 1;
+		h->job.client_idx = -1;
+		h->job.is_patrol = 1;
+		h->job.svc_idx = idx;
+		h->job.cmd = (strcmp(step->cmd, "stop") == 0) ? "stop" : "start";
+		h->job.pid = -1;
+		h->job.pipe_fd = -1;
+		job_spawn_step(h);
+		return;
+	}
+	if (!h->job.active && h->patrol_plan.count > 0 && h->patrol_plan.cur >= h->patrol_plan.count) {
+		struct patrol_step_plan retry;
+
+		memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
+		if (patrol_on_transition_done(&h->patrol, now_ms(), h->patrol_primary_ok,
+					      h->patrol_primary_err, &retry))
+			hub_patrol_queue_plan(h, &retry);
+	}
+}
+
+static void hub_patrol_on_job_done(struct hub_server *h, int rc, const char *err_text)
+{
+	if (h->patrol.state != PATROL_TRANSITIONING || h->patrol_plan.count <= 0 ||
+	    h->patrol_plan.cur >= h->patrol_plan.count) {
+		memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
+		return;
+	}
+	const struct patrol_plan_step *step = &h->patrol_plan.steps[h->patrol_plan.cur];
+
+	if (rc != 0) {
+		if (step->is_primary) {
+			h->patrol_primary_ok = 0;
+			snprintf(h->patrol_primary_err, sizeof(h->patrol_primary_err), "%.127s",
+				 (err_text && err_text[0]) ? err_text : "start failed");
+		} else {
+			char msg[96];
+
+			snprintf(msg, sizeof(msg), "%s %s failed (rc=%d)", step->service, step->cmd, rc);
+			patrol_record_event(&h->patrol, now_ms(), h->patrol.slot_idx,
+					    step->service, PATROL_REASON_ERROR, msg);
+		}
+	}
+	h->patrol_plan.cur++;
+	if (h->patrol_plan.cur >= h->patrol_plan.count) {
+		struct patrol_step_plan retry;
+
+		memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
+		if (patrol_on_transition_done(&h->patrol, now_ms(), h->patrol_primary_ok,
+					      h->patrol_primary_err, &retry))
+			hub_patrol_queue_plan(h, &retry);
+	}
+}
+
+static void hub_patrol_step(struct hub_server *h, uint64_t now)
+{
+	if (h->patrol_plan.count > 0) {
+		if (!h->job.active)
+			hub_patrol_spawn_next(h);
+		return;
+	}
+	if (h->patrol.state != PATROL_ACTIVE || h->job.active)
+		return;
+	if (!patrol_needs_status_poll(&h->patrol, now))
+		return;
+
+	const struct patrol_slot *slot = &h->patrol.active_mission.slots[h->patrol.slot_idx];
+	int pidx = find_svc_idx(h, slot->service);
+	const char *primary_json = NULL;
+	const char *comp_json = NULL;
+
+	if (pidx >= 0 && h->svc_buf) {
+		char path[PATH_MAX];
+
+		if (snprintf(path, sizeof(path), "%s/status.json", h->cfg.svcs[pidx].run_dir) < (int)sizeof(path) &&
+		    read_json_object_file(path, h->svc_buf, SVC_JSON_MAX))
+			primary_json = h->svc_buf;
+	}
+	/* Companion status lookup for sticky dwell: sigwatch for sniffer, esb-video for esb. */
+	int cidx = -1;
+
+	if (strcmp(slot->service, "sniffer") == 0)
+		cidx = SVC_SIGWATCH;
+	else if (strcmp(slot->service, "esb") == 0)
+		cidx = SVC_ESB_VIDEO;
+	if (cidx >= 0 && h->aux_buf) {
+		char cpath[PATH_MAX];
+
+		if (snprintf(cpath, sizeof(cpath), "%s/status.json", h->cfg.svcs[cidx].run_dir) < (int)sizeof(cpath) &&
+		    read_json_object_file(cpath, h->aux_buf, 8192))
+			comp_json = h->aux_buf;
+	}
+
+	struct patrol_step_plan next_plan;
+
+	if (patrol_tick(&h->patrol, now, primary_json, comp_json, &next_plan)) {
+		hub_patrol_queue_plan(h, &next_plan);
+		hub_patrol_spawn_next(h);
+	}
+}
+
+static void handle_patrol_start(struct hub_server *h, struct http_client *c, const char *body)
+{
+	if (h->job.active) {
+		const char *err = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	char mission_id[40] = "";
+	char perr[160] = "";
+	struct patrol_step_plan plan;
+	int rc = -1;
+
+	if (json_find_val(body, "slots")) {
+		struct patrol_mission custom;
+
+		if (patrol_parse_custom_json(body, &custom, perr, sizeof(perr)) == 0)
+			rc = patrol_start_custom(&h->patrol, &custom, now_ms(), &plan, perr, sizeof(perr));
+	} else if (json_get_str(body, "mission", mission_id, sizeof(mission_id))) {
+		rc = patrol_start_mission(&h->patrol, mission_id, now_ms(), &plan, perr, sizeof(perr));
+	} else {
+		snprintf(perr, sizeof(perr), "expected JSON with mission id or custom slots array");
+	}
+
+	char resp[512];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	if (rc == 0) {
+		hub_patrol_queue_plan(h, &plan);
+		hub_patrol_spawn_next(h);
+		const char *cur_svc = (h->patrol.slot_idx >= 0 &&
+				       h->patrol.slot_idx < h->patrol.active_mission.slot_count)
+				      ? h->patrol.active_mission.slots[h->patrol.slot_idx].service : "";
+		sb_puts(&sb, "{\"ok\":true,\"active\":true,\"mission_id\":");
+		sb_put_json_str(&sb, h->patrol.active_mission.id);
+		sb_puts(&sb, ",\"mission_name\":");
+		sb_put_json_str(&sb, h->patrol.active_mission.name);
+		sb_printf(&sb, ",\"slot_index\":%d,\"current_service\":", h->patrol.slot_idx);
+		sb_put_json_str(&sb, cur_svc);
+		sb_puts(&sb, "}\n");
+		set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+	} else {
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, perr[0] ? perr : "patrol start failed");
+		sb_puts(&sb, "}\n");
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+	}
+}
+
+static void handle_patrol_stop(struct hub_server *h, struct http_client *c, const char *body)
+{
+	int stop_current = 0;
+
+	if (body && body[0])
+		json_get_bool(body, "stop_current", &stop_current);
+
+	char prev_svc[16] = "";
+
+	if (h->patrol.active_radio_svc[0])
+		snprintf(prev_svc, sizeof(prev_svc), "%s", h->patrol.active_radio_svc);
+
+	int stopped = patrol_stop(&h->patrol, now_ms(), PATROL_REASON_MANUAL_STOP, "operator stopped patrol");
+
+	memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
+
+	if (stopped && stop_current && prev_svc[0] && !h->job.active) {
+		int idx = find_svc_idx(h, prev_svc);
+
+		if (idx >= 0) {
+			memset(&h->job, 0, sizeof(h->job));
+			h->job.active = 1;
+			h->job.client_idx = -1;
+			h->job.is_patrol = 1;
+			h->job.svc_idx = idx;
+			h->job.cmd = "stop";
+			h->job.pid = -1;
+			h->job.pipe_fd = -1;
+			job_spawn_step(h);
+		}
+	}
+
+	char resp[192];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	sb_printf(&sb, "{\"ok\":true,\"stopped\":%s,\"active\":false}\n", stopped ? "true" : "false");
+	set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+}
+
+static void handle_patrol_next(struct hub_server *h, struct http_client *c)
+{
+	if (h->job.active || h->patrol.state != PATROL_ACTIVE) {
+		const char *err = h->job.active
+				  ? "{\"ok\":false,\"error\":\"control action or transition already in progress\"}\n"
+				  : "{\"ok\":false,\"error\":\"patrol is not active\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	char perr[160] = "";
+	struct patrol_step_plan plan;
+
+	if (patrol_next(&h->patrol, now_ms(), &plan, perr, sizeof(perr)) != 0) {
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, perr[0] ? perr : "cannot advance patrol slot");
+		sb_puts(&sb, "}\n");
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return;
+	}
+	hub_patrol_queue_plan(h, &plan);
+	hub_patrol_spawn_next(h);
+
+	const char *cur_svc = (h->patrol.slot_idx >= 0 &&
+			       h->patrol.slot_idx < h->patrol.active_mission.slot_count)
+			      ? h->patrol.active_mission.slots[h->patrol.slot_idx].service : "";
+	char resp[256];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	sb_printf(&sb, "{\"ok\":true,\"slot_index\":%d,\"cycle\":%u,\"current_service\":",
+		  h->patrol.slot_idx, h->patrol.cycle);
+	sb_put_json_str(&sb, cur_svc);
+	sb_puts(&sb, "}\n");
+	set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+}
+
+static int try_handle_patrol(struct hub_server *h, struct http_client *c,
+			     const char *method, const char *path, const char *body)
+{
+	if (strcmp(path, "/api/patrol") == 0) {
+		if (strcmp(method, "GET") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		size_t blen = h->resp_buf ? patrol_build_json(&h->patrol, now_ms(),
+							      h->resp_buf, RESP_BUF_MAX) : 0;
+
+		if (blen > 0) {
+			set_response(c, 200, "OK", "application/json",
+				     (const uint8_t *)h->resp_buf, blen);
+		} else {
+			const char *err = "{\"error\":\"patrol payload overflow\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)err, strlen(err));
+		}
+		return 1;
+	}
+	if (strcmp(path, "/api/patrol/start") == 0) {
+		if (strcmp(method, "POST") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		handle_patrol_start(h, c, body);
+		return 1;
+	}
+	if (strcmp(path, "/api/patrol/stop") == 0) {
+		if (strcmp(method, "POST") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		handle_patrol_stop(h, c, body);
+		return 1;
+	}
+	if (strcmp(path, "/api/patrol/next") == 0) {
+		if (strcmp(method, "POST") != 0) {
+			const char *err = "{\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
+		handle_patrol_next(h, c);
+		return 1;
+	}
+	return 0;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -2563,6 +2953,9 @@ static void handle_request(struct hub_server *h, int cidx)
 	}
 
 	if (try_handle_captures(h, c, method, path, hdr_end + 4))
+		return;
+
+	if (try_handle_patrol(h, c, method, path, hdr_end + 4))
 		return;
 
 	const char *nf = "{\"error\":\"not found\"}\n";
@@ -2905,7 +3298,8 @@ static int usage(void)
 		"       [--fpv-script PATH] [--fpv-run DIR] [--fpv-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
-		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n");
+		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
+		"       [--missions FILE]\n");
 	return 2;
 }
 
@@ -3078,6 +3472,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 				return -1;
 			}
 			c->captures_limit_bytes = (uint64_t)nb;
+		} else if (!strcmp(a, "--missions")) {
+			c->missions_file = v;
 		} else {
 			say("unknown option: %s", a);
 			return -1;
@@ -3108,6 +3504,7 @@ int main(int argc, char **argv)
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.captures_dir = HUB_CAP_DEFAULT_DIR,
 		.captures_limit_bytes = HUB_CAP_HARD_MAX_BYTES,
+		.missions_file = PATROL_DEFAULT_MISSIONS_FILE,
 		.svcs = {
 			[SVC_SNIFFER] = {
 				.id = "sniffer",
@@ -3269,6 +3666,9 @@ int main(int argc, char **argv)
 
 		hub_cap_init(&h->captures, h->cfg.captures_dir, h->cfg.captures_limit_bytes, &cports);
 	}
+	patrol_init(&h->patrol, hub_patrol_is_installed, h);
+	if (h->cfg.missions_file && h->cfg.missions_file[0])
+		(void)patrol_load_missions_file(&h->patrol, h->cfg.missions_file);
 	h->radio_buf = malloc(16384);
 	h->svc_buf = malloc(SVC_JSON_MAX);
 	h->resp_buf = malloc(RESP_BUF_MAX);
@@ -3313,6 +3713,7 @@ int main(int argc, char **argv)
 		}
 		if (h->job.active)
 			job_step(h, now);
+		hub_patrol_step(h, now);
 		hub_cap_step(&h->captures, now, &cap_ev, &cap_gps_ev);
 		if (h->listener >= 0)
 			fds[n++] = (struct pollfd){ .fd = h->listener, .events = POLLIN };

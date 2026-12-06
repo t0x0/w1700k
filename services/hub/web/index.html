@@ -82,6 +82,12 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .cap-table th{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
 .cap-table td.num{white-space:nowrap}
 .cap-table td.acts{display:flex;gap:6px;flex-wrap:wrap}
+.patrol-slots{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.patrol-slot{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:12px;border:1px solid var(--bd);background:#0b0f14;font-size:11.5px;color:var(--dim)}
+.patrol-slot.cur{border-color:var(--ok);color:var(--ok);font-weight:600}
+.patrol-slot.sticky{border-color:var(--warn);color:var(--warn);font-weight:600}
+.patrol-slot.missing{opacity:.5;text-decoration:line-through}
+.patrol-log-wrap{max-height:170px;overflow-y:auto;border:1px solid #21262d;border-radius:6px;background:#0b0f14}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -99,6 +105,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <span id="hub-ble" class="pill dim">BLE: —</span>
     <span id="hub-net" class="pill dim" title="Active network interfaces and mDNS hostname">NET: —</span>
     <span id="hub-mesh" class="pill dim" title="Multi-unit cluster mesh status">MESH: —</span>
+    <span id="hub-patrol" class="pill dim" title="Single-Radio Patrol Mode scheduler">PATROL: idle</span>
   </div>
   <div class="brand">
     <button id="btn-refresh">Refresh</button>
@@ -142,6 +149,34 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <div id="pair-token-box" class="token-box">
       <code id="pair-token-txt"></code>
       <button type="button" id="btn-pair-copy">Copy Token</button>
+    </div>
+  </section>
+  <section id="patrol-panel" class="fleet-panel">
+    <div class="fleet-head">
+      <div class="fleet-meta">
+        <strong>Patrol Mode</strong>
+        <span id="patrol-state-pill" class="pill dim">Idle</span>
+        <span id="patrol-slot-pill" class="pill dim" style="display:none"></span>
+        <span id="patrol-sticky-pill" class="pill warn" style="display:none"></span>
+      </div>
+      <span id="patrol-desc" class="dim" style="font-size:11.5px">Time-sliced single-radio sweeps with sticky dwell on active targets (GPS &amp; BLE stay running).</span>
+    </div>
+    <div class="cap-form">
+      <label>Mission Profile
+        <select id="patrol-mission" style="min-width:220px"></select>
+      </label>
+      <button type="button" id="btn-patrol-start" class="primary">Start Patrol</button>
+      <button type="button" id="btn-patrol-next" disabled>Next Slot</button>
+      <button type="button" id="btn-patrol-stop" class="danger" disabled>Stop Patrol</button>
+    </div>
+    <div id="patrol-slots" class="patrol-slots"></div>
+    <div id="patrol-log-wrap" class="patrol-log-wrap" style="display:none">
+      <table class="cap-table">
+        <thead>
+          <tr><th>#</th><th>Time (UTC)</th><th>Service</th><th>Event</th><th>Detail</th></tr>
+        </thead>
+        <tbody id="patrol-tbody"></tbody>
+      </table>
     </div>
   </section>
   <section id="captures-panel" class="fleet-panel">
@@ -1473,13 +1508,229 @@ if ($('btn-cap-stop')) {
   });
 }
 
+let patrolData = null;
+let patrolSelectedMission = '';
+
+function patrolReasonClass(reason) {
+  if (reason === 'sticky_extend') return 'pill warn';
+  if (reason === 'scheduled' || reason === 'sticky_release') return 'pill ok';
+  if (reason === 'error') return 'pill bad';
+  return 'pill dim';
+}
+
+function renderPatrolSlots(slots, activeSlotIdx, stickyActive) {
+  const wrap = $('patrol-slots');
+  if (!wrap) return;
+  wrap.textContent = '';
+  if (!Array.isArray(slots) || slots.length === 0) return;
+  slots.forEach((s, idx) => {
+    const chip = document.createElement('span');
+    let cls = 'patrol-slot';
+    if (s.installed === false) cls += ' missing';
+    else if (idx === activeSlotIdx) cls += (stickyActive ? ' sticky' : ' cur');
+    chip.className = cls;
+    const comp = s.companion ? ('+' + s.companion) : '';
+    const miss = s.installed === false ? ' [missing]' : '';
+    const st = s.sticky_max_s > 0 ? (' · +' + s.sticky_max_s + 's sticky') : '';
+    chip.textContent = (idx + 1) + '. ' + s.service + comp + ' (' + s.dwell_s + 's' + st + ')' + miss;
+    wrap.appendChild(chip);
+  });
+}
+
+function renderPatrol(p) {
+  if (!p) return;
+  patrolData = p;
+  const hdrPill = $('hub-patrol');
+  const stPill = $('patrol-state-pill');
+  const slPill = $('patrol-slot-pill');
+  const skPill = $('patrol-sticky-pill');
+  const descEl = $('patrol-desc');
+  const sel = $('patrol-mission');
+  const startBtn = $('btn-patrol-start');
+  const nextBtn = $('btn-patrol-next');
+  const stopBtn = $('btn-patrol-stop');
+
+  const missions = Array.isArray(p.missions) ? p.missions : [];
+  if (sel && document.activeElement !== sel) {
+    const wantVal = patrolSelectedMission || (p.active && p.mission_id ? p.mission_id : (missions[0] ? missions[0].id : ''));
+    const curIds = Array.from(sel.options).map(o => o.value).join(',');
+    const newIds = missions.map(m => m.id).join(',');
+    if (curIds !== newIds) {
+      sel.textContent = '';
+      for (const m of missions) {
+        const opt = document.createElement('option');
+        opt.value = String(m.id || '');
+        opt.textContent = String(m.name || m.id || '');
+        sel.appendChild(opt);
+      }
+    }
+    if (wantVal && missions.some(m => m.id === wantVal)) {
+      sel.value = wantVal;
+      patrolSelectedMission = wantVal;
+    }
+  }
+
+  if (p.active) {
+    const label = (p.mission_name || p.mission_id || 'patrol') + ' · cycle ' + (p.cycle || 1);
+    if (hdrPill) {
+      hdrPill.textContent = p.sticky_active
+        ? ('PATROL: ' + (p.current_service || '?') + ' STICKY +' + (p.sticky_extended_s || 0) + 's')
+        : ('PATROL: ' + (p.current_service || '?') + ' (' + (p.remaining_dwell_s ?? 0) + 's)');
+      hdrPill.className = p.sticky_active ? 'pill warn' : 'pill ok';
+    }
+    if (stPill) {
+      stPill.textContent = (p.state === 'transitioning' ? 'Switching · ' : 'Active · ') + label;
+      stPill.className = p.state === 'transitioning' ? 'pill warn' : 'pill ok';
+    }
+    if (slPill) {
+      slPill.style.display = 'inline-flex';
+      const comp = p.current_companion ? (' + ' + p.current_companion) : '';
+      slPill.textContent = 'Slot ' + ((p.slot_index ?? 0) + 1) + '/' + (p.slot_count || 1) + ': ' +
+        (p.current_service || '?') + comp + ' · ' + (p.remaining_dwell_s ?? 0) + 's left';
+      slPill.className = 'pill ok';
+    }
+    if (skPill) {
+      if (p.sticky_active) {
+        skPill.style.display = 'inline-flex';
+        skPill.textContent = 'STICKY +' + (p.sticky_extended_s || 0) + 's/' + (p.sticky_max_s || 0) + 's' +
+          (p.sticky_detail ? (' · ' + p.sticky_detail) : '');
+      } else {
+        skPill.style.display = 'none';
+      }
+    }
+    if (startBtn) startBtn.disabled = false;
+    if (nextBtn) nextBtn.disabled = p.state !== 'active';
+    if (stopBtn) stopBtn.disabled = false;
+    renderPatrolSlots(p.active_slots || [], p.slot_index, !!p.sticky_active);
+  } else {
+    if (hdrPill) { hdrPill.textContent = 'PATROL: idle'; hdrPill.className = 'pill dim'; }
+    if (stPill) { stPill.textContent = 'Idle'; stPill.className = 'pill dim'; }
+    if (slPill) slPill.style.display = 'none';
+    if (skPill) skPill.style.display = 'none';
+    if (startBtn) startBtn.disabled = missions.length === 0;
+    if (nextBtn) nextBtn.disabled = true;
+    if (stopBtn) stopBtn.disabled = true;
+    const chosen = missions.find(m => m.id === (sel ? sel.value : patrolSelectedMission)) || missions[0];
+    if (descEl && chosen && chosen.description) descEl.textContent = chosen.description;
+    renderPatrolSlots(chosen ? chosen.slots : [], -1, false);
+  }
+
+  const logWrap = $('patrol-log-wrap');
+  const tbody = $('patrol-tbody');
+  const evs = Array.isArray(p.timeline) ? p.timeline : [];
+  if (logWrap && tbody) {
+    tbody.textContent = '';
+    if (evs.length === 0) {
+      logWrap.style.display = 'none';
+    } else {
+      logWrap.style.display = 'block';
+      for (let i = evs.length - 1; i >= 0; i--) {
+        const ev = evs[i];
+        const tr = document.createElement('tr');
+        const tdSeq = document.createElement('td');
+        tdSeq.className = 'dim num';
+        tdSeq.textContent = '#' + String(ev.seq ?? '');
+        tr.appendChild(tdSeq);
+
+        const tdTs = document.createElement('td');
+        tdTs.className = 'dim num';
+        tdTs.textContent = ev.ts ? new Date(Number(ev.ts) * 1000).toISOString().slice(11, 19) + 'Z' : '—';
+        tr.appendChild(tdTs);
+
+        const tdSvc = document.createElement('td');
+        const code = document.createElement('code');
+        code.textContent = String(ev.service || '—');
+        tdSvc.appendChild(code);
+        tr.appendChild(tdSvc);
+
+        const tdReas = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = patrolReasonClass(ev.reason);
+        badge.textContent = String(ev.reason || '');
+        tdReas.appendChild(badge);
+        tr.appendChild(tdReas);
+
+        const tdDet = document.createElement('td');
+        tdDet.className = 'dim';
+        tdDet.textContent = String(ev.detail || '');
+        tr.appendChild(tdDet);
+        tbody.appendChild(tr);
+      }
+    }
+  }
+}
+
+if ($('patrol-mission')) {
+  $('patrol-mission').addEventListener('change', () => {
+    patrolSelectedMission = $('patrol-mission').value;
+    if (patrolData && !patrolData.active) renderPatrol(patrolData);
+  });
+}
+
+if ($('btn-patrol-start')) {
+  $('btn-patrol-start').addEventListener('click', async () => {
+    const mission = $('patrol-mission') ? $('patrol-mission').value : 'counter-uas';
+    try {
+      const r = await fetch('./api/patrol/start', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mission}),
+      });
+      const d = await r.json().catch(() => null);
+      if (r.ok && d && d.ok) {
+        showToast('Patrol started: ' + (d.mission_name || mission) + ' (' + (d.current_service || '') + ')', true);
+        poll();
+      } else {
+        showToast('Patrol start failed: ' + ((d && d.error) || ('HTTP ' + r.status)), false);
+      }
+    } catch (e) {
+      showToast('Patrol start failed: ' + e, false);
+    }
+  });
+}
+
+if ($('btn-patrol-next')) {
+  $('btn-patrol-next').addEventListener('click', async () => {
+    try {
+      const r = await fetch('./api/patrol/next', {method: 'POST'});
+      const d = await r.json().catch(() => null);
+      if (r.ok && d && d.ok) {
+        showToast('Advanced patrol to ' + (d.current_service || 'next slot'), true);
+        poll();
+      } else {
+        showToast('Patrol advance failed: ' + ((d && d.error) || ('HTTP ' + r.status)), false);
+      }
+    } catch (e) {
+      showToast('Patrol advance failed: ' + e, false);
+    }
+  });
+}
+
+if ($('btn-patrol-stop')) {
+  $('btn-patrol-stop').addEventListener('click', async () => {
+    try {
+      const r = await fetch('./api/patrol/stop', {method: 'POST'});
+      const d = await r.json().catch(() => null);
+      if (r.ok && d && d.ok) {
+        showToast('Patrol Mode stopped', true);
+        poll();
+      } else {
+        showToast('Patrol stop failed: ' + ((d && d.error) || ('HTTP ' + r.status)), false);
+      }
+    } catch (e) {
+      showToast('Patrol stop failed: ' + e, false);
+    }
+  });
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
   try {
-    const [r, cr] = await Promise.all([
+    const [r, cr, pr] = await Promise.all([
       fetch('./api/services', {cache: 'no-store'}),
       fetch('./api/captures', {cache: 'no-store'}).catch(() => null),
+      fetch('./api/patrol', {cache: 'no-store'}).catch(() => null),
     ]);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
@@ -1490,6 +1741,10 @@ async function poll() {
     if (cr && cr.ok) {
       const cap = await cr.json().catch(() => null);
       if (cap) renderCaptures(cap);
+    }
+    if (pr && pr.ok) {
+      const pat = await pr.json().catch(() => null);
+      if (pat) renderPatrol(pat);
     }
   } catch (e) {
     if (!failoverSince) failoverSince = Date.now();

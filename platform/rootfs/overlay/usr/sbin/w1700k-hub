@@ -24,6 +24,7 @@ DDC_CONF=${W1700K_DDC_CONF:-/etc/w1700k/ddc.conf}
 FPV_CONF=${W1700K_FPV_CONF:-/etc/w1700k/fpv.conf}
 TX_CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
 MESH_CONF=${W1700K_MESH_CONF:-/etc/w1700k/mesh.conf}
+MISSIONS_CONF=${W1700K_MISSIONS_CONF:-/etc/w1700k/missions.json}
 RUN=${W1700K_HUB_RUN:-/run/w1700k-hub}
 MESH_RUN=${W1700K_MESH_RUN:-/run/w1700k-mesh}
 STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
@@ -106,6 +107,7 @@ arguments() {
 	printf '%s\n' --listen "$listen" --port "$HUB_PORT" \
 		--state "$STATE" --status "$RUN/status.json" \
 		--mesh-state "$MESH_RUN/state.json" --mesh-port "$mesh_port" \
+		--missions "$MISSIONS_CONF" \
 		--sniffer-script "$SNIFFER" --sniffer-run "$SNIFFER_RUN" --sniffer-port "$sniffer_port" \
 		--sigwatch-script "$SIGWATCH" --sigwatch-run "$SIGWATCH_RUN" --sigwatch-port "$sigwatch_port" \
 		--gpsview-script "$GPSVIEW" --gpsview-run "$GPSVIEW_RUN" --gpsview-port "$gpsview_port" --gpsview-raw-port "$gpsview_raw_port" \
