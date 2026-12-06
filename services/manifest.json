@@ -48,9 +48,7 @@
       "inittab_entries": [
         "::sysinit:/etc/init.d/rcS",
         "console::respawn:/bin/sh",
-        "::respawn:/usr/sbin/w1700k-keyslot serve",
-        "::respawn:/usr/sbin/w1700k-dhcp",
-        "::respawn:/usr/sbin/w1700k-dhcp serve mgmt"
+        "::respawn:/usr/sbin/w1700k-keyslot serve"
       ],
       "build_target": null,
       "build_script": null,
@@ -90,6 +88,35 @@
       "recommends": [],
       "conflicts_with": [],
       "est_squashfs_bytes": 95000
+    },
+    {
+      "id": "netd",
+      "name": "Plug-and-Play Network & .local Supervisor",
+      "description": "Required DHCP-client-first + static/udhcpd fallback network supervisor with rogue-DHCP guard and mDNS/LLMNR w1700k.local responder (T0-09).",
+      "category": "core",
+      "required": true,
+      "default_selected": true,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": "T0-09",
+      "ports": [5353, 5355],
+      "binaries": [
+        "usr/sbin/w1700k-netd"
+      ],
+      "built_artifacts": [
+        "services/netd/build/unit/w1700k-netd"
+      ],
+      "overlay_files": [],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-netd"
+      ],
+      "build_target": "netd",
+      "build_script": "services/netd/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 53000
     },
     {
       "id": "sdr",
@@ -286,7 +313,7 @@
     {
       "id": "esb-video",
       "name": "ESB Video Monitor",
-      "description": "Companion service attaching to /tmp/esb.sock to reconstruct and display live 2.4 GHz ESB wireless camera video streams on :57017.",
+      "description": "Native C11 companion service attaching to /tmp/esb.sock to reconstruct and display live 2.4 GHz ESB 4:2:0 JPEG video streams on :57017.",
       "category": "video",
       "required": false,
       "default_selected": true,
@@ -313,7 +340,7 @@
       "depends_on": ["base", "esb"],
       "recommends": [],
       "conflicts_with": [],
-      "est_squashfs_bytes": 110000
+      "est_squashfs_bytes": 95000
     },
     {
       "id": "droneid",
@@ -442,37 +469,6 @@
       "recommends": [],
       "conflicts_with": [],
       "est_squashfs_bytes": 120000
-    },
-    {
-      "id": "netd",
-      "name": "Plug-and-Play Network & .local Daemon",
-      "description": "Roadmap (T0-09): DHCP-client-first + static/DHCP-server fallback with rogue-DHCP guard and mDNS/LLMNR w1700k.local responder.",
-      "category": "networking",
-      "required": false,
-      "default_selected": false,
-      "radio_owner": false,
-      "opt_in": false,
-      "status": "planned",
-      "roadmap_id": "T0-09",
-      "ports": [5353, 5355],
-      "binaries": [
-        "usr/sbin/w1700k-netd"
-      ],
-      "built_artifacts": [
-        "services/netd/build/unit/w1700k-netd"
-      ],
-      "overlay_files": [
-        "usr/sbin/w1700k-net"
-      ],
-      "inittab_entries": [
-        "::respawn:/usr/sbin/w1700k-net run"
-      ],
-      "build_target": "netd",
-      "build_script": "services/netd/build.py",
-      "depends_on": ["base"],
-      "recommends": [],
-      "conflicts_with": [],
-      "est_squashfs_bytes": 45000
     },
     {
       "id": "mesh",
@@ -639,8 +635,8 @@
     {
       "id": "minimal",
       "name": "Minimal Core & SDR",
-      "description": "Base OS, Control Hub, and Wideband SDR UDP IQ streamer only. Maximum SquashFS headroom and OTA rollback margin.",
-      "packages": ["base", "hub", "sdr"]
+      "description": "Base OS, Control Hub, Network Supervisor, and Wideband SDR UDP IQ streamer only. Maximum SquashFS headroom and OTA rollback margin.",
+      "packages": ["base", "hub", "netd", "sdr"]
     },
     {
       "id": "default",
@@ -649,6 +645,7 @@
       "packages": [
         "base",
         "hub",
+        "netd",
         "sdr",
         "sniffer",
         "sigwatch",
@@ -668,6 +665,7 @@
       "packages": [
         "base",
         "hub",
+        "netd",
         "sdr",
         "sniffer",
         "sigwatch",
@@ -684,6 +682,7 @@
       "packages": [
         "base",
         "hub",
+        "netd",
         "sdr",
         "esb",
         "esb-video",
@@ -698,6 +697,7 @@
       "packages": [
         "base",
         "hub",
+        "netd",
         "sdr",
         "sniffer",
         "sigwatch",
@@ -713,6 +713,7 @@
       "packages": [
         "base",
         "hub",
+        "netd",
         "sdr",
         "sniffer",
         "sigwatch",

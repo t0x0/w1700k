@@ -38,14 +38,17 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertEqual(mf.rollback_safe_bytes, pm.ROLLBACK_SAFE_BYTES)
 
         expected_impl = {
-            'base', 'hub', 'sdr', 'sniffer', 'sigwatch', 'gps',
+            'base', 'hub', 'netd', 'sdr', 'sniffer', 'sigwatch', 'gps',
             'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'tx',
         }
-        expected_planned = {'netd', 'mesh', 'fpvd', 'ddcd', 'auracastd', 'tapd'}
+        expected_planned = {'mesh', 'fpvd', 'ddcd', 'auracastd', 'tapd'}
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
         all_ids = {p.id for p in pm.list_packages(mf, include_planned=True)}
         self.assertEqual(impl_ids, expected_impl)
         self.assertEqual(all_ids, expected_impl | expected_planned)
+        self.assertTrue(mf.packages['netd'].required)
+        self.assertTrue(mf.packages['netd'].is_implemented)
+        self.assertEqual(mf.packages['esb-video'].est_squashfs_bytes, 95_000)
         self.assertEqual(
             set(mf.profiles),
             {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'full'},
@@ -127,19 +130,20 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertFalse(res.requires_tx)
         self.assertNotIn('tx', res.resolved)
-        self.assertNotIn('netd', res.resolved)
+        self.assertNotIn('mesh', res.resolved)
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
+        self.assertIn('netd', res.resolved)
         self.assertIn('sniffer', res.resolved)
 
     def test_dependency_closure_and_required_auto_add(self):
         res = pm.resolve_selection(['sigwatch'])
-        self.assertEqual(res.resolved, ('base', 'hub', 'sniffer', 'sigwatch'))
-        self.assertEqual(set(res.auto_added), {'base', 'hub', 'sniffer'})
+        self.assertEqual(res.resolved, ('base', 'hub', 'netd', 'sniffer', 'sigwatch'))
+        self.assertEqual(set(res.auto_added), {'base', 'hub', 'netd', 'sniffer'})
         self.assertIn(('sigwatch', 'gps'), res.recommendations)
 
         res_vid = pm.resolve_selection(['esb-video'])
-        self.assertEqual(res_vid.resolved, ('base', 'hub', 'esb', 'esb-video'))
+        self.assertEqual(res_vid.resolved, ('base', 'hub', 'netd', 'esb', 'esb-video'))
         self.assertIn('esb', res_vid.auto_added)
 
         res_mesh = pm.resolve_selection(['mesh'])
@@ -148,12 +152,14 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertTrue(any('planned' in w for w in res_mesh.warnings))
 
     def test_excluding_required_or_dependency_retains_with_warning(self):
-        res = pm.resolve_selection(['sigwatch'], exclude_ids=['base', 'hub', 'sniffer'])
+        res = pm.resolve_selection(['sigwatch'], exclude_ids=['base', 'hub', 'netd', 'sniffer'])
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
+        self.assertIn('netd', res.resolved)
         self.assertIn('sniffer', res.resolved)
         self.assertTrue(any('Required package "base"' in w for w in res.warnings))
         self.assertTrue(any('Required package "hub"' in w for w in res.warnings))
+        self.assertTrue(any('Required package "netd"' in w for w in res.warnings))
         self.assertTrue(any('re-added because selected package "sigwatch" depends on it' in w for w in res.warnings))
 
     def test_with_tx_flags_and_full_profile(self):
@@ -289,6 +295,7 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             'usr/sbin/system-update',
             'usr/sbin/w1700k-hub',
             'usr/sbin/w1700k-hubd',
+            'usr/sbin/w1700k-netd',
             'usr/sbin/w1700k-sdr',
             'usr/sbin/w1700k-sdrd',
             'usr/sbin/w1700k-sniffer',
@@ -311,7 +318,7 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             self._populate_fake_rootfs(root)
 
             res = pm.apply_rootfs_selection(root, ['sdr'], prune_unselected=True, profile='minimal')
-            self.assertEqual(res.installed_packages, ('base', 'hub', 'sdr'))
+            self.assertEqual(res.installed_packages, ('base', 'hub', 'netd', 'sdr'))
             # Optional unselected files removed
             for gone in (
                 'usr/sbin/w1700k-sniffd', 'usr/sbin/w1700k-sniffer', 'etc/w1700k/sniffer.conf',
@@ -321,11 +328,12 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
                 self.assertFalse((root / gone).exists(), f'{gone} should have been pruned')
                 self.assertIn(gone, res.removed_files)
 
-            # Required OS, SSH, network, hub, and selected sdr files preserved untouched
+            # Required OS, SSH, network, netd, hub, and selected sdr files preserved untouched
             for kept in (
                 'root/.ssh/authorized_keys', 'etc/w1700k/network.conf', 'etc/w1700k/storage.conf',
                 'etc/default/dropbear', 'etc/init.d/rcS', 'usr/sbin/dropbear', 'usr/sbin/system-update',
                 'usr/sbin/w1700k-hub', 'usr/sbin/w1700k-hubd', 'etc/w1700k/hub.conf',
+                'usr/sbin/w1700k-netd',
                 'usr/sbin/w1700k-sdr', 'usr/sbin/w1700k-sdrd', 'etc/w1700k/sdr.conf',
                 'lib/modules/w1700k_sdr.ko', 'bin/busybox',
             ):
@@ -336,6 +344,7 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             self.assertNotIn(b'\r\n', inittab_raw)
             inittab = inittab_raw.decode('utf-8')
             self.assertIn('::sysinit:/etc/init.d/rcS', inittab)
+            self.assertIn('::respawn:/usr/sbin/w1700k-netd', inittab)
             self.assertIn('::respawn:/usr/sbin/w1700k-hub run', inittab)
             self.assertIn('::respawn:/usr/sbin/w1700k-sdr run', inittab)
             self.assertNotIn('w1700k-elrs', inittab)
@@ -348,7 +357,7 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             stamp = json.loads(stamp_raw.decode('utf-8'))
             self.assertEqual(stamp['schema'], 1)
             self.assertEqual(stamp['profile'], 'minimal')
-            self.assertEqual(stamp['packages'], ['base', 'hub', 'sdr'])
+            self.assertEqual(stamp['packages'], ['base', 'hub', 'netd', 'sdr'])
             self.assertIn('elrs', stamp['pruned_packages'])
 
     def test_prune_disabled_preserves_files_and_writes_stamp(self):
@@ -484,13 +493,13 @@ class CLIIntegrationTest(unittest.TestCase):
 
     def test_tx_not_reinjected_when_excluded_or_omitted_from_profile(self):
         # 1. sdr.py must NOT re-inject tx into explicit W1700K_PACKAGES when with_tx=True
-        with mock.patch.dict(os.environ, {'W1700K_PACKAGES': 'base,hub,sdr'}, clear=False):
+        with mock.patch.dict(os.environ, {'W1700K_PACKAGES': 'base,hub,netd,sdr'}, clear=False):
             steps = sdr_mod._selected_default_steps(with_tx=True)
-        self.assertEqual(steps, ['module', 'clients', 'hub'])
+        self.assertEqual(steps, ['module', 'clients', 'hub', 'netd'])
         self.assertNotIn('tx', steps)
 
         # 2. rootfs/build.py must NOT re-inject tx when selected_packages omits tx even if with_tx=True
-        files = rootfs_mod.overlay_files(with_sdr=False, with_tx=True, selected_packages=['base', 'hub', 'sdr'])
+        files = rootfs_mod.overlay_files(with_sdr=False, with_tx=True, selected_packages=['base', 'hub', 'netd', 'sdr'])
         self.assertNotIn('usr/sbin/w1700k-tx', files)
         self.assertNotIn('etc/w1700k/tx.conf', files)
         self.assertNotIn('w1700k-tx', files['etc/inittab'][0].decode('utf-8'))
@@ -522,12 +531,16 @@ class CLIIntegrationTest(unittest.TestCase):
             (fake_root / 'firmware/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
             (fake_root / 'services/hub/build/unit').mkdir(parents=True)
             (fake_root / 'services/hub/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/netd/build/unit').mkdir(parents=True)
+            (fake_root / 'services/netd/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
 
             def fake_call(cmd, **_kwargs):
                 fw_calls.append(cmd)
                 if Path(cmd[1]).parent.name == 'hub':
                     (fake_root / 'services/hub/build/unit/w1700k-hubd').write_bytes(b'ELF1')
                     (fake_root / 'services/hub/build/unit/w1700k-sdrd').write_bytes(b'ELF2')
+                elif Path(cmd[1]).parent.name == 'netd':
+                    (fake_root / 'services/netd/build/unit/w1700k-netd').write_bytes(b'ELF3')
 
             with mock.patch.object(sd_mod, 'ROOT', fake_root), \
                     mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_call):
@@ -583,9 +596,9 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertIn('--exclude-packages', with_prof)
 
     def test_sdr_and_rootfs_respect_w1700k_packages_env(self):
-        with mock.patch.dict(os.environ, {'W1700K_PACKAGES': 'base,hub,sdr,sniffer,sigwatch'}, clear=False):
+        with mock.patch.dict(os.environ, {'W1700K_PACKAGES': 'base,hub,netd,sdr,sniffer,sigwatch'}, clear=False):
             steps = sdr_mod._selected_default_steps(with_tx=False)
-        self.assertEqual(steps, ['module', 'clients', 'hub', 'sniffer', 'sigwatch'])
+        self.assertEqual(steps, ['module', 'clients', 'hub', 'netd', 'sniffer', 'sigwatch'])
 
         # rootfs overlay_files filters unselected optional wrappers & writes packages.json
         files = rootfs_mod.overlay_files(with_sdr=False, with_tx=False, selected_packages=['sdr'])
@@ -595,6 +608,7 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertNotIn('usr/sbin/w1700k-elrs', files)
         self.assertNotIn('usr/sbin/w1700k-radar', files)
         inittab = files['etc/inittab'][0].decode('utf-8')
+        self.assertIn('w1700k-netd', inittab)
         self.assertIn('w1700k-hub', inittab)
         self.assertIn('w1700k-sdr', inittab)
         self.assertNotIn('w1700k-elrs', inittab)
@@ -606,7 +620,7 @@ class CLIIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(r_list.returncode, 0, r_list.stderr)
         data = json.loads(r_list.stdout)
-        self.assertGreaterEqual(len(data['packages']), 13)
+        self.assertGreaterEqual(len(data['packages']), 14)
         self.assertEqual(len(data['profiles']), 6)
 
         # Ambient W1700K_TX=1 must NOT silently inject tx into --profile minimal
@@ -617,10 +631,10 @@ class CLIIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(r_bud.returncode, 0, r_bud.stderr)
         bud_data = json.loads(r_bud.stdout)
-        self.assertEqual(bud_data['selection']['resolved'], ['base', 'hub', 'sdr'])
+        self.assertEqual(bud_data['selection']['resolved'], ['base', 'hub', 'netd', 'sdr'])
         self.assertFalse(bud_data['selection']['requires_tx'])
 
-        # cmd_build with --profile minimal builds only firmware + hub
+        # cmd_build with --profile minimal builds only firmware + hub + netd
         called = []
         with tempfile.TemporaryDirectory() as td:
             fake_root = Path(td)
@@ -628,18 +642,22 @@ class CLIIntegrationTest(unittest.TestCase):
             (fake_root / 'firmware/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
             (fake_root / 'services/hub/build/unit').mkdir(parents=True)
             (fake_root / 'services/hub/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/netd/build/unit').mkdir(parents=True)
+            (fake_root / 'services/netd/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
 
             def fake_check_call(cmd, **_kwargs):
                 called.append(cmd)
                 if Path(cmd[1]).name == 'build.py' and Path(cmd[1]).parent.name == 'hub':
                     (fake_root / 'services/hub/build/unit/w1700k-hubd').write_bytes(b'ELF1')
                     (fake_root / 'services/hub/build/unit/w1700k-sdrd').write_bytes(b'ELF2')
+                elif Path(cmd[1]).name == 'build.py' and Path(cmd[1]).parent.name == 'netd':
+                    (fake_root / 'services/netd/build/unit/w1700k-netd').write_bytes(b'ELF3')
 
             with mock.patch.object(sd_mod, 'ROOT', fake_root), \
                     mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_check_call):
                 sd_mod.cmd_build([], with_tx=False, profile='minimal')
             scripts = [Path(c[1]).relative_to(fake_root).as_posix() for c in called]
-            self.assertEqual(scripts, ['firmware/build.py', 'services/hub/build.py'])
+            self.assertEqual(scripts, ['firmware/build.py', 'services/hub/build.py', 'services/netd/build.py'])
 
     @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
     def test_sandbox_deploy_pack_with_prune_unselected_keeps_all_safety_gates(self):
@@ -667,6 +685,7 @@ class CLIIntegrationTest(unittest.TestCase):
                 'usr/sbin/w1700k-sniffd', 'usr/sbin/w1700k-sniffer', 'etc/w1700k/sniffer.conf',
                 'usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf',
                 'usr/sbin/w1700k-hubd', 'usr/sbin/w1700k-hub',
+                'usr/sbin/w1700k-netd',
                 'usr/sbin/dropbear', 'usr/sbin/system-update',
             ):
                 (unit_dir / pre).write_bytes(b'BIN')
@@ -720,12 +739,14 @@ class CLIIntegrationTest(unittest.TestCase):
             self.assertTrue((unit_dir / 'usr/sbin/dropbear').is_file())
             self.assertTrue((unit_dir / 'usr/sbin/system-update').is_file())
             self.assertTrue((unit_dir / 'usr/sbin/w1700k-hubd').is_file())
+            self.assertTrue((unit_dir / 'usr/sbin/w1700k-netd').is_file())
             # Stamp written and inittab pruned
             stamp = json.loads((unit_dir / 'etc/w1700k/packages.json').read_text(encoding='utf-8'))
             self.assertEqual(stamp['profile'], 'minimal')
-            self.assertEqual(stamp['packages'], ['base', 'hub', 'sdr'])
+            self.assertEqual(stamp['packages'], ['base', 'hub', 'netd', 'sdr'])
             self.assertFalse(stamp['with_tx'])
             inittab = (unit_dir / 'etc/inittab').read_text(encoding='utf-8')
+            self.assertIn('w1700k-netd', inittab)
             self.assertIn('w1700k-hub', inittab)
             self.assertNotIn('w1700k-elrs', inittab)
             self.assertNotIn('w1700k-tx', inittab)

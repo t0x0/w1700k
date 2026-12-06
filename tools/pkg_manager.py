@@ -62,6 +62,7 @@ PROTECTED_ROOTFS_PATHS: frozenset[str] = frozenset({
     'usr/sbin/verify-storage',
     'usr/sbin/w1700k-network',
     'usr/sbin/w1700k-dhcp',
+    'usr/sbin/w1700k-netd',
     'usr/sbin/w1700k-keyslot',
     'usr/sbin/w1700k-hub',
     'usr/sbin/w1700k-hubd',
@@ -103,6 +104,7 @@ PROTECTED_INITTAB_EXACT: frozenset[str] = frozenset({
     '::respawn:/usr/sbin/w1700k-keyslot serve',
     '::respawn:/usr/sbin/w1700k-dhcp',
     '::respawn:/usr/sbin/w1700k-dhcp serve mgmt',
+    '::respawn:/usr/sbin/w1700k-netd',
     '::respawn:/usr/sbin/w1700k-hub run',
 })
 
