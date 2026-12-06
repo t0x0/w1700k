@@ -3,6 +3,7 @@
  * Comprehensive host-side C unit test suite for w1700k-netd core modules:
  * conf.c, fsm.c, dhcp_wire.c, and mdns.c.
  */
+#define _GNU_SOURCE
 #include "netd.h"
 
 #include <assert.h>
@@ -377,6 +378,21 @@ static void test_fsm_arp_conflict_static_and_overlap(void)
 	a = netd_fsm_step(lan3, &cfg, &(struct netd_event){ .type = EV_SUBNET_OVERLAP, .now_ms = 10000 });
 	CHECK(lan3->ip == ip4(192, 168, 78, 1) && (a & ACT_STOP_UDHCPD) && (a & ACT_START_UDHCPD));
 
+	/* 2b. Regression (Blocker #4a): carrier down resets shifted eff_fallback_ip back to configured 192.168.1.1 */
+	netd_fsm_step(lan3, &cfg, &(struct netd_event){ .type = EV_CARRIER_DOWN, .now_ms = 11000 });
+	CHECK(lan3->state == NET_DOWN_NO_CARRIER);
+	CHECK(lan3->eff_fallback_ip == ip4(192, 168, 1, 1) && lan3->subnet_shifted == 0);
+
+	/* 2c. Regression (Blocker #4b): entering ARP_GUARD while eth1 holds overlapping DHCP 192.168.1.45/24 ->
+	 * netd_resolve_subnet_overlaps() shifts lan3 BEFORE Probe #1 is sent */
+	netd_fsm_step(lan3, &cfg, &(struct netd_event){ .type = EV_CARRIER_UP, .now_ms = 12000 });
+	netd_fsm_step(lan3, &cfg, &(struct netd_event){ .type = EV_TICK, .now_ms = 12500 });
+	a = netd_fsm_step(lan3, &cfg, &(struct netd_event){ .type = EV_TICK, .now_ms = lan3->probe_deadline_ms + 1 });
+	CHECK(lan3->state == NET_ARP_GUARD && (a & ACT_SEND_ARP_PROBE));
+	shifted = netd_resolve_subnet_overlaps(ifaces, 4);
+	CHECK((shifted & (1u << 2)) != 0);
+	CHECK(lan3->eff_fallback_ip == ip4(192, 168, 78, 1));
+
 	/* 3. Metric-ordered DNS synthesis (eth1 metric 100 before eth2 metric 110, dedup, cap 3) */
 	ifaces[1].state = NET_DHCP_LEASED;
 	ifaces[1].ip = ip4(10, 1, 1, 2);
@@ -549,6 +565,16 @@ static void test_mdns_llmnr_netbios(void)
 	qlen = build_dns_query(q, 0, "w1700k-abcd.local", 1);
 	rlen = netd_mdns_handle_query(&ctx, q, qlen, ip4(10, 77, 0, 1), 0, r, sizeof(r));
 	CHECK(rlen > 12 && get_be32(r + rlen - 10) == NETD_MDNS_TTL_PERMANENT);
+
+	/* Regression (Blocker #2): follower shutdown (floating_only=0, goodbye=1) MUST send Goodbye ONLY
+	 * for permanent w1700k-abcd.local (ANCOUNT=1) and NEVER purge the live leader's w1700k.local! */
+	rlen = netd_mdns_build_announce(&ctx, ip4(10, 77, 0, 2), 0, 1, r, sizeof(r));
+	CHECK(rlen > 12 && get_be16(r + 6) == 1 && get_be32(r + rlen - 10) == 0u);
+	CHECK(memmem(r, rlen, "w1700k-abcd", 11) != NULL);
+	/* Explicit step-down (floating_only=1, goodbye=1) DOES send Goodbye for w1700k.local (ANCOUNT=1, TTL=0) */
+	rlen = netd_mdns_build_announce(&ctx, ip4(10, 77, 0, 1), 1, 1, r, sizeof(r));
+	CHECK(rlen > 12 && get_be16(r + 6) == 1 && get_be32(r + rlen - 10) == 0u);
+	CHECK(memmem(r, rlen, "w1700k-abcd", 11) == NULL);
 
 	/* Expired leader lease (lease_valid=0) MUST NOT answer floating name (split-brain guard) */
 	CHECK(netd_mdns_parse_leader_str("role=leader\nepoch=8\nlease_valid=0\n", "w1700k", &ls) == 0);

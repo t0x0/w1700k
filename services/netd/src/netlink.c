@@ -475,7 +475,8 @@ void netd_sys_stop_udhcpd(struct netd_iface *iface)
 	kill(pid, SIGKILL);
 	int st = 0;
 
-	waitpid(pid, &st, 0);
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
 	iface->udhcpd_pid = -1;
 }
 

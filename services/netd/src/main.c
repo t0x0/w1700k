@@ -7,7 +7,7 @@
  *   - Legacy static mode (NET_MODE=static) preserving exact 10.77.0.1 / 192.168.1.1 behavior
  *   - MTU 1500 safe default on DHCP LANs, jumbo EXPORT_MTU (9216) on direct fallback/static
  *   - Two-layer Rogue-DHCP Sentinel (passive BPF + active backoff probe + Option 60 tie-breaker)
- *   - Dynamic multi-interface subnet-overlap guard & metric-ordered /tmp/resolv.conf
+ *   - Dynamic multi-interface subnet-overlap guard & metric-ordered /run/resolv.conf
  *   - Built-in RFC 6762 mDNS + DNS-SD, RFC 4795 LLMNR, and opt-in RFC 1002 NetBIOS-NS
  *     with floating leader hook (/run/w1700k-mesh/leader.state) for T3-01 clusters.
  */
@@ -70,7 +70,9 @@ struct netd_daemon {
 	int llmnr_fd;
 	int netbios_fd;
 	int leader_seen;
+	ino_t leader_ino;
 	time_t leader_mtime;
+	long leader_nsec;
 	off_t leader_size;
 	uint64_t last_leader_poll_ms;
 	uint64_t last_state_write_ms;
@@ -192,6 +194,10 @@ static void execute_actions(struct netd_daemon *d, int idx, uint32_t acts, uint6
 		send_dhcp_frame(d, ic, DHCP_MSG_DISCOVER, ic->sentinel_xid, 0, 0, 0);
 
 	if (acts & ACT_SEND_ARP_PROBE) {
+		/* Resolve any overlap with active DHCP_LEASED subnets BEFORE probing so
+		 * Probe #1..3 all test the final non-overlapping fallback address. */
+		if (ic->state == NET_ARP_GUARD)
+			netd_resolve_subnet_overlaps(d->ifaces, d->iface_count);
 		uint8_t frame[64];
 		size_t n = netd_arp_build_probe(frame, sizeof(frame), ic->mac, ic->eff_fallback_ip);
 
@@ -400,9 +406,15 @@ static void poll_leader_state(struct netd_daemon *d, uint64_t now)
 		}
 		return;
 	}
-	if (!d->leader_seen || st.st_mtime != d->leader_mtime || st.st_size != d->leader_size) {
+	if (!d->leader_seen ||
+	    st.st_ino != d->leader_ino ||
+	    st.st_mtim.tv_sec != d->leader_mtime ||
+	    st.st_mtim.tv_nsec != d->leader_nsec ||
+	    st.st_size != d->leader_size) {
 		d->leader_seen = 1;
-		d->leader_mtime = st.st_mtime;
+		d->leader_ino = st.st_ino;
+		d->leader_mtime = st.st_mtim.tv_sec;
+		d->leader_nsec = st.st_mtim.tv_nsec;
 		d->leader_size = st.st_size;
 		netd_mdns_load_leader_file(&d->mdns, d->cfg.leader_file, now);
 		d->state_dirty = 1;
@@ -451,17 +463,17 @@ static void reap_udhcpd(struct netd_daemon *d, uint64_t now)
 	}
 }
 
-static int dry_run_dump(const struct netd_config *cfg)
+static int dry_run_dump(const struct netd_config *cfg, const char *resolv_path)
 {
 	printf("{\"mode\":\"%s\",\"dhcp_timeout_ms\":%u,\"fallback_lease_s\":%u,"
 	       "\"export_mtu_force\":%s,\"mdns\":%s,\"llmnr\":%s,\"netbios\":%s,"
-	       "\"hostname\":\"%s\",\"leader_file\":\"%s\",\"interfaces\":[",
+	       "\"hostname\":\"%s\",\"leader_file\":\"%s\",\"resolv_path\":\"%s\",\"interfaces\":[",
 	       netd_mode_name(cfg->global_mode), cfg->dhcp_timeout_ms, cfg->fallback_lease_s,
 	       cfg->export_mtu_force ? "true" : "false",
 	       cfg->mdns_enable ? "true" : "false",
 	       cfg->llmnr_enable ? "true" : "false",
 	       cfg->netbios_enable ? "true" : "false",
-	       cfg->hostname, cfg->leader_file);
+	       cfg->hostname, cfg->leader_file, resolv_path);
 	for (int i = 0; i < cfg->iface_count; i++) {
 		const struct netd_iface_cfg *ic = &cfg->ifaces[i];
 		char ip[20], ps[20], pe[20];
@@ -497,7 +509,7 @@ int main(int argc, char **argv)
 	memset(&d, 0, sizeof(d));
 	d.conf_path = "/etc/w1700k/network.conf";
 	d.run_dir = "/run/w1700k-net";
-	d.resolv_path = "/tmp/resolv.conf";
+	d.resolv_path = "/run/resolv.conf";
 	d.nl_fd = -1;
 	d.mdns_fd = -1;
 	d.llmnr_fd = -1;
@@ -530,7 +542,7 @@ int main(int argc, char **argv)
 		snprintf(d.cfg.leader_file, sizeof(d.cfg.leader_file), "%s", leader_override);
 
 	if (dry_run)
-		return dry_run_dump(&d.cfg);
+		return dry_run_dump(&d.cfg, d.resolv_path);
 
 	struct sigaction sa = { .sa_handler = on_signal };
 
@@ -559,17 +571,17 @@ int main(int argc, char **argv)
 		uint8_t mac[6] = { 0 };
 		int have_mac = 0, ifindex = -1, carrier = 0, speed = -1;
 
-		/* Admin-UP at MTU 1500 so slow PHYs negotiate without eating DHCP timeout */
-		if (d.cfg.ifaces[i].mode != NET_MODE_OFF) {
-			uint32_t init_mtu = (d.cfg.ifaces[i].mode == NET_MODE_STATIC)
-					    ? d.cfg.ifaces[i].fallback_mtu : NETD_DEFAULT_MTU;
+		uint32_t init_mtu = (d.cfg.ifaces[i].mode == NET_MODE_STATIC)
+				    ? d.cfg.ifaces[i].fallback_mtu : NETD_DEFAULT_MTU;
 
+		/* Admin-UP at MTU 1500 so slow PHYs negotiate without eating DHCP timeout */
+		if (d.cfg.ifaces[i].mode != NET_MODE_OFF)
 			netd_sys_link_up(d.cfg.ifaces[i].name, init_mtu);
-		}
 		int exists = (netd_sys_read_iface_info(d.cfg.ifaces[i].name, &ifindex,
 						       mac, &have_mac, &carrier, &speed) == 0);
 
 		netd_iface_init(ic, &d.cfg.ifaces[i], mac, have_mac);
+		ic->mtu = init_mtu;
 		ic->exists = exists;
 		ic->ifindex = ifindex;
 		ic->speed_mbps = speed;

@@ -201,9 +201,9 @@ size_t netd_dhcp_build_packet(uint8_t *out, size_t cap,
 		}
 	}
 
-	/* Option 55: Parameter Request List (Subnet, Router, DNS, Hostname, MTU, Lease, T1, T2) */
+	/* Option 55: Parameter Request List (Subnet, Router, DNS, Hostname, MTU, Lease, T1, T2, Vendor) */
 	if (msg_type == DHCP_MSG_DISCOVER || msg_type == DHCP_MSG_REQUEST) {
-		static const uint8_t prl[] = { 1, 3, 6, 12, 26, 51, 58, 59 };
+		static const uint8_t prl[] = { 1, 3, 6, 12, 26, 51, 58, 59, 60 };
 
 		b[pos++] = 55;
 		b[pos++] = sizeof(prl);

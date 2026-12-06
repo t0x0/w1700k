@@ -742,7 +742,7 @@ size_t netd_mdns_build_announce(const struct netd_mdns_ctx *ctx,
 		}
 	}
 
-	if (ctx->leader.is_leader || goodbye) {
+	if (ctx->leader.is_leader || (goodbye && floating_only)) {
 		uint32_t ttl = goodbye ? 0u : NETD_MDNS_TTL_FLOATING;
 		size_t np = dns_put_rr_a(resp, pos, resp_cap, ffqdn,
 					 DNS_CLASS_FLUSH_IN, ttl, iface_ip);

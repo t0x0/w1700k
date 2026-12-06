@@ -76,6 +76,7 @@ class NetdCliAndDryRunTest(unittest.TestCase):
                                capture_output=True, text=True, check=True)
             d = json.loads(r.stdout)
             self.assertEqual(d['mode'], 'auto')
+            self.assertEqual(d['resolv_path'], '/run/resolv.conf')
             self.assertTrue(d['mdns'] and d['llmnr'] and not d['netbios'])
             by_name = {i['name']: i for i in d['interfaces']}
             self.assertEqual(by_name['eth1']['static_cidr'], '10.77.0.1/24')

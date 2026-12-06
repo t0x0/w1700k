@@ -465,12 +465,20 @@ int netd_config_load(struct netd_config *cfg, const char *path)
 
 	if (!f)
 		return -1;
-	char buf[16384];
-	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	char *buf = malloc(16384);
+
+	if (!buf) {
+		fclose(f);
+		return -1;
+	}
+	size_t n = fread(buf, 1, 16383, f);
 
 	fclose(f);
 	buf[n] = '\0';
-	return netd_config_load_str(cfg, buf);
+	int rc = netd_config_load_str(cfg, buf);
+
+	free(buf);
+	return rc;
 }
 
 int netd_format_udhcpd_conf(const struct netd_iface *iface, const char *run_dir,

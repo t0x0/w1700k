@@ -88,6 +88,7 @@ static uint32_t enter_probing(struct netd_iface *iface, const struct netd_config
 		iface->mtu = NETD_DEFAULT_MTU;
 		acts |= ACT_SET_MTU;
 	}
+	reset_effective_fallback(iface);
 	iface->state = NET_PROBING_DHCP;
 	iface->state_enter_ms = now_ms;
 	next_xid(iface, now_ms);
@@ -118,6 +119,7 @@ static uint32_t enter_down(struct netd_iface *iface, uint64_t now_ms)
 	iface->carrier = 0;
 	iface->state = NET_DOWN_NO_CARRIER;
 	iface->state_enter_ms = now_ms;
+	reset_effective_fallback(iface);
 	iface->have_offer = 0;
 	iface->requesting = 0;
 	iface->renewing = 0;
@@ -573,7 +575,7 @@ uint32_t netd_resolve_subnet_overlaps(struct netd_iface *ifaces, int count)
 }
 
 /*
- * Build atomic /tmp/resolv.conf content from DHCP_LEASED interfaces ordered by lowest metric,
+ * Build atomic /run/resolv.conf content from DHCP_LEASED interfaces ordered by lowest metric,
  * deduplicated, capped at NETD_MAX_DNS (3) nameservers (§7.5 #4).
  */
 int netd_build_resolv_conf(const struct netd_iface *ifaces, int count,
