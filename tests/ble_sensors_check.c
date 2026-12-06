@@ -99,10 +99,39 @@ static void test_bthome_v2_vectors(void)
 	assert(sw_sensor_parse_bthome_v2(bth_enc, sizeof(bth_enc), &s) == 0);
 	assert(s.valid == 0 && s.encrypted_skipped == 1);
 
-	/* Wrong version (v1 = 0x20) rejected */
+	/* Wrong version (v1 = 0x20) rejected with encrypted_skipped == 0 even over pre-dirtied output */
 	const uint8_t bth_v1[] = { 0x20, 0x01, 50 };
 
+	memset(&s, 0xff, sizeof(s));
 	assert(sw_sensor_parse_bthome_v2(bth_v1, sizeof(bth_v1), &s) == 0);
+	assert(s.valid == 0 && s.encrypted_skipped == 0);
+
+	/* Regression for dirty-stack uninitialized tmp: short (len=1), BTHome v1 (0x20),
+	 * and unencrypted packet-ID-only (0x40 0x00 0x42) 0xFCD2 frames MUST NOT set encrypted_skipped! */
+	const uint8_t ad_short[] = { 0x04, 0x16, 0xd2, 0xfc, 0x40 };
+	const uint8_t ad_v1[] = { 0x05, 0x16, 0xd2, 0xfc, 0x20, 0x01 };
+	const uint8_t ad_pktid[] = { 0x06, 0x16, 0xd2, 0xfc, 0x40, 0x00, 0x42 };
+
+	assert(sw_sensor_parse_ad(ad_short, sizeof(ad_short), &s) == 0 && s.encrypted_skipped == 0);
+	assert(sw_sensor_parse_ad(ad_v1, sizeof(ad_v1), &s) == 0 && s.encrypted_skipped == 0);
+	assert(sw_sensor_parse_ad(ad_pktid, sizeof(ad_pktid), &s) == 0 && s.encrypted_skipped == 0);
+
+	struct sw_ble_adv adv_nonenc;
+
+	memset(&adv_nonenc, 0, sizeof(adv_nonenc));
+	adv_nonenc.has_svc_data16 = 1;
+	adv_nonenc.svc_data_uuid16 = 0xfcd2u;
+	adv_nonenc.svc_data[0] = 0x40;
+	adv_nonenc.svc_data[1] = 0x00;
+	adv_nonenc.svc_data[2] = 0x42;
+	adv_nonenc.svc_data_len = 3;
+	assert(sw_sensor_parse_adv_fields(&adv_nonenc, &s) == 0 && s.encrypted_skipped == 0);
+
+	/* Out-of-bounds lengths in sw_ble_adv must be clamped safely */
+	adv_nonenc.n_uuid16 = 999;
+	adv_nonenc.svc_data_len = 999;
+	adv_nonenc.mfg_len = 999;
+	(void)sw_sensor_parse_adv_fields(&adv_nonenc, &s);
 }
 
 static void test_ruuvi_vectors(void)
@@ -351,12 +380,89 @@ static void test_fuzz_malformed_ad_and_engine_lifecycle(void)
 	free(e);
 }
 
+static void test_multipacket_bthome_sparkline_continuity(void)
+{
+	struct sw_engine *e = calloc(1, sizeof(*e));
+
+	assert(e != NULL);
+	sw_engine_init(e, NULL);
+
+	struct sw_ble_adv adv;
+
+	/* Packet 1: Temperature-only (22.00C) */
+	memset(&adv, 0, sizeof(adv));
+	adv.ts_ms = 10000u;
+	adv.mac[0] = 0x02; adv.mac[5] = 0x55;
+	adv.rssi_dbm = -56;
+	adv.has_svc_data16 = 1;
+	adv.svc_data_uuid16 = 0xfcd2u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x02; adv.svc_data[2] = 0x98; adv.svc_data[3] = 0x08; /* 2200 */
+	adv.svc_data_len = 4;
+	sw_engine_on_ble(e, &adv);
+
+	/* Packet 2: Battery-only (91%) — must merge battery WITHOUT wiping temp sparkline! */
+	adv.ts_ms = 11000u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x01; adv.svc_data[2] = 91;
+	adv.svc_data_len = 3;
+	sw_engine_on_ble(e, &adv);
+
+	/* Packet 3: Temperature-only (22.50C) — must append cleanly to sparkline (count == 2) */
+	adv.ts_ms = 12000u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x02; adv.svc_data[2] = 0xca; adv.svc_data[3] = 0x08; /* 2250 */
+	adv.svc_data_len = 4;
+	sw_engine_on_ble(e, &adv);
+
+	const struct sw_sensor_entry *se = &e->sensors.entries[0];
+
+	assert(se->used == 1);
+	assert(se->readings == 3);
+	assert(se->battery_pct == 91);
+	assert(near_f(se->temp_c, 22.50f, 0.01f));
+	assert(strcmp(se->hist_unit, "C") == 0);
+	assert(se->hist_count == 2);
+	assert(near_f(se->hist_vals[0], 22.00f, 0.01f));
+	assert(near_f(se->hist_vals[1], 22.50f, 0.01f));
+
+	/* Also verify battery-first -> temp promotion -> battery-only preserves temp sparkline */
+	memset(&adv, 0, sizeof(adv));
+	adv.ts_ms = 13000u;
+	adv.mac[0] = 0x02; adv.mac[5] = 0x56;
+	adv.rssi_dbm = -58;
+	adv.has_svc_data16 = 1;
+	adv.svc_data_uuid16 = 0xfcd2u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x01; adv.svc_data[2] = 88;
+	adv.svc_data_len = 3;
+	sw_engine_on_ble(e, &adv);
+	adv.ts_ms = 14000u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x02; adv.svc_data[2] = 0x98; adv.svc_data[3] = 0x08;
+	adv.svc_data_len = 4;
+	sw_engine_on_ble(e, &adv);
+	adv.ts_ms = 15000u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x01; adv.svc_data[2] = 87;
+	adv.svc_data_len = 3;
+	sw_engine_on_ble(e, &adv);
+	adv.ts_ms = 16000u;
+	adv.svc_data[0] = 0x40; adv.svc_data[1] = 0x02; adv.svc_data[2] = 0xca; adv.svc_data[3] = 0x08;
+	adv.svc_data_len = 4;
+	sw_engine_on_ble(e, &adv);
+
+	const struct sw_sensor_entry *se2 = &e->sensors.entries[1];
+
+	assert(strcmp(se2->hist_unit, "C") == 0);
+	assert(se2->hist_count == 2);
+	assert(se2->battery_pct == 87);
+
+	sw_engine_destroy(e);
+	free(e);
+}
+
 int main(void)
 {
 	test_bthome_v2_vectors();
 	test_ruuvi_vectors();
 	test_govee_xiaomi_tpms_vectors();
 	test_fuzz_malformed_ad_and_engine_lifecycle();
+	test_multipacket_bthome_sparkline_continuity();
 	puts("ble_sensors_check: ALL TESTS PASSED");
 	return 0;
 }

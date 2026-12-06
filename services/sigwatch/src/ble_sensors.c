@@ -118,6 +118,8 @@ static int bthome_v2_obj_len(uint8_t oid)
 
 int sw_sensor_parse_bthome_v2(const uint8_t *data, size_t len, struct sw_ble_sensor_sample *out)
 {
+	if (out)
+		memset(out, 0, sizeof(*out));
 	if (!data || !out || len < 2)
 		return 0;
 
@@ -128,7 +130,6 @@ int sw_sensor_parse_bthome_v2(const uint8_t *data, size_t len, struct sw_ble_sen
 		return 0;
 	if (info & 0x01u) {
 		/* Encrypted BTHome v2 payload: reject cleanly without guessing */
-		memset(out, 0, sizeof(*out));
 		out->encrypted_skipped = 1;
 		return 0;
 	}
@@ -230,6 +231,8 @@ int sw_sensor_parse_bthome_v2(const uint8_t *data, size_t len, struct sw_ble_sen
 
 int sw_sensor_parse_ruuvi(const uint8_t *data, size_t len, struct sw_ble_sensor_sample *out)
 {
+	if (out)
+		memset(out, 0, sizeof(*out));
 	if (!data || !out || len < 14)
 		return 0;
 
@@ -323,6 +326,8 @@ int sw_sensor_parse_ruuvi(const uint8_t *data, size_t len, struct sw_ble_sensor_
 
 int sw_sensor_parse_govee(uint16_t company_id, const uint8_t *data, size_t len, struct sw_ble_sensor_sample *out)
 {
+	if (out)
+		memset(out, 0, sizeof(*out));
 	if (!data || !out || len < 6)
 		return 0;
 
@@ -373,6 +378,8 @@ int sw_sensor_parse_govee(uint16_t company_id, const uint8_t *data, size_t len, 
 
 int sw_sensor_parse_xiaomi_181a(const uint8_t *data, size_t len, struct sw_ble_sensor_sample *out)
 {
+	if (out)
+		memset(out, 0, sizeof(*out));
 	if (!data || !out)
 		return 0;
 
@@ -424,6 +431,8 @@ int sw_sensor_parse_xiaomi_181a(const uint8_t *data, size_t len, struct sw_ble_s
 int sw_sensor_parse_tpms(uint16_t company_id, int has_fbb0_uuid, const uint8_t *data, size_t len,
 			 struct sw_ble_sensor_sample *out)
 {
+	if (out)
+		memset(out, 0, sizeof(*out));
 	if (!data || !out)
 		return 0;
 	if (!has_fbb0_uuid && company_id != 0x00acu && company_id != 0x0100u)
@@ -511,7 +520,7 @@ int sw_sensor_parse_ad(const uint8_t *ad, size_t ad_len, struct sw_ble_sensor_sa
 			uint16_t u16 = rd_le16(val);
 
 			if (u16 == 0xfcd2u) {
-				struct sw_ble_sensor_sample tmp;
+				struct sw_ble_sensor_sample tmp = { 0 };
 
 				if (sw_sensor_parse_bthome_v2(val + 2, vlen - 2u, &tmp)) {
 					*out = tmp;
@@ -552,38 +561,47 @@ int sw_sensor_parse_adv_fields(const struct sw_ble_adv *a, struct sw_ble_sensor_
 
 	memset(out, 0, sizeof(*out));
 	int has_fbb0 = 0;
+	int n_u16 = a->n_uuid16 < 0 ? 0 : (a->n_uuid16 > SW_MAX_UUID16 ? SW_MAX_UUID16 : a->n_uuid16);
 
-	for (int i = 0; i < a->n_uuid16; i++) {
+	for (int i = 0; i < n_u16; i++) {
 		if (a->uuid16[i] == 0xfbb0u)
 			has_fbb0 = 1;
 	}
 	if (a->has_svc_data16 && a->svc_data_len > 0) {
-		if (a->svc_data_uuid16 == 0xfcd2u) {
-			struct sw_ble_sensor_sample tmp;
+		size_t svc_len = (size_t)a->svc_data_len;
 
-			if (sw_sensor_parse_bthome_v2(a->svc_data, (size_t)a->svc_data_len, &tmp)) {
+		if (svc_len > sizeof(a->svc_data))
+			svc_len = sizeof(a->svc_data);
+		if (a->svc_data_uuid16 == 0xfcd2u) {
+			struct sw_ble_sensor_sample tmp = { 0 };
+
+			if (sw_sensor_parse_bthome_v2(a->svc_data, svc_len, &tmp)) {
 				*out = tmp;
 				return 1;
 			}
 			if (tmp.encrypted_skipped)
 				out->encrypted_skipped = 1;
 		} else if (a->svc_data_uuid16 == 0x181au) {
-			if (sw_sensor_parse_xiaomi_181a(a->svc_data, (size_t)a->svc_data_len, out))
+			if (sw_sensor_parse_xiaomi_181a(a->svc_data, svc_len, out))
 				return 1;
 		} else if (a->svc_data_uuid16 == 0xfbb0u) {
-			if (sw_sensor_parse_tpms(0, 1, a->svc_data, (size_t)a->svc_data_len, out))
+			if (sw_sensor_parse_tpms(0, 1, a->svc_data, svc_len, out))
 				return 1;
 		}
 	}
 	if (a->has_company && a->mfg_len > 0) {
+		size_t mfg_len = (size_t)a->mfg_len;
+
+		if (mfg_len > sizeof(a->mfg_data))
+			mfg_len = sizeof(a->mfg_data);
 		if (a->company_id == 0x0499u) {
-			if (sw_sensor_parse_ruuvi(a->mfg_data, (size_t)a->mfg_len, out))
+			if (sw_sensor_parse_ruuvi(a->mfg_data, mfg_len, out))
 				return 1;
 		} else if (a->company_id == 0xec88u || a->company_id == 0x0001u) {
-			if (sw_sensor_parse_govee(a->company_id, a->mfg_data, (size_t)a->mfg_len, out))
+			if (sw_sensor_parse_govee(a->company_id, a->mfg_data, mfg_len, out))
 				return 1;
 		} else if (a->company_id == 0x00acu || a->company_id == 0x0100u || has_fbb0) {
-			if (sw_sensor_parse_tpms(a->company_id, has_fbb0, a->mfg_data, (size_t)a->mfg_len, out))
+			if (sw_sensor_parse_tpms(a->company_id, has_fbb0, a->mfg_data, mfg_len, out))
 				return 1;
 		}
 	}
@@ -630,41 +648,71 @@ static struct sw_sensor_entry *find_or_alloc_sensor_locked(struct sw_sensors *st
 	return e;
 }
 
+static int extract_metric_for_field(const struct sw_ble_sensor_sample *sm, uint32_t field, float *out_val)
+{
+	if (!(sm->fields & field))
+		return 0;
+	switch (field) {
+	case SW_SF_TPMS: *out_val = sm->tire_kpa; return 1;
+	case SW_SF_TEMP: *out_val = sm->temp_c; return 1;
+	case SW_SF_CO2: *out_val = (float)sm->co2_ppm; return 1;
+	case SW_SF_PM25: *out_val = (float)sm->pm25_ugm3; return 1;
+	case SW_SF_HUMIDITY: *out_val = sm->humidity_pct; return 1;
+	case SW_SF_ILLUMINANCE: *out_val = sm->illuminance_lx; return 1;
+	case SW_SF_BATTERY_PCT: *out_val = (float)sm->battery_pct; return 1;
+	default: return 0;
+	}
+}
+
 static void sensor_push_sparkline(struct sw_sensor_entry *se, const struct sw_ble_sensor_sample *sm)
 {
-	float val = 0.0f;
-	const char *unit = NULL;
+	static const struct {
+		uint32_t field;
+		uint8_t rank;
+		const char *unit;
+	} prio[] = {
+		{ SW_SF_TPMS,        7, "kPa"   },
+		{ SW_SF_TEMP,        6, "C"     },
+		{ SW_SF_CO2,         5, "ppm"   },
+		{ SW_SF_PM25,        4, "ug/m3" },
+		{ SW_SF_HUMIDITY,    3, "%"     },
+		{ SW_SF_ILLUMINANCE, 2, "lx"    },
+		{ SW_SF_BATTERY_PCT, 1, "%"     },
+	};
 
-	if (sm->fields & SW_SF_TPMS) {
-		val = sm->tire_kpa;
-		unit = "kPa";
-	} else if (sm->fields & SW_SF_TEMP) {
-		val = sm->temp_c;
-		unit = "C";
-	} else if (sm->fields & SW_SF_HUMIDITY) {
-		val = sm->humidity_pct;
-		unit = "%";
-	} else if (sm->fields & SW_SF_CO2) {
-		val = (float)sm->co2_ppm;
-		unit = "ppm";
-	} else if (sm->fields & SW_SF_PM25) {
-		val = (float)sm->pm25_ugm3;
-		unit = "ug/m3";
-	} else if (sm->fields & SW_SF_ILLUMINANCE) {
-		val = sm->illuminance_lx;
-		unit = "lx";
-	} else if (sm->fields & SW_SF_BATTERY_PCT) {
-		val = (float)sm->battery_pct;
-		unit = "%";
+	/* Pick highest-priority metric carried by this packet */
+	uint32_t cand_field = 0;
+	uint8_t cand_rank = 0;
+	const char *cand_unit = NULL;
+
+	for (size_t i = 0; i < sizeof(prio) / sizeof(prio[0]); i++) {
+		if (sm->fields & prio[i].field) {
+			cand_field = prio[i].field;
+			cand_rank = prio[i].rank;
+			cand_unit = prio[i].unit;
+			break;
+		}
+	}
+	if (cand_field == 0)
+		return;
+
+	float val = 0.0f;
+
+	if (se->hist_field == 0 || cand_rank > se->hist_rank) {
+		/* Initialize or promote ONCE to a higher-priority metric */
+		se->hist_field = cand_field;
+		se->hist_rank = cand_rank;
+		snprintf(se->hist_unit, sizeof(se->hist_unit), "%s", cand_unit);
+		se->hist_head = 0;
+		se->hist_count = 0;
+		extract_metric_for_field(sm, se->hist_field, &val);
+	} else if (extract_metric_for_field(sm, se->hist_field, &val)) {
+		/* Continue recording our established primary metric */
 	} else {
+		/* Secondary-only packet (e.g. battery/humidity on a temp sensor): preserve sparkline */
 		return;
 	}
 
-	if (!se->hist_unit[0] || strcmp(se->hist_unit, unit) != 0) {
-		snprintf(se->hist_unit, sizeof(se->hist_unit), "%s", unit);
-		se->hist_head = 0;
-		se->hist_count = 0;
-	}
 	se->hist_vals[se->hist_head] = val;
 	se->hist_head = (uint8_t)((se->hist_head + 1u) % SW_SENSOR_HIST_LEN);
 	if (se->hist_count < SW_SENSOR_HIST_LEN)

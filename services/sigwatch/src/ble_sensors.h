@@ -99,6 +99,8 @@ struct sw_sensor_entry {
 	float tire_psi;
 	uint8_t tpms_alarm;
 
+	uint32_t hist_field;		/* SW_SF_* metric currently tracked in sparkline */
+	uint8_t hist_rank;
 	char hist_unit[8];
 	float hist_vals[SW_SENSOR_HIST_LEN];
 	uint8_t hist_head;
