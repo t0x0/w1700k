@@ -57,6 +57,10 @@ class UnitConfig:
     known_hosts: str | None = None    # the unit's host key (init/provision writes one); default: ssh's own
     bin_dir: str = '/usr/sbin'
     module: str = '/lib/modules/w1700k_sdr.ko'
+    transport: str = 'ssh'            # 'ssh' (default) or 'tcp' (opt-in authenticated w1700k-ctld :7703)
+    ctl_port: int = 7703
+    ctl_token: str | None = None      # bearer token string (opt-in; prefer ctl_token_file)
+    ctl_token_file: str | None = None # local path to bearer token file for transport='tcp'
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,16 @@ def _validate(config):
                           'or null for whole slices')
     if not config.unit.bin_dir.startswith('/') or not config.unit.module.startswith('/'):
         raise ConfigError('unit.bin_dir and unit.module must be absolute unit paths')
+    if config.unit.transport not in ('ssh', 'tcp'):
+        raise ConfigError("unit.transport: expected 'ssh' or 'tcp'")
+    if isinstance(config.unit.ctl_port, bool) or not 1 <= config.unit.ctl_port <= 65535:
+        raise ConfigError('unit.ctl_port: expected TCP port in 1..65535')
+    if config.unit.ctl_token is not None and not isinstance(config.unit.ctl_token, str):
+        raise ConfigError('unit.ctl_token: expected string or null')
+    if config.unit.ctl_token_file is not None and not isinstance(config.unit.ctl_token_file, str):
+        raise ConfigError('unit.ctl_token_file: expected path string or null')
+    if config.unit.transport == 'tcp' and not config.unit.ctl_token and not config.unit.ctl_token_file:
+        raise ConfigError("unit.transport='tcp' requires unit.ctl_token or unit.ctl_token_file")
 
 
 def load(path=None):

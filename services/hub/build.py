@@ -26,7 +26,7 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-hubd'
 SDR_NAME = 'w1700k-sdrd'
-SOURCES = ('main.c', 'proxy.c', 'captures.c', 'patrol.c', 'net_info.c')
+SOURCES = ('main.c', 'proxy.c', 'captures.c', 'patrol.c', 'net_info.c', 'ctld.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
           '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
@@ -56,18 +56,19 @@ def build(kind):
     web_c = out / 'web_assets.c'
     cbuild.write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
     flags = [*CFLAGS, *extra, *cbuild.words('CFLAGS')]
-    sources = [HERE / 'src' / name for name in SOURCES] + [web_c]
-    objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
-    hub_target = out / cbuild.exe_name(NAME, kind)
-    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], hub_target)
-
-    sdr_flags = [
+    hub_flags = [
         *flags,
         f'-I{ROOT / "include"}',
         f'-I{ROOT / "include/uapi"}',
         f'-I{ROOT / "firmware"}',
         f'-I{ROOT / "services/common/src"}',
     ]
+    sources = [HERE / 'src' / name for name in SOURCES] + [ROOT / 'services/common/src/radio.c', web_c]
+    objects = cbuild.compile_all(compiler, hub_flags, sources, out / 'obj')
+    hub_target = out / cbuild.exe_name(NAME, kind)
+    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], hub_target)
+
+    sdr_flags = hub_flags
     sdr_sources = [HERE / 'src/sdr_stream.c', ROOT / 'services/common/src/radio.c']
     sdr_objects = cbuild.compile_all(compiler, sdr_flags, sdr_sources, out / 'obj-sdr')
     sdr_target = out / cbuild.exe_name(SDR_NAME, kind)

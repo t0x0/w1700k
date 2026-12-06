@@ -17,6 +17,7 @@ RF commands. Band 0's die is an MT7976 (LO 2.08-2.74 GHz), bands 1 and 2 are MT7
 import json
 import time
 
+from .ctl_client import CtlClient, CtlClientError
 from .radio import LO_RANGE
 from .unit import DEVICE
 
@@ -239,6 +240,41 @@ class CtlSession:
         return results
 
 
+class TcpCtlSession:
+    """Persistent TCP JSON-line RF control session over opt-in w1700k-ctld (:7703).
+
+    Provides `<2 ms` RTT RF tuning/gain/filter/rate/status without SSH overhead when
+    `unit.transport == "tcp"` is configured with a bearer token.
+    """
+
+    def __init__(self, unit_or_cfg, own_wm=True):
+        cfg = getattr(unit_or_cfg, 'config', unit_or_cfg)
+        self.client = CtlClient(
+            host=cfg.host,
+            port=cfg.ctl_port,
+            token=cfg.ctl_token,
+            token_file=cfg.ctl_token_file,
+        )
+        self.own_wm = own_wm
+
+    def close(self):
+        self.client.close()
+
+    def ping(self):
+        try:
+            return self.client.ping()
+        except CtlClientError as exc:
+            raise CtlError(str(exc)) from exc
+
+
+def open_session(unit_or_cfg, own_wm=False):
+    """Open either TcpCtlSession (when unit.transport == 'tcp') or SSH CtlSession (default)."""
+    cfg = getattr(unit_or_cfg, 'config', unit_or_cfg)
+    if getattr(cfg, 'transport', 'ssh') == 'tcp':
+        return TcpCtlSession(cfg, own_wm=own_wm)
+    return CtlSession(unit_or_cfg, own_wm=own_wm)
+
+
 class SynthUnlocked(CtlError):
     """A band's synthesizer reports no lock. A firmware reload does not reset the A-dies; a
     synthesizer that stays unlocked needs a power cycle of the unit."""
@@ -308,6 +344,14 @@ def tune(session, band, f_hz):
     lo, hi = LO_RANGE[band]
     if not lo <= f_hz <= hi:
         raise ValueError(f'band {band} tunes {lo / 1e9:.2f}-{hi / 1e9:.2f} GHz')
+    if isinstance(session, TcpCtlSession):
+        try:
+            resp = session.client.tune(band, freq_hz=f_hz)
+        except CtlClientError as exc:
+            raise CtlError(str(exc)) from exc
+        if not resp.get('locked', True):
+            raise SynthUnlocked(band, f'the VCO did not lock at {f_hz / 1e6:.3f} MHz')
+        return int(resp['freq_hz'])
     res, out, actual = rf_command(session, RF_TUNE, band, f_hz, f_hz >> 32)
     if res == RF_UNLOCKED:
         vco = out[0] & 3
@@ -369,9 +413,14 @@ def rephase(session, band, chain):
     rf_command(session, RF_REPHASE, band, chain)
 
 
-def set_gain(session, band, lna=None, lpf=None):
+def set_gain(session, band, lna=None, lpf=None, chain=None):
     """(lna, lpf) forced on every chain, or the AGC (both None). Returns the read-back words."""
     _check_gain(lna, lpf)
+    if isinstance(session, TcpCtlSession):
+        try:
+            return session.client.gain(band, lna=lna, lpf=lpf, chain=chain)
+        except CtlClientError as exc:
+            raise CtlError(str(exc)) from exc
     agc = lna is None and lpf is None
     return rf_command(session, RF_GAIN, band, RF_GAIN_AGC if agc else lna, 0 if agc else lpf)[1]
 
@@ -381,7 +430,22 @@ def set_filter(session, band, mhz):
     320 MHz is the MT7976's code 3 widened, so it reads 3). Band 0's 320 needs the bring-up."""
     if mhz not in FILTER_CODE:
         raise ValueError(f'filter: one of {", ".join(map(str, FILTER_CODE))} MHz')
+    if isinstance(session, TcpCtlSession):
+        try:
+            return session.client.filter(band, mhz)
+        except CtlClientError as exc:
+            raise CtlError(str(exc)) from exc
     return rf_command(session, RF_FILTER, band, mhz)[1]
+
+
+def set_rate(session, band, msps):
+    """Set sample rate (40, 80, 160, or 320 Msps) over a TcpCtlSession."""
+    if not isinstance(session, TcpCtlSession):
+        raise CtlError('set_rate() requires a TcpCtlSession (transport="tcp")')
+    try:
+        return session.client.rate(band, msps)
+    except CtlClientError as exc:
+        raise CtlError(str(exc)) from exc
 
 
 def set_trim(session, band, code):
@@ -393,6 +457,11 @@ def set_trim(session, band, code):
 
 def status(session, band):
     """Synthesizer, filter codes and gain words of a band, as read from the hardware."""
+    if isinstance(session, TcpCtlSession):
+        try:
+            return session.client.status(band=band)
+        except CtlClientError as exc:
+            raise CtlError(str(exc)) from exc
     return _status(band, rf_command(session, RF_STATUS, band)[1])
 
 

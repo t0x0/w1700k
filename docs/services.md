@@ -74,6 +74,7 @@ Single-threaded `poll()` HTTP/1.1 portal listening on `http://10.77.0.1/` (confi
     - `POST /api/captures/stop` — Stops and finalizes the active burst capture.
     - `GET /api/captures/<filename>` — Non-blocking streaming download (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`).
     - `DELETE /api/captures/<filename>` — Removes a completed capture file (rejects deleting the active capture file with HTTP `409`).
+  - **Opt-In Authenticated Unit Control Socket (`services/hub/src/ctld.{h,c}`, TCP `:7703`, `T2-18`):** Disabled by default (listening socket is NOT bound) unless a valid owner-only (`0600`) bearer token (`16..128` printable non-whitespace ASCII chars) is provisioned at `--ctl-token PATH` / `CTL_TOKEN_PATH` (default search: `/etc/w1700k/ctl.token`, `/run/w1700k-ctl.token`; never mounts `/durable` automatically, never logs/echoes the token, uses constant-time `ctld_ct_eq()` and wipes token memory on exit). Serves strictly whitelisted newline-delimited JSON RF/status commands (`auth`, `ping`, `status`, `tune`, `gain`, `filter`, `rate` — zero shell execution) directly over `W1700K_SDR_CTL` with bounded `4 KiB` line buffers, `4` max concurrent clients, `30 s` idle timeout, and 3-failure auth disconnect. Paired with `host/w1700k/ctl_client.py` (`CtlClient`) and opt-in `unit.transport = "tcp"` (`host/w1700k/config.py`, `rf.TcpCtlSession` / `rf.open_session()`) for `<2 ms` RTT RF retuning without SSH ControlMaster overhead.
 
 ### Wideband SDR Launcher (`w1700k-sdrd`)
 

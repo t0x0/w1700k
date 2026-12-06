@@ -42,6 +42,7 @@
 #include <unistd.h>
 
 #include "captures.h"
+#include "ctld.h"
 #include "hub_proxy.h"
 #include "net_info.h"
 #include "patrol.h"
@@ -106,6 +107,11 @@ struct hub_cfg {
 	const char *captures_dir;
 	uint64_t captures_limit_bytes;
 	const char *missions_file;
+	const char *ctl_token_file;
+	int ctl_port;
+	const char *ctl_port_file;
+	const char *ctl_device;
+	int ctl_dry_run;
 	struct service_cfg svcs[NUM_SERVICES];
 };
 
@@ -200,6 +206,7 @@ struct hub_server {
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
 	struct hub_capture_mgr captures;
+	struct ctld_server ctld;
 	struct patrol_mgr patrol;
 	struct patrol_step_plan patrol_plan;
 	int patrol_primary_ok;
@@ -1440,9 +1447,11 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 	}
 	int have_mesh = read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768);
 
-	sb_printf(&sb, ",\"network\":%s,\"mesh\":%s,\"requests\":%llu}\n",
+	sb_printf(&sb, ",\"network\":%s,\"mesh\":%s,\"ctld\":{\"enabled\":%s,\"port\":%d},\"requests\":%llu}\n",
 		  have_net ? h->aux_buf : "null",
 		  have_mesh ? h->mesh_buf : "null",
+		  h->ctld.enabled ? "true" : "false",
+		  h->ctld.enabled ? h->ctld.bound_port : 0,
 		  (unsigned long long)h->requests);
 
 	if (sb.truncated)
@@ -3420,14 +3429,22 @@ static int usage(void)
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
-		"       [--missions FILE]\n");
+		"       [--missions FILE] [--ctl-token FILE] [--ctl-port N] [--ctl-port-file FILE]\n"
+		"       [--ctl-device PATH] [--ctl-dry-run]\n");
 	return 2;
 }
 
 static int parse_args(int argc, char **argv, struct hub_cfg *c)
 {
 	for (int i = 1; i < argc; i += 2) {
-		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+		const char *a = argv[i];
+
+		if (!strcmp(a, "--ctl-dry-run")) {
+			c->ctl_dry_run = 1;
+			i--;
+			continue;
+		}
+		const char *v = i + 1 < argc ? argv[i + 1] : NULL;
 
 		if (!v)
 			return -1;
@@ -3597,6 +3614,15 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->captures_limit_bytes = (uint64_t)nb;
 		} else if (!strcmp(a, "--missions")) {
 			c->missions_file = v;
+		} else if (!strcmp(a, "--ctl-token")) {
+			c->ctl_token_file = v;
+		} else if (!strcmp(a, "--ctl-port")) {
+			if (parse_port(a, v, &c->ctl_port))
+				return -1;
+		} else if (!strcmp(a, "--ctl-port-file")) {
+			c->ctl_port_file = v;
+		} else if (!strcmp(a, "--ctl-device")) {
+			c->ctl_device = v;
 		} else {
 			say("unknown option: %s", a);
 			return -1;
@@ -3629,6 +3655,11 @@ int main(int argc, char **argv)
 		.captures_dir = HUB_CAP_DEFAULT_DIR,
 		.captures_limit_bytes = HUB_CAP_HARD_MAX_BYTES,
 		.missions_file = PATROL_DEFAULT_MISSIONS_FILE,
+		.ctl_token_file = NULL,
+		.ctl_port = CTLD_DEFAULT_PORT,
+		.ctl_port_file = NULL,
+		.ctl_device = "/dev/w1700k-sdr",
+		.ctl_dry_run = 0,
 		.svcs = {
 			[SVC_SNIFFER] = {
 				.id = "sniffer",
@@ -3821,10 +3852,24 @@ int main(int argc, char **argv)
 
 	uint64_t last_bind_ms = now_ms();
 
+	{
+		struct ctld_cfg ccfg = {
+			.listen = h->cfg.listen,
+			.port = h->cfg.ctl_port,
+			.token_path = h->cfg.ctl_token_file,
+			.port_file = h->cfg.ctl_port_file,
+			.state_file = h->cfg.state_file,
+			.device_path = h->cfg.ctl_device,
+			.dry_run = h->cfg.ctl_dry_run,
+		};
+
+		(void)ctld_init(&h->ctld, &ccfg, last_bind_ms);
+	}
+
 	cpu_meter_sample(&h->cpu, last_bind_ms);
 
 	while (!stopping) {
-		struct pollfd fds[HTTP_CLIENTS_MAX * 2 + 4];
+		struct pollfd fds[HTTP_CLIENTS_MAX * 2 + CTLD_MAX_CLIENTS + 6];
 		int n = 0;
 		uint64_t now = now_ms();
 		short cap_ev = 0, cap_gps_ev = 0;
@@ -3839,6 +3884,7 @@ int main(int argc, char **argv)
 			job_step(h, now);
 		hub_patrol_step(h, now);
 		hub_cap_step(&h->captures, now, &cap_ev, &cap_gps_ev);
+		ctld_step(&h->ctld, now);
 		if (h->listener >= 0)
 			fds[n++] = (struct pollfd){ .fd = h->listener, .events = POLLIN };
 		if (h->job.active && h->job.pipe_fd >= 0)
@@ -3847,6 +3893,8 @@ int main(int argc, char **argv)
 			fds[n++] = (struct pollfd){ .fd = h->captures.stream_fd, .events = cap_ev };
 		if (h->captures.gps_fd >= 0 && cap_gps_ev)
 			fds[n++] = (struct pollfd){ .fd = h->captures.gps_fd, .events = cap_gps_ev };
+		n += ctld_fill_pollfds(&h->ctld, fds + n,
+				       (int)(sizeof(fds) / sizeof(fds[0])) - n, now);
 		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
 			struct http_client *c = &h->clients[i];
 
@@ -3863,9 +3911,11 @@ int main(int argc, char **argv)
 		poll(fds, (nfds_t)n, TICK_MS);
 		if (h->listener >= 0)
 			accept_clients(h);
+		ctld_step(&h->ctld, now_ms());
 	}
 
 	job_abort(h);
+	ctld_cleanup(&h->ctld);
 	hub_cap_cleanup(&h->captures);
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
 		if (h->clients[i].fd >= 0)
