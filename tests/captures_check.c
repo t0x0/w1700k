@@ -244,6 +244,10 @@ static void test_capture_state_machine_and_symlink_guard(void)
 	assert(hub_cap_open_download(&m, "../etc/passwd", &fsize) == -400);
 	assert(hub_cap_delete_file(&m, "../etc/passwd", err, sizeof(err)) == 400);
 
+	/* Explicit negative duration_s / max_mb rejected with 400 */
+	assert(hub_cap_start(&m, "sniffer", -5, 1, "neg", 0, test_now_ms(), err, sizeof(err)) == 400);
+	assert(hub_cap_start(&m, "sniffer", 10, -10, "neg", 0, test_now_ms(), err, sizeof(err)) == 400);
+
 	/* Start capture */
 	uint64_t now = test_now_ms();
 

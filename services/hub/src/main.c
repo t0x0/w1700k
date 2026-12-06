@@ -2235,17 +2235,23 @@ static void handle_captures_start(struct hub_server *h, struct http_client *c, c
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
 	}
-	if (json_find_val(body, "duration_s") && !json_get_i64(body, "duration_s", &duration_v)) {
-		const char *err = "{\"ok\":false,\"error\":\"duration_s must be an integer (1..300)\"}\n";
+	if (json_find_val(body, "duration_s")) {
+		if (!json_get_i64(body, "duration_s", &duration_v) ||
+		    duration_v < 1 || duration_v > HUB_CAP_MAX_DURATION_S) {
+			const char *err = "{\"ok\":false,\"error\":\"duration_s must be an integer (1..300)\"}\n";
 
-		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
-		return;
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
 	}
-	if (json_find_val(body, "max_mb") && !json_get_i64(body, "max_mb", &max_mb_v)) {
-		const char *err = "{\"ok\":false,\"error\":\"max_mb must be an integer (1..256)\"}\n";
+	if (json_find_val(body, "max_mb")) {
+		if (!json_get_i64(body, "max_mb", &max_mb_v) ||
+		    max_mb_v < 1 || max_mb_v > HUB_CAP_MAX_PER_CAPTURE_MB) {
+			const char *err = "{\"ok\":false,\"error\":\"max_mb must be an integer (1..256)\"}\n";
 
-		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
-		return;
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
 	}
 	if (json_find_val(body, "label") && !json_get_str(body, "label", label, sizeof(label))) {
 		const char *err = "{\"ok\":false,\"error\":\"label must be a string matching [A-Za-z0-9_-]{1,32}\"}\n";
@@ -2259,10 +2265,6 @@ static void handle_captures_start(struct hub_server *h, struct http_client *c, c
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
 	}
-	if (duration_v > 1000000ll)
-		duration_v = 1000000ll;
-	if (max_mb_v > 1000000ll)
-		max_mb_v = 1000000ll;
 
 	char cerr[160] = "";
 	int code = hub_cap_start(&h->captures, source, (int)duration_v, (int)max_mb_v,

@@ -872,14 +872,14 @@ int hub_cap_start(struct hub_capture_mgr *m, const char *source, int duration_s,
 			snprintf(err_out, err_cap, "source must be sniffer, esb, or gps_rtcm");
 		return 400;
 	}
-	if (duration_s < 0)
+	if (duration_s == -1)
 		duration_s = HUB_CAP_DEFAULT_DURATION_S;
 	if (duration_s < 1 || duration_s > HUB_CAP_MAX_DURATION_S) {
 		if (err_out)
 			snprintf(err_out, err_cap, "duration_s must be between 1 and %d", HUB_CAP_MAX_DURATION_S);
 		return 400;
 	}
-	if (max_mb < 0)
+	if (max_mb == -1)
 		max_mb = HUB_CAP_DEFAULT_MAX_MB;
 	if (max_mb < 1 || max_mb > HUB_CAP_MAX_PER_CAPTURE_MB) {
 		if (err_out)
