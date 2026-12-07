@@ -5,7 +5,9 @@
  * Companion to w1700k-sniffd (connects to 127.0.0.1:57012 PCAPng stream with zero
  * /dev/w1700k-sdr contention), plus --replay <file.pcapng> and --demo modes.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "wfb.h"
 
 #include <arpa/inet.h>
@@ -60,15 +62,19 @@ static void write_status_file(struct wfb_app *app)
 	int n = wfb_build_status_json(app, buf, 16384u);
 
 	if (n > 0) {
-		char tmp[300];
+		char tmp[320];
+		int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", app->status_path);
 
-		snprintf(tmp, sizeof(tmp), "%s.tmp", app->status_path);
-		FILE *fp = fopen(tmp, "wb");
+		if (tn > 0 && (size_t)tn < sizeof(tmp)) {
+			FILE *fp = fopen(tmp, "wb");
 
-		if (fp) {
-			(void)fwrite(buf, 1, (size_t)n, fp);
-			fclose(fp);
-			(void)rename(tmp, app->status_path);
+			if (fp) {
+				int err = (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) || ferror(fp);
+				int cerr = fclose(fp);
+
+				if (err || cerr != 0 || rename(tmp, app->status_path) != 0)
+					(void)unlink(tmp);
+			}
 		}
 	}
 	free(buf);
@@ -78,15 +84,19 @@ static void write_port_file(const char *path, int port)
 {
 	if (!path || !path[0])
 		return;
-	char tmp[300];
+	char tmp[320];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	if (tn <= 0 || (size_t)tn >= sizeof(tmp))
+		return;
 	FILE *fp = fopen(tmp, "wb");
 
 	if (fp) {
-		fprintf(fp, "%d\n", port);
-		fclose(fp);
-		(void)rename(tmp, path);
+		int err = (fprintf(fp, "%d\n", port) < 0) || ferror(fp);
+		int cerr = fclose(fp);
+
+		if (err || cerr != 0 || rename(tmp, path) != 0)
+			(void)unlink(tmp);
 	}
 }
 
@@ -503,12 +513,16 @@ int main(int argc, char **argv)
 		int poll_ms = 50;
 
 		if (app->demo_enabled) {
+			if (app->sniffer_fd >= 0)
+				sniffer_disconnect(app, now);
 			if (now >= app->demo_next_ms) {
 				demo_emit_frame(app, demo, now);
 				app->demo_next_ms = now + 100u; /* 10 fps synthetic HD demo */
 			}
 			poll_ms = 25;
 		} else if (app->src_mode == WFB_SRC_REPLAY) {
+			if (app->sniffer_fd >= 0)
+				sniffer_disconnect(app, now);
 			if (app->replay_fd >= 0 && !app->replay_eof) {
 				ssize_t n = read(app->replay_fd, io_buf, 16384u);
 

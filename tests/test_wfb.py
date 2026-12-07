@@ -683,6 +683,69 @@ class WfbEndToEndTest(unittest.TestCase):
         finally:
             ws_bad.close()
 
+        # Non-string "codec" in POST /api/control must return 400
+        code_ns, _ = http_req(
+            wfb_port, 'POST', '/api/control',
+            body=b'{"codec":123}',
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(code_ns, 400)
+
+        # Empty Content-Length: header must return 400
+        s400 = socket.create_connection(('127.0.0.1', wfb_port), timeout=5.0)
+        try:
+            s400.sendall(b'POST /api/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length:\r\n\r\n')
+            resp400 = s400.recv(4096)
+            self.assertIn(b'400 Bad Request', resp400)
+        finally:
+            s400.close()
+
+    def test_07_stalled_sse_client_evicted(self):
+        """A stalled SSE/WS client that stops reading must be evicted after stall timeout."""
+        port_file = self.tmp / 'wfb_stall.port'
+        env = dict(os.environ, W1700K_WFB_STALL_MS='400')
+        proc = subprocess.Popen(
+            [str(WFB_BIN), '--listen', '127.0.0.1', '--port', '0', '--demo',
+             '--port-file', str(port_file)],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            port = wait_port_file(port_file)
+            # Connect a stalled WS client with tiny SO_RCVBUF set BEFORE connect() and never read after handshake
+            stalled = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                stalled.settimeout(5.0)
+                stalled.connect(('127.0.0.1', port))
+                key = base64.b64encode(os.urandom(16)).decode('ascii')
+                stalled.sendall((
+                    f'GET /ws/video HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                    f'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                    f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'
+                ).encode('ascii'))
+                # Wait for 101 handshake, then stop reading completely
+                hdr = b''
+                while b'\r\n\r\n' not in hdr:
+                    chunk = stalled.recv(1024)
+                    if not chunk:
+                        break
+                    hdr += chunk
+                self.assertIn(b'101 Switching Protocols', hdr)
+                evicted = False
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    code, raw = http_req(port, 'GET', '/api/status')
+                    if code == 200 and json.loads(raw)['ws_clients'] == 0:
+                        evicted = True
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(evicted, 'Stalled WS client was not evicted after stall timeout')
+            finally:
+                stalled.close()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
 
 if __name__ == '__main__':
     unittest.main()

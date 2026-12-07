@@ -562,6 +562,98 @@ static void test_bad_fcs_rejection(void)
 	assert(wfb_parse_80211_packet(ppi_pkt, sizeof(ppi_pkt), 192u, 1003, &rf) == 0);
 }
 
+/* 6. Batch 5 regressions: epoch rollback, same-epoch key rotation, SPS overflow, FEC wrap, truncated RT */
+static void test_batch5_regressions(void)
+{
+	/* 6a. Epoch rollback rejection + same-epoch key rotation FEC flush */
+	struct wfb_engine *e = calloc(1, sizeof(*e));
+
+	assert(e != NULL);
+	wfb_engine_init(e, NULL, NULL);
+	uint8_t gs_key[32], sk1[32], sk2[32], nonce1[12], nonce2[12], nonce3[12];
+	uint8_t wire[128];
+
+	memset(gs_key, 0x42, sizeof(gs_key));
+	memset(sk1, 0x11, sizeof(sk1));
+	memset(sk2, 0x22, sizeof(sk2));
+	memset(nonce1, 0x01, sizeof(nonce1));
+	memset(nonce2, 0x02, sizeof(nonce2));
+	memset(nonce3, 0x03, sizeof(nonce3));
+	wfb_engine_set_gs_key(e, gs_key);
+
+	uint32_t ch = 0x76696400u;
+	struct wfb_rx_frame rf;
+
+	memset(&rf, 0, sizeof(rf));
+	rf.channel_id = ch;
+	rf.ts_ms = 1000;
+
+	/* Epoch 10 with sk1 accepted */
+	rf.payload_len = wfb_pack_key_packet(wire, sizeof(wire), 10ull, ch, 4, 6, sk1, gs_key, nonce1);
+	rf.payload = wire;
+	wfb_engine_on_frame(e, &rf);
+	assert(e->total_key_packets == 1 && e->total_key_errors == 0);
+	assert(e->active_slot >= 0);
+	assert(wfb_ct_memeq(e->channels[e->active_slot].session_key, sk1, 32));
+
+	/* Replay of older epoch 9 MUST be rejected */
+	rf.payload_len = wfb_pack_key_packet(wire, sizeof(wire), 9ull, ch, 4, 6, sk2, gs_key, nonce2);
+	wfb_engine_on_frame(e, &rf);
+	assert(e->total_key_packets == 1 && e->total_key_errors == 1);
+	assert(wfb_ct_memeq(e->channels[e->active_slot].session_key, sk1, 32));
+
+	/* Same-epoch (10) key rotation to sk2 MUST update key and flush FEC ring */
+	e->fec.have_base = 1;
+	e->fec.base_block = 55;
+	rf.payload_len = wfb_pack_key_packet(wire, sizeof(wire), 10ull, ch, 4, 6, sk2, gs_key, nonce3);
+	wfb_engine_on_frame(e, &rf);
+	assert(e->total_key_packets == 2 && e->total_key_errors == 1);
+	assert(wfb_ct_memeq(e->channels[e->active_slot].session_key, sk2, 32));
+	assert(e->fec.have_base == 0); /* FEC ring flushed */
+
+	wfb_engine_destroy(e);
+	free(e);
+
+	/* 6b. Malicious H.264 SPS with huge pic_w_mbs (0x0fffffff) must fail cleanly without wrapping */
+	/* profile=66, constr=0, level=30, ue(0)=1, ue(0)=1, ue(0)=1, ue(0)=1, ue(0)=1, gaps=0,
+	 * ue(0x0fffffff) = 28 zeros + 1 + 28 ones, ue(0)=1, frame_mbs=1, direct8x8=1, crop=0 */
+	uint8_t bad_sps[16];
+
+	memset(bad_sps, 0, sizeof(bad_sps));
+	bad_sps[0] = 0x67u; bad_sps[1] = 66u; bad_sps[2] = 0u; bad_sps[3] = 30u;
+	/* bits: 111110 + 28 zeros + 1 + 28 ones -> byte[4]=0xf8, [5..7]=0x00, [8]=0x03, [9..11]=0xff, [12]=0xff */
+	bad_sps[4] = 0xf8u;
+	bad_sps[5] = 0x00u; bad_sps[6] = 0x00u; bad_sps[7] = 0x00u;
+	bad_sps[8] = 0x03u; bad_sps[9] = 0xffu; bad_sps[10] = 0xffu; bad_sps[11] = 0xffu;
+	bad_sps[12] = 0xffu; bad_sps[13] = 0xe0u;
+	uint16_t w = 999, h = 999;
+
+	assert(wfb_video_parse_h264_sps(bad_sps, sizeof(bad_sps), &w, &h, NULL, 0) == -1);
+	assert(w == 999 && h == 999);
+
+	/* 6c. FEC sliding window near UINT64_MAX must not wrap/overflow */
+	struct wfb_fec_rx *rx = calloc(1, sizeof(*rx));
+	uint8_t dummy[16] = { 0 };
+
+	assert(rx != NULL);
+	wfb_fec_rx_reset(rx, 4, 6);
+	assert(wfb_fec_rx_push(rx, UINT64_MAX - 2ull, 0, dummy, sizeof(dummy), NULL, NULL) == 1);
+	assert(wfb_fec_rx_push(rx, UINT64_MAX - 1ull, 0, dummy, sizeof(dummy), NULL, NULL) == 1);
+	assert(wfb_fec_rx_push(rx, UINT64_MAX, 0, dummy, sizeof(dummy), NULL, NULL) == 1);
+	assert(rx->base_block == UINT64_MAX - 2ull);
+	free(rx);
+
+	/* 6d. Truncated Radiotap extension bitmap (bit 31 set, hdr_len=8) must be rejected */
+	uint8_t bad_rt[40];
+
+	memset(bad_rt, 0, sizeof(bad_rt));
+	bad_rt[2] = 8u;         /* hdr_len = 8 */
+	bad_rt[7] = 0x80u;      /* bit 31 ext present, but no ext word fits */
+	bad_rt[8] = 0x08u;      /* 802.11 Data */
+	bad_rt[18] = 0x57u; bad_rt[19] = 0x42u;
+	assert(wfb_parse_80211_packet(bad_rt, sizeof(bad_rt), 127u, 1004, &rf) == 0);
+}
+
 int main(void)
 {
 	test_rfc7539_aead();
@@ -569,6 +661,7 @@ int main(void)
 	test_wfb_encrypted_and_h264_fua();
 	test_h265_fu();
 	test_bad_fcs_rejection();
+	test_batch5_regressions();
 	test_fuzz_malformed();
 	puts("wfb_check: ALL PASSED");
 	return 0;

@@ -434,6 +434,19 @@ class WiringAndProvisioningSafetyTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_dry_run_escapes_json_paths(self):
+        """Batch 5 regression: --dry-run JSON-escapes quotes and backslashes in paths."""
+        res = subprocess.run(
+            [str(NETD_BIN), '--conf', '/nonexistent',
+             '--resolv', '/tmp/a"b\\c/resolv.conf',
+             '--leader-file', '/tmp/x"y\\z/leader.state',
+             '--dry-run'],
+            capture_output=True, text=True, check=True,
+        )
+        doc = json.loads(res.stdout)
+        self.assertEqual(doc['resolv_path'], '/tmp/a"b\\c/resolv.conf')
+        self.assertEqual(doc['leader_file'], '/tmp/x"y\\z/leader.state')
+
 
 if __name__ == '__main__':
     unittest.main()

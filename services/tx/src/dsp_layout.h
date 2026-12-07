@@ -28,7 +28,7 @@
 #include <stdint.h>
 
 struct dsp_tx_box {
-	volatile uint32_t magic;         /* +0x00: 'TXIR' once booted */
+	volatile uint32_t magic;         /* +0x00: 'TXIT' once booted */
 	volatile uint32_t state;         /* +0x04: DSP_STATE_* */
 	volatile uint32_t cmd;           /* +0x08: DSP_CMD_* written by host/WM */
 	volatile uint32_t reg_addr;      /* +0x0c: target TX IQ reg (0x8308fc08 local) */

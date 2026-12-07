@@ -11,7 +11,9 @@
  *   - Built-in RFC 6762 mDNS + DNS-SD, RFC 4795 LLMNR, and opt-in RFC 1002 NetBIOS-NS
  *     with floating leader hook (/run/w1700k-mesh/leader.state) for T3-01 clusters.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "netd.h"
 
 #include <errno.h>
@@ -139,14 +141,28 @@ static void execute_actions(struct netd_daemon *d, int idx, uint32_t acts, uint6
 		netd_sys_set_mtu(ic->cfg.name, ic->mtu);
 
 	if (acts & ACT_APPLY_IP) {
-		netd_sys_apply_ip(ic->cfg.name, ic->ip, ic->prefix,
-				  d->cfg.fallback_ll_alias &&
-				  (ic->state == NET_FALLBACK_SERVER || ic->state == NET_DHCP_LEASED),
-				  idx);
-		join_multicast_iface(d, ic);
+		int rc = netd_sys_apply_ip(ic->cfg.name, ic->ip, ic->prefix,
+					   d->cfg.fallback_ll_alias &&
+					   (ic->state == NET_FALLBACK_SERVER || ic->state == NET_DHCP_LEASED),
+					   idx);
+
+		if (rc != 0) {
+			say("%s: failed to apply IP (state=%s)",
+			    ic->cfg.name, netd_state_name(ic->state));
+			if (ic->state == NET_DHCP_LEASED) {
+				struct netd_event eev = { .type = EV_DHCP_EXPIRE, .now_ms = now };
+				uint32_t eacts = netd_fsm_step(ic, &d->cfg, &eev);
+
+				execute_actions(d, idx, eacts, now);
+				return;
+			}
+		} else {
+			join_multicast_iface(d, ic);
+		}
 	}
 
 	if (acts & ACT_START_UDHCPD) {
+		ic->udhcpd_last_try_ms = now;
 		if (netd_sys_start_udhcpd(ic, &d->cfg, d->run_dir) != 0)
 			say("%s: failed to start udhcpd", ic->cfg.name);
 	}
@@ -234,9 +250,18 @@ static void handle_raw_dhcp(struct netd_daemon *d, int idx, uint64_t now)
 	uint8_t buf[1600];
 
 	for (;;) {
+		if (ic->raw_dhcp_fd < 0)
+			break;
 		ssize_t n = recv(ic->raw_dhcp_fd, buf, sizeof(buf), 0);
 
-		if (n <= 0)
+		if (n < 0) {
+			if (errno == ENODEV || errno == ENETDOWN) {
+				close(ic->raw_dhcp_fd);
+				ic->raw_dhcp_fd = -1;
+			}
+			break;
+		}
+		if (n == 0)
 			break;
 		struct netd_dhcp_msg msg;
 
@@ -292,9 +317,18 @@ static void handle_raw_arp(struct netd_daemon *d, int idx, uint64_t now)
 	uint8_t buf[256];
 
 	for (;;) {
+		if (ic->raw_arp_fd < 0)
+			break;
 		ssize_t n = recv(ic->raw_arp_fd, buf, sizeof(buf), 0);
 
-		if (n <= 0)
+		if (n < 0) {
+			if (errno == ENODEV || errno == ENETDOWN) {
+				close(ic->raw_arp_fd);
+				ic->raw_arp_fd = -1;
+			}
+			break;
+		}
+		if (n == 0)
 			break;
 		if (ic->state == NET_ARP_GUARD &&
 		    netd_arp_is_conflict(buf, (size_t)n, ic->mac, ic->eff_fallback_ip)) {
@@ -330,9 +364,22 @@ static void handle_mdns_socket(struct netd_daemon *d, int fd, int is_llmnr)
 		if (n <= 0)
 			break;
 		const struct netd_iface *ic = find_iface_by_index(d, ifindex);
-		size_t rlen = netd_mdns_handle_iface_query(&d->mdns, ic, buf, (size_t)n,
-							   is_llmnr, resp, sizeof(resp));
+		uint32_t local_ips[NETD_MAX_IFACES];
+		size_t n_local = 0;
 
+		for (int i = 0; i < d->iface_count; i++) {
+			if (d->ifaces[i].ip != 0)
+				local_ips[n_local++] = d->ifaces[i].ip;
+		}
+		int conflict_changed = 0;
+		size_t rlen = netd_mdns_handle_iface_query_ex(&d->mdns, ic,
+							      local_ips, n_local,
+							      buf, (size_t)n,
+							      is_llmnr, resp, sizeof(resp),
+							      &conflict_changed);
+
+		if (conflict_changed)
+			d->state_dirty = 1;
 		if (rlen == 0)
 			continue;
 		if (is_llmnr) {
@@ -437,25 +484,54 @@ static void reap_udhcpd(struct netd_daemon *d, uint64_t now)
 		if (ic->udhcpd_pid <= 0 && ic->cfg.dhcp_server_enable && ic->carrier &&
 		    (ic->state == NET_FALLBACK_SERVER || ic->state == NET_STATIC_ONLY) &&
 		    now >= ic->state_enter_ms + 5000u &&
-		    now >= d->last_state_write_ms + 5000u) {
+		    now >= ic->udhcpd_last_try_ms + 5000u) {
+			ic->udhcpd_last_try_ms = now;
 			netd_sys_start_udhcpd(ic, &d->cfg, d->run_dir);
 			d->state_dirty = 1;
 		}
 	}
 }
 
+static void print_json_escaped(const char *s)
+{
+	putchar('"');
+	if (s) {
+		for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+			if (*p == '"' || *p == '\\') {
+				putchar('\\');
+				putchar((int)*p);
+			} else if (*p == '\n') {
+				fputs("\\n", stdout);
+			} else if (*p == '\r') {
+				fputs("\\r", stdout);
+			} else if (*p == '\t') {
+				fputs("\\t", stdout);
+			} else if (*p < 0x20u) {
+				printf("\\u%04x", (unsigned)*p);
+			} else {
+				putchar((int)*p);
+			}
+		}
+	}
+	putchar('"');
+}
+
 static int dry_run_dump(const struct netd_config *cfg, const char *resolv_path)
 {
 	printf("{\"mode\":\"%s\",\"dhcp_timeout_ms\":%u,\"fallback_lease_s\":%u,"
 	       "\"export_mtu_force\":%s,\"mdns\":%s,\"llmnr\":%s,\"netbios\":%s,"
-	       "\"hostname\":\"%s\",\"leader_file\":\"%s\",\"resolv_path\":\"%s\","
-	       "\"bridge_supported\":%s,\"warnings\":[%s],\"interfaces\":[",
+	       "\"hostname\":",
 	       netd_mode_name(cfg->global_mode), cfg->dhcp_timeout_ms, cfg->fallback_lease_s,
 	       cfg->export_mtu_force ? "true" : "false",
 	       cfg->mdns_enable ? "true" : "false",
 	       cfg->llmnr_enable ? "true" : "false",
-	       cfg->netbios_enable ? "true" : "false",
-	       cfg->hostname, cfg->leader_file, resolv_path,
+	       cfg->netbios_enable ? "true" : "false");
+	print_json_escaped(cfg->hostname);
+	fputs(",\"leader_file\":", stdout);
+	print_json_escaped(cfg->leader_file);
+	fputs(",\"resolv_path\":", stdout);
+	print_json_escaped(resolv_path);
+	printf(",\"bridge_supported\":%s,\"warnings\":[%s],\"interfaces\":[",
 	       cfg->bridge_supported ? "true" : "false",
 	       cfg->bridge_warning ? "\"bridge_unsupported\"" : "");
 	for (int i = 0; i < cfg->iface_count; i++) {
@@ -466,12 +542,16 @@ static int dry_run_dump(const struct netd_config *cfg, const char *resolv_path)
 		netd_format_ipv4(ic->static_ip, ip, sizeof(ip));
 		netd_format_ipv4(ic->pool_start, ps, sizeof(ps));
 		netd_format_ipv4(ic->pool_end, pe, sizeof(pe));
-		printf("%s{\"name\":\"%s\",\"role\":\"%s\",\"mode\":\"%s\","
-		       "\"config_mode\":\"%s\",\"static_cidr\":\"%s/%u\",\"fallback_mtu\":%u,"
+		printf("%s{\"name\":", i > 0 ? "," : "");
+		print_json_escaped(ic->name);
+		fputs(",\"role\":", stdout);
+		print_json_escaped(ic->role);
+		printf(",\"mode\":\"%s\",\"config_mode\":", netd_mode_name(ic->mode));
+		print_json_escaped(cmode);
+		printf(",\"static_cidr\":\"%s/%u\",\"fallback_mtu\":%u,"
 		       "\"dhcp_server\":%s,\"pool_start\":\"%s\",\"pool_end\":\"%s\","
 		       "\"static_lease_s\":%u,\"metric\":%u%s}",
-		       i > 0 ? "," : "", ic->name, ic->role, netd_mode_name(ic->mode),
-		       cmode, ip, (unsigned)ic->static_prefix, ic->fallback_mtu,
+		       ip, (unsigned)ic->static_prefix, ic->fallback_mtu,
 		       ic->dhcp_server_enable ? "true" : "false",
 		       ps, pe, ic->static_lease_s, ic->metric,
 		       ic->bridge_unsupported ? ",\"warning\":\"bridge_unsupported\"" : "");
@@ -694,10 +774,23 @@ int main(int argc, char **argv)
 		now = now_ms();
 		if (rc > 0) {
 			for (int k = 0; k < nfds; k++) {
-				if (!(pfds[k].revents & POLLIN))
-					continue;
 				int kind = pmap_kind[k];
 				int idx = pmap_idx[k];
+
+				if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+					if (kind == 1 && idx >= 0 && d.ifaces[idx].raw_dhcp_fd >= 0) {
+						close(d.ifaces[idx].raw_dhcp_fd);
+						d.ifaces[idx].raw_dhcp_fd = -1;
+						continue;
+					}
+					if (kind == 2 && idx >= 0 && d.ifaces[idx].raw_arp_fd >= 0) {
+						close(d.ifaces[idx].raw_arp_fd);
+						d.ifaces[idx].raw_arp_fd = -1;
+						continue;
+					}
+				}
+				if (!(pfds[k].revents & POLLIN))
+					continue;
 
 				if (kind == 0) {
 					uint32_t changed = 0;
@@ -708,22 +801,43 @@ int main(int argc, char **argv)
 							continue;
 						struct netd_iface *ic = &d.ifaces[i];
 
-						if (ic->exists && !ic->have_mac) {
-							int dummy_idx = ic->ifindex, dummy_car = ic->carrier;
+						if (!ic->exists) {
+							if (ic->raw_dhcp_fd >= 0) {
+								close(ic->raw_dhcp_fd);
+								ic->raw_dhcp_fd = -1;
+							}
+							if (ic->raw_arp_fd >= 0) {
+								close(ic->raw_arp_fd);
+								ic->raw_arp_fd = -1;
+							}
+							ic->have_mac = 0;
+						} else {
+							if (!ic->have_mac) {
+								int dummy_idx = ic->ifindex, dummy_car = ic->carrier;
 
-							netd_sys_read_iface_info(ic->cfg.name, &dummy_idx,
-										 ic->mac, &ic->have_mac,
-										 &dummy_car, &ic->speed_mbps);
-							if (ic->have_mac)
-								ic->mac_jitter_ms = netd_mac_jitter_ms(ic->mac, NETD_DHCP_JITTER_MAX_MS);
-						}
-						if (ic->exists && ic->raw_dhcp_fd < 0 && ic->ifindex > 0 &&
-						    ic->cfg.mode != NET_MODE_OFF &&
-						    ic->cfg.mode != NET_MODE_TAP_PASSIVE &&
-						    ic->cfg.mode != NET_MODE_BRIDGE) {
-							ic->raw_dhcp_fd = netd_sys_open_dhcp_raw(ic->ifindex);
-							ic->raw_arp_fd = netd_sys_open_arp_raw(ic->ifindex);
-							join_multicast_iface(&d, ic);
+								netd_sys_read_iface_info(ic->cfg.name, &dummy_idx,
+											 ic->mac, &ic->have_mac,
+											 &dummy_car, &ic->speed_mbps);
+								if (ic->have_mac)
+									ic->mac_jitter_ms = netd_mac_jitter_ms(ic->mac, NETD_DHCP_JITTER_MAX_MS);
+							}
+							if (ic->ifindex > 0 &&
+							    ic->cfg.mode != NET_MODE_OFF &&
+							    ic->cfg.mode != NET_MODE_TAP_PASSIVE &&
+							    ic->cfg.mode != NET_MODE_BRIDGE) {
+								int opened = 0;
+
+								if (ic->raw_dhcp_fd < 0) {
+									ic->raw_dhcp_fd = netd_sys_open_dhcp_raw(ic->ifindex);
+									opened = 1;
+								}
+								if (ic->raw_arp_fd < 0) {
+									ic->raw_arp_fd = netd_sys_open_arp_raw(ic->ifindex);
+									opened = 1;
+								}
+								if (opened)
+									join_multicast_iface(&d, ic);
+							}
 						}
 						if (ic->cfg.mode == NET_MODE_TAP_PASSIVE ||
 						    ic->cfg.mode == NET_MODE_BRIDGE ||

@@ -7,7 +7,9 @@
 
 static uint32_t *gen_tone(double fs, double f1_hz, double f2_hz, unsigned n, int amp, int it, int qt)
 {
-	uint32_t *buf = malloc(n * sizeof(uint32_t));
+	if (n == 0u || !isfinite(fs) || fs <= 0.0) return NULL;
+	uint32_t *buf = malloc((size_t)n * sizeof(uint32_t));
+	if (!buf) return NULL;
 	double scale = (f2_hz != 0.0) ? (amp * 0.5) : (double)amp;
 	for (unsigned i = 0; i < n; i++) {
 		double t = (double)i / fs;
@@ -24,7 +26,9 @@ static uint32_t *gen_tone(double fs, double f1_hz, double f2_hz, unsigned n, int
 
 static uint32_t *gen_chirp(double fs, double f0_hz, double f1_hz, unsigned n, int amp, int it, int qt)
 {
-	uint32_t *buf = malloc(n * sizeof(uint32_t));
+	if (n == 0u || !isfinite(fs) || fs <= 0.0) return NULL;
+	uint32_t *buf = malloc((size_t)n * sizeof(uint32_t));
+	if (!buf) return NULL;
 	double T = (double)n / fs;
 	for (unsigned i = 0; i < n; i++) {
 		double t = (double)i / fs;
@@ -60,7 +64,8 @@ static uint32_t *load_iq_file(const char *path, int fmt, unsigned *out_n, int am
 		float *tmp = malloc((size_t)n * 8u);
 		if (!tmp || fread(tmp, 8, n, f) != n) { free(tmp); free(buf); fclose(f); return NULL; }
 		for (unsigned i = 0; i < n; i++)
-			buf[i] = pack_sample((int32_t)llround(tmp[2*i] * amp), (int32_t)llround(tmp[2*i+1] * amp), it, qt);
+			buf[i] = pack_sample(clamp_f32_to_i32(tmp[2*i], (double)amp),
+					     clamp_f32_to_i32(tmp[2*i+1], (double)amp), it, qt);
 		free(tmp);
 	} else {
 		int16_t *tmp = malloc((size_t)n * 4u);
@@ -96,6 +101,37 @@ static void usage(void)
 		"                 | --mod-lora SF,BW_kHz[,PRE,SW] [--if k] | --mod-fmcw f0,f1,len[,tri]\n"
 		"                 | --cf32 FILE | --ci16 FILE | --cs8 FILE)\n"
 		"                [--once] [-d sec] [--rx out.bin [--rx-band B] [--slices N]]\n");
+}
+
+static int parse_u32_strict(const char *s, uint32_t *out)
+{
+	if (!s || !isdigit((unsigned char)s[0])) return -1;
+	char *end = NULL;
+	errno = 0;
+	unsigned long v = strtoul(s, &end, 0);
+	if (end == s || *end != '\0' || errno == ERANGE || v > UINT32_MAX) return -1;
+	*out = (uint32_t)v;
+	return 0;
+}
+
+static int parse_port_strict(const char *s, int allow_zero, int *out)
+{
+	uint32_t v = 0;
+	if (parse_u32_strict(s, &v) != 0) return -1;
+	if ((allow_zero ? (v > 65535u) : (v < 1u || v > 65535u))) return -1;
+	*out = (int)v;
+	return 0;
+}
+
+static int check_radio_free_or_err(const char *sub)
+{
+	char owner[64] = "";
+	if (tx_state_owned_by_other(tx_state_path(), owner, sizeof(owner))) {
+		fprintf(stderr, "w1700k-txd %s: radio is held by %s (stop it first)\n",
+			sub, owner[0] ? owner : "another service");
+		return -1;
+	}
+	return 0;
 }
 
 static int open_sdr_dev(struct dev *d)
@@ -140,6 +176,10 @@ int main(int argc, char **argv)
 				synthetic = 1;
 			} else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) {
 				mode = tx_mode_parse(argv[++i]);
+				if (mode < 0) {
+					fprintf(stderr, "invalid --mode (expected loopback|digital|antenna)\n");
+					return 2;
+				}
 			} else if (!strcmp(argv[i], "--allow-antenna")) {
 				allow_ant = 1;
 			} else if (!strcmp(argv[i], "--dump-dir") && i + 1 < argc) {
@@ -164,24 +204,52 @@ int main(int argc, char **argv)
 		uint32_t band = 0; const char *st_path = NULL;
 		for (int i = 2; i < argc; i++) {
 			if (!strcmp(argv[i], "--listen") && i + 1 < argc) listen_ip = argv[++i];
-			else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
-			else if (!strcmp(argv[i], "--ctl-port") && i + 1 < argc) cport = atoi(argv[++i]);
-			else if (!strcmp(argv[i], "--http-port") && i + 1 < argc) hport = atoi(argv[++i]);
-			else if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) mode = tx_mode_parse(argv[++i]);
-			else if (!strcmp(argv[i], "--allow-antenna")) allow_ant = 1;
+			else if (!strcmp(argv[i], "--port") && i + 1 < argc) {
+				if (parse_port_strict(argv[++i], 0, &port) != 0) {
+					fprintf(stderr, "invalid --port\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--ctl-port") && i + 1 < argc) {
+				if (parse_port_strict(argv[++i], 0, &cport) != 0) {
+					fprintf(stderr, "invalid --ctl-port\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--http-port") && i + 1 < argc) {
+				if (parse_port_strict(argv[++i], 1, &hport) != 0) {
+					fprintf(stderr, "invalid --http-port\n"); return 2;
+				}
+			} else if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &band) != 0 || band > 2u) {
+					fprintf(stderr, "invalid --band (expected 0|1|2)\n"); return 2;
+				}
+			} else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) {
+				mode = tx_mode_parse(argv[++i]);
+				if (mode < 0) {
+					fprintf(stderr, "invalid --mode (expected loopback|digital|antenna)\n");
+					return 2;
+				}
+			} else if (!strcmp(argv[i], "--allow-antenna")) allow_ant = 1;
 			else if (!strcmp(argv[i], "--synthetic")) synthetic = 1;
 			else if (!strcmp(argv[i], "--status") && i + 1 < argc) st_path = argv[++i];
+			else {
+				fprintf(stderr, "unknown or incomplete serve option '%s'\n", argv[i]);
+				return 2;
+			}
 		}
-		if (mode == TX_MODE_ANTENNA) allow_ant = 1;
+		if (mode == TX_MODE_ANTENNA && !allow_ant) {
+			fprintf(stderr, "w1700k-txd: antenna mode requires --allow-antenna\n");
+			return 1;
+		}
 		if (!synthetic && open_sdr_dev(&d) != 0) return 1;
 		rc = cmd_serve(&d, &io, listen_ip, port, cport, hport, band, mode, allow_ant, synthetic, st_path);
 	} else if (!strcmp(sub, "bringup")) {
-		if (open_sdr_dev(&d) != 0) return 1;
-		uint32_t bw = argc >= 3 ? (uint32_t)strtoul(argv[2], NULL, 0) : 0;
+		uint32_t bw = 0;
+		if (argc >= 3 && (parse_u32_strict(argv[2], &bw) != 0 || bw > 2u)) {
+			fprintf(stderr, "invalid bringup bw (expected 0|1|2)\n");
+			return 2;
+		}
+		if (check_radio_free_or_err("bringup") != 0 || open_sdr_dev(&d) != 0) return 1;
 		rc = do_bringup(&d, &io, bw);
 	} else if (!strcmp(sub, "stop")) {
-		if (open_sdr_dev(&d) != 0) return 1;
+		if (check_radio_free_or_err("stop") != 0 || open_sdr_dev(&d) != 0) return 1;
 		wm_unlock(&io);
 		for (uint32_t b = 0; b < 3; b++) {
 			uint32_t dtcm = MT7996_DSP_MCU_DTCM(b), magic = 0;
@@ -192,52 +260,92 @@ int main(int argc, char **argv)
 		}
 		printf("all 3 bands disarmed and silent\n");
 	} else if (!strcmp(sub, "bench")) {
-		if (open_sdr_dev(&d) != 0) return 1;
 		uint32_t band = 0;
-		for (int i = 2; i + 1 < argc; i++)
-			if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) band = (uint32_t)strtoul(argv[++i], NULL, 0);
+		for (int i = 2; i < argc; i++) {
+			if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &band) != 0 || band > 2u) {
+					fprintf(stderr, "invalid --band (expected 0|1|2)\n"); return 2;
+				}
+			} else { fprintf(stderr, "unknown bench option '%s'\n", argv[i]); return 2; }
+		}
+		if (check_radio_free_or_err("bench") != 0 || open_sdr_dev(&d) != 0) return 1;
+		tx_state_write(tx_state_path(), band, 0.0, "bench");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_bench(&io, band);
+		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "autocal")) {
-		if (open_sdr_dev(&d) != 0) return 1;
 		uint32_t band = 0; double freq = 0.0;
-		for (int i = 2; i + 1 < argc; i++) {
-			if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "-f") || !strcmp(argv[i], "--freq")) freq = strtod(argv[++i], NULL);
+		for (int i = 2; i < argc; i++) {
+			if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &band) != 0 || band > 2u) {
+					fprintf(stderr, "invalid --band (expected 0|1|2)\n"); return 2;
+				}
+			} else if ((!strcmp(argv[i], "-f") || !strcmp(argv[i], "--freq")) && i + 1 < argc) {
+				freq = strtod(argv[++i], NULL);
+			} else { fprintf(stderr, "unknown autocal option '%s'\n", argv[i]); return 2; }
 		}
+		if (check_radio_free_or_err("autocal") != 0 || open_sdr_dev(&d) != 0) return 1;
+		tx_state_write(tx_state_path(), band, freq, "autocal");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_autocal(&d, &io, band, freq);
+		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "vna")) {
-		if (open_sdr_dev(&d) != 0) return 1;
 		uint32_t band = 0; double f0 = -7500.0, f1 = 7500.0; int steps = 15;
-		for (int i = 2; i + 1 < argc; i++) {
-			if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "--f0")) f0 = strtod(argv[++i], NULL);
-			else if (!strcmp(argv[i], "--f1")) f1 = strtod(argv[++i], NULL);
-			else if (!strcmp(argv[i], "--steps")) steps = atoi(argv[++i]);
+		for (int i = 2; i < argc; i++) {
+			if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &band) != 0 || band > 2u) {
+					fprintf(stderr, "invalid --band (expected 0|1|2)\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--f0") && i + 1 < argc) f0 = strtod(argv[++i], NULL);
+			else if (!strcmp(argv[i], "--f1") && i + 1 < argc) f1 = strtod(argv[++i], NULL);
+			else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
+			else { fprintf(stderr, "unknown vna option '%s'\n", argv[i]); return 2; }
 		}
+		if (steps < 1 || steps > 2000) { fprintf(stderr, "invalid --steps [1..2000]\n"); return 2; }
+		if (check_radio_free_or_err("vna") != 0 || open_sdr_dev(&d) != 0) return 1;
+		tx_state_write(tx_state_path(), band, 0.0, "vna");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_vna(&d, &io, band, f0, f1, steps);
+		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "radar")) {
-		if (open_sdr_dev(&d) != 0) return 1;
 		uint32_t band = 0; double bw = 4400.0; unsigned len = 1024;
-		for (int i = 2; i + 1 < argc; i++) {
-			if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "--bw")) bw = strtod(argv[++i], NULL);
-			else if (!strcmp(argv[i], "--len")) len = (unsigned)strtoul(argv[++i], NULL, 0);
+		for (int i = 2; i < argc; i++) {
+			if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &band) != 0 || band > 2u) {
+					fprintf(stderr, "invalid --band (expected 0|1|2)\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--bw") && i + 1 < argc) bw = strtod(argv[++i], NULL);
+			else if (!strcmp(argv[i], "--len") && i + 1 < argc) {
+				uint32_t lv = 0;
+				if (parse_u32_strict(argv[++i], &lv) != 0) { fprintf(stderr, "invalid --len\n"); return 2; }
+				len = lv;
+			} else { fprintf(stderr, "unknown radar option '%s'\n", argv[i]); return 2; }
 		}
+		if (!isfinite(bw) || bw <= 0.0) { fprintf(stderr, "invalid --bw (must be > 0)\n"); return 2; }
+		if (check_radio_free_or_err("radar") != 0 || open_sdr_dev(&d) != 0) return 1;
+		tx_state_write(tx_state_path(), band, 0.0, "radar");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_radar(&d, &io, band, bw, len);
+		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "relay")) {
-		if (open_sdr_dev(&d) != 0) return 1;
 		uint32_t ba = 0, bb = 2; const char *msg = "CROSSBAND-ARM-DSP-OK!";
-		for (int i = 2; i + 1 < argc; i++) {
-			if (!strcmp(argv[i], "--band-a")) ba = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "--band-b")) bb = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "--text")) msg = argv[++i];
+		for (int i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "--band-a") && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &ba) != 0 || ba > 2u) {
+					fprintf(stderr, "invalid --band-a (expected 0|1|2)\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--band-b") && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &bb) != 0 || bb > 2u) {
+					fprintf(stderr, "invalid --band-b (expected 0|1|2)\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--text") && i + 1 < argc) msg = argv[++i];
+			else { fprintf(stderr, "unknown relay option '%s'\n", argv[i]); return 2; }
 		}
+		if (check_radio_free_or_err("relay") != 0 || open_sdr_dev(&d) != 0) return 1;
+		tx_state_write(tx_state_path(), ba, 0.0, "relay");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_relay(&d, &io, ba, bb, msg);
+		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "tx")) {
-		if (open_sdr_dev(&d) != 0) return 1;
 		uint32_t band = 0, rx_band = 99, rx_slices = 32;
 		double freq_mhz = 0.0, rate_msps = 16.0, gain_db = 0.0, duration = 0.5;
-		int amp = 650, i_trim = 0, q_trim = 0, iq_gain = 16384, iq_phase = 0, oneshot = 0, mode = TX_MODE_LOOPBACK;
+		int amp = 650, i_trim = 0, q_trim = 0, iq_gain = 16384, iq_phase = 0, oneshot = 0;
+		int mode = TX_MODE_LOOPBACK, allow_ant = 0;
 		const char *rx_out = NULL, *cf32_path = NULL, *ci16_path = NULL, *cs8_path = NULL;
 		const char *mod_gfsk = NULL;
 		int has_tone = 0, has_twotone = 0, has_chirp = 0, has_nco = 0, has_lora = 0, has_fmcw = 0;
@@ -248,8 +356,11 @@ int main(int argc, char **argv)
 		unsigned wf_n = 4096;
 
 		for (int i = 2; i < argc; i++) {
-			if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if ((!strcmp(argv[i], "-f") || !strcmp(argv[i], "--freq")) && i + 1 < argc) freq_mhz = strtod(argv[++i], NULL);
+			if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--band")) && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &band) != 0 || band > 2u) {
+					fprintf(stderr, "invalid --band (expected 0|1|2)\n"); return 2;
+				}
+			} else if ((!strcmp(argv[i], "-f") || !strcmp(argv[i], "--freq")) && i + 1 < argc) freq_mhz = strtod(argv[++i], NULL);
 			else if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--rate")) && i + 1 < argc) rate_msps = strtod(argv[++i], NULL);
 			else if ((!strcmp(argv[i], "-g") || !strcmp(argv[i], "--gain")) && i + 1 < argc) gain_db = strtod(argv[++i], NULL);
 			else if ((!strcmp(argv[i], "-a") || !strcmp(argv[i], "--amp")) && i + 1 < argc) amp = atoi(argv[++i]);
@@ -259,8 +370,14 @@ int main(int argc, char **argv)
 			else if (!strcmp(argv[i], "--iq-gain") && i + 1 < argc) iq_gain = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--iq-phase") && i + 1 < argc) iq_phase = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--once")) oneshot = 1;
-			else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) mode = tx_mode_parse(argv[++i]);
-			else if (!strcmp(argv[i], "--tone") && i + 1 < argc) { has_tone = 1; tone1_khz = strtod(argv[++i], NULL); }
+			else if (!strcmp(argv[i], "--allow-antenna")) allow_ant = 1;
+			else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--mode")) && i + 1 < argc) {
+				mode = tx_mode_parse(argv[++i]);
+				if (mode < 0) {
+					fprintf(stderr, "invalid --mode (expected loopback|digital|antenna)\n");
+					return 2;
+				}
+			} else if (!strcmp(argv[i], "--tone") && i + 1 < argc) { has_tone = 1; tone1_khz = strtod(argv[++i], NULL); }
 			else if (!strcmp(argv[i], "--twotone") && i + 1 < argc) { has_twotone = 1; sscanf(argv[++i], "%lf,%lf", &tone1_khz, &tone2_khz); }
 			else if (!strcmp(argv[i], "--chirp") && i + 1 < argc) { has_chirp = 1; sscanf(argv[++i], "%lf,%lf,%u", &chirp_f0, &chirp_f1, &wf_n); }
 			else if (!strcmp(argv[i], "--mod-nco") && i + 1 < argc) { has_nco = 1; tone1_khz = strtod(argv[++i], NULL); }
@@ -278,11 +395,42 @@ int main(int argc, char **argv)
 			else if (!strcmp(argv[i], "--ci16") && i + 1 < argc) ci16_path = argv[++i];
 			else if (!strcmp(argv[i], "--cs8") && i + 1 < argc) cs8_path = argv[++i];
 			else if (!strcmp(argv[i], "--rx") && i + 1 < argc) rx_out = argv[++i];
-			else if (!strcmp(argv[i], "--rx-band") && i + 1 < argc) rx_band = (uint32_t)strtoul(argv[++i], NULL, 0);
-			else if (!strcmp(argv[i], "--slices") && i + 1 < argc) rx_slices = (uint32_t)strtoul(argv[++i], NULL, 0);
+			else if (!strcmp(argv[i], "--rx-band") && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &rx_band) != 0 || rx_band > 2u) {
+					fprintf(stderr, "invalid --rx-band (expected 0|1|2)\n"); return 2;
+				}
+			} else if (!strcmp(argv[i], "--slices") && i + 1 < argc) {
+				if (parse_u32_strict(argv[++i], &rx_slices) != 0 || rx_slices == 0u || rx_slices > 1024u) {
+					fprintf(stderr, "invalid --slices [1..1024]\n"); return 2;
+				}
+			} else {
+				fprintf(stderr, "unknown or incomplete tx option '%s'\n", argv[i]);
+				return 2;
+			}
 		}
+		if (mode == TX_MODE_ANTENNA && !allow_ant) {
+			fprintf(stderr, "w1700k-txd tx: antenna mode requires --allow-antenna\n");
+			return 1;
+		}
+		if (!isfinite(rate_msps) || rate_msps <= 0.0 || rate_msps > 17.78) {
+			fprintf(stderr, "invalid --rate (expected 0.05..17.78 Msps)\n"); return 2;
+		}
+		if (mod_gfsk && (!isfinite(gfsk_br) || gfsk_br <= 0.0)) {
+			fprintf(stderr, "invalid --bitrate (must be > 0)\n"); return 2;
+		}
+		if (has_lora && (lora_sf < 5 || lora_sf > 12 || !isfinite(lora_bw) || lora_bw <= 0.0)) {
+			fprintf(stderr, "invalid --mod-lora parameters\n"); return 2;
+		}
+		if (wf_n == 0u || wf_n > DSP_TX_BUF_MAX_W) {
+			fprintf(stderr, "invalid waveform length (expected 1..%u)\n", DSP_TX_BUF_MAX_W); return 2;
+		}
+		if (amp < 0) amp = 0; else if (amp > 1023) amp = 1023;
 		if (rx_band == 99) rx_band = band;
-		if (ensure_radio_up(&d, &io, 0) || wm_unlock(&io) || stage_wm_helper(&io) || dsp_boot_tx(&io, band)) { close(d.fd); return 1; }
+		if (check_radio_free_or_err("tx") != 0 || open_sdr_dev(&d) != 0) return 1;
+		if (ensure_radio_up(&d, &io, 0) || wm_unlock_guarded(&io, allow_ant) || stage_wm_helper(&io) || dsp_boot_tx(&io, band)) {
+			close(d.fd); return 1;
+		}
+		tx_state_write(tx_state_path(), band, freq_mhz, tx_mode_name(mode));
 		if (freq_mhz > 0.0) {
 			struct radio_err err = { "" };
 			uint64_t hz = (uint64_t)llround(freq_mhz * 1e6);
@@ -291,9 +439,17 @@ int main(int argc, char **argv)
 
 		uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 		uint32_t idle_word = pack_sample(0, 0, i_trim, q_trim);
+		int arm_rc = 0;
 		if (mode == TX_MODE_ANTENNA) adie_tx_antenna_enable(&io, band);
-		else if (mode == TX_MODE_LOOPBACK) adie_loopback_enable(&io, band);
-		tx_dfe_arm(&io, band, 0x1u, idle_word, (int)llround(gain_db * 8.0));
+		else if (mode == TX_MODE_LOOPBACK) arm_rc = adie_loopback_enable_guarded(&io, band);
+		if (arm_rc != 0 || tx_dfe_arm(&io, band, 0x1u, idle_word, (int)llround(gain_db * 8.0)) != 0) {
+			tx_dfe_disarm(&io, band);
+			if (mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(&io, band);
+			else if (mode == TX_MODE_LOOPBACK) adie_loopback_disable(&io, band);
+			tx_state_clear_if_owned(tx_state_path());
+			close(d.fd);
+			return 1;
+		}
 
 		w32(&io, dtcm + 0x0cu, 0x8308fc08u);
 		w32(&io, dtcm + 0x10u, idle_word);
@@ -421,6 +577,7 @@ int main(int argc, char **argv)
 					r32(&io, dtcm + 0x28u, &und);
 					r32(&io, dtcm + 0x2cu, &sent);
 					double dt = now_sec() - t0;
+					if (dt <= 0.0) dt = 1e-6;
 					unsigned total_s = is_cs8 ? (wf_n * 2u) : wf_n;
 					printf("RING-%s done: %u samples in %.3f s (%.3f Msps), DSP sent=%u, underruns=%u\n",
 					       is_cs8 ? "I8" : "I12", total_s, dt, total_s / dt / 1e6, sent, und);
@@ -433,11 +590,12 @@ int main(int argc, char **argv)
 		tx_dfe_disarm(&io, band);
 		if (mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(&io, band);
 		else if (mode == TX_MODE_LOOPBACK) adie_loopback_disable(&io, band);
+		tx_state_clear_if_owned(tx_state_path());
 	} else {
 		usage();
 		rc = 2;
 	}
 
 	if (d.fd >= 0) close(d.fd);
-	return rc ? 1 : 0;
+	return rc == 0 ? 0 : (rc == 2 ? 2 : 1);
 }

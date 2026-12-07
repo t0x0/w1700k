@@ -21,6 +21,7 @@ Override path with `$W1700K_CONFIG` or `--config`. Every key is optional:
 | Key | Default | Description |
 | --- | --- | --- |
 | `unit.host`, `unit.user`, `unit.ssh_key`, `unit.known_hosts` | `192.168.1.1`, `root`, SSH defaults | SSH connection target and host-key verification |
+| `unit.transport`, `unit.ctl_port`, `unit.ctl_token`, `unit.ctl_token_file` | `ssh`, `7703`, unset | RF control transport (`ssh` or opt-in `<2 ms` authenticated TCP JSON-line `tcp` via `w1700k-ctld`) |
 | `unit.bin_dir`, `unit.module` | `/usr/sbin`, `/lib/modules/w1700k_sdr.ko` | Unit-side binaries and driver path (change to `/tmp/w1700k` after `w1700k push`) |
 | `eeprom` | Auto-read from unit's `calibration` partition | Optional path to 16 KiB MT7996 calibration EEPROM (`~/.config/w1700k/eeprom.bin` or unit backup) |
 | `firmware_dir` | `<repo>/firmware/build` | Built firmware directory (`firmware.json` + `.bin` containers) |
@@ -80,6 +81,7 @@ host/stream/build/w1700k-stream --bind 10.77.0.10 --port 7700 --report 2
 | `--report S` | `0` | Print JSON health counters every `S` seconds |
 | `--share-irq-cpu`, `--deep-idle`, `--own-priority` | Off | Disable automatic IRQ-CPU avoidance, `/dev/cpu_dma_latency` wake lock, or `nice -10` elevation |
 | `--measure-plans` | Off | Benchmark and cache FFTW wisdom (`$XDG_CACHE_HOME/w1700k/stream-fftwf-wisdom`) |
+| `--decimate N`, `--offset-hz HZ` | `1`, `0` | Optional host-side DDC frequency shift (`Hz`) and power-of-two decimation (`1`, `2`, `4`, `8`, `16`) |
 
 - **Wire Formats & Integrity:** Accepts lossless `SDR1` (`8192 B` raw 14-bit or `7168 B` 28-bit packed), SoC-reduced `SDR2` (`16/14/8/7`-bit per I/Q pair with per-slice scale), `split` (radio-reduced `3588 B` + SoC-reduced `SDR2`), and fragmented `--piece` slices. Checks spare bits (`spare_words`) and ring-lap repeats (`stale_slices`, `stale_lines`).
 - **Shared-Memory ABI (`host/stream/include/w1700k_stream.h`, v2):** 4 KiB header + 64-bit per-slot tags (`TAG_EVENT`, `TAG_LOST`, `TAG_FLAT`) + `2048` complex `int16` samples per slot (full scale `8192`). In two-channel runs, each slot carries `1024` samples of channel 0 followed by `1024` samples of channel 1.
@@ -120,7 +122,7 @@ uv run host/build.py recv
 host/recv/build/sdr-recv --seconds 10 --out capture.ci16
 ```
 
-Options: `--stream /w1700k-stream`, `--seconds 10`, `--idle-ms 1000`, `--wait 120`, `--out PATH`, `--capacity-mib 4096`, `--report 10`. Lost slices are zero-filled to preserve sample time; firmware events are omitted; metadata is written to `PATH.json`. In 2-channel mode, samples are interleaved per sample time (`I0, Q0, I1, Q1`).
+Options: `--stream /w1700k-stream`, `--seconds 10`, `--idle-ms 1000`, `--wait 120`, `--out PATH`, `--sigmf PREFIX`, `--gps-url URL`, `--freq-hz HZ`, `--rate-hz HZ`, `--gain TEXT`, `--lat DEG`, `--lon DEG`, `--alt M`, `--capacity-mib 4096`, `--report 10`. Lost slices are zero-filled to preserve sample time; firmware events are omitted; metadata is written to `PATH.json` (or SigMF `PREFIX.sigmf-data` + `PREFIX.sigmf-meta` when `--sigmf` is used). In 2-channel mode, samples are interleaved per sample time (`I0, Q0, I1, Q1`).
 
 ```python
 import json, numpy as np

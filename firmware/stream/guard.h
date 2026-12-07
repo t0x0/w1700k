@@ -14,6 +14,7 @@
 
 #include "hw/adie/adie.h"
 #include "hw/adie/mt7976.h"
+#include "hw/adie/mt7977.h"
 #include "hw/adie/rfmodes.h"
 #include "hw/mt7996/cap_route.h"
 #include "hw/mt7996/conn.h"
@@ -65,9 +66,10 @@ static int ctl_adie_denied_mode(uint32_t reg, int write, uint32_t set, int whole
 			return 0;
 		return (set & (ADIE_CHAIN_EN_TX_MASK | ADIE_CHAIN_EN_TXDET_A | ADIE_CHAIN_EN_TXDET_B)) != 0;
 	}
-	/* TOP: the external front end's and antenna switches' pins (adie.h, mt7976.h), and the
-	 * two words whose zeroing makes an MT7977 keep no later write (adie.h HAZARDS). */
-	if ((index >= ADIE_TOP_FEM_490 && index <= ADIE_TOP_FEM_4A6) || index == MT7976_TOP_FEM)
+	/* TOP: the external front end's and antenna switches' pins (adie.h, mt7976.h, mt7977.h),
+	 * and the two words whose zeroing makes an MT7977 keep no later write (adie.h HAZARDS). */
+	if ((index >= ADIE_TOP_FEM_490 && index <= ADIE_TOP_FEM_4A6) ||
+	    index == MT7976_TOP_FEM || index == MT7977_TOP_EPA)
 		return 1;
 	return whole && !value && (index == 0x060u || index == 0x664u);
 }

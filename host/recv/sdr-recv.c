@@ -233,6 +233,10 @@ int main(int argc, char **argv)
 	const int keep_samples = (out != NULL || sigmf_prefix != NULL);
 
 	if (keep_samples) {
+		if (!isfinite(capacity_mib) || capacity_mib <= 0.0 || capacity_mib > 1048576.0) {
+			fprintf(stderr, "sdr-recv: --capacity-mib must be between 0 and 1048576 MiB\n");
+			return 2;
+		}
 		capacity_slices = (uint64_t)(capacity_mib * 1048576.0) / slice_bytes;
 		buffer = malloc(capacity_slices * slice_bytes);
 		if (!capacity_slices || !buffer) {

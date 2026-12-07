@@ -3,7 +3,9 @@
  * Linux Netlink, raw packet sockets, interface/route configuration, IRQ affinity,
  * udhcpd process supervision, and atomic /run/w1700k-net/ state writers.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "netd.h"
 
 #include <arpa/inet.h>
@@ -70,6 +72,7 @@ static int run_ip_cmd(char *const argv[])
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
 		int dn = open("/dev/null", O_RDWR);
 
 		if (dn >= 0) {
@@ -419,20 +422,34 @@ int netd_sys_read_netlink(int nl_fd, struct netd_iface *ifaces, int count,
 				break;
 			if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
 				continue;
+			if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
+				continue;
 			struct ifinfomsg *ifi = NLMSG_DATA(nh);
 			int idx = ifi->ifi_index;
+
+			if (idx <= 0)
+				continue;
 			int lower_up = (nh->nlmsg_type == RTM_NEWLINK) &&
 				       ((ifi->ifi_flags & IFF_LOWER_UP) || (ifi->ifi_flags & IFF_RUNNING));
 
 			for (int i = 0; i < count && i < 32; i++) {
 				if (ifaces[i].ifindex == idx ||
-				    (ifaces[i].ifindex < 0 &&
+				    (nh->nlmsg_type == RTM_NEWLINK && ifaces[i].ifindex < 0 &&
 				     (int)if_nametoindex(ifaces[i].cfg.name) == idx)) {
-					ifaces[i].ifindex = idx;
-					ifaces[i].exists = (nh->nlmsg_type == RTM_NEWLINK);
-					if (ifaces[i].carrier != lower_up) {
-						ifaces[i].carrier = lower_up;
+					int was_exists = ifaces[i].exists;
+
+					if (nh->nlmsg_type == RTM_DELLINK) {
+						ifaces[i].exists = 0;
+						ifaces[i].ifindex = -1;
+						ifaces[i].carrier = 0;
 						mask |= (1u << i);
+					} else {
+						ifaces[i].ifindex = idx;
+						ifaces[i].exists = 1;
+						if (!was_exists || ifaces[i].carrier != lower_up) {
+							ifaces[i].carrier = lower_up;
+							mask |= (1u << i);
+						}
 					}
 				}
 			}
@@ -530,11 +547,11 @@ int netd_sys_send_raw(int fd, int ifindex, const uint8_t *frame, size_t len)
 
 int netd_sys_write_file_atomic(const char *path, const char *text)
 {
-	char tmp[320];
+	char tmp[512];
 
 	if (!path || !text)
 		return -1;
-	int n = snprintf(tmp, sizeof(tmp), "%.300s.tmp", path);
+	int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
 	if (n < 0 || (size_t)n >= sizeof(tmp))
 		return -1;
@@ -550,7 +567,11 @@ int netd_sys_write_file_atomic(const char *path, const char *text)
 		unlink(tmp);
 		return -1;
 	}
-	return rename(tmp, path) == 0 ? 0 : -1;
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 static void mkdir_p(const char *dir)
@@ -626,6 +647,7 @@ int netd_sys_start_udhcpd(struct netd_iface *iface, const struct netd_config *cf
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
 		int dn = open("/dev/null", O_RDWR);
 
 		if (dn >= 0) {

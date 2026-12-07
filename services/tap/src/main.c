@@ -13,6 +13,7 @@
 #include "tap_http.h"
 #include "tap_parse.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -39,7 +40,7 @@ static void *capture_thread_fn(void *arg)
 
 		pthread_mutex_lock(&app->mu);
 		virtual_mode = app->cap.demo_mode || app->cap.replay_mode;
-		tap_capture_step(&app->cap, &app->inv, virtual_mode ? 0 : 15);
+		tap_capture_step(&app->cap, &app->inv, 0);
 		pthread_mutex_unlock(&app->mu);
 
 		struct timespec ts = {0, virtual_mode ? 50000000L : 5000000L};
@@ -61,12 +62,13 @@ static int usage(const char *argv0)
 
 static int parse_u64(const char *s, uint64_t *out)
 {
-	if (!s || !s[0])
+	if (!s || !isdigit((unsigned char)s[0]))
 		return -1;
+	errno = 0;
 	char *end = NULL;
 	unsigned long long v = strtoull(s, &end, 10);
 
-	if (!end || *end != '\0')
+	if (errno == ERANGE || !end || *end != '\0')
 		return -1;
 	*out = (uint64_t)v;
 	return 0;

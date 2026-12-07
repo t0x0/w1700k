@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -56,6 +57,8 @@ constexpr double kTxRateMin = 0.05e6, kTxRateMax = 17.78e6;
 constexpr double kTxRates[] = {0.5e6, 1e6, 2e6, 4e6, 5e6, 8e6, 10e6, 16e6, 17.78e6};
 constexpr double kTxGainMin = -16.0, kTxGainMax = 15.875, kTxGainStep = 0.125;
 constexpr double kTxDefaultFreq[kBands] = {2442e6, 5180e6, 6105e6};
+// Matches w1700k-txd band limits (services/tx/src/tx_tools.h srv_handle_ctl).
+constexpr double kTxSpan[kBands][2] = {{2000e6, 2800e6}, {4600e6, 6100e6}, {5800e6, 7600e6}};
 
 std::string arg_or(const SoapySDR::Kwargs &args, const char *key, const std::string &fallback)
 {
@@ -160,9 +163,29 @@ int tx_tcp_connect(const std::string &host, int port, int timeout_ms)
         }
         int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (r < 0 && errno == EINPROGRESS) {
-            struct pollfd pfd { fd, POLLOUT, 0 };
-            r = poll(&pfd, 1, timeout_ms);
-            if (r > 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            for (;;) {
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        deadline - std::chrono::steady_clock::now())
+                                        .count();
+                if (rem_ms <= 0) {
+                    last_err = ETIMEDOUT;
+                    r = -1;
+                    break;
+                }
+                struct pollfd pfd { fd, POLLOUT, 0 };
+                r = poll(&pfd, 1, int(rem_ms));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    last_err = errno;
+                    r = -1;
+                    break;
+                }
+                if (r == 0) {
+                    last_err = ETIMEDOUT;
+                    r = -1;
+                    break;
+                }
                 int so_err = 0;
                 socklen_t slen = sizeof(so_err);
                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
@@ -171,16 +194,13 @@ int tx_tcp_connect(const std::string &host, int port, int timeout_ms)
                     last_err = so_err ? so_err : ECONNREFUSED;
                     r = -1;
                 }
-            } else {
-                last_err = (r == 0) ? ETIMEDOUT : errno;
-                r = -1;
+                break;
             }
         } else if (r < 0) {
             last_err = errno;
         }
         if (r == 0) {
-            const int flags = fcntl(fd, F_GETFL, 0);
-            if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+            // Keep O_NONBLOCK so send()/recv() never block indefinitely past caller deadlines.
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             break;
@@ -202,20 +222,32 @@ std::string tx_ctl_rpc(const std::string &host, int ctl_port, const std::string 
         ~FdGuard() { if (fd >= 0) close(fd); }
     } guard{fd};
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const std::string msg = json_line + "\n";
     size_t sent = 0;
     while (sent < msg.size()) {
-        const ssize_t n = send(fd, msg.data() + sent, msg.size() - sent, MSG_NOSIGNAL);
-        if (n < 0) {
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now())
+                                .count();
+        if (rem_ms <= 0) throw std::runtime_error("w1700k: tx ctl send timeout");
+        struct pollfd pfd { fd, POLLOUT, 0 };
+        const int pr = poll(&pfd, 1, int(rem_ms));
+        if (pr < 0) {
             if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("w1700k: tx ctl poll: ") + std::strerror(errno));
+        }
+        if (pr == 0) throw std::runtime_error("w1700k: tx ctl send timeout");
+        const ssize_t n = send(fd, msg.data() + sent, msg.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             throw std::runtime_error(std::string("w1700k: tx ctl send: ") + std::strerror(errno));
         }
+        if (n == 0) throw std::runtime_error("w1700k: tx ctl closed during send");
         sent += size_t(n);
     }
 
     std::string resp;
     char buf[512];
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (resp.find('\n') == std::string::npos && resp.size() < 4096) {
         const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 deadline - std::chrono::steady_clock::now())
@@ -228,15 +260,23 @@ std::string tx_ctl_rpc(const std::string &host, int ctl_port, const std::string 
             throw std::runtime_error(std::string("w1700k: tx ctl poll: ") + std::strerror(errno));
         }
         if (r == 0) throw std::runtime_error("w1700k: tx ctl timeout");
-        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        const ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             throw std::runtime_error(std::string("w1700k: tx ctl recv: ") + std::strerror(errno));
         }
         if (n == 0) break;
         resp.append(buf, size_t(n));
     }
-    if (resp.find("\"ok\":true") == std::string::npos)
+    bool ok = false;
+    try {
+        const size_t nl = resp.find('\n');
+        const JsonValue parsed = parse_json(nl == std::string::npos ? resp : resp.substr(0, nl));
+        ok = (parsed.kind == JsonValue::Object && parsed.boolean_or("ok", false));
+    } catch (const std::exception &) {
+        ok = false;
+    }
+    if (!ok)
         throw std::runtime_error("w1700k: tx ctl rejected: " + (resp.empty() ? std::string("no response") : resp));
     return resp;
 }
@@ -500,6 +540,8 @@ private:
         size_t elem_bytes = 4;
         int iq_fd = -1;
         bool active = false;
+        uint8_t carry[8] = {};  // unwritten tail bytes of a partially-sent sample
+        size_t carry_len = 0;
     };
     struct StreamHandle {
         bool is_tx = false;
@@ -792,9 +834,11 @@ int W1700K::activateStream(SoapySDR::Stream *stream, const int flags, const long
     if (h->is_tx) {
         Tx *tx = h->tx.get();
         if (tx->active) return 0;
+        if (tx_active_ > 0) return SOAPY_SDR_STREAM_ERROR;
         tx_active_fmt_ = tx->format;
         tx_push_config_locked(tx->format);
         tx->iq_fd = tx_tcp_connect(tx_host_, tx_port_, 3000);
+        tx->carry_len = 0;
         tx->active = true;
         tx_active_++;
         return 0;
@@ -828,15 +872,18 @@ int W1700K::deactivateStream(SoapySDR::Stream *stream, const int flags, const lo
         Tx *tx = h->tx.get();
         if (!tx->active) return 0;
         tx->active = false;
+        tx->carry_len = 0;
         if (tx->iq_fd >= 0) {
             close(tx->iq_fd);
             tx->iq_fd = -1;
         }
         if (tx_active_ > 0) tx_active_--;
-        try {
-            (void)tx_ctl_rpc(tx_host_, tx_ctl_port_, "{\"cmd\":\"stop\"}", 1500);
-        } catch (const std::exception &e) {
-            SoapySDR::logf(SOAPY_SDR_WARNING, "w1700k: stopping TX stream: %s", e.what());
+        if (tx_active_ == 0) {
+            try {
+                (void)tx_ctl_rpc(tx_host_, tx_ctl_port_, "{\"cmd\":\"stop\"}", 1500);
+            } catch (const std::exception &e) {
+                SoapySDR::logf(SOAPY_SDR_WARNING, "w1700k: stopping TX stream: %s", e.what());
+            }
         }
         return 0;
     }
@@ -901,29 +948,69 @@ int W1700K::writeStream(SoapySDR::Stream *stream, const void *const *buffers, co
     if (count == 0) return 0;
 
     Tx *tx = h->tx.get();
+    const size_t max_count = size_t(INT_MAX) / tx->elem_bytes;
+    const size_t n_count = std::min(count, max_count);
     const uint8_t *ptr = static_cast<const uint8_t *>(buffers[0]);
-    const size_t total = count * tx->elem_bytes;
-    size_t sent = 0;
-    const int wait_ms = timeout_us > 0 ? int((timeout_us + 999) / 1000) : 0;
+    const size_t total = n_count * tx->elem_bytes;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(std::max<long>(0, timeout_us));
 
-    while (sent < total) {
+    // Drain any residual bytes from a partially-sent sample before starting new samples.
+    while (tx->carry_len > 0) {
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now())
+                                .count();
         struct pollfd pfd { tx->iq_fd, POLLOUT, 0 };
-        const int pr = poll(&pfd, 1, sent == 0 ? wait_ms : 1000);
-        if (pr == 0) return sent == 0 ? SOAPY_SDR_TIMEOUT : int(sent / tx->elem_bytes);
+        const int pr = poll(&pfd, 1, rem_ms > 0 ? int(rem_ms) : 0);
+        if (pr == 0) return SOAPY_SDR_TIMEOUT;
         if (pr < 0) {
             if (errno == EINTR) continue;
             return SOAPY_SDR_STREAM_ERROR;
         }
-        const ssize_t n = send(tx->iq_fd, ptr + sent, total - sent, MSG_NOSIGNAL);
+        const ssize_t n = send(tx->iq_fd, tx->carry, tx->carry_len, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return SOAPY_SDR_STREAM_ERROR;
+        }
+        if (n == 0) return SOAPY_SDR_STREAM_ERROR;
+        const size_t adv = size_t(n);
+        if (adv < tx->carry_len)
+            std::memmove(tx->carry, tx->carry + adv, tx->carry_len - adv);
+        tx->carry_len -= adv;
+    }
+
+    size_t sent = 0;
+    while (sent < total) {
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now())
+                                .count();
+        struct pollfd pfd { tx->iq_fd, POLLOUT, 0 };
+        const int pr = poll(&pfd, 1, rem_ms > 0 ? int(rem_ms) : 0);
+        if (pr == 0) {
+            if (sent == 0) return SOAPY_SDR_TIMEOUT;
+            const size_t full = sent / tx->elem_bytes;
+            const size_t rem = sent % tx->elem_bytes;
+            if (rem != 0) {
+                // Stash the unwritten tail of the partially-sent sample so the next call
+                // completes it cleanly without desynchronizing IQ framing.
+                tx->carry_len = tx->elem_bytes - rem;
+                std::memcpy(tx->carry, ptr + sent, tx->carry_len);
+                return int(full + 1);
+            }
+            return int(full);
+        }
+        if (pr < 0) {
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return SOAPY_SDR_STREAM_ERROR;
+        }
+        const ssize_t n = send(tx->iq_fd, ptr + sent, total - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return SOAPY_SDR_STREAM_ERROR;
         }
         if (n == 0) return SOAPY_SDR_STREAM_ERROR;
         sent += size_t(n);
     }
-    return int(count);
+    return int(n_count);
 }
 
 // --- bands and frequency ---
@@ -940,7 +1027,8 @@ int W1700K::band_for(double hz) const
 
 int W1700K::tx_band_for(double hz) const
 {
-    const auto holds = [&](int band) { return hz >= span_[band][0] && hz <= span_[band][1]; };
+    if (!std::isfinite(hz)) return -1;
+    const auto holds = [&](int band) { return hz >= kTxSpan[band][0] && hz <= kTxSpan[band][1]; };
     if (holds(tx_band_)) return tx_band_;
     if (holds(0)) return 0;
     const int first = hz < 5925e6 ? 1 : 2;
@@ -962,7 +1050,7 @@ void W1700K::setAntenna(const int direction, const size_t channel, const std::st
     std::lock_guard<std::mutex> lock(mutex_);
     if (direction == SOAPY_SDR_TX) {
         tx_band_ = band;
-        if (tx_freq_hz_ < span_[band][0] || tx_freq_hz_ > span_[band][1]) tx_freq_hz_ = kTxDefaultFreq[band];
+        if (tx_freq_hz_ < kTxSpan[band][0] || tx_freq_hz_ > kTxSpan[band][1]) tx_freq_hz_ = kTxDefaultFreq[band];
         if (tx_active_ > 0) tx_push_config_locked(tx_active_fmt_);
         return;
     }
@@ -977,14 +1065,15 @@ void W1700K::setFrequency(const int direction, const size_t channel, const std::
 {
     check_channel(direction, channel);
     if (name != "RF") throw std::runtime_error("w1700k: frequency component " + name + ": RF");
+    if (!std::isfinite(frequency)) throw std::runtime_error("w1700k: frequency must be finite");
     std::lock_guard<std::mutex> lock(mutex_);
     if (direction == SOAPY_SDR_TX) {
         const int band = tx_band_for(frequency);
         if (band < 0) {
             char text[160];
-            std::snprintf(text, sizeof(text), "w1700k: %.3f MHz is outside every band (%.1f-%.1f, %.1f-%.1f MHz)",
-                          frequency / 1e6, span_[0][0] / 1e6, span_[0][1] / 1e6,
-                          std::min(span_[1][0], span_[2][0]) / 1e6, std::max(span_[1][1], span_[2][1]) / 1e6);
+            std::snprintf(text, sizeof(text), "w1700k: %.3f MHz is outside every TX band (%.1f-%.1f, %.1f-%.1f MHz)",
+                          frequency / 1e6, kTxSpan[0][0] / 1e6, kTxSpan[0][1] / 1e6,
+                          kTxSpan[1][0] / 1e6, kTxSpan[2][1] / 1e6);
             throw std::runtime_error(text);
         }
         tx_band_ = band;
@@ -1021,6 +1110,7 @@ SoapySDR::RangeList W1700K::getFrequencyRange(const int, const size_t, const std
 void W1700K::setSampleRate(const int direction, const size_t channel, const double rate)
 {
     check_channel(direction, channel);
+    if (!std::isfinite(rate)) throw std::runtime_error("w1700k: sample rate must be finite");
     if (direction == SOAPY_SDR_TX) {
         if (rate < kTxRateMin || rate > kTxRateMax)
             throw std::runtime_error("w1700k: TX sample rate " + number(rate) + ": 0.05 to 17.78 Msps");
@@ -1041,6 +1131,7 @@ void W1700K::setSampleRate(const int direction, const size_t channel, const doub
 void W1700K::setBandwidth(const int direction, const size_t channel, const double bandwidth)
 {
     check_channel(direction, channel);
+    if (!std::isfinite(bandwidth)) throw std::runtime_error("w1700k: bandwidth must be finite");
     std::lock_guard<std::mutex> lock(mutex_);
     if (direction == SOAPY_SDR_TX) {
         tx_bw_hz_ = bandwidth > 0 ? std::clamp(bandwidth, kTxRateMin, kTxRateMax) : tx_rate_hz_;
@@ -1077,6 +1168,7 @@ void W1700K::setGainMode(const int direction, const size_t channel, const bool a
 void W1700K::setGain(const int direction, const size_t channel, const std::string &name, const double value)
 {
     check_channel(direction, channel);
+    if (!std::isfinite(value)) throw std::runtime_error("w1700k: gain must be finite");
     std::lock_guard<std::mutex> lock(mutex_);
     if (direction == SOAPY_SDR_TX) {
         if (name != "TX_DIGITAL") throw std::runtime_error("w1700k: TX gain " + name + ": TX_DIGITAL");

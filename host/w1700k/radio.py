@@ -25,6 +25,10 @@ SPECTRUM = '/usr/sbin/w1700k-spectrum' # the unit's on-unit spectrum analyzer, i
 RADAR = '/usr/sbin/w1700k-radar'       # the unit's Wi-Fi/OFDM micro-Doppler radar, if active
 SDR = '/usr/sbin/w1700k-sdr'           # the unit's hub-launched wideband SDR stream, if active
 TX = '/usr/sbin/w1700k-tx'             # the unit's opt-in TX SDR daemon, if active
+DDC = '/usr/sbin/w1700k-ddc'           # the unit's on-unit DDC channelizer, if active
+FPV = '/usr/sbin/w1700k-fpv'           # the unit's 5.8 GHz analog FPV receiver, if active
+AURACAST = '/usr/sbin/w1700k-auracast' # the unit's BLE Auracast receiver, if active
+ISM = '/usr/sbin/w1700k-ism'           # the unit's 2.4 GHz ISM sniffer, if active
 
 RF_BAND = {0: '2g', 1: '5g', 2: '6g'}
 RF_BAND_CODE = {'2g': 0, '5g': 1, '6g': 2}
@@ -211,6 +215,10 @@ class Radio:
                   f'if [ -x {RADAR} ]; then {RADAR} stop; fi\n'
                   f'if [ -x {SDR} ]; then {SDR} stop; fi\n'
                   f'if [ -x {TX} ]; then {TX} stop; fi\n'
+                  f'if [ -x {DDC} ]; then {DDC} stop; fi\n'
+                  f'if [ -x {FPV} ]; then {FPV} stop; fi\n'
+                  f'if [ -x {AURACAST} ]; then {AURACAST} stop; fi\n'
+                  f'if [ -x {ISM} ]; then {ISM} stop; fi\n'
                   f'n=0\n'
                   f'while pids=$(pidof mt7996-stream 2>/dev/null); do\n'
                   f'  [ $n -lt 10 ] || {{ echo "a running stream did not stop" >&2; exit 1; }}\n'

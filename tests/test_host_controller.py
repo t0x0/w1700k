@@ -1276,5 +1276,93 @@ class Sessions(ControllerTest):
         self.assertEqual(other.link_mbps, 2500)
         self.assertEqual(other._packing_at(160_000_000, None), '14')
 
+    def test_all_radio_owner_sessions_refused_and_stopped_on_replace_module(self):
+        """Batch 5 regression: radar/sdr/ddc/fpv/auracast/ism in SNIFFER_SESSIONS and replace_module."""
+        from w1700k.controller import SNIFFER_SESSIONS
+        for name in ('radar', 'sdr', 'tx', 'ddc', 'fpv', 'auracast', 'ism'):
+            self.assertIn(name, SNIFFER_SESSIONS)
+        self.loaded(1)
+        seen_scripts = []
+        orig_check = self.unit.check
+
+        def spy_check(cmd, **kw):
+            if cmd == 'sh -s' and kw.get('input'):
+                seen_scripts.append(kw['input'].decode())
+            return orig_check(cmd, **kw)
+
+        self.unit.check = spy_check
+        self.ctl.load(1)
+        combined = '\n'.join(seen_scripts)
+        for svc in ('w1700k-ddc', 'w1700k-fpv', 'w1700k-auracast', 'w1700k-ism', 'w1700k-radar', 'w1700k-sdr', 'w1700k-tx'):
+            self.assertIn(f'/usr/sbin/{svc} stop', combined)
+
+    def test_serve_rejects_bool_id(self):
+        """Batch 5 regression: JSON boolean true/false must NOT be accepted as integer request id."""
+        from w1700k.controller import serve
+        out = io.StringIO()
+        serve(self.ctl, stdin=io.StringIO('{"id":true,"op":"status"}\n{"id":1,"op":"status"}\n'),
+              stdout=out, poll_seconds=0.05)
+        lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        self.assertTrue(any(m.get('event') == 'log' and 'bad request' in m.get('text', '') for m in lines))
+        self.assertFalse(any(m.get('id') is True for m in lines))
+        self.assertTrue(any(m.get('id') == 1 and m.get('ok') is True for m in lines))
+
+    def test_tcp_transport_routes_tune_gain_filter_via_ctld(self):
+        """Batch 5 regression: unit.transport='tcp' routes Controller tune/gain/filter over TcpCtlSession."""
+        import dataclasses, socket
+        self.loaded(1)
+        token = 'test-token-1234567890'
+        seen_ops = []
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+
+        def mock_ctld():
+            srv.settimeout(5.0)
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    f = conn.makefile('r', encoding='utf-8')
+                    for line in f:
+                        msg = json.loads(line)
+                        op = msg.get('op')
+                        seen_ops.append(op)
+                        if op == 'auth':
+                            resp = {'ok': msg.get('token') == token}
+                        elif op == 'tune':
+                            resp = {'ok': True, 'band': msg['band'], 'freq_hz': msg['freq_hz'], 'locked': True}
+                        elif op == 'gain':
+                            resp = {'ok': True, 'band': msg['band']}
+                        elif op == 'filter':
+                            resp = {'ok': True, 'band': msg['band'], 'mhz': msg['mhz']}
+                        else:
+                            resp = {'ok': False, 'error': 'unknown'}
+                        conn.sendall((json.dumps(resp) + '\n').encode('utf-8'))
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=mock_ctld, daemon=True)
+        t.start()
+        try:
+            tcp_unit_cfg = dataclasses.replace(self.ctl.config.unit, host='127.0.0.1',
+                                               transport='tcp', ctl_port=port, ctl_token=token)
+            tcp_cfg = dataclasses.replace(self.ctl.config, unit=tcp_unit_cfg)
+            self.unit.config = tcp_unit_cfg
+            tcp_ctl = Controller(tcp_cfg, unit=self.unit)
+            self.addCleanup(tcp_ctl.close)
+            tcp_ctl.attach()
+            tcp_ctl.tune(5_280_000_000)
+            tcp_ctl.gain(False, 2, 4)
+            tcp_ctl.filter(80)
+            tcp_ctl.close()
+        finally:
+            t.join(timeout=3.0)
+        self.assertEqual(seen_ops, ['auth', 'tune', 'gain', 'filter'])
+
 if __name__ == '__main__':
     unittest.main()

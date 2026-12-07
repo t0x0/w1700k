@@ -6,9 +6,47 @@
 #include "netd.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static int parse_ul_strict(const char *s, unsigned long *out)
+{
+	if (!s || !isdigit((unsigned char)s[0]) || !out)
+		return -1;
+	errno = 0;
+	char *end = NULL;
+	unsigned long v = strtoul(s, &end, 10);
+
+	if (errno == ERANGE || !end || *end != '\0')
+		return -1;
+	*out = v;
+	return 0;
+}
+
+static void default_pool_for_cidr(uint32_t static_ip, uint8_t prefix,
+				  uint32_t *pool_start, uint32_t *pool_end)
+{
+	uint32_t mask = netd_prefix_to_mask(prefix);
+	uint32_t net = static_ip & mask;
+	uint32_t bcast = net | ~mask;
+
+	if (prefix <= 24) {
+		*pool_start = net | 100u;
+		*pool_end = net | 199u;
+		return;
+	}
+	uint32_t first = net + 1u;
+	uint32_t last = (bcast > net + 1u) ? (bcast - 1u) : first;
+
+	if (first == static_ip && first < last)
+		first++;
+	if (last == static_ip && last > first)
+		last--;
+	*pool_start = first;
+	*pool_end = last;
+}
 
 const char *netd_mode_name(enum netd_mode m)
 {
@@ -358,15 +396,22 @@ static void apply_iface_key(struct netd_iface_cfg *ic, int slot, struct raw_pool
 		if (netd_parse_cidr(val, &ip, &prefix) == 0) {
 			ic->static_ip = ip;
 			ic->static_prefix = prefix;
-			if (!ps->has_start && prefix == 24)
-				ic->pool_start = (ip & 0xffffff00u) | 100u;
-			if (!ps->has_end && prefix == 24)
-				ic->pool_end = (ip & 0xffffff00u) | 199u;
+			if (!ps->has_start && !ps->has_end)
+				default_pool_for_cidr(ip, prefix, &ic->pool_start, &ic->pool_end);
+			else {
+				uint32_t ds = 0, de = 0;
+
+				default_pool_for_cidr(ip, prefix, &ds, &de);
+				if (!ps->has_start)
+					ic->pool_start = ds;
+				if (!ps->has_end)
+					ic->pool_end = de;
+			}
 		}
 	} else if (!strcmp(suffix, "MTU")) {
-		unsigned long m = strtoul(val, NULL, 10);
+		unsigned long m = 0;
 
-		if (m >= 576 && m <= 9216) {
+		if (parse_ul_strict(val, &m) == 0 && m >= 576 && m <= 9216) {
 			ic->fallback_mtu = (uint32_t)m;
 			ic->mtu_explicit = 1;
 		}
@@ -379,9 +424,9 @@ static void apply_iface_key(struct netd_iface_cfg *ic, int slot, struct raw_pool
 		snprintf(ps->end, sizeof(ps->end), "%s", val);
 		ps->has_end = 1;
 	} else if (!strcmp(suffix, "DHCP_LEASE")) {
-		unsigned long l = strtoul(val, NULL, 10);
+		unsigned long l = 0;
 
-		if (l >= 60 && l <= 86400 * 7)
+		if (parse_ul_strict(val, &l) == 0 && l >= 60 && l <= 86400 * 7)
 			ic->static_lease_s = (uint32_t)l;
 	} else if (!strcmp(suffix, "ROLE")) {
 		apply_iface_role(ic, slot, val);
@@ -409,9 +454,9 @@ static void apply_iface_key(struct netd_iface_cfg *ic, int slot, struct raw_pool
 			apply_iface_role(ic, slot, val);
 		}
 	} else if (!strcmp(suffix, "METRIC")) {
-		unsigned long m = strtoul(val, NULL, 10);
+		unsigned long m = 0;
 
-		if (m >= 1 && m <= 65535) {
+		if (parse_ul_strict(val, &m) == 0 && m >= 1 && m <= 65535) {
 			ic->metric = (uint32_t)m;
 			ic->metric_explicit = 1;
 		}
@@ -443,12 +488,14 @@ int netd_config_load_str(struct netd_config *cfg, const char *text)
 		line[len] = '\0';
 		cur = nl ? nl + 1 : cur + len;
 
-		/* Strip inline comments outside quotes */
-		int in_q = 0;
+		/* Strip inline comments outside matching quotes */
+		char in_q = 0;
 
 		for (size_t i = 0; line[i]; i++) {
-			if (line[i] == '"' || line[i] == '\'')
-				in_q = !in_q;
+			if (!in_q && (line[i] == '"' || line[i] == '\''))
+				in_q = line[i];
+			else if (in_q && line[i] == in_q)
+				in_q = 0;
 			else if (line[i] == '#' && !in_q) {
 				line[i] = '\0';
 				break;
@@ -477,16 +524,18 @@ int netd_config_load_str(struct netd_config *cfg, const char *text)
 		} else if (!strcmp(key, "FALLBACK_LL_ALIAS")) {
 			cfg->fallback_ll_alias = (strcmp(val, "1") == 0);
 		} else if (!strcmp(key, "DHCP_CLIENT_TIMEOUT")) {
-			unsigned long t = strtoul(val, NULL, 10);
+			unsigned long t = 0;
 
-			if (t >= 1 && t <= 60)
-				cfg->dhcp_timeout_ms = (uint32_t)t * 1000u;
-			else if (t >= 1000 && t <= 60000)
-				cfg->dhcp_timeout_ms = (uint32_t)t;
+			if (parse_ul_strict(val, &t) == 0) {
+				if (t >= 1 && t <= 60)
+					cfg->dhcp_timeout_ms = (uint32_t)t * 1000u;
+				else if (t >= 1000 && t <= 60000)
+					cfg->dhcp_timeout_ms = (uint32_t)t;
+			}
 		} else if (!strcmp(key, "FALLBACK_DHCP_LEASE")) {
-			unsigned long l = strtoul(val, NULL, 10);
+			unsigned long l = 0;
 
-			if (l >= 60 && l <= 86400)
+			if (parse_ul_strict(val, &l) == 0 && l >= 60 && l <= 86400)
 				cfg->fallback_lease_s = (uint32_t)l;
 		} else if (!strcmp(key, "MDNS_ENABLE")) {
 			cfg->mdns_enable = (strcmp(val, "0") != 0);
@@ -572,12 +621,9 @@ int netd_config_load_str(struct netd_config *cfg, const char *text)
 			if (parse_pool_endpoint(pools[i].end, ic->static_ip, ic->static_prefix, &e) == 0)
 				ic->pool_end = e;
 		}
-		if (ic->pool_end < ic->pool_start) {
-			uint32_t net = ic->static_ip & netd_prefix_to_mask(ic->static_prefix);
-
-			ic->pool_start = net | 100u;
-			ic->pool_end = net | 199u;
-		}
+		if (ic->pool_end < ic->pool_start)
+			default_pool_for_cidr(ic->static_ip, ic->static_prefix,
+					      &ic->pool_start, &ic->pool_end);
 	}
 	return 0;
 }

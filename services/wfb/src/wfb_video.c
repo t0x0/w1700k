@@ -140,7 +140,7 @@ int wfb_video_parse_h264_sps(const uint8_t *nal, size_t len,
 	if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
 	    profile_idc == 244 || profile_idc == 44  || profile_idc == 83  ||
 	    profile_idc == 86  || profile_idc == 118 || profile_idc == 128) {
-		if (br_read_ue(&br, &chroma_fmt) != 0)
+		if (br_read_ue(&br, &chroma_fmt) != 0 || chroma_fmt > 3u)
 			return -1;
 		if (chroma_fmt == 3u && br_read_bits(&br, 1, &tmp) != 0)
 			return -1;
@@ -205,21 +205,26 @@ int wfb_video_parse_h264_sps(const uint8_t *nal, size_t len,
 			return -1;
 	}
 
-	uint32_t w = (pic_w_mbs + 1u) * 16u;
-	uint32_t h = (2u - frame_mbs_only) * (pic_h_map + 1u) * 16u;
-	uint32_t crop_unit_x = (chroma_fmt == 1u || chroma_fmt == 2u) ? 2u : 1u;
-	uint32_t crop_unit_y = ((chroma_fmt == 1u) ? 2u : 1u) * (2u - frame_mbs_only);
+	if (pic_w_mbs > 512u || pic_h_map > 512u)
+		return -1;
 
-	if ((crop_l + crop_r) * crop_unit_x < w)
-		w -= (crop_l + crop_r) * crop_unit_x;
-	if ((crop_t + crop_b) * crop_unit_y < h)
-		h -= (crop_t + crop_b) * crop_unit_y;
-	if (w > 0 && w <= 7680u && h > 0 && h <= 4320u) {
-		if (width_out)
-			*width_out = (uint16_t)w;
-		if (height_out)
-			*height_out = (uint16_t)h;
-	}
+	uint64_t w = ((uint64_t)pic_w_mbs + 1ull) * 16ull;
+	uint64_t h = (uint64_t)(2u - frame_mbs_only) * ((uint64_t)pic_h_map + 1ull) * 16ull;
+	uint64_t crop_unit_x = (chroma_fmt == 1u || chroma_fmt == 2u) ? 2ull : 1ull;
+	uint64_t crop_unit_y = ((chroma_fmt == 1u) ? 2ull : 1ull) * (uint64_t)(2u - frame_mbs_only);
+	uint64_t crop_x = ((uint64_t)crop_l + (uint64_t)crop_r) * crop_unit_x;
+	uint64_t crop_y = ((uint64_t)crop_t + (uint64_t)crop_b) * crop_unit_y;
+
+	if (crop_x >= w || crop_y >= h)
+		return -1;
+	w -= crop_x;
+	h -= crop_y;
+	if (w == 0 || w > 7680ull || h == 0 || h > 4320ull)
+		return -1;
+	if (width_out)
+		*width_out = (uint16_t)w;
+	if (height_out)
+		*height_out = (uint16_t)h;
 	return 0;
 }
 
@@ -492,8 +497,11 @@ static void feed_rtp_h264(struct wfb_video *v, const uint8_t *pl, size_t len,
 			v->fu_buf[0] = (uint8_t)((hdr & 0xe0u) | orig_type);
 			v->fu_len = 1u;
 		}
-		if (!v->fu_active || v->fu_codec != WFB_CODEC_H264)
+		if (!v->fu_active || v->fu_codec != WFB_CODEC_H264 || orig_type != v->fu_nal_type) {
+			if (!start)
+				v->fu_active = 0;
 			return;
+		}
 		if (v->fu_len + flen > WFB_MAX_NAL_SIZE) {
 			v->fu_active = 0;
 			return;
@@ -553,8 +561,11 @@ static void feed_rtp_h265(struct wfb_video *v, const uint8_t *pl, size_t len,
 			v->fu_buf[1] = pl[1];
 			v->fu_len = 2u;
 		}
-		if (!v->fu_active || v->fu_codec != WFB_CODEC_H265)
+		if (!v->fu_active || v->fu_codec != WFB_CODEC_H265 || orig_type != v->fu_nal_type) {
+			if (!start)
+				v->fu_active = 0;
 			return;
+		}
 		if (v->fu_len + flen > WFB_MAX_NAL_SIZE) {
 			v->fu_active = 0;
 			return;

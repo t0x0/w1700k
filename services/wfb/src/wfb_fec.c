@@ -343,7 +343,7 @@ int wfb_fec_rx_push(struct wfb_fec_rx *rx, uint64_t block_idx, uint8_t frag_idx,
 	}
 
 	/* Handle large backward jump (e.g. transmitter restarted without key epoch change) */
-	if (block_idx + WFB_FEC_WINDOW < rx->base_block) {
+	if (rx->base_block > WFB_FEC_WINDOW && block_idx < rx->base_block - WFB_FEC_WINDOW) {
 		wfb_fec_rx_flush(rx, emit, emit_ctx);
 		rx->have_base = 1;
 		rx->base_block = block_idx;
@@ -353,7 +353,7 @@ int wfb_fec_rx_push(struct wfb_fec_rx *rx, uint64_t block_idx, uint8_t frag_idx,
 	}
 
 	/* Advance sliding window if block_idx is ahead */
-	if (block_idx >= rx->base_block + WFB_FEC_WINDOW) {
+	if (block_idx >= rx->base_block && block_idx - rx->base_block >= WFB_FEC_WINDOW) {
 		uint64_t new_base = block_idx - (WFB_FEC_WINDOW - 1u);
 
 		if (new_base - rx->base_block >= WFB_FEC_WINDOW) {

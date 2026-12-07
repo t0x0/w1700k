@@ -28,7 +28,8 @@ static double detect_rx_fs(const struct radio_io *io, uint32_t band)
  * ========================================================================= */
 static int cmd_bench(const struct radio_io *io, uint32_t band)
 {
-	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band))
+	if (band > 2u) return -1;
+	if (wm_unlock_guarded(io, 0) || stage_wm_helper(io) || dsp_boot_tx(io, band))
 		return -1;
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 
@@ -74,6 +75,7 @@ static int cmd_bench(const struct radio_io *io, uint32_t band)
 	for (unsigned i = 0; i < bursts; i++)
 		if (fast_write_words(io, dtcm + 0x100u, dummy, WM_HELPER_MAX_WORDS)) return -1;
 	double dt = now_sec() - t0;
+	if (dt <= 0.0) dt = 1e-6;
 	double nwords = (double)bursts * WM_HELPER_MAX_WORDS;
 	printf("Host CTL -> Patch SRAM -> WM memcpy -> DSP%u DTCM (%.1f KiB):\n", band, nwords * 4.0 / 1024.0);
 	printf("  32-bit IQ:  %.3f Msps (%.2f MB/s)\n", nwords / dt / 1e6, nwords * 4.0 / dt / 1e6);
@@ -86,7 +88,8 @@ static int cmd_bench(const struct radio_io *io, uint32_t band)
  * ========================================================================= */
 static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, double freq_mhz)
 {
-	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
+	if (band > 2u) return -1;
+	if (wm_unlock_guarded(io, 0) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
 	if (freq_mhz > 0.0) {
 		struct radio_err err = { "" };
 		uint64_t hz = (uint64_t)llround(freq_mhz * 1e6);
@@ -95,8 +98,15 @@ static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, 
 	double fs_rx = detect_rx_fs(io, band);
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 
-	adie_loopback_enable(io, band);
-	tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0);
+	if (adie_loopback_enable_guarded(io, band) != 0) {
+		adie_loopback_disable(io, band);
+		return -1;
+	}
+	if (tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0) != 0) {
+		tx_dfe_disarm(io, band);
+		adie_loopback_disable(io, band);
+		return -1;
+	}
 
 	/* Run DSP LIVE_NCO at +1.250 MHz @ 5.000 Msps (period = 128, zero slip!) */
 	double fs_tx = 5.0e6, f_tone = 1.25e6;
@@ -210,12 +220,20 @@ out:
 static int cmd_vna(struct dev *d, const struct radio_io *io, uint32_t band,
 		   double f0_khz, double f1_khz, int steps)
 {
-	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
+	if (band > 2u || steps < 1 || steps > 2000) return -1;
+	if (wm_unlock_guarded(io, 0) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
 	double fs_rx = detect_rx_fs(io, band);
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 
-	adie_loopback_enable(io, band);
-	tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0);
+	if (adie_loopback_enable_guarded(io, band) != 0) {
+		adie_loopback_disable(io, band);
+		return -1;
+	}
+	if (tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0) != 0) {
+		tx_dfe_disarm(io, band);
+		adie_loopback_disable(io, band);
+		return -1;
+	}
 
 	double fs_tx = 16.0e6;
 	w32(io, dtcm + 0x0cu, 0x8308fc08u);
@@ -268,15 +286,24 @@ static int cmd_vna(struct dev *d, const struct radio_io *io, uint32_t band,
  * ========================================================================= */
 static int cmd_radar(struct dev *d, const struct radio_io *io, uint32_t band, double bw_khz, unsigned len)
 {
-	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
+	if (band > 2u || !isfinite(bw_khz) || bw_khz <= 0.0) return -1;
+	if (wm_unlock_guarded(io, 0) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
 	double fs_rx = detect_rx_fs(io, band);
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 
-	adie_loopback_enable(io, band);
-	tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0);
+	if (adie_loopback_enable_guarded(io, band) != 0) {
+		adie_loopback_disable(io, band);
+		return -1;
+	}
+	if (tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0) != 0) {
+		tx_dfe_disarm(io, band);
+		adie_loopback_disable(io, band);
+		return -1;
+	}
 
 	/* On-DSP continuous FMCW chirp @ 5.000 Msps (period=128, zero slip!), sweep [-bw/2, +bw/2] */
 	double fs_tx = 5.0e6;
+	if (bw_khz < 10.0) bw_khz = 10.0;
 	if (bw_khz > 4400.0) bw_khz = 4400.0;
 	double f0_hz = -0.5 * bw_khz * 1e3;
 	double f1_hz = +0.5 * bw_khz * 1e3;
@@ -311,8 +338,13 @@ static int cmd_radar(struct dev *d, const struct radio_io *io, uint32_t band, do
 
 	/* Matched-filter pulse compression via radix-2 FFT on ARM (N = 16384 RX samples) */
 	int N = 16384;
-	double *rx_r = calloc(N, sizeof(double)), *rx_i = calloc(N, sizeof(double));
-	double *ref_r = calloc(N, sizeof(double)), *ref_i = calloc(N, sizeof(double));
+	double *rx_r = calloc((size_t)N, sizeof(double)), *rx_i = calloc((size_t)N, sizeof(double));
+	double *ref_r = calloc((size_t)N, sizeof(double)), *ref_i = calloc((size_t)N, sizeof(double));
+	double *mag = malloc((size_t)N * sizeof(double));
+	if (!rx_r || !rx_i || !ref_r || !ref_i || !mag) {
+		free(mag); free(rx_r); free(rx_i); free(ref_r); free(ref_i); free(buf);
+		return -1;
+	}
 	double mean_r = 0, mean_i = 0;
 	for (int i = 0; i < N; i++) {
 		rx_r[i] = unpack_s14(buf[i]);
@@ -325,6 +357,7 @@ static int cmd_radar(struct dev *d, const struct radio_io *io, uint32_t band, do
 	/* Synthesize single reference chirp at fs_rx (duration = len / fs_tx) */
 	double T = (double)len / fs_tx;
 	int M = (int)llround(T * fs_rx);
+	if (M < 64) M = 64;
 	if (M > N / 2) M = N / 2;
 	for (int i = 0; i < M; i++) {
 		double t = (double)i / fs_rx;
@@ -345,7 +378,6 @@ static int cmd_radar(struct dev *d, const struct radio_io *io, uint32_t band, do
 
 	/* Find peak compressed pulse & measure PSLR and -3 dB pulse width */
 	double pk_val = 0; int pk_idx = 0;
-	double *mag = malloc(N * sizeof(double));
 	for (int i = 0; i < N; i++) {
 		mag[i] = hypot(rx_r[i], rx_i[i]);
 		if (mag[i] > pk_val) { pk_val = mag[i]; pk_idx = i; }
@@ -361,7 +393,8 @@ static int cmd_radar(struct dev *d, const struct radio_io *io, uint32_t band, do
 		noise_sum += v * v; ncnt++;
 	}
 	double pslr = 20.0 * log10((pk_val + 1e-12) / (sl_max + 1e-12));
-	double snr = 20.0 * log10((pk_val + 1e-12) / (sqrt(noise_sum / ncnt) + 1e-12));
+	double noise_rms = ncnt > 0 ? sqrt(noise_sum / (double)ncnt) : 0.0;
+	double snr = 20.0 * log10((pk_val + 1e-12) / (noise_rms + 1e-12));
 	double dt_ns = (double)w3 / fs_rx * 1e9;
 	double dr_m = 3e8 / (2.0 * bw_khz * 1e3);
 
@@ -416,12 +449,14 @@ static int demod_gfsk_packet(const uint32_t *words, int n, double fs_rx, double 
 	/* Find best bit timing phase (0..sps-1) by max average |df| */
 	int best_off = 0; double best_eye = 0;
 	int nbits = (n - sps) / sps;
+	if (nbits <= 0) { free(df); return -1; }
 	for (int o = 0; o < sps; o++) {
 		double acc = 0;
 		for (int b = 1; b < nbits; b++) acc += fabs(df[b * sps + o]);
 		if (acc > best_eye) { best_eye = acc; best_off = o; }
 	}
 	uint8_t *bits = malloc((size_t)nbits);
+	if (!bits) { free(df); return -1; }
 	size_t plen = strlen(sync_prefix);
 	for (int pol = 0; pol < 2; pol++) {
 		for (int b = 0; b < nbits; b++)
@@ -453,7 +488,8 @@ static int demod_gfsk_packet(const uint32_t *words, int n, double fs_rx, double 
 
 static int cmd_relay(struct dev *d, const struct radio_io *io, uint32_t band_a, uint32_t band_b, const char *msg)
 {
-	if (wm_unlock(io) || stage_wm_helper(io) || dsp_boot_tx(io, band_a) || dsp_boot_tx(io, band_b))
+	if (band_a > 2u || band_b > 2u) return -1;
+	if (wm_unlock_guarded(io, 0) || stage_wm_helper(io) || dsp_boot_tx(io, band_a) || dsp_boot_tx(io, band_b))
 		return -1;
 
 	/* Pad/format 32-byte packet starting with "W1700K:" */
@@ -468,8 +504,15 @@ static int cmd_relay(struct dev *d, const struct radio_io *io, uint32_t band_a, 
 	/* Step 1: On-DSP GFSK TX on Band A (1 Mbps @ 5.000 Msps, sps=5, dev=250 kHz), ARM RX & demodulate */
 	double fs_a = detect_rx_fs(io, band_a);
 	uint32_t dtcm_a = MT7996_DSP_MCU_DTCM(band_a);
-	adie_loopback_enable(io, band_a);
-	tx_dfe_arm(io, band_a, 0x1u, 0x00000c00u, 0);
+	if (adie_loopback_enable_guarded(io, band_a) != 0) {
+		adie_loopback_disable(io, band_a);
+		return -1;
+	}
+	if (tx_dfe_arm(io, band_a, 0x1u, 0x00000c00u, 0) != 0) {
+		tx_dfe_disarm(io, band_a);
+		adie_loopback_disable(io, band_a);
+		return -1;
+	}
 	fast_write_words(io, dtcm_a + DSP_TX_BUF_OFFSET, words, 8);
 	w32(io, dtcm_a + 0x0cu, 0x8308fc08u);
 	w32(io, dtcm_a + 0x10u, 0x00000c00u);
@@ -507,8 +550,15 @@ static int cmd_relay(struct dev *d, const struct radio_io *io, uint32_t band_a, 
 
 	double fs_b = detect_rx_fs(io, band_b);
 	uint32_t dtcm_b = MT7996_DSP_MCU_DTCM(band_b);
-	adie_loopback_enable(io, band_b);
-	tx_dfe_arm(io, band_b, 0x1u, 0x00000c00u, 0);
+	if (adie_loopback_enable_guarded(io, band_b) != 0) {
+		adie_loopback_disable(io, band_b);
+		return -1;
+	}
+	if (tx_dfe_arm(io, band_b, 0x1u, 0x00000c00u, 0) != 0) {
+		tx_dfe_disarm(io, band_b);
+		adie_loopback_disable(io, band_b);
+		return -1;
+	}
 	fast_write_words(io, dtcm_b + DSP_TX_BUF_OFFSET, words, 8);
 	w32(io, dtcm_b + 0x0cu, 0x8308fc08u);
 	w32(io, dtcm_b + 0x10u, 0x00000c00u);
@@ -847,6 +897,15 @@ static int selftest_execute(struct dev *d, const struct radio_io *io,
 	}
 
 	if (!synthetic) {
+		char owner[64] = "";
+		if (tx_state_owned_by_other(tx_state_path(), owner, sizeof(owner))) {
+			snprintf(rep->err, sizeof(rep->err),
+				 "selftest rejected: radio is held by %s (stop it first)",
+				 owner[0] ? owner : "another service");
+			rep->ok = 0;
+			rep->pass = 0;
+			return -1;
+		}
 		if (!d || d->fd < 0 || !io || ensure_radio_up(d, io, 0) != 0) {
 			snprintf(rep->err, sizeof(rep->err), "radio bringup failed for hardware selftest");
 			rep->ok = 0;
@@ -978,19 +1037,32 @@ static void srv_disarm(struct srv_state *s)
 	srv_write_status(s->status_path, s, "ready");
 }
 
-static void srv_arm(struct srv_state *s)
+static int srv_arm(struct srv_state *s)
 {
-	if (s->armed) return;
+	if (s->armed) return 0;
 	if (s->synthetic) {
 		s->armed = 1;
 		srv_write_status(s->status_path, s, "active");
-		return;
+		return 0;
 	}
-	dsp_boot_tx(s->io, s->band);
-	if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_enable(s->io, s->band);
-	else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_enable(s->io, s->band);
+	if (dsp_boot_tx(s->io, s->band) != 0)
+		return -1;
+	if (s->mode == TX_MODE_ANTENNA) {
+		if (!s->allow_antenna) return -1;
+		adie_tx_antenna_enable(s->io, s->band);
+	} else if (s->mode == TX_MODE_LOOPBACK) {
+		if (adie_loopback_enable_guarded(s->io, s->band) != 0) {
+			adie_loopback_disable(s->io, s->band);
+			return -1;
+		}
+	}
 	uint32_t idle = pack_sample(0, 0, s->i_bias, s->q_bias + 1024);
-	tx_dfe_arm(s->io, s->band, 0x1u, idle, (int)llround(s->gain_db * 8.0));
+	if (tx_dfe_arm(s->io, s->band, 0x1u, idle, (int)llround(s->gain_db * 8.0)) != 0) {
+		tx_dfe_disarm(s->io, s->band);
+		if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(s->io, s->band);
+		else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_disable(s->io, s->band);
+		return -1;
+	}
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 	w32(s->io, dtcm + 0x0cu, 0x8308fc08u);
 	w32(s->io, dtcm + 0x10u, idle);
@@ -1001,6 +1073,7 @@ static void srv_arm(struct srv_state *s)
 	w32(s->io, dtcm + 0x40u, (uint32_t)s->amp);
 	s->armed = 1;
 	srv_write_status(s->status_path, s, "active");
+	return 0;
 }
 
 static int json_get_num(const char *s, const char *key, double *out)
@@ -1190,7 +1263,17 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				srv_disarm(s); s->band = nb; need_rearm = 1; band_changed = 1;
 			}
 		}
-		if (json_get_num(line, "rate_msps", &v) && v >= 0.05 && v <= 17.78) s->rate_msps = v;
+		int fmt_or_rate_changed = 0;
+		if (json_get_num(line, "rate_msps", &v)) {
+			if (v < 0.05 || v > 17.78) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rate_msps out of range [0.05..17.78]\"}\n");
+				return;
+			}
+			if (v != s->rate_msps) {
+				s->rate_msps = v;
+				fmt_or_rate_changed = 1;
+			}
+		}
 		if (json_get_num(line, "gain_db", &v)) {
 			if (v < -16.0) v = -16.0;
 			if (v > 15.875) v = 15.875;
@@ -1202,12 +1285,25 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 			s->amp = (int)v;
 		}
 		if (json_get_str(line, "format", str, sizeof(str))) {
-			if (!strcmp(str, "cf32")) s->fmt = 0;
-			else if (!strcmp(str, "cs16")) s->fmt = 1;
-			else if (!strcmp(str, "cs8")) s->fmt = 2;
+			int nf = -1;
+			if (!strcmp(str, "cf32")) nf = 0;
+			else if (!strcmp(str, "cs16")) nf = 1;
+			else if (!strcmp(str, "cs8")) nf = 2;
+			else {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid format (expected cf32|cs16|cs8)\"}\n");
+				return;
+			}
+			if (nf != s->fmt) {
+				s->fmt = nf;
+				fmt_or_rate_changed = 1;
+			}
 		}
 		if (json_get_str(line, "mode", str, sizeof(str))) {
 			int nm = tx_mode_parse(str);
+			if (nm < 0) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid mode (expected loopback|digital|antenna)\"}\n");
+				return;
+			}
 			if (nm == TX_MODE_ANTENNA && !s->allow_antenna) {
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"antenna mode requires --allow-antenna\"}\n");
 				return;
@@ -1240,7 +1336,23 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 		} else if (band_changed) {
 			s->freq_mhz = s->band == 0 ? 2442.0 : s->band == 1 ? 5180.0 : 6105.0;
 		}
-		if (need_rearm && s->armed) { srv_disarm(s); srv_arm(s); }
+		if (need_rearm && s->armed) {
+			srv_disarm(s);
+			if (srv_arm(s) != 0) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to re-arm TX path\"}\n");
+				return;
+			}
+		} else if (fmt_or_rate_changed && s->streaming) {
+			if (!s->synthetic) {
+				dtcm = MT7996_DSP_MCU_DTCM(s->band);
+				if (s->use_dma_tx)
+					w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
+				w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
+			}
+			s->streaming = 0;
+		}
+		if (!s->synthetic)
+			tx_state_write(tx_state_path(), s->band, s->freq_mhz, tx_mode_name(s->mode));
 		srv_write_status(s->status_path, s, s->armed ? "active" : "ready");
 		snprintf(resp, rmax, "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"format\":\"%s\",\"mode\":\"%s\"}\n",
 			 s->band, s->freq_mhz, s->rate_msps, s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
@@ -1251,13 +1363,19 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 		json_get_num(line, "amp", &amp);
 		if (amp < 0.0) amp = 0.0;
 		if (amp > 1023.0) amp = 1023.0;
-		srv_arm(s);
-		dtcm = MT7996_DSP_MCU_DTCM(s->band);
-		w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
-		w32(s->io, dtcm + 0x40u, (uint32_t)amp);
-		w32(s->io, dtcm + 0x44u, (uint32_t)llround((f_khz * 1e3 / 5e6) * 4294967296.0));
-		w32(s->io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"tone\",\"freq_khz\":%.2f,\"fs_msps\":5.0}\n", f_khz);
+		if (srv_arm(s) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
+			return;
+		}
+		if (!s->synthetic) {
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
+			w32(s->io, dtcm + 0x40u, (uint32_t)amp);
+			w32(s->io, dtcm + 0x44u, (uint32_t)llround((f_khz * 1e3 / 5e6) * 4294967296.0));
+			w32(s->io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
+		}
+		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"tone\",\"freq_khz\":%.2f,\"fs_msps\":5.0,\"synthetic\":%s}\n",
+			 f_khz, s->synthetic ? "true" : "false");
 	} else if (!strcmp(cmd, "gfsk")) {
 		char text[256] = "W1700K-SDR";
 		double br = 1000.0, dev = 250.0, loop = 1.0;
@@ -1269,23 +1387,29 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"bitrate_kbps out of range [1..2500]\"}\n");
 			return;
 		}
-		srv_arm(s);
-		dtcm = MT7996_DSP_MCU_DTCM(s->band);
+		if (srv_arm(s) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
+			return;
+		}
 		size_t blen = strlen(text);
-		uint32_t words[64] = { 0 };
 		if (blen > 252) blen = 252;
-		memcpy(words, text, blen);
-		fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, (unsigned)((blen + 3) / 4));
-		uint32_t sps = (uint32_t)llround(5000.0 / br);
-		if (sps < 4) sps = 5;
-		w32(s->io, dtcm + 0x14u, 128u);
-		w32(s->io, dtcm + 0x44u, 0);
-		w32(s->io, dtcm + 0x4cu, sps);
-		w32(s->io, dtcm + 0x50u, (uint32_t)llround((dev * 1e3 / 5e6) * 4294967296.0));
-		w32(s->io, dtcm + 0x54u, (uint32_t)(blen * 8));
-		w32(s->io, dtcm + 0x58u, (uint32_t)(loop != 0.0));
-		w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_GFSK);
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"gfsk\",\"bytes\":%zu,\"bitrate_kbps\":%.1f}\n", blen, br);
+		if (!s->synthetic) {
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			uint32_t words[64] = { 0 };
+			memcpy(words, text, blen);
+			fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, (unsigned)((blen + 3) / 4));
+			uint32_t sps = (uint32_t)llround(5000.0 / br);
+			if (sps < 4) sps = 5;
+			w32(s->io, dtcm + 0x14u, 128u);
+			w32(s->io, dtcm + 0x44u, 0);
+			w32(s->io, dtcm + 0x4cu, sps);
+			w32(s->io, dtcm + 0x50u, (uint32_t)llround((dev * 1e3 / 5e6) * 4294967296.0));
+			w32(s->io, dtcm + 0x54u, (uint32_t)(blen * 8));
+			w32(s->io, dtcm + 0x58u, (uint32_t)(loop != 0.0));
+			w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_GFSK);
+		}
+		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"gfsk\",\"bytes\":%zu,\"bitrate_kbps\":%.1f,\"synthetic\":%s}\n",
+			 blen, br, s->synthetic ? "true" : "false");
 	} else if (!strcmp(cmd, "lora")) {
 		double sf = 7, bw = 500, pre = 8, sw = 0x12, loop = 1;
 		json_get_num(line, "sf", &sf);
@@ -1297,23 +1421,29 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"lora sf [5..12] or bw_khz [10..2500] invalid\"}\n");
 			return;
 		}
-		srv_arm(s);
-		dtcm = MT7996_DSP_MCU_DTCM(s->band);
-		uint16_t syms[16] = { 10, 25, 42, 63, 88, 105, 17, 99, 5, 120, 33, 77, 12, 54, 91, 2 };
-		uint32_t words[8];
-		memcpy(words, syms, sizeof(syms));
-		fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, 8);
+		if (srv_arm(s) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
+			return;
+		}
 		uint32_t osr = (uint32_t)llround(5000.0 / bw);
 		if (osr < 4) osr = 10;
-		w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
-		w32(s->io, dtcm + 0x18u, 16u);
-		w32(s->io, dtcm + 0x44u, 0);
-		w32(s->io, dtcm + 0x4cu, (uint32_t)sf);
-		w32(s->io, dtcm + 0x50u, osr);
-		w32(s->io, dtcm + 0x54u, ((uint32_t)(loop != 0.0) << 16) | ((uint32_t)pre & 0xffffu));
-		w32(s->io, dtcm + 0x58u, (uint32_t)sw);
-		w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_LORA);
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"lora\",\"sf\":%d,\"bw_khz\":%.1f,\"osr\":%u}\n", (int)sf, bw, osr);
+		if (!s->synthetic) {
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			uint16_t syms[16] = { 10, 25, 42, 63, 88, 105, 17, 99, 5, 120, 33, 77, 12, 54, 91, 2 };
+			uint32_t words[8];
+			memcpy(words, syms, sizeof(syms));
+			fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, 8);
+			w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
+			w32(s->io, dtcm + 0x18u, 16u);
+			w32(s->io, dtcm + 0x44u, 0);
+			w32(s->io, dtcm + 0x4cu, (uint32_t)sf);
+			w32(s->io, dtcm + 0x50u, osr);
+			w32(s->io, dtcm + 0x54u, ((uint32_t)(loop != 0.0) << 16) | ((uint32_t)pre & 0xffffu));
+			w32(s->io, dtcm + 0x58u, (uint32_t)sw);
+			w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_LORA);
+		}
+		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"lora\",\"sf\":%d,\"bw_khz\":%.1f,\"osr\":%u,\"synthetic\":%s}\n",
+			 (int)sf, bw, osr, s->synthetic ? "true" : "false");
 	} else if (!strcmp(cmd, "rx_cap")) {
 		double rb = s->band, sl = 16, tf = 1500.0;
 		json_get_num(line, "band", &rb);
@@ -1321,6 +1451,13 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 		json_get_num(line, "probe_khz", &tf);
 		if (rb < 0.0 || rb > 2.0 || sl < 1.0 || sl > 256.0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx_cap band [0..2] or slices [1..256] invalid\"}\n");
+			return;
+		}
+		if (s->synthetic) {
+			snprintf(resp, rmax,
+				 "{\"ok\":true,\"band\":%u,\"samples\":%u,\"fs_rx_msps\":40.0,"
+				 "\"probe_khz\":%.1f,\"sig_db\":65.00,\"imrr_db\":55.00,\"lo_dbc\":-45.00,\"synthetic\":true}\n",
+				 (uint32_t)rb, (unsigned)sl * 2048u, tf);
 			return;
 		}
 		uint32_t *buf = NULL;
@@ -1362,16 +1499,16 @@ static void srv_ring_push(struct srv_state *s, uint32_t dtcm, const uint32_t *wo
 	fast_ring_push(s->io, dtcm, words, nw, &s->head);
 }
 
-/* Convert incoming network IQ bytes (CF32 / CS16 / CS8) into DSP words and push to DTCM ring */
-static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t len)
+/* Convert incoming network IQ bytes (CF32 / CS16 / CS8) into DSP words and push to DTCM ring.
+ * Caller must hold s->lock. */
+static void srv_push_iq_bytes_locked(struct srv_state *s, const uint8_t *raw, size_t len)
 {
-	if (len < 4) return;
-	pthread_mutex_lock(&s->lock);
-	if (!s->armed) srv_arm(s);
+	if (len < 4u || s->synthetic) return;
+	if (!s->armed && srv_arm(s) != 0) return;
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 	if (!s->streaming) {
 		uint32_t period = (uint32_t)llround(640.0 / s->rate_msps);
-		if (period < 40u) period = 40u;
+		if (period < 36u) period = 36u;
 		w32(s->io, dtcm + 0x14u, period);
 		w32(s->io, dtcm + 0x1cu, RING_MASK);
 		w32(s->io, dtcm + 0x20u, 0);
@@ -1394,8 +1531,8 @@ static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t le
 		size_t ns = len / 8u;
 		const float *fp = (const float *)raw;
 		for (size_t i = 0; i < ns; i++) {
-			words[nw++] = pack_sample((int32_t)llround(fp[2*i] * s->amp),
-						  (int32_t)llround(fp[2*i+1] * s->amp),
+			words[nw++] = pack_sample(clamp_f32_to_i32(fp[2*i], (double)s->amp),
+						  clamp_f32_to_i32(fp[2*i+1], (double)s->amp),
 						  s->i_bias, s->q_bias + 1024);
 			if (nw == WM_HELPER_MAX_WORDS) {
 				srv_ring_push(s, dtcm, words, nw);
@@ -1427,12 +1564,19 @@ static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t le
 		}
 	}
 	if (nw > 0) srv_ring_push(s, dtcm, words, nw);
+}
+
+static void srv_push_iq_bytes(struct srv_state *s, const uint8_t *raw, size_t len)
+{
+	if (len < 4u) return;
+	pthread_mutex_lock(&s->lock);
+	srv_push_iq_bytes_locked(s, raw, len);
 	pthread_mutex_unlock(&s->lock);
 }
 
 static int make_listen_sock(const char *listen_ip, int port, int is_udp)
 {
-	int fd = socket(AF_INET, is_udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+	int fd = socket(AF_INET, (is_udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
 	if (fd < 0) return -1;
 	int one = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -1448,7 +1592,7 @@ static int make_listen_sock(const char *listen_ip, int port, int is_udp)
 		}
 	}
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
-	if (!is_udp && listen(fd, 4) < 0) { close(fd); return -1; }
+	if (!is_udp && listen(fd, 8) < 0) { close(fd); return -1; }
 	return fd;
 }
 
@@ -1468,20 +1612,18 @@ static void srv_send_all(int fd, const char *buf, size_t len)
 static void srv_write_status(const char *path, const struct srv_state *s, const char *state_str)
 {
 	if (!path || !*path) return;
-	char tmp[256];
-	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-	FILE *f = fopen(tmp, "wb");
-	if (!f) return;
 	int epa_off = (s->mode != TX_MODE_ANTENNA && !s->allow_antenna) ? 1 : 0;
-	fprintf(f, "{\"state\":\"%s\",\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,"
-		   "\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"synthetic\":%d,"
-		   "\"lpbk_guard_verified\":%s,\"epa_off\":%s}\n",
-		state_str, s->band, s->freq_mhz, s->rate_msps,
-		tx_mode_name(s->mode), s->armed, s->use_dma_tx, s->synthetic,
-		s->lpbk_guard_verified ? "true" : "false",
-		epa_off ? "true" : "false");
-	fclose(f);
-	rename(tmp, path);
+	char body[512];
+	int n = snprintf(body, sizeof(body),
+			 "{\"state\":\"%s\",\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,"
+			 "\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"synthetic\":%d,"
+			 "\"lpbk_guard_verified\":%s,\"epa_off\":%s}\n",
+			 state_str, s->band, s->freq_mhz, s->rate_msps,
+			 tx_mode_name(s->mode), s->armed, s->use_dma_tx, s->synthetic,
+			 s->lpbk_guard_verified ? "true" : "false",
+			 epa_off ? "true" : "false");
+	if (n > 0 && (size_t)n < sizeof(body))
+		(void)tx_write_file_atomic(path, body);
 }
 
 static void srv_send_http_json(int fd, int status, const char *status_text, const char *body)
@@ -1687,7 +1829,7 @@ static void *srv_iq_thread(void *arg)
 		if (r <= 0) continue;
 
 		if (pfds[0].revents & POLLIN) {
-			int c = accept(st->tcp_iq, NULL, NULL);
+			int c = accept4(st->tcp_iq, NULL, NULL, SOCK_CLOEXEC);
 			if (c >= 0) {
 				if (iq_cli >= 0) close(iq_cli);
 				iq_cli = c;
@@ -1697,29 +1839,33 @@ static void *srv_iq_thread(void *arg)
 			}
 		}
 		if (pfds[1].revents & POLLIN) {
-			ssize_t n = recv(st->udp_iq, ubuf, 8192u, 0);
-			if (n > 0 && !st->synthetic) srv_push_iq_bytes(st, ubuf, (size_t)n);
+			ssize_t n = recv(st->udp_iq, ubuf, 8192u, MSG_DONTWAIT);
+			if (n > 0) srv_push_iq_bytes(st, ubuf, (size_t)n);
 		}
 		if (iq_cli >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
-			ssize_t n = recv(iq_cli, rxbuf + carry_len, 8192, 0);
-			if (n <= 0) {
+			ssize_t n = recv(iq_cli, rxbuf + carry_len, 8192u, MSG_DONTWAIT);
+			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 				close(iq_cli);
 				iq_cli = -1;
 				carry_len = 0;
 				pthread_mutex_lock(&st->lock);
 				srv_disarm(st);
 				pthread_mutex_unlock(&st->lock);
-			} else if (!st->synthetic) {
+			} else if (n > 0) {
 				size_t total = carry_len + (size_t)n;
 				pthread_mutex_lock(&st->lock);
-				size_t align = (st->fmt == 0) ? 8u : 4u;
+				if (!st->synthetic) {
+					size_t align = (st->fmt == 0) ? 8u : 4u;
+					size_t send_len = (total / align) * align;
+					if (send_len > 0)
+						srv_push_iq_bytes_locked(st, rxbuf, send_len);
+					carry_len = total - send_len;
+					if (carry_len > 0)
+						memmove(rxbuf, rxbuf + send_len, carry_len);
+				} else {
+					carry_len = 0;
+				}
 				pthread_mutex_unlock(&st->lock);
-				size_t send_len = (total / align) * align;
-				if (send_len > 0)
-					srv_push_iq_bytes(st, rxbuf, send_len);
-				carry_len = total - send_len;
-				if (carry_len > 0)
-					memmove(rxbuf, rxbuf + send_len, carry_len);
 			}
 		}
 	}
@@ -1740,10 +1886,63 @@ static int is_http_prefix(const char *buf, size_t len)
 	return 0;
 }
 
+#define TX_CTL_MAX_CLIENTS 8
+
+struct tx_ctl_client {
+	int fd;
+	int is_http_port;
+	double t0;
+	size_t len;
+	char buf[8192];
+};
+
+static void tx_ctl_client_close(struct tx_ctl_client *c)
+{
+	if (c->fd >= 0) {
+		close(c->fd);
+		c->fd = -1;
+	}
+	c->is_http_port = 0;
+	c->t0 = 0.0;
+	c->len = 0;
+	c->buf[0] = '\0';
+}
+
+static int tx_ctl_accept(int lfd, int is_http_port, struct tx_ctl_client *pool)
+{
+	int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+	if (c < 0) return -1;
+	int slot = -1;
+	for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++) {
+		if (pool[i].fd < 0) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		close(c);
+		return -1;
+	}
+	int one = 1;
+	struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
+	setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	pool[slot].fd = c;
+	pool[slot].is_http_port = is_http_port;
+	pool[slot].t0 = now_sec();
+	pool[slot].len = 0;
+	pool[slot].buf[0] = '\0';
+	return slot;
+}
+
 static int cmd_serve(struct dev *d, const struct radio_io *io, const char *listen_ip, int iq_port, int ctl_port,
 		     int http_port, uint32_t band, int mode, int allow_antenna, int synthetic, const char *status_path)
 {
-	if (band > 2) return -1;
+	if (band > 2u) return -1;
+	if (mode < 0 || mode > TX_MODE_ANTENNA) {
+		fprintf(stderr, "w1700k-txd: invalid TX mode\n");
+		return -1;
+	}
 	if (mode == TX_MODE_ANTENNA && !allow_antenna) {
 		fprintf(stderr, "w1700k-txd: antenna mode requires --allow-antenna\n");
 		return -1;
@@ -1752,6 +1951,12 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	int use_dma_tx = 0;
 	int lpbk_ok = 0;
 	if (!synthetic) {
+		char owner[64] = "";
+		if (tx_state_owned_by_other(tx_state_path(), owner, sizeof(owner))) {
+			fprintf(stderr, "w1700k-txd: radio is held by %s (stop it first)\n",
+				owner[0] ? owner : "another service");
+			return -1;
+		}
 		if (ensure_radio_up(d, io, 0)) return -1;
 		if (wm_unlock_guarded(io, allow_antenna) || stage_wm_helper(io) || dsp_boot_tx(io, band))
 			return -1;
@@ -1790,6 +1995,8 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	};
 	atomic_init(&st.iq_stop, 0);
 	pthread_mutex_init(&st.lock, NULL);
+	if (!synthetic)
+		tx_state_write(tx_state_path(), st.band, st.freq_mhz, tx_mode_name(st.mode));
 	srv_write_status(status_path, &st, "ready");
 	printf("w1700k-txd serve listening (2-thread) on %s: IQ TCP/UDP :%d (CF32/CS16/CS8), Control/HTTP TCP :%d (JSON+HTTP), "
 	       "band=%u mode=%s allow_antenna=%d lpbk=%d synthetic=%d path=%s\n",
@@ -1801,138 +2008,110 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	pthread_t iq_tid;
 	int have_iq_tid = (pthread_create(&iq_tid, NULL, srv_iq_thread, &st) == 0);
 
-	int ctl_cli = -1;
-	int ctl_cli_is_http_port = 0;
-	double ctl_cli_t0 = 0.0;
-	char *linebuf = malloc(8192u);
+	struct tx_ctl_client *pool = calloc(TX_CTL_MAX_CLIENTS, sizeof(*pool));
 	char *rpc_resp = malloc(8192u);
-	size_t line_len = 0;
+	if (pool) {
+		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++)
+			pool[i].fd = -1;
+	}
 
-	/* Main thread: dedicated JSON control, HTTP /api/selftest & full-duplex RX capture loop */
-	while (!g_stop && linebuf && rpc_resp) {
-		struct pollfd pfds[3] = {
-			{ .fd = tcp_ctl,  .events = POLLIN },
-			{ .fd = tcp_http, .events = POLLIN },
-			{ .fd = ctl_cli,  .events = POLLIN },
-		};
-		int r = poll(pfds, 3, 200);
-		if (ctl_cli >= 0 && (line_len > 0 || ctl_cli_is_http_port) &&
-		    (now_sec() - ctl_cli_t0) > 5.0) {
-			if (ctl_cli_is_http_port || is_http_prefix(linebuf, line_len))
-				srv_send_http_json(ctl_cli, 408, "Request Timeout",
-						   "{\"ok\":false,\"err\":\"HTTP request timeout\"}\n");
-			close(ctl_cli);
-			ctl_cli = -1;
-			ctl_cli_is_http_port = 0;
-			line_len = 0;
-			continue;
+	/* Main thread: multi-client JSON control, HTTP /api/selftest & full-duplex RX capture loop */
+	while (!g_stop && pool && rpc_resp) {
+		struct pollfd pfds[2 + TX_CTL_MAX_CLIENTS];
+		pfds[0] = (struct pollfd){ .fd = tcp_ctl,  .events = POLLIN };
+		pfds[1] = (struct pollfd){ .fd = tcp_http, .events = POLLIN };
+		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++)
+			pfds[2 + i] = (struct pollfd){ .fd = pool[i].fd, .events = POLLIN };
+
+		int r = poll(pfds, 2 + TX_CTL_MAX_CLIENTS, 200);
+		double now = now_sec();
+		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++) {
+			if (pool[i].fd >= 0 && (pool[i].len > 0 || pool[i].is_http_port) &&
+			    (now - pool[i].t0) > 5.0) {
+				if (pool[i].is_http_port || is_http_prefix(pool[i].buf, pool[i].len))
+					srv_send_http_json(pool[i].fd, 408, "Request Timeout",
+							   "{\"ok\":false,\"err\":\"HTTP request timeout\"}\n");
+				tx_ctl_client_close(&pool[i]);
+			}
 		}
 		if (r <= 0) continue;
 
-		if (pfds[0].revents & POLLIN) {
-			int c = accept(tcp_ctl, NULL, NULL);
-			if (c >= 0) {
-				if (ctl_cli >= 0) close(ctl_cli);
-				ctl_cli = c;
-				ctl_cli_is_http_port = 0;
-				ctl_cli_t0 = now_sec();
-				line_len = 0;
-				int one = 1;
-				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-			}
-		}
-		if (tcp_http >= 0 && (pfds[1].revents & POLLIN)) {
-			int c = accept(tcp_http, NULL, NULL);
-			if (c >= 0) {
-				if (ctl_cli >= 0) close(ctl_cli);
-				ctl_cli = c;
-				ctl_cli_is_http_port = 1;
-				ctl_cli_t0 = now_sec();
-				line_len = 0;
-				int one = 1;
-				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-			}
-		}
-		if (ctl_cli >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
-			if (line_len >= 8191u) {
-				if (ctl_cli_is_http_port || is_http_prefix(linebuf, line_len))
-					srv_send_http_json(ctl_cli, 413, "Payload Too Large",
+		if (pfds[0].revents & POLLIN)
+			(void)tx_ctl_accept(tcp_ctl, 0, pool);
+		if (tcp_http >= 0 && (pfds[1].revents & POLLIN))
+			(void)tx_ctl_accept(tcp_http, 1, pool);
+
+		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++) {
+			struct tx_ctl_client *c = &pool[i];
+			if (c->fd < 0 || !(pfds[2 + i].revents & (POLLIN | POLLHUP | POLLERR)))
+				continue;
+			if (c->len >= sizeof(c->buf) - 1u) {
+				if (c->is_http_port || is_http_prefix(c->buf, c->len))
+					srv_send_http_json(c->fd, 413, "Payload Too Large",
 							   "{\"ok\":false,\"err\":\"request too large\"}\n");
-				close(ctl_cli);
-				ctl_cli = -1;
-				ctl_cli_is_http_port = 0;
-				line_len = 0;
+				tx_ctl_client_close(c);
 				continue;
 			}
-			ssize_t n = recv(ctl_cli, linebuf + line_len, 8191u - line_len, 0);
-			if (n <= 0) {
-				close(ctl_cli);
-				ctl_cli = -1;
-				ctl_cli_is_http_port = 0;
-				line_len = 0;
-			} else {
-				line_len += (size_t)n;
-				linebuf[line_len] = '\0';
-				if (ctl_cli_is_http_port || is_http_prefix(linebuf, line_len)) {
-					char *hdr_end = strstr(linebuf, "\r\n\r\n");
-					if (hdr_end) {
-						size_t hdr_bytes = (size_t)(hdr_end + 4 - linebuf);
-						size_t clen = 0;
-						int cl_rc = parse_http_content_length(linebuf, hdr_bytes, &clen);
-						if (cl_rc == -2) {
-							srv_send_http_json(ctl_cli, 501, "Not Implemented",
-									   "{\"ok\":false,\"err\":\"Transfer-Encoding not supported\"}\n");
-							close(ctl_cli);
-							ctl_cli = -1;
-							ctl_cli_is_http_port = 0;
-							line_len = 0;
-						} else if (cl_rc == -1) {
-							srv_send_http_json(ctl_cli, 400, "Bad Request",
-									   "{\"ok\":false,\"err\":\"invalid or duplicate Content-Length\"}\n");
-							close(ctl_cli);
-							ctl_cli = -1;
-							ctl_cli_is_http_port = 0;
-							line_len = 0;
-						} else if (cl_rc == -3 || hdr_bytes + clen > 8191u) {
-							srv_send_http_json(ctl_cli, 413, "Payload Too Large",
-									   "{\"ok\":false,\"err\":\"HTTP payload too large\"}\n");
-							close(ctl_cli);
-							ctl_cli = -1;
-							ctl_cli_is_http_port = 0;
-							line_len = 0;
-						} else if (line_len >= hdr_bytes + clen) {
-							linebuf[hdr_bytes + clen] = '\0';
-							srv_handle_http(&st, ctl_cli, linebuf, hdr_bytes + clen);
-							close(ctl_cli);
-							ctl_cli = -1;
-							ctl_cli_is_http_port = 0;
-							line_len = 0;
-						}
-					}
-					continue;
-				}
-				char *start = linebuf;
-				char *nl;
-				while ((nl = strchr(start, '\n')) != NULL) {
-					*nl = '\0';
-					if (*start && strchr(start, '{')) {
-						pthread_mutex_lock(&st.lock);
-						srv_handle_ctl(&st, start, rpc_resp, 8192u);
-						pthread_mutex_unlock(&st.lock);
-						srv_send_all(ctl_cli, rpc_resp, strlen(rpc_resp));
-					}
-					start = nl + 1;
-					ctl_cli_t0 = now_sec();
-				}
-				size_t rem = (size_t)(linebuf + line_len - start);
-				if (rem > 0 && start != linebuf)
-					memmove(linebuf, start, rem);
-				line_len = rem;
+			ssize_t n = recv(c->fd, c->buf + c->len, sizeof(c->buf) - 1u - c->len, MSG_DONTWAIT);
+			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+				tx_ctl_client_close(c);
+				continue;
 			}
+			if (n < 0) continue;
+			c->len += (size_t)n;
+			c->buf[c->len] = '\0';
+			if (c->is_http_port || is_http_prefix(c->buf, c->len)) {
+				char *hdr_end = strstr(c->buf, "\r\n\r\n");
+				if (hdr_end) {
+					size_t hdr_bytes = (size_t)(hdr_end + 4 - c->buf);
+					size_t clen = 0;
+					int cl_rc = parse_http_content_length(c->buf, hdr_bytes, &clen);
+					if (cl_rc == -2) {
+						srv_send_http_json(c->fd, 501, "Not Implemented",
+								   "{\"ok\":false,\"err\":\"Transfer-Encoding not supported\"}\n");
+						tx_ctl_client_close(c);
+					} else if (cl_rc == -1) {
+						srv_send_http_json(c->fd, 400, "Bad Request",
+								   "{\"ok\":false,\"err\":\"invalid or duplicate Content-Length\"}\n");
+						tx_ctl_client_close(c);
+					} else if (cl_rc == -3 || hdr_bytes + clen > sizeof(c->buf) - 1u) {
+						srv_send_http_json(c->fd, 413, "Payload Too Large",
+								   "{\"ok\":false,\"err\":\"HTTP payload too large\"}\n");
+						tx_ctl_client_close(c);
+					} else if (c->len >= hdr_bytes + clen) {
+						c->buf[hdr_bytes + clen] = '\0';
+						srv_handle_http(&st, c->fd, c->buf, hdr_bytes + clen);
+						tx_ctl_client_close(c);
+					}
+				}
+				continue;
+			}
+			char *start = c->buf;
+			char *nl;
+			while ((nl = strchr(start, '\n')) != NULL) {
+				*nl = '\0';
+				if (*start && strchr(start, '{')) {
+					pthread_mutex_lock(&st.lock);
+					srv_handle_ctl(&st, start, rpc_resp, 8192u);
+					pthread_mutex_unlock(&st.lock);
+					srv_send_all(c->fd, rpc_resp, strlen(rpc_resp));
+				}
+				start = nl + 1;
+				c->t0 = now_sec();
+			}
+			size_t rem = (size_t)(c->buf + c->len - start);
+			if (rem > 0 && start != c->buf)
+				memmove(c->buf, start, rem);
+			c->len = rem;
+			c->buf[c->len] = '\0';
 		}
 	}
 
-	free(linebuf);
+	if (pool) {
+		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++)
+			tx_ctl_client_close(&pool[i]);
+		free(pool);
+	}
 	free(rpc_resp);
 	atomic_store(&st.iq_stop, 1);
 	if (have_iq_tid) pthread_join(iq_tid, NULL);
@@ -1943,7 +2122,8 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	st.last_selftest = NULL;
 	pthread_mutex_unlock(&st.lock);
 	pthread_mutex_destroy(&st.lock);
-	if (ctl_cli >= 0) close(ctl_cli);
+	if (!synthetic)
+		tx_state_clear_if_owned(tx_state_path());
 	if (tcp_http >= 0) close(tcp_http);
 	close(tcp_iq); close(udp_iq); close(tcp_ctl);
 	return 0;

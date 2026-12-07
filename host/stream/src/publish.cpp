@@ -580,6 +580,7 @@ void Publisher::schedule_decimated()
     std::vector<int16_t> tmp0(W1700K_STREAM_SLICE * 2), tmp1(W1700K_STREAM_SLICE * 2);
     std::vector<int16_t> acc0(W1700K_STREAM_SLICE * 2), acc1(W1700K_STREAM_SLICE * 2);
     size_t acc_count = 0;
+    bool acc_lost = false;
 
     uint64_t *tags = w1700k_stream_tags(out_);
     const uint64_t mask = out_->ring_slices - 1;
@@ -613,6 +614,7 @@ void Publisher::schedule_decimated()
             channels = wanted;
             resolved = out_index = 0;
             acc_count = 0;
+            acc_lost = false;
             late_since = 0;
             dec0.reset();
             dec1.reset();
@@ -621,12 +623,23 @@ void Publisher::schedule_decimated()
 
         if (p.newest > resolved + 2 * raw_.capacity_slices()) {
             const uint64_t to = p.newest - raw_.capacity_slices() / 2;
-            lost_ += to - resolved;
+            const uint64_t skipped_in = to - resolved;
+            const uint64_t skipped_out = skipped_in / decimate_;
+            lost_ += skipped_in;
             resolved = to;
+            const uint64_t mark = std::min(skipped_out, out_->ring_slices);
+            for (uint64_t k = 0; k < mark; ++k) {
+                const uint64_t idx = out_index + skipped_out - mark + k;
+                __atomic_store_n(&tags[idx & mask], w1700k_stream_tag(run, idx) | W1700K_STREAM_TAG_LOST,
+                                 __ATOMIC_RELEASE);
+            }
+            out_index += skipped_out;
             acc_count = 0;
+            acc_lost = false;
             late_since = 0;
             dec0.reset();
             dec1.reset();
+            if (skipped_out) publish_position(run, out_index, channels);
         }
 
         bool overdue = false;
@@ -637,7 +650,6 @@ void Publisher::schedule_decimated()
                 ++resolved;
                 continue;
             }
-            if (p.newest <= resolved + kHorizon) break;
             if (p.newest > resolved + raw_.capacity_slices() / 2) {
                 ++resolved;
                 continue;
@@ -648,7 +660,7 @@ void Publisher::schedule_decimated()
                 late_newest = p.newest;
             }
             if (t - late_since < kLateNs) break;
-            if (late_newest > resolved + kHorizon) {
+            if (late_newest > resolved + kHorizon || p.newest == late_newest) {
                 ++resolved;
                 continue;
             }
@@ -686,6 +698,7 @@ void Publisher::schedule_decimated()
             if (!ok) {
                 std::memset(in0.data(), 0, per_ch * 2 * sizeof(int16_t));
                 if (channels == 2) std::memset(in1.data(), 0, per_ch * 2 * sizeof(int16_t));
+                acc_lost = true;
                 ++lost;
                 if (overrun(run, s)) ++overruns;
             }
@@ -712,9 +725,12 @@ void Publisher::schedule_decimated()
                         std::memcpy(w1700k_stream_slice(out_, out_index), acc0.data(),
                                     per_ch * 2 * sizeof(int16_t));
                     }
-                    __atomic_store_n(&tags[out_index & mask], w1700k_stream_tag(run, out_index), __ATOMIC_RELEASE);
+                    const uint64_t out_tag = w1700k_stream_tag(run, out_index) |
+                                             (acc_lost ? W1700K_STREAM_TAG_LOST : uint64_t(0));
+                    __atomic_store_n(&tags[out_index & mask], out_tag, __ATOMIC_RELEASE);
                     ++out_index;
                     acc_count = 0;
+                    acc_lost = false;
                     moved = true;
                 }
             }

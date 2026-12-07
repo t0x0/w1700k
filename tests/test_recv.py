@@ -206,6 +206,16 @@ class NotTheServicesRing(unittest.TestCase):
         self.assertIn(self.name + " exists and is not this user's to replace", result.stderr)
         self.assertIn("--name", result.stderr)
 
+    def test_huge_capacity_mib_rejected_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_path = os.path.join(td, "cap.ci16")
+            result = subprocess.run(
+                [RECV_BINARY, "--out", out_path, "--capacity-mib", "2000000"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--capacity-mib", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

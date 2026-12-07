@@ -202,7 +202,7 @@ static struct wfb_channel_state *find_or_alloc_channel(struct wfb_engine *e,
 						       int *slot_out)
 {
 	int free_idx = -1;
-	int oldest_idx = 0;
+	int oldest_idx = -1;
 	uint64_t oldest_ms = UINT64_MAX;
 
 	for (int i = 0; i < (int)WFB_MAX_CHANNELS; i++) {
@@ -212,7 +212,8 @@ static struct wfb_channel_state *find_or_alloc_channel(struct wfb_engine *e,
 					*slot_out = i;
 				return &e->channels[i];
 			}
-			if (i != e->active_slot && e->channels[i].last_seen_ms < oldest_ms) {
+			if (i != e->active_slot &&
+			    (oldest_idx < 0 || e->channels[i].last_seen_ms < oldest_ms)) {
 				oldest_ms = e->channels[i].last_seen_ms;
 				oldest_idx = i;
 			}
@@ -220,7 +221,7 @@ static struct wfb_channel_state *find_or_alloc_channel(struct wfb_engine *e,
 			free_idx = i;
 		}
 	}
-	int idx = (free_idx >= 0) ? free_idx : oldest_idx;
+	int idx = (free_idx >= 0) ? free_idx : (oldest_idx >= 0 ? oldest_idx : 0);
 	struct wfb_channel_state *ch = &e->channels[idx];
 
 	wfb_secure_zero(ch->session_key, sizeof(ch->session_key));
@@ -353,10 +354,18 @@ static void handle_key_packet(struct wfb_engine *e, struct wfb_channel_state *ch
 		e->total_key_errors++;
 		return;
 	}
+	if (ch->key_packets > 0 && epoch < ch->epoch) {
+		wfb_secure_zero(plain, sizeof(plain));
+		e->total_key_errors++;
+		return;
+	}
 
+	int key_changed = (ch->encrypted != encrypted) ||
+			  (encrypted && (!ch->has_session_key ||
+					 !wfb_ct_memeq(ch->session_key, plain + 16, WFB_AEAD_KEY_LEN)));
 	int session_changed = (ch->key_packets == 0 || ch->epoch != epoch ||
 			       ch->fec_k != fec_k || ch->fec_n != fec_n ||
-			       ch->encrypted != encrypted);
+			       key_changed);
 
 	ch->epoch = epoch;
 	ch->fec_k = fec_k;

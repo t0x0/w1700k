@@ -10,8 +10,9 @@
  * op == 3: MEM_DMA copy `n` BYTES (16-byte aligned, <=4096) from 0x0090d500 to `dst`,
  *          returns 720 MHz cycles (or 0x80000000 | err on failure)
  */
-#define STAGING_ADDR 0x0090d500u
-#define MDMA_TXD     ((volatile uint32_t *)0x0090d400u)
+#define STAGING_ADDR      0x0090d500u
+#define STAGING_MAX_WORDS 1728u
+#define MDMA_TXD          ((volatile uint32_t *)0x0090d400u)
 #define MDMA_RXD     ((volatile uint32_t *)0x0090d480u)
 #define MDMA_REG(o)  (*(volatile uint32_t *)(0x58000000u + (o)))
 
@@ -32,6 +33,8 @@ uint32_t wm_helper(uint32_t op, uint32_t dst, uint32_t n)
 {
 	volatile uint32_t *src = (volatile uint32_t *)STAGING_ADDR;
 	if (op == 0u) {
+		if (n > STAGING_MAX_WORDS)
+			return 0x80000001u;
 		volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)dst;
 		uint32_t i = 0;
 		for (; i + 4 <= n; i += 4) {
@@ -44,9 +47,11 @@ uint32_t wm_helper(uint32_t op, uint32_t dst, uint32_t n)
 			d[i] = src[i];
 		return n;
 	} else if (op == 1u) {
+		if (n > STAGING_MAX_WORDS)
+			return 0x80000001u;
 		volatile uint32_t *box = (volatile uint32_t *)(uintptr_t)dst;
 		volatile uint32_t *ring = (volatile uint32_t *)(uintptr_t)(dst + 0x100u);
-		uint32_t mask = box[7];
+		uint32_t mask = box[7] & 8191u;
 		uint32_t head = box[8];
 		for (uint32_t i = 0; i < n; i++) {
 			ring[head & mask] = src[i];

@@ -505,9 +505,48 @@ class TapUnitAndE2ETest(unittest.TestCase):
                 # 5. Duplicate Content-Length headers -> 400 Bad Request
                 rb2 = _raw_http(b'POST /api/control HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
                 self.assertTrue(rb2.startswith(b'HTTP/1.1 400 '), rb2[:80])
+
+                # 6. Empty Content-Length header -> 400 Bad Request
+                rb3 = _raw_http(b'POST /api/control HTTP/1.1\r\nContent-Length:\r\n\r\n')
+                self.assertTrue(rb3.startswith(b'HTTP/1.1 400 '), rb3[:80])
+
+                # 7. Oversized headers+body (> req buf) -> immediate 413 Payload Too Large
+                rb4 = _raw_http(
+                    b'POST /api/control HTTP/1.1\r\nX-Pad: ' + (b'A' * 3000) +
+                    b'\r\nContent-Length: 1800\r\n\r\n'
+                )
+                self.assertTrue(rb4.startswith(b'HTTP/1.1 413 '), rb4[:80])
+
+                # 8. Enabling demo during replay mode -> 409 Conflict
+                code_d, _, _ = _http_req(port, 'POST', '/api/control', {'action': 'demo', 'enable': True})
+                self.assertEqual(code_d, 409)
+
+                # 9. Slot reuse + 0-byte connect/EOF MUST NOT replay prior POST /api/control reset!
+                # First confirm frames == 512 from replay
+                _, _, st_before = _http_req(port, 'GET', '/api/status')
+                self.assertEqual(json.loads(st_before)['totals']['frames'], 512)
+                # Send a POST /api/capture stop (safe POST) then immediately open 0-byte EOF connections
+                code_p, _, _ = _http_req(port, 'POST', '/api/control', {'action': 'reset'})
+                self.assertEqual(code_p, 200)
+                # Verify 0-byte connect+EOF receives empty response (not replayed HTTP 200 from stale c->req)
+                for _ in range(4):
+                    with socket.create_connection(('127.0.0.1', port), timeout=3.0) as s:
+                        s.shutdown(socket.SHUT_WR)
+                        got = s.recv(4096)
+                        self.assertEqual(got, b'', f'stale request replayed on 0-byte EOF: {got[:80]!r}')
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+    def test_invalid_listen_addr_fails_fast(self):
+        """Invalid --listen IPv4 address MUST fail fast instead of falling back to 0.0.0.0."""
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run(
+                [str(TAP_BIN), '--listen', '999.999.999.999', '--port', str(_free_port()),
+                 '--demo', '--captures-dir', str(Path(td) / 'caps')],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(res.returncode, 0, 'invalid --listen must fail fast')
 
 
 if __name__ == '__main__':

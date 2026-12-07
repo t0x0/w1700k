@@ -208,6 +208,26 @@ static uint32_t enter_conflict_static(struct netd_iface *iface, uint64_t now_ms)
 	return acts;
 }
 
+static int dhcp_matches_iface(const struct netd_iface *iface, const struct netd_dhcp_msg *m)
+{
+	if (!iface || !m)
+		return 0;
+	if (m->xid != iface->xid)
+		return 0;
+	if (iface->have_mac && m->has_chaddr && memcmp(m->chaddr, iface->mac, 6) != 0)
+		return 0;
+	return 1;
+}
+
+static int dhcp_valid_yiaddr(const struct netd_dhcp_msg *m)
+{
+	if (!m)
+		return 0;
+	uint8_t prefix = m->subnet_mask ? netd_mask_to_prefix(m->subnet_mask) : 24u;
+
+	return netd_ipv4_is_valid_host(m->yiaddr, prefix);
+}
+
 static uint32_t apply_dhcp_lease(struct netd_iface *iface, const struct netd_config *cfg,
 				 const struct netd_dhcp_msg *msg, uint64_t now_ms)
 {
@@ -309,7 +329,7 @@ uint32_t netd_fsm_step(struct netd_iface *iface, const struct netd_config *cfg,
 		if (ev->type == EV_DHCP_OFFER && ev->dhcp) {
 			const struct netd_dhcp_msg *m = ev->dhcp;
 
-			if (m->xid != iface->xid || m->yiaddr == 0)
+			if (!dhcp_matches_iface(iface, m) || !dhcp_valid_yiaddr(m))
 				return ACT_NONE;
 			if (!m->is_w1700k_fallback) {
 				/* Real router ALWAYS wins immediately! */
@@ -332,12 +352,12 @@ uint32_t netd_fsm_step(struct netd_iface *iface, const struct netd_config *cfg,
 			return ACT_NONE;
 		}
 		if (ev->type == EV_DHCP_ACK && ev->dhcp && iface->requesting) {
-			if (ev->dhcp->xid != iface->xid || ev->dhcp->yiaddr == 0)
+			if (!dhcp_matches_iface(iface, ev->dhcp) || !dhcp_valid_yiaddr(ev->dhcp))
 				return ACT_NONE;
 			return apply_dhcp_lease(iface, cfg, ev->dhcp, now);
 		}
 		if (ev->type == EV_DHCP_NAK && ev->dhcp) {
-			if (ev->dhcp->xid != iface->xid)
+			if (!dhcp_matches_iface(iface, ev->dhcp))
 				return ACT_NONE;
 			return enter_probing(iface, cfg, now);
 		}
@@ -386,7 +406,17 @@ uint32_t netd_fsm_step(struct netd_iface *iface, const struct netd_config *cfg,
 		return ACT_NONE;
 
 	case NET_DHCP_LEASED:
-		if (ev->type == EV_DHCP_NAK || ev->type == EV_DHCP_EXPIRE) {
+		if (ev->type == EV_DHCP_EXPIRE) {
+			iface->ip = 0;
+			iface->prefix = 0;
+			iface->gateway = 0;
+			iface->dns_count = 0;
+			return ACT_FLUSH_IP | ACT_UPDATE_ROUTES | ACT_UPDATE_DNS | enter_probing(iface, cfg, now);
+		}
+		if (ev->type == EV_DHCP_NAK) {
+			if (!ev->dhcp || !(iface->renewing || iface->rebinding) ||
+			    !dhcp_matches_iface(iface, ev->dhcp))
+				return ACT_NONE;
 			iface->ip = 0;
 			iface->prefix = 0;
 			iface->gateway = 0;
@@ -394,7 +424,7 @@ uint32_t netd_fsm_step(struct netd_iface *iface, const struct netd_config *cfg,
 			return ACT_FLUSH_IP | ACT_UPDATE_ROUTES | ACT_UPDATE_DNS | enter_probing(iface, cfg, now);
 		}
 		if (ev->type == EV_DHCP_ACK && ev->dhcp && (iface->renewing || iface->rebinding)) {
-			if (ev->dhcp->xid == iface->xid && ev->dhcp->yiaddr != 0)
+			if (dhcp_matches_iface(iface, ev->dhcp) && dhcp_valid_yiaddr(ev->dhcp))
 				return apply_dhcp_lease(iface, cfg, ev->dhcp, now);
 			return ACT_NONE;
 		}
