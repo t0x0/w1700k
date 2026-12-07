@@ -25,6 +25,8 @@ label{display:inline-flex;align-items:center;gap:5px;color:var(--muted);font-siz
 select,button,input[type=range]{background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px}
 button{cursor:pointer;font-weight:600}
 button:hover{border-color:var(--accent);color:var(--accent)}
+.hub-btn{display:inline-flex;align-items:center;background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;font-weight:600;text-decoration:none}
+.hub-btn:hover{border-color:var(--accent);color:var(--accent)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:10px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
 .card .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:4px}
@@ -62,6 +64,7 @@ tr.src-row.active{background:#0f2942}
 <body>
 <header>
   <div class="title">
+    <a class="hub-btn" id="hubLink" href="/">&#8592; Hub</a>
     <h1>W1700K Wi-Fi / OFDM Micro-Doppler Radar</h1>
     <span id="connPill" class="pill">Connecting...</span>
     <span id="rxPill" class="pill mono">--</span>
@@ -197,10 +200,11 @@ tr.src-row.active{background:#0f2942}
 
 <script>
 const CHANS = {
-  0: [1,2,3,4,5,6,7,8,9,10,11,12,13],
-  1: [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165],
+  0: [1,2,3,4,5,6,7,8,9,10,11,12,13,14],
+  1: [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165,169,173,177],
   2: [1,5,9,13,17,21,25,29,33,37,41,45,49,53,57,61,65,69,73,77,81,85,89,93,97,101,105,109,113,117,121,125,129,133,137,141,145,149,153,157,161,165,169,173,177,181,185,189,193,197,201,205,209,213,217,221,225,229,233]
 };
+document.getElementById('hubLink').href = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? location.pathname.replace(/\/svc\/.*$/, '/') : (/^\/svc\//.test(location.pathname) ? '/' : `${location.protocol}//${location.hostname}/`);
 const bandSel = document.getElementById('bandSel');
 const chSel = document.getElementById('chSel');
 const spanSel = document.getElementById('spanSel');
@@ -216,7 +220,8 @@ function setModeButtons(isRange){
 }
 
 function fillChannels(band, curCh){
-  const list = CHANS[band] || CHANS[1];
+  const list = (CHANS[band] || CHANS[1]).slice();
+  if(curCh && !list.includes(curCh)) list.push(curCh);
   chSel.innerHTML = '';
   for(const c of list){
     const o = document.createElement('option');
@@ -281,6 +286,7 @@ const histCv = document.getElementById('histCv'), histCtx = histCv.getContext('2
 const csiCv = document.getElementById('csiCv'), csiCtx = csiCv.getContext('2d');
 
 function drawSpectrumAndWaterfall(db, spanHz, maxVel){
+  if(!db || db.length < 2) return;
   const W = specCv.width, H = specCv.height, N = db.length;
   // Scroll waterfall down 2px
   wfCtx.drawImage(wfCv, 0, 0, W, wfCv.height-2, 0, 2, W, wfCv.height-2);
@@ -346,6 +352,7 @@ function drawHistory(hist){
 }
 
 function drawCSI(amp, ph){
+  if(!amp || !amp.length || !ph || ph.length < amp.length) return;
   const W = csiCv.width, H = csiCv.height, N = amp.length;
   csiCtx.fillStyle = '#06090e'; csiCtx.fillRect(0,0,W,H);
   const mid = H/2;
@@ -446,7 +453,7 @@ function applyFrame(f){
     isRange ? 'Motion Timeline & Multi-AP Spatial Map' : 'Motion Timeline & 52-Subcarrier CSI';
   document.getElementById('csiTag').textContent =
     isRange ? `${f.monitored_active||0}/${f.monitored_count||0} APs active` : (f.csi_mode === 'ratio' ? 'Coherent RX1/RX0 Ratio' : 'Amplitude Only');
-  const st = f.state || 'STILL';
+  const st = (f.state==='ACTIVE'||f.state==='MOTION'||f.state==='MICRO'||f.state==='STILL') ? f.state : 'STILL';
   const sb = document.getElementById('stBadge');
   sb.textContent = st; sb.className = 'st-badge st-' + st;
   document.getElementById('motScore').textContent = f.motion_score.toFixed(1);
@@ -578,7 +585,13 @@ function applyStatus(st){
   if(st.config){
     if(+bandSel.value !== st.config.band){ bandSel.value = st.config.band; fillChannels(st.config.band, st.config.channel); }
     else chSel.value = st.config.channel;
-    spanSel.value = Math.round(st.config.doppler_span_hz);
+    const spanVal = String(Math.round(st.config.doppler_span_hz));
+    if(![...spanSel.options].some(o => o.value === spanVal)){
+      const o = document.createElement('option');
+      o.value = spanVal; o.textContent = '±' + spanVal + ' Hz';
+      spanSel.appendChild(o);
+    }
+    spanSel.value = spanVal;
     modeSel.value = st.config.csi_mode;
     setModeButtons(st.config.sense_mode === 1);
     sensRng.value = st.config.sensitivity;

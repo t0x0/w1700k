@@ -34,6 +34,7 @@
 #define TICK_MS 20
 #define REBIND_MS 1000
 #define KEEPALIVE_MS 15000
+#define SSE_STALL_TIMEOUT_MS 15000
 #define REQ_TIMEOUT_MS 5000
 #define THREAD_STACK_BYTES (1u << 20)
 #define REQ_BUF_MAX 4096
@@ -58,6 +59,7 @@ struct http_client {
 	size_t sse_hdr_len, sse_hdr_sent;
 	uint64_t ring_at;
 	uint64_t last_send_ms;
+	uint64_t stall_since_ms;
 };
 
 struct esb_http {
@@ -227,21 +229,44 @@ static void set_response(struct http_client *c, int status, const char *status_t
 	c->mode = CLI_RESP;
 }
 
+static const char *http_status_text(int code)
+{
+	switch (code) {
+	case 200: return "OK";
+	case 204: return "No Content";
+	case 400: return "Bad Request";
+	case 404: return "Not Found";
+	case 413: return "Payload Too Large";
+	case 500: return "Internal Server Error";
+	default: return code >= 500 ? "Internal Server Error" : "Bad Request";
+	}
+}
+
 static void serve_json_cb(struct http_client *c, esb_json_fn fn, void *ctx)
 {
 	char *body = malloc(RESP_BUF_MAX);
 	int blen = 0;
 
-	if (body && fn)
+	if (!body) {
+		const char *oom = "{\"ok\":false,\"error\":\"out of memory\"}\n";
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)oom, strlen(oom));
+		return;
+	}
+	if (fn)
 		blen = fn(ctx, body, RESP_BUF_MAX);
-	else if (body)
+	else
 		blen = snprintf(body, RESP_BUF_MAX, "{}");
-	if (blen < 0)
-		blen = 0;
-	else if (blen >= RESP_BUF_MAX)
+	if (blen <= 0) {
+		const char *err = "{\"ok\":false,\"error\":\"status unavailable\"}\n";
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		free(body);
+		return;
+	}
+	if (blen >= RESP_BUF_MAX)
 		blen = RESP_BUF_MAX - 1;
-	set_response(c, 200, "OK", "application/json", (const uint8_t *)(body ? body : "{}"),
-		     body ? (size_t)blen : 2);
+	set_response(c, 200, "OK", "application/json", (const uint8_t *)body, (size_t)blen);
 	free(body);
 }
 
@@ -301,6 +326,7 @@ static void handle_request(struct esb_http *h, struct http_client *c)
 		c->sse_hdr_sent = 0;
 		c->ring_at = atomic_load(&h->end);
 		c->last_send_ms = now_ms();
+		c->stall_since_ms = 0;
 		c->mode = CLI_SSE;
 		atomic_fetch_add(&h->sse_accepted, 1);
 		atomic_fetch_add(&h->sse_connected, 1);
@@ -329,7 +355,7 @@ static void handle_request(struct esb_http *h, struct http_client *c)
 
 		if (h->on_control)
 			code = h->on_control(h->ctx, method, body_in, resp, sizeof(resp));
-		set_response(c, code, code == 200 ? "OK" : "Bad Request", "application/json",
+		set_response(c, code, http_status_text(code), "application/json",
 			     (const uint8_t *)resp, strlen(resp));
 		return;
 	}
@@ -341,7 +367,7 @@ static void handle_request(struct esb_http *h, struct http_client *c)
 
 		if (h->on_aoa)
 			code = h->on_aoa(h->ctx, method, body_in, resp, sizeof(resp));
-		set_response(c, code, code == 200 ? "OK" : "Bad Request", "application/json",
+		set_response(c, code, http_status_text(code), "application/json",
 			     (const uint8_t *)resp, strlen(resp));
 		return;
 	}
@@ -351,10 +377,11 @@ static void handle_request(struct esb_http *h, struct http_client *c)
 	set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
 }
 
-/* Parse Content-Length anchored to header line boundaries. Returns 0 if absent/valid, -1 if malformed. */
+/* Parse Content-Length anchored to header line boundaries. Returns 0 if absent/valid, -1 if malformed/duplicate. */
 static int parse_content_length(const char *req, const char *hdr_end, size_t *out)
 {
 	*out = 0;
+	int seen = 0;
 	const char *line = strstr(req, "\r\n");
 
 	while (line && line < hdr_end) {
@@ -366,6 +393,8 @@ static int parse_content_length(const char *req, const char *hdr_end, size_t *ou
 		if (!eol || eol > hdr_end)
 			eol = hdr_end;
 		if ((size_t)(eol - line) >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+			if (seen)
+				return -1;
 			const char *v = line + 15;
 
 			while (v < eol && (*v == ' ' || *v == '\t'))
@@ -384,11 +413,25 @@ static int parse_content_length(const char *req, const char *hdr_end, size_t *ou
 			if (v != eol)
 				return -1;
 			*out = val;
-			return 0;
+			seen = 1;
 		}
 		line = eol;
 	}
 	return 0;
+}
+
+static int sse_check_stall(struct esb_http *h, struct http_client *c, uint64_t now)
+{
+	if (!c->stall_since_ms) {
+		c->stall_since_ms = now ? now : 1;
+		return 1;
+	}
+	if (now >= c->stall_since_ms && now - c->stall_since_ms >= SSE_STALL_TIMEOUT_MS) {
+		atomic_fetch_add(&h->sse_dropped, 1);
+		close_client(h, c);
+		return 0;
+	}
+	return 1;
 }
 
 static int step_client(struct esb_http *h, struct http_client *c, uint64_t now)
@@ -417,6 +460,7 @@ static int step_client(struct esb_http *h, struct http_client *c, uint64_t now)
 					set_response(c, 413, "Payload Too Large", "text/plain",
 						     (const uint8_t *)"too large\n", 10);
 				} else if (have_body >= content_len) {
+					c->req[hdr_len + content_len] = '\0';
 					handle_request(h, c);
 				}
 			} else if (c->req_len >= sizeof(c->req) - 1) {
@@ -466,11 +510,12 @@ static int step_client(struct esb_http *h, struct http_client *c, uint64_t now)
 
 			if (n <= 0) {
 				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-					return 1;
+					return sse_check_stall(h, c, now);
 				close_client(h, c);
 				return 0;
 			}
 			c->sse_hdr_sent += (size_t)n;
+			c->stall_since_ms = 0;
 			atomic_fetch_add(&h->bytes_sent, (uint64_t)n);
 		}
 		for (;;) {
@@ -508,6 +553,7 @@ static int step_client(struct esb_http *h, struct http_client *c, uint64_t now)
 
 					if (n == (ssize_t)(sizeof(ka) - 1)) {
 						c->last_send_ms = now;
+						c->stall_since_ms = 0;
 						atomic_fetch_add(&h->bytes_sent, (uint64_t)n);
 					} else if (n > 0) {
 						/* Partial keepalive would corrupt next SSE event framing; drop cleanly. */
@@ -516,20 +562,24 @@ static int step_client(struct esb_http *h, struct http_client *c, uint64_t now)
 					} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 						close_client(h, c);
 						return 0;
+					} else {
+						return sse_check_stall(h, c, now);
 					}
 				}
+				c->stall_since_ms = 0;
 				return 0;
 			}
 			ssize_t n = send(c->fd, chunk, take, MSG_NOSIGNAL);
 
 			if (n <= 0) {
 				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-					return 1;
+					return sse_check_stall(h, c, now);
 				close_client(h, c);
 				return 0;
 			}
 			c->ring_at += (uint64_t)n;
 			c->last_send_ms = now;
+			c->stall_since_ms = 0;
 			atomic_fetch_add(&h->bytes_sent, (uint64_t)n);
 			if ((size_t)n < take)
 				return 1;

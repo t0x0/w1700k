@@ -289,15 +289,16 @@ class EsbAoaIntegrationTest(unittest.TestCase):
             c.close()
             self.assertEqual(r.status, 200)
 
-            # Invalid d_mm rejected with 400
-            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
-            c.request('POST', '/api/aoa/calibrate',
-                      body=json.dumps({'d_mm': -5.0}),
-                      headers={'Content-Type': 'application/json'})
-            r = c.getresponse()
-            r.read()
-            c.close()
-            self.assertEqual(r.status, 400)
+            # Invalid d_mm, wrong types, unknown keys & malformed JSON rejected with 400 without mutating calibration
+            for bad_body in (json.dumps({'d_mm': -5.0}), '{"d_mm":"bad"}', '{"unknown":1}', '{garbage'):
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/aoa/calibrate',
+                          body=bad_body,
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                r.read()
+                c.close()
+                self.assertEqual(r.status, 400, bad_body)
 
             # Attach SSE client to trigger replay and check AoA fields in SSE events
             sse_chunks = []
@@ -423,17 +424,26 @@ class RadarAoaIntegrationTest(unittest.TestCase):
             self.assertTrue(st2['frame']['aoa_calibrated'])
             self.assertLess(abs(st2['frame']['bearing_deg']), 12.0)
 
-            # Reject invalid d_mm and invalid band with HTTP 400
-            for bad in ({'d_mm': 0}, {'d_mm': 9999}, {'band': 9}):
+            # Reject invalid d_mm, invalid band, wrong types, unknown keys, malformed JSON & cross-band live cal with 400
+            for bad_raw in (
+                json.dumps({'d_mm': 0}).encode(),
+                json.dumps({'d_mm': 9999}).encode(),
+                json.dumps({'band': 9}).encode(),
+                json.dumps({'band': 0}).encode(),
+                json.dumps({'band': 0, 'calibrate': 1}).encode(),
+                b'{"d_mm":"bad"}',
+                b'{"unknown":1}',
+                b'{garbage',
+            ):
                 breq = urllib.request.Request(
                     url + '/api/aoa/calibrate',
-                    data=json.dumps(bad).encode(),
+                    data=bad_raw,
                     headers={'Content-Type': 'application/json'},
                     method='POST',
                 )
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                with self.assertRaises(urllib.error.HTTPError, msg=bad_raw) as ctx:
                     urllib.request.urlopen(breq, timeout=2)
-                self.assertEqual(ctx.exception.code, 400)
+                self.assertEqual(ctx.exception.code, 400, bad_raw)
         finally:
             proc.terminate()
             proc.wait(timeout=5)

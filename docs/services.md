@@ -312,7 +312,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 | Endpoint | Description |
 | --- | --- |
-| `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, live **RC Sticks & Telemetry** dual-gimbal HUD with 16-channel PWM bargraph, protocol badges (`FRSKY_D8` / `FRSKY_D16` / `FLYSKY_AFHDS2A` / `Bayang` / `SymaX` / `Hubsan` / `CX-10` / `H8`) & VBat/RSSI/LQ/Alt/GPS telemetry pills, live 2-ch AoA Polar Bearing Rose with 0° boresight calibration, confirmed device table (with bearing & coherence), live toggles (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `RC GFSK`, `Gain`, `Filter`), pipeline counters |
+| `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, live **RC Sticks & Telemetry** dual-gimbal HUD with 16-channel PWM bargraph, protocol badges (`FRSKY_D8` / `FRSKY_D16` / `FLYSKY_AFHDS2A` / `DSM2` / `DSMX` / `HOTT` / `SFHSS` / `TFHSS` / `JETI_EX` / `Bayang` / `SymaX` / `Hubsan` / `CX-10` / `H8`) & VBat/RSSI/LQ/Alt/GPS telemetry pills, live 2-ch AoA Polar Bearing Rose with 0° boresight calibration, confirmed device table (with bearing & coherence), live toggles (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `RC GFSK`, `RC DSSS`, `Gain`, `Filter`), pipeline counters |
 | `TCP@10.77.0.1:57014` & `unix:///tmp/esb.sock` | Classic PCAP stream (`DLT_USER0 = 147`) with 18-byte ESB pseudo-header (`version`, `channel`, `addr_len`, `flags`, `pid`, `rssi`, `noise`, `rate_code`, `crc`, `payload_len`, `addr[5]`, `ext9`) + payload |
 | `GET /api/status`, `GET /api/devices`, `GET /api/rc`, `POST /api/control`, `GET\|POST /api/aoa/calibrate`, `GET /events` | JSON status (including `aoa` calibration/estimate block, `rc_devices`/`rc` active micro-drone controllers, and passive `hid_audit` summary), device list, dedicated RC controller endpoint (`/api/rc`), SSE packet stream (annotated with `rc` stick/flag/VBat frames, AoA bearings, and passive `hid_unencrypted` / `mousejack_exposure` / `hid_vendor` flags), runtime toggles, and 0° boresight / antenna spacing (`d_mm`) calibration |
 
@@ -343,8 +343,8 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-source` | `10.77.0.1:57014` | Upstream PCAP ESB source (`host:port` TCP or `unix:///path`; `esb-video.conf` sets `unix:///tmp/esb.sock`) |
-| `-listen` | `:8080` | HTTP listen address (`esb-video.conf` sets `10.77.0.1:57017`) |
+| `-source` | `10.77.0.1:57014` | Upstream PCAP ESB source (`host:port` TCP or `unix:///path`; `w1700k-esb-video` defaults blank `ESB_VIDEO_SOURCE` to `/tmp/esb-mesh.sock` in mesh mode, else `unix:///tmp/esb.sock`) |
+| `-listen` | `:8080` | HTTP listen address (`w1700k-esb-video` defaults blank `ESB_VIDEO_LISTEN` to `0.0.0.0:57017`) |
 | `-status-file` | `""` | Periodic atomic JSON status file for `w1700k-hubd` |
 | `-pcap-file` | `""` | Replay a local `.pcap` capture file offline |
 | `-web-dir` | `""` | Serve SPA files from disk instead of the embedded `web/index.html` |
@@ -433,7 +433,7 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 - `GET /` — Embedded Micro-Doppler spectrogram, scrolling waterfall, motion timeline, compact 2-ch AoA bearing indicator with 0° boresight calibration, CSI / Spatial Map toggle, and detected illuminator table (with per-source bearing).
 - `GET /api/status`, `GET /events` (10 Hz SSE `event: frame`, including `aoa_valid`, `bearing_deg`, `mirror_deg`, `mirror_ambiguous`, and per-source AoA fields), `POST /api/control` (live `band` `0|1|2`, `channel`, `sense_mode` `0` Detail / `1` Range, `csi_mode` `0|1|2`, `doppler_span_hz` `5..100`, `sensitivity` `0.25..4.0`, `target_source_id`, `gain_auto`/`lna`/`lpf`, `reset`), `GET|POST /api/aoa/calibrate` (per-band 0° boresight calibration, `d_mm` spacing, and atomic `/run/w1700k-aoa/cal.json` persistence).
-- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN` (blank = `10.77.0.1`), `RADAR_PORT=57023`, `RADAR_BAND=5g` (`2g4`, `5g`, `6g`), `RADAR_CHANNEL=36`, `RADAR_MODE=detail` (`detail` or `range`), `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA`.
+- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN` (blank = `0.0.0.0`), `RADAR_PORT=57023`, `RADAR_BAND=5g` (`2g4`, `5g`, `6g`), `RADAR_CHANNEL=36`, `RADAR_MODE=detail` (`detail` or `range`), `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA`.
 
 ---
 

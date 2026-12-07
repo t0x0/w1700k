@@ -627,16 +627,23 @@ int did_pipe_start(struct did_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	pthread_mutex_lock(&p->meta_lock);
 	p->clock_set = 0;
 	memset(&p->clock, 0, sizeof(p->clock));
-	if (p->ever_started) {
+	int restarted = p->ever_started;
+
+	if (restarted) {
 		p->n_gains = 0;
 		p->top_floor = 0.0f;
+		atomic_store_explicit(&p->cur_top_floor, 0.0f, memory_order_relaxed);
+		atomic_store(&p->last_pkt_sample, -1);
 	}
 	p->ever_started = 1;
 	p->epoch_ns = epoch_ns;
 	p->epoch_sample = (int64_t)(from_seq * DID_SLICE_SAMPLES);
 	pthread_mutex_unlock(&p->meta_lock);
 
-	did_detect_reset(p->det);
+	if (restarted)
+		did_detect_set_lo(p->det, p->cfg.lo_hz);
+	else
+		did_detect_reset(p->det);
 	pthread_attr_t attr;
 
 	pthread_attr_init(&attr);
@@ -677,6 +684,8 @@ void did_pipe_set_lo(struct did_pipe *p, double lo_hz)
 		did_ddc_set_lo(p->workers[i].ddc, lo_hz);
 	pthread_mutex_lock(&p->meta_lock);
 	p->top_floor = 0.0f;
+	atomic_store_explicit(&p->cur_top_floor, 0.0f, memory_order_relaxed);
+	atomic_store(&p->last_pkt_sample, -1);
 	pthread_mutex_unlock(&p->meta_lock);
 }
 
@@ -735,9 +744,9 @@ void did_pipe_stats(struct did_pipe *p, struct did_pipe_stats *out)
 	int64_t newest = atomic_load(&p->newest_sample);
 	int64_t last_pkt = atomic_load(&p->last_pkt_sample);
 	int64_t hold = p->view.final ? (int64_t)1e15 : (int64_t)llround(5.0 * p->cfg.fs);
-	int has_pkt = (last_pkt >= 0 && newest - last_pkt <= hold);
-	int has_wb = (last_wb >= 0 && newest - last_wb <= hold);
-	int has_nb = (last_nb >= 0 && newest - last_nb <= hold);
+	int has_pkt = (last_pkt >= 0 && newest >= last_pkt && newest - last_pkt <= hold);
+	int has_wb = (last_wb >= 0 && newest >= last_wb && newest - last_wb <= hold);
+	int has_nb = (last_nb >= 0 && newest >= last_nb && newest - last_nb <= hold);
 
 	if (has_pkt || has_wb)
 		out->rf_state = DID_RF_LINKED;

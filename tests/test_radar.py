@@ -336,6 +336,9 @@ class RadarTests(unittest.TestCase):
             with urllib.request.urlopen(url + '/', timeout=2) as r:
                 html = r.read().decode()
                 self.assertIn('Micro-Doppler', html)
+                self.assertIn('hubLink', html)
+                self.assertNotIn('http://', html)
+                self.assertNotIn('https://', html)
             req = urllib.request.Request(
                 url + '/api/control',
                 data=json.dumps({'band': 0, 'channel': 6, 'doppler_span_hz': 50, 'sense_mode': 1}).encode(),
@@ -359,16 +362,37 @@ class RadarTests(unittest.TestCase):
                 st3 = json.loads(r.read().decode())
                 self.assertEqual(st3['config']['sense_mode'], 0)
 
-            # Reject out-of-band channel (band=0 2.4 GHz does not allow channel 36)
-            bad_ch = urllib.request.Request(
-                url + '/api/control',
-                data=json.dumps({'band': 0, 'channel': 36}).encode(),
-                headers={'Content-Type': 'application/json'},
-                method='POST',
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(bad_ch, timeout=2)
-            self.assertEqual(ctx.exception.code, 400)
+            # Reject out-of-band channel, out-of-range fields, unknown keys, wrong types & malformed JSON
+            for bad_payload in (
+                b'{"band":0,"channel":36}',
+                b'{"csi_mode":9}',
+                b'{"sense_mode":5}',
+                b'{"doppler_span_hz":999}',
+                b'{"sensitivity":0.01}',
+                b'{"lna":9}',
+                b'{"lpf":99}',
+                b'{"sense_mode":1,"lna":9}',
+                b'{"unknown":1}',
+                b'{garbage',
+            ):
+                bad_req = urllib.request.Request(
+                    url + '/api/control',
+                    data=bad_payload,
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                with self.assertRaises(urllib.error.HTTPError, msg=bad_payload) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=2)
+                self.assertEqual(ctx.exception.code, 400, bad_payload)
+
+            # Atomic check: failed {"sense_mode":1,"lna":9} must leave sense_mode at 0
+            with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
+                self.assertEqual(json.loads(r.read().decode())['config']['sense_mode'], 0)
+
+            # Reject duplicate Content-Length with 400
+            with socket.create_connection(('127.0.0.1', port), timeout=2) as s:
+                s.sendall(b'POST /api/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
+                self.assertIn(b'400 Bad Request', s.recv(512))
 
             # Reject oversized POST body with 413 instead of truncating
             huge = urllib.request.Request(
@@ -422,9 +446,26 @@ class RadarTests(unittest.TestCase):
             out = subprocess.check_output(['sh', str(script), 'args'], text=True, env=env).splitlines()
             self.assertIn('--mode', out)
             self.assertEqual(out[out.index('--mode') + 1], 'range')
-        bad = subprocess.run([str(BIN), '--band', '2g4', '--channel', '36', '--demo'],
-                             capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0)
+        for bad_args in (
+            ['--band', '2g4', '--channel', '36', '--demo'],
+            ['--port', 'abc', '--demo'],
+            ['--channel', 'xyz', '--demo'],
+            ['--pump-cpu', 'bad', '--demo'],
+        ):
+            bad = subprocess.run([str(BIN)] + bad_args, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0, bad_args)
+        # Failing live startup must NEVER unlink or overwrite another active owner's state.json
+        with tempfile.TemporaryDirectory() as td:
+            st_file = Path(td) / 'state.json'
+            st_file.write_text('{"session":"sniffer","pid":1}\n')
+            r = subprocess.run(
+                [str(BIN), '--device', '/nonexistent-w1700k-test-dev',
+                 '--listen', '127.0.0.1', '--port', '0', '--state', str(st_file)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertTrue(st_file.is_file(), 'failed startup must not unlink foreign state.json')
+            self.assertIn('"session":"sniffer"', st_file.read_text())
         help_out = subprocess.check_output([str(BIN), '--help'], text=True)
         self.assertIn('--mode', help_out)
 

@@ -141,6 +141,8 @@ struct app_ctx {
 	int req_filter_mhz;
 	int pending_band_mode;
 	int req_band_mode;
+	int live_mode;
+	int band1_ready;
 	char *last_links_json;
 };
 
@@ -475,10 +477,14 @@ static int parse(int argc, char **argv, struct options *o)
 	if (!o->lo_given && o->band == 1)
 		o->pipe.lo_hz = DEFAULT_LO_BAND1;
 	if (o->lo_given) {
-		if (o->band == 0)
-			o->lo_band0 = o->pipe.lo_hz;
-		else
+		if (o->band_mode == BAND_AUTO && o->pipe.lo_hz >= 4.64e9 && o->pipe.lo_hz <= 8.0e9) {
 			o->lo_band1 = o->pipe.lo_hz;
+			o->pipe.lo_hz = o->lo_band0;
+		} else if (o->band == 0) {
+			o->lo_band0 = o->pipe.lo_hz;
+		} else {
+			o->lo_band1 = o->pipe.lo_hz;
+		}
 	}
 
 	if (!o->replay) {
@@ -643,13 +649,20 @@ static int locator_report(char *text, size_t size)
 	} else {
 		state = "searching";
 	}
+	int fix_valid = !strcmp(state, "fix") && isfinite(l->fix.lat) && isfinite(l->fix.lon);
+	double lat = fix_valid ? l->fix.lat : 0.0;
+	double lon = fix_valid ? l->fix.lon : 0.0;
+	double alt_m = (fix_valid && isfinite(l->fix.alt_m)) ? l->fix.alt_m : 0.0;
+
 	did_sb_printf(&sb, "{\"receiver\":\"%s\",\"why\":", state);
 	did_sb_put_json_str(&sb, error);
 	did_sb_printf(&sb,
-		      ",\"dimensions\":%d,\"satellites\":%d,"
+		      ",\"valid\":%s,\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f,"
+		      "\"dimensions\":%d,\"satellites\":%d,"
 		      "\"fix_age_s\":%.1f,\"sentences\":%llu,\"fixes\":%llu}",
-		      !strcmp(state, "fix") ? l->fix.dims : 0,
-		      !strcmp(state, "fix") ? l->fix.satellites : 0,
+		      fix_valid ? "true" : "false", lat, lon, alt_m,
+		      fix_valid ? l->fix.dims : 0,
+		      fix_valid ? l->fix.satellites : 0,
 		      l->have_fix ? (double)fix_age / 1e9 : -1.0,
 		      (unsigned long long)l->stats.sentences, (unsigned long long)l->stats.fixes);
 	pthread_mutex_unlock(&l->lock);
@@ -686,7 +699,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	struct did_pipe_stats st = { 0 };
 	struct did_http_stats hs = { 0 };
 	char *drones = malloc(65536);
-	char gps_buf[384] = "{}";
+	char gps_buf[512] = "{}";
 	int rung, gain_mode, lna, lpf, filter_mhz, band, band_mode, file_err = 0;
 	double lo_hz = 0.0;
 	char state[32], error[256], listen_buf[64];
@@ -801,89 +814,101 @@ static int on_http_links(void *ctx, char *buf, size_t cap)
 	return (int)n;
 }
 
-static const char *json_find_val(const char *body, const char *key)
+static const char *json_skip_ws(const char *p)
 {
-	char pat[64];
-	int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
-
-	if (plen <= 0 || (size_t)plen >= sizeof(pat))
-		return NULL;
-	for (const char *p = body; (p = strstr(p, pat)) != NULL; p += plen) {
-		if (p > body) {
-			const char *prev = p - 1;
-
-			while (prev > body && isspace((unsigned char)*prev))
-				prev--;
-			if (*prev != '{' && *prev != ',')
-				continue;
-		}
-		const char *after = p + plen;
-
-		while (*after && isspace((unsigned char)*after))
-			after++;
-		if (*after != ':')
-			continue;
-		after++;
-		while (*after && isspace((unsigned char)*after))
-			after++;
-		return after;
-	}
-	return NULL;
+	while (p && *p && isspace((unsigned char)*p))
+		p++;
+	return p;
 }
 
-static int json_get_str(const char *body, const char *key, char *out, size_t cap)
+static int json_parse_string(const char **pp, char *out, size_t cap)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = json_skip_ws(*pp);
 
 	if (!p || *p != '"')
-		return 0;
+		return -1;
 	p++;
 	size_t i = 0;
 
-	while (*p && *p != '"' && i + 1 < cap)
-		out[i++] = *p++;
-	out[i] = '\0';
-	return *p == '"';
-}
+	while (*p && *p != '"') {
+		unsigned char ch = (unsigned char)*p;
 
-static int json_get_bool(const char *body, const char *key, int *out)
-{
-	const char *p = json_find_val(body, key);
-
-	if (!p)
-		return 0;
-	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4])) {
-		*out = 1;
-		return 1;
+		if (ch < 0x20)
+			return -1;
+		if (ch == '\\') {
+			p++;
+			if (!*p)
+				return -1;
+			switch (*p) {
+			case '"': case '\\': case '/': ch = (unsigned char)*p; break;
+			case 'b': ch = '\b'; break;
+			case 'f': ch = '\f'; break;
+			case 'n': ch = '\n'; break;
+			case 'r': ch = '\r'; break;
+			case 't': ch = '\t'; break;
+			default: return -1;
+			}
+		}
+		if (out && cap > 0) {
+			if (i + 1 >= cap)
+				return -1;
+			out[i++] = (char)ch;
+		}
+		p++;
 	}
-	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5])) {
-		*out = 0;
-		return 1;
-	}
+	if (*p != '"')
+		return -1;
+	if (out && cap > 0)
+		out[i] = '\0';
+	*pp = p + 1;
 	return 0;
 }
 
-static int json_get_int(const char *body, const char *key, long *out)
+static int json_parse_bool(const char **pp, int *out)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = json_skip_ws(*pp);
 
 	if (!p)
+		return -1;
+	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4]) && p[4] != '_') {
+		*out = 1;
+		*pp = p + 4;
 		return 0;
-	char *end;
+	}
+	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5]) && p[5] != '_') {
+		*out = 0;
+		*pp = p + 5;
+		return 0;
+	}
+	return -1;
+}
+
+static int json_parse_int(const char **pp, long *out)
+{
+	const char *p = json_skip_ws(*pp);
+
+	if (!p || (*p != '-' && !isdigit((unsigned char)*p)))
+		return -1;
+	const char *q = (*p == '-') ? p + 1 : p;
+
+	if (!isdigit((unsigned char)*q))
+		return -1;
+	errno = 0;
+	char *end = NULL;
 	long v = strtol(p, &end, 10);
 
-	if (end == p)
-		return 0;
+	if (errno == ERANGE || !end || end == p)
+		return -1;
+	if (*end == '.' || *end == 'e' || *end == 'E' || isalnum((unsigned char)*end) || *end == '_')
+		return -1;
 	*out = v;
-	return 1;
+	*pp = end;
+	return 0;
 }
 
 static int on_http_control(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
 {
 	struct app_ctx *app = ctx;
-	char val[64];
-	int bv = 0;
-	long num = 0;
 
 	if (!strcmp(method, "GET")) {
 		pthread_mutex_lock(&app->lock);
@@ -899,88 +924,171 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		return 200;
 	}
 
-	pthread_mutex_lock(&app->lock);
-	if (json_get_str(body, "band", val, sizeof(val))) {
-		if (!strcmp(val, "auto")) {
-			app->o->band_mode = BAND_AUTO;
-			app->req_band_mode = BAND_AUTO;
-			app->pending_band_mode = 1;
-		} else if (!strcmp(val, "0")) {
-			app->o->band_mode = BAND_2G4;
-			app->req_band_mode = BAND_2G4;
-			app->pending_band_mode = 1;
-		} else if (!strcmp(val, "1")) {
-			app->o->band_mode = BAND_5G8;
-			app->req_band_mode = BAND_5G8;
-			app->pending_band_mode = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or auto\"}\n");
-			return 400;
-		}
-	} else if (json_get_int(body, "band", &num)) {
-		if (num == 0 || num == 1) {
-			app->o->band_mode = (int)num;
-			app->req_band_mode = (int)num;
-			app->pending_band_mode = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or auto\"}\n");
-			return 400;
-		}
-	}
-	if (json_get_str(body, "gain", val, sizeof(val))) {
-		int lna = 0, lpf = 0;
+	int has_band = 0, new_bm = 0;
+	int has_gain = 0, new_gm = 0, new_lna = 0, new_lpf = 0;
+	int has_filter = 0, new_filter = 0;
+	int has_turbo = 0, new_turbo = 0;
+	int do_clear_drones = 0, do_clear_links = 0;
 
-		if (!strcmp(val, "auto")) {
-			app->o->gain_mode = GAIN_AUTO;
-			app->req_gain_mode = GAIN_AUTO;
-			app->pending_gain_change = 1;
-		} else if (!strcmp(val, "agc")) {
-			app->o->gain_mode = GAIN_AGC;
-			app->req_gain_mode = GAIN_AGC;
-			app->pending_gain_change = 1;
-		} else if (parse_gain_pair(val, &lna, &lpf) == 0) {
-			app->o->gain_mode = GAIN_FIXED;
-			app->o->lna = lna;
-			app->o->lpf = lpf;
-			app->req_gain_mode = GAIN_FIXED;
-			app->req_lna = lna;
-			app->req_lpf = lpf;
-			app->pending_gain_change = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+	const char *p = json_skip_ws(body ? body : "");
+
+	if (*p != '{') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected JSON object\"}\n");
+		return 400;
+	}
+	p = json_skip_ws(p + 1);
+	if (*p != '}') {
+		for (;;) {
+			char key[64];
+
+			if (json_parse_string(&p, key, sizeof(key)) != 0) {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON key\"}\n");
+				return 400;
+			}
+			p = json_skip_ws(p);
+			if (*p != ':') {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected ':'\"}\n");
+				return 400;
+			}
+			p = json_skip_ws(p + 1);
+
+			if (!strcmp(key, "band")) {
+				char val[64];
+				long num = 0;
+
+				if (*p == '"') {
+					if (json_parse_string(&p, val, sizeof(val)) != 0) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or auto\"}\n");
+						return 400;
+					}
+					if (!strcmp(val, "auto"))
+						new_bm = BAND_AUTO;
+					else if (!strcmp(val, "0"))
+						new_bm = BAND_2G4;
+					else if (!strcmp(val, "1"))
+						new_bm = BAND_5G8;
+					else {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or auto\"}\n");
+						return 400;
+					}
+				} else if (json_parse_int(&p, &num) == 0 && (num == 0 || num == 1)) {
+					new_bm = (int)num;
+				} else {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or auto\"}\n");
+					return 400;
+				}
+				has_band = 1;
+			} else if (!strcmp(key, "gain")) {
+				char val[64];
+
+				if (json_parse_string(&p, val, sizeof(val)) != 0) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+					return 400;
+				}
+				if (!strcmp(val, "auto")) {
+					new_gm = GAIN_AUTO;
+				} else if (!strcmp(val, "agc")) {
+					new_gm = GAIN_AGC;
+				} else if (parse_gain_pair(val, &new_lna, &new_lpf) == 0) {
+					new_gm = GAIN_FIXED;
+				} else {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+					return 400;
+				}
+				has_gain = 1;
+			} else if (!strcmp(key, "filter_mhz")) {
+				long num = 0;
+
+				if (json_parse_int(&p, &num) != 0 || !valid_filter_mhz(num)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
+					return 400;
+				}
+				new_filter = (int)num;
+				has_filter = 1;
+			} else if (!strcmp(key, "turbo_iters")) {
+				long num = 0;
+
+				if (json_parse_int(&p, &num) != 0 || num < 0 || num > 20) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"turbo_iters must be 0..20\"}\n");
+					return 400;
+				}
+				new_turbo = (int)num;
+				has_turbo = 1;
+			} else if (!strcmp(key, "clear_drones")) {
+				int bv = 0;
+
+				if (json_parse_bool(&p, &bv) != 0) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"clear_drones must be boolean\"}\n");
+					return 400;
+				}
+				if (bv)
+					do_clear_drones = 1;
+			} else if (!strcmp(key, "clear_links")) {
+				int bv = 0;
+
+				if (json_parse_bool(&p, &bv) != 0) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"clear_links must be boolean\"}\n");
+					return 400;
+				}
+				if (bv)
+					do_clear_links = 1;
+			} else {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown control key\"}\n");
+				return 400;
+			}
+
+			p = json_skip_ws(p);
+			if (*p == ',') {
+				p = json_skip_ws(p + 1);
+				continue;
+			}
+			if (*p == '}')
+				break;
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON\"}\n");
 			return 400;
 		}
 	}
-	if (json_get_int(body, "filter_mhz", &num)) {
-		if (valid_filter_mhz(num)) {
-			app->o->filter_mhz = (int)num;
-			app->req_filter_mhz = (int)num;
-			app->pending_filter = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
-			return 400;
-		}
+	p = json_skip_ws(p + 1);
+	if (*p != '\0') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"trailing data after JSON object\"}\n");
+		return 400;
 	}
-	if (json_get_int(body, "turbo_iters", &num)) {
-		if (num >= 0 && num <= 20) {
-			app->o->pipe.turbo_iters = (int)num;
-			if (app->pipe)
-				did_pipe_set_turbo_iters(app->pipe, (int)num);
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"turbo_iters must be 0..20\"}\n");
-			return 400;
-		}
+
+	pthread_mutex_lock(&app->lock);
+	if (has_band && new_bm == BAND_5G8 && app->live_mode && !app->band1_ready) {
+		pthread_mutex_unlock(&app->lock);
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"5.8 GHz band 1 is not ready\"}\n");
+		return 400;
 	}
-	if (json_get_bool(body, "clear_drones", &bv) && bv) {
+	if (has_band) {
+		app->o->band_mode = new_bm;
+		app->req_band_mode = new_bm;
+		app->pending_band_mode = 1;
+	}
+	if (has_gain) {
+		app->o->gain_mode = new_gm;
+		if (new_gm == GAIN_FIXED) {
+			app->o->lna = new_lna;
+			app->o->lpf = new_lpf;
+		}
+		app->req_gain_mode = new_gm;
+		app->req_lna = new_lna;
+		app->req_lpf = new_lpf;
+		app->pending_gain_change = 1;
+	}
+	if (has_filter) {
+		app->o->filter_mhz = new_filter;
+		app->req_filter_mhz = new_filter;
+		app->pending_filter = 1;
+	}
+	if (has_turbo) {
+		app->o->pipe.turbo_iters = new_turbo;
 		if (app->pipe)
-			did_pipe_clear_drones(app->pipe);
+			did_pipe_set_turbo_iters(app->pipe, new_turbo);
 	}
-	if (json_get_bool(body, "clear_links", &bv) && bv) {
+	if (do_clear_drones && app->pipe)
+		did_pipe_clear_drones(app->pipe);
+	if (do_clear_links) {
 		if (app->pipe)
 			did_pipe_clear_links(app->pipe);
 		free(app->last_links_json);
@@ -1168,10 +1276,12 @@ static int replay(struct app_ctx *app)
 		uint64_t ns = n * DID_SLICE_SAMPLES;
 
 		for (uint64_t i = 0; i < ns; i++) {
-			int vi = (int)lroundf(fl[2 * i] * 8191.0f);
-			int vq = (int)lroundf(fl[2 * i + 1] * 8191.0f);
+			float fi = fl[2 * i];
+			float fq = fl[2 * i + 1];
+			float si = isfinite(fi) ? fminf(fmaxf(fi * 8191.0f, -8192.0f), 8191.0f) : 0.0f;
+			float sq = isfinite(fq) ? fminf(fmaxf(fq * 8191.0f, -8192.0f), 8191.0f) : 0.0f;
 
-			cf32_packed[i] = pack14(vi, vq);
+			cf32_packed[i] = pack14((int)lroundf(si), (int)lroundf(sq));
 		}
 		slices_ptr = (const uint8_t *)cf32_packed;
 	}
@@ -1493,8 +1603,124 @@ static void write_status(struct app_ctx *app)
 	free(buf);
 }
 
-static void publish_state(const struct options *o, int up)
+static int state_owned_by_other(const char *path, const char *self_session, char *owner, size_t owner_cap)
 {
+	if (owner && owner_cap > 0)
+		owner[0] = '\0';
+	if (!path || !*path)
+		return 0;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	if (n == 0)
+		return 0;
+
+	char sess[32] = "", fboot[64] = "";
+	long pid = 0;
+	int have_sess = 0, have_boot = 0, have_pid = 0;
+	const char *p = json_skip_ws(buf);
+
+	if (*p != '{')
+		return 0;
+	p++;
+	int depth = 1;
+
+	while (*p && depth > 0) {
+		p = json_skip_ws(p);
+		if (*p == '{' || *p == '[') {
+			depth++;
+			p++;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			depth--;
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			char key[32];
+			const char *ks = p;
+
+			if (depth == 1 && json_parse_string(&p, key, sizeof(key))) {
+				const char *q = json_skip_ws(p);
+
+				if (*q == ':') {
+					q = json_skip_ws(q + 1);
+					if (!strcmp(key, "session") && json_parse_string(&q, sess, sizeof(sess))) {
+						have_sess = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "boot_id") && json_parse_string(&q, fboot, sizeof(fboot))) {
+						have_boot = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "pid") && json_parse_int(&q, &pid)) {
+						have_pid = 1;
+						p = q;
+						continue;
+					}
+				}
+			} else {
+				p = ks + 1;
+				while (*p && *p != '"') {
+					if (*p == '\\' && p[1])
+						p += 2;
+					else
+						p++;
+				}
+				if (*p == '"')
+					p++;
+			}
+			continue;
+		}
+		p++;
+	}
+	if (!have_sess || !sess[0] || !strcmp(sess, self_session))
+		return 0;
+	if (have_boot && fboot[0]) {
+		char cur_boot[64] = "";
+		FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+		if (bf) {
+			if (fscanf(bf, "%63s", cur_boot) != 1)
+				cur_boot[0] = '\0';
+			fclose(bf);
+		}
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+	if (have_pid && pid > 0) {
+		if (pid == (long)getpid())
+			return 0;
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism",
+	};
+
+	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+		if (!strcmp(sess, busy_sessions[i])) {
+			if (owner && owner_cap > 0)
+				snprintf(owner, owner_cap, "%s", sess);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void publish_state(struct app_ctx *app, int up)
+{
+	const struct options *o = app->o;
 	char text[1536], boot[64] = "";
 	struct timespec t;
 	FILE *f;
@@ -1505,6 +1731,11 @@ static void publish_state(const struct options *o, int up)
 		unlink(o->state);
 		return;
 	}
+	pthread_mutex_lock(&app->lock);
+	int band = o->band;
+	int gain_mode = o->gain_mode;
+	int filter_mhz = o->filter_mhz;
+	pthread_mutex_unlock(&app->lock);
 	f = fopen("/proc/sys/kernel/random/boot_id", "r");
 	if (f) {
 		if (fscanf(f, "%63s", boot) != 1)
@@ -1525,13 +1756,13 @@ static void publish_state(const struct options *o, int up)
 		 "\"0\": {\"lo_hz\": %.0f, \"agc\": %s, \"lna\": null, \"lpf\": null, \"filter_mhz\": %d}, "
 		 "\"1\": {\"lo_hz\": %.0f, \"agc\": %s, \"lna\": null, \"lpf\": null, \"filter_mhz\": %d}, "
 		 "\"2\": {\"lo_hz\": 6105000000, \"agc\": true, \"lna\": null, \"lpf\": null, \"filter_mhz\": 320}}, "
-		 "\"synth_locked\": [true, true, true], \"session\": \"droneid\", "
+		 "\"synth_locked\": [true, true, true], \"session\": \"droneid\", \"pid\": %ld, "
 		 "\"busy\": \"tracking DJI DroneID on the unit (w1700k-droneid stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->band, b0_lo, o->pipe.fs, o->pipe.fs, b1_lo, o->pipe.fs, o->pipe.fs,
-		 b0_lo, o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
-		 b1_lo, o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
-		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
+		 boot, band, b0_lo, o->pipe.fs, o->pipe.fs, b1_lo, o->pipe.fs, o->pipe.fs,
+		 b0_lo, gain_mode == GAIN_AGC ? "true" : "false", filter_mhz,
+		 b1_lo, gain_mode == GAIN_AGC ? "true" : "false", filter_mhz,
+		 (long)getpid(), (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
@@ -1569,8 +1800,14 @@ static int session(struct app_ctx *app)
 	struct did_pipe *p = NULL;
 	uint8_t eeprom[RADIO_EEPROM_BYTES];
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1;
+	int rung = 0, quiet = 0, streaming = 0, again = 1, state_owned = 0;
 	int band1_ready = 0;
+	char foreign_owner[32] = "";
+
+	if (state_owned_by_other(o->state, "droneid", foreign_owner, sizeof(foreign_owner))) {
+		set_error(app, "radio busy: owned by %s", foreign_owner);
+		return 1;
+	}
 
 	pthread_mutex_lock(&app->lock);
 	uint32_t bw = o->pipe.fs == 160e6 ? 2 : o->pipe.fs == 80e6 ? 1 : 0;
@@ -1587,13 +1824,17 @@ static int session(struct app_ctx *app)
 		.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf,
 	};
 	int init_gm = o->gain_mode, init_lna = o->lna, init_lpf = o->lpf;
+	int active_gm = init_gm, active_lna = init_lna, active_lpf = init_lpf;
 	int cur_filter_mhz = o->filter_mhz;
+	int active_filter_mhz = cur_filter_mhz;
 	int init_band_mode = o->band_mode;
 	struct did_pipe_cfg cfg = o->pipe;
 
 	snprintf(app->state, sizeof(app->state), "loading");
 	app->error[0] = '\0';
 	app->rung = rung;
+	app->live_mode = 1;
+	app->band1_ready = 0;
 	pthread_mutex_unlock(&app->lock);
 	write_status(app);
 
@@ -1640,6 +1881,9 @@ static int session(struct app_ctx *app)
 			band1_ready = 1;
 		}
 	}
+	pthread_mutex_lock(&app->lock);
+	app->band1_ready = band1_ready;
+	pthread_mutex_unlock(&app->lock);
 	if (radio_cmd(&io, active_band == BAND_5G8 ? "select1" : "select0",
 		      RADIO_OP_SELECT, (uint32_t)active_band, 0, 0, 0, 60000, &err) ||
 	    set_band_gain(&io, (uint32_t)active_band, plan.lna, plan.lpf, &err)) {
@@ -1660,6 +1904,7 @@ static int session(struct app_ctx *app)
 
 	p = did_pipe_new(&cfg, &d->view, emit_event, app->sink);
 	if (!p) {
+		dev_unmap(d);
 		set_error(app, "no memory for pipeline");
 		return 1;
 	}
@@ -1706,7 +1951,8 @@ static int session(struct app_ctx *app)
 			}
 		}
 		locator_stream(p);
-		publish_state(o, 1);
+		publish_state(app, 1);
+		state_owned = 1;
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state, sizeof(app->state), "sniffing");
 		app->error[0] = '\0';
@@ -1742,31 +1988,60 @@ static int session(struct app_ctx *app)
 
 			if (do_filter) {
 				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, (uint32_t)active_band,
-					     (uint32_t)rf_mhz, 0, NULL, &err) < 0)
+					     (uint32_t)rf_mhz, 0, NULL, &err) < 0) {
 					say("filter %d MHz failed: %s", rf_mhz, err.text);
-				else if (band1_ready)
-					radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER,
-						 (uint32_t)(active_band ^ 1), (uint32_t)rf_mhz, 0, NULL, &err);
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_filter)
+						app->o->filter_mhz = active_filter_mhz;
+					pthread_mutex_unlock(&app->lock);
+				} else {
+					active_filter_mhz = rf_mhz;
+					if (band1_ready)
+						radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER,
+							 (uint32_t)(active_band ^ 1), (uint32_t)rf_mhz, 0, NULL, &err);
+				}
 			}
 			if (do_gain) {
+				int gain_ok = 0;
+
 				if (gm == GAIN_AGC) {
-					if (!set_band_gain(&io, (uint32_t)active_band, -1, 0, &err))
+					if (!set_band_gain(&io, (uint32_t)active_band, -1, 0, &err)) {
 						did_pipe_gain(p, did_pipe_newest(p), DID_GAIN_UNKNOWN);
-					else
+						gain_ok = 1;
+					} else {
 						say("gain agc failed: %s", err.text);
+					}
 				} else if (gm == GAIN_FIXED) {
-					if (!set_band_gain(&io, (uint32_t)active_band, rlna, rlpf, &err))
+					if (!set_band_gain(&io, (uint32_t)active_band, rlna, rlpf, &err)) {
 						did_pipe_gain(p, did_pipe_newest(p), fixed_gain_less_db(rlna, rlpf));
-					else
+						gain_ok = 1;
+					} else {
 						say("gain %d,%d failed: %s", rlna, rlpf, err.text);
+					}
 				} else {
 					if (!set_band_gain(&io, (uint32_t)active_band, ladder[0][0], ladder[0][1], &err)) {
 						rung = 0;
 						quiet = 0;
 						did_pipe_gain(p, did_pipe_newest(p), ladder_less_db[0]);
+						gain_ok = 1;
 					} else {
 						say("gain auto failed: %s", err.text);
 					}
+				}
+				if (gain_ok) {
+					active_gm = gm;
+					if (gm == GAIN_FIXED) {
+						active_lna = rlna;
+						active_lpf = rlpf;
+					}
+				} else {
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_gain_change) {
+						app->o->gain_mode = active_gm;
+						app->o->lna = active_lna;
+						app->o->lpf = active_lpf;
+					}
+					pthread_mutex_unlock(&app->lock);
 				}
 			} else if (cur_gm == GAIN_AUTO) {
 				int to = rung;
@@ -1791,7 +2066,7 @@ static int session(struct app_ctx *app)
 			pthread_mutex_unlock(&app->lock);
 			write_status(app);
 			if (do_filter || do_gain || do_band)
-				publish_state(o, 1);
+				publish_state(app, 1);
 
 			/* Check requested or automatic dual-band (2.4 GHz <-> 5.8 GHz) switch. */
 			if (cur_bm == BAND_2G4 && active_band != BAND_2G4) {
@@ -1861,7 +2136,8 @@ static int session(struct app_ctx *app)
 	app->pipe = NULL;
 	pthread_mutex_unlock(&app->lock);
 	did_pipe_free(p);
-	publish_state(o, 0);
+	if (state_owned)
+		publish_state(app, 0);
 	dev_unmap(d);
 	return again;
 }

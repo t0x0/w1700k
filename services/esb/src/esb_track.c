@@ -7,6 +7,7 @@
  * and omits payloads unless explicitly enabled (privacy by default).
  */
 #include <ctype.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -757,6 +758,11 @@ int esb_track_get_raw_phase(struct esb_tracker *t, const char *addr_hex,
 	return rc;
 }
 
+static inline double esb_fin(double v)
+{
+	return isfinite(v) ? v : 0.0;
+}
+
 int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *buf, size_t cap, uint64_t now_ns)
 {
 	struct esb_sb sb;
@@ -793,12 +799,12 @@ int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *b
 			      "\"last_pid\":%d,\"last_no_ack\":%d,\"last_payload_len\":%d",
 			      d->addr_len, kind_name(d->kind), d->rate_bps, d->crc_len,
 			      (unsigned long long)d->hits, (unsigned long long)d->first_ns,
-			      (unsigned long long)d->last_ns, (double)d->rssi_dbfs,
-			      (double)d->noise_dbfs, (double)d->cfo_hz,
+			      (unsigned long long)d->last_ns, esb_fin((double)d->rssi_dbfs),
+			      esb_fin((double)d->noise_dbfs), esb_fin((double)d->cfo_hz),
 			      d->last_pid, d->last_no_ack, d->last_payload_len);
 		if (d->have_dbm)
 			esb_sb_printf(&isb, ",\"rssi_dbm\":%.1f,\"noise_dbm\":%.1f",
-				      (double)d->rssi_dbm, (double)d->noise_dbm);
+				      esb_fin((double)d->rssi_dbm), esb_fin((double)d->noise_dbm));
 		if (d->has_aoa) {
 			float b_deg = d->aoa_bearing_deg;
 			float m_deg = d->aoa_mirror_deg;
@@ -818,12 +824,13 @@ int esb_track_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char *b
 			esb_sb_printf(&isb,
 				      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
 				      "\"phase_deg\":%.1f,\"coherence\":%.3f,\"mirror_ambiguous\":%s",
-				      (double)b_deg, (double)m_deg, (double)p_deg, (double)coh,
+				      esb_fin((double)b_deg), esb_fin((double)m_deg),
+				      esb_fin((double)p_deg), esb_fin((double)coh),
 				      mir ? "true" : "false");
 		}
 		if (d->has_fix)
 			esb_sb_printf(&isb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
-				      d->fix.lat, d->fix.lon, d->fix.alt_m);
+				      esb_fin(d->fix.lat), esb_fin(d->fix.lon), esb_fin(d->fix.alt_m));
 		esb_sb_printf(&isb, ",\"hid_unencrypted\":%s,\"mousejack_exposure\":%s",
 			      d->hid_unencrypted ? "true" : "false",
 			      d->mousejack_exposure ? "true" : "false");
@@ -906,10 +913,10 @@ int esb_track_rc_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char
 			      ",\"kind\":\"%s\",\"rate_bps\":%d,\"channel\":%d,\"hits\":%llu,"
 			      "\"rssi_dbfs\":%.1f,\"last_ns\":%llu,\"last_seen_ms\":%llu",
 			      kind_name(d->kind), d->rate_bps, d->last_channel,
-			      (unsigned long long)d->hits, (double)d->rssi_dbfs,
+			      (unsigned long long)d->hits, esb_fin((double)d->rssi_dbfs),
 			      (unsigned long long)d->last_ns, (unsigned long long)last_seen_ms);
 		if (d->have_dbm)
-			esb_sb_printf(&isb, ",\"rssi_dbm\":%.1f", (double)d->rssi_dbm);
+			esb_sb_printf(&isb, ",\"rssi_dbm\":%.1f", esb_fin((double)d->rssi_dbm));
 		if (d->rc.has_lqi)
 			esb_sb_printf(&isb, ",\"lq\":%u", (unsigned)d->rc.rx_lqi);
 		if (d->has_aoa) {
@@ -919,7 +926,7 @@ int esb_track_rc_json_aoa(struct esb_tracker *t, const struct aoa_cal *cal, char
 			if (aoa_smoother_estimate(&d->aoa_sm, cal, AOA_BAND_2G4,
 						  esb_channel_hz(d->last_channel), &est) == 0 && est.valid)
 				b_deg = est.bearing_deg;
-			esb_sb_printf(&isb, ",\"aoa_deg\":%.1f", (double)b_deg);
+			esb_sb_printf(&isb, ",\"aoa_deg\":%.1f", esb_fin((double)b_deg));
 		}
 		esb_sb_puts(&isb, ",\"rc\":");
 		esb_rc_format_json(&d->rc, d->rc_pkt_rate_hz, d->rc_packets, &isb);
@@ -956,21 +963,21 @@ int esb_packet_json_rc(const struct esb_packet *p, const struct esb_rx_meta *m,
 		      p->addr_len, kind_name(p->kind), m->channel, 2400 + m->channel,
 		      m->rate_bps, p->pid, p->no_ack, p->payload_len, p->crc_len,
 		      p->crc_len * 2, (unsigned)p->crc, confirmed ? "true" : "false",
-		      (unsigned long long)m->t_ns, (double)m->rssi_dbfs,
-		      (double)m->noise_dbfs, (double)m->cfo_hz);
+		      (unsigned long long)m->t_ns, esb_fin((double)m->rssi_dbfs),
+		      esb_fin((double)m->noise_dbfs), esb_fin((double)m->cfo_hz));
 	if (m->have_dbm)
 		esb_sb_printf(&sb, ",\"rssi_dbm\":%.1f,\"noise_dbm\":%.1f",
-			      (double)m->rssi_dbm, (double)m->noise_dbm);
+			      esb_fin((double)m->rssi_dbm), esb_fin((double)m->noise_dbm));
 	if (m->has_aoa)
 		esb_sb_printf(&sb,
 			      ",\"bearing_deg\":%.1f,\"mirror_deg\":%.1f,"
 			      "\"phase_deg\":%.1f,\"coherence\":%.3f,\"mirror_ambiguous\":%s",
-			      (double)m->aoa_bearing_deg, (double)m->aoa_mirror_deg,
-			      (double)m->aoa_phase_deg, (double)m->aoa_coherence,
+			      esb_fin((double)m->aoa_bearing_deg), esb_fin((double)m->aoa_mirror_deg),
+			      esb_fin((double)m->aoa_phase_deg), esb_fin((double)m->aoa_coherence),
 			      m->aoa_mirror_ambiguous ? "true" : "false");
 	if (m->has_fix)
 		esb_sb_printf(&sb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
-			      m->fix.lat, m->fix.lon, m->fix.alt_m);
+			      esb_fin(m->fix.lat), esb_fin(m->fix.lon), esb_fin(m->fix.alt_m));
 	{
 		struct esb_hid_info hi;
 
@@ -999,6 +1006,11 @@ int esb_packet_json_rc(const struct esb_packet *p, const struct esb_rx_meta *m,
 		sb_put_hex(&sb, p->payload, p->payload_len);
 	}
 	esb_sb_puts(&sb, "}");
+	if (sb.truncated) {
+		if (cap > 0)
+			buf[0] = '\0';
+		return 0;
+	}
 	return (int)sb.len;
 }
 

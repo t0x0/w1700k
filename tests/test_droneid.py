@@ -764,35 +764,58 @@ class LiveHttpServerTest(unittest.TestCase):
                 body = json.loads(r.read())
                 self.assertEqual(r.status, 200)
                 self.assertIn(key, body)
+                if path == '/api/status':
+                    self.assertIn('gps', body)
+                    for gkey in ('valid', 'lat', 'lon', 'alt_m'):
+                        self.assertIn(gkey, body['gps'])
                 c.close()
 
-            # Control 200, 400, 413, plus band control, negative Content-Length -> 400, and value-substring spoof ignored
+            # Control 200, 400, 413, atomic rejection, malformed/duplicate Content-Length, and unknown key rejection
             for body_s, expect in [
                 ('{"turbo_iters":6}', 200),
                 ('{"band":"auto"}', 200),
                 ('{"band":1}', 200),
                 ('{"band":2}', 400),
                 ('{"gain":"bad"}', 400),
+                ('{"turbo_iters":8,"gain":"bad"}', 400),
+                ('{"filter_mhz":"bad"}', 400),
+                ('{garbage', 400),
+                ('{"turbo_iters":6}trailing', 400),
                 ('x' * 5000, 413),
             ]:
                 c = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
                 c.request('POST', '/api/control', body=body_s, headers={'Content-Type': 'application/json'})
                 r = c.getresponse()
                 r.read()
-                self.assertEqual(r.status, expect)
+                self.assertEqual(r.status, expect, body_s)
                 c.close()
 
-            with socket.create_connection(('127.0.0.1', port), timeout=2) as s:
-                s.sendall(b'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n')
-                resp_raw = s.recv(512)
-                self.assertIn(b'400 Bad Request', resp_raw)
+            # Verify atomic rejection left turbo_iters untouched at 6
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            c.request('GET', '/api/control')
+            r = c.getresponse()
+            ctl = json.loads(r.read())
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(ctl['turbo_iters'], 6)
+
+            for raw_req in (
+                b'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n',
+                b'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}',
+            ):
+                with socket.create_connection(('127.0.0.1', port), timeout=2) as s:
+                    s.sendall(raw_req)
+                    resp_raw = s.recv(512)
+                    self.assertIn(b'400 Bad Request', resp_raw)
 
             c = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
             c.request('POST', '/api/control', body='{"note":"\\"gain\\":\\"bad\\""}',
                       headers={'Content-Type': 'application/json'})
             r = c.getresponse()
-            r.read()
-            self.assertEqual(r.status, 200, 'quoted value substring must not trigger gain parser')
+            resp_note = json.loads(r.read())
+            self.assertEqual(r.status, 400, 'unknown control key must return 400')
+            self.assertIn('unknown control key', resp_note.get('error', ''),
+                          'quoted value substring must not trigger gain parser')
             c.close()
 
             sse_chunks = []
@@ -933,6 +956,10 @@ int main(void) {
             with self.subTest(args=args):
                 res = run_did(*args)
                 self.assertEqual(res.returncode, 2, f'{args}: rc={res.returncode}, err={res.stderr}')
+        # --band auto with 5.8 GHz --lo must pass CLI validation (routes to lo_band1)
+        res_auto = run_did('--device', '/nonexistent-w1700k-test-dev',
+                           '--band', 'auto', '--lo', '5785000000', '--port', '0')
+        self.assertNotIn('--lo: 2080 to 2740', res_auto.stderr)
 
     @unittest.skipUnless(Path('/dev/full').exists(), 'needs /dev/full')
     def test_disk_full_write_error_returns_nonzero(self):

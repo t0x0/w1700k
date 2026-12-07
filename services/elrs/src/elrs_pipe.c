@@ -864,6 +864,8 @@ void elrs_pipe_free(struct elrs_pipe *p)
 {
 	if (!p)
 		return;
+	if (p->running)
+		elrs_pipe_stop(p);
 	if (p->workers) {
 		for (int i = 0; i < p->cfg.workers; i++) {
 			elrs_ddc_free(p->workers[i].ddc);

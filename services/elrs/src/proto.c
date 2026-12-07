@@ -2905,7 +2905,9 @@ int elrs_proto_links_json(struct elrs_proto *p, char *dst, size_t cap)
 			       l->version, elrs_rates[l->rate_id].name,
 			       l->modem == ELRS_MODEM_FLRC ? "flrc" : (l->modem == ELRS_MODEM_GFSK ? "gfsk" : "lora"),
 			       l->ota_protocol == 1 ? "mavlink" : "crsf", state_name(l->state),
-			       l->last_channel, (double)l->last_rssi_dbm, (double)l->last_snr_db,
+			       l->last_channel,
+			       isfinite(l->last_rssi_dbm) ? (double)l->last_rssi_dbm : 0.0,
+			       isfinite(l->last_snr_db) ? (double)l->last_snr_db : 0.0,
 			       l->tlm_denom, l->gemini_mode ? "true" : "false",
 			       l->armed ? "true" : "false", l->priority,
 			       (unsigned long long)l->pkt_count, (unsigned long long)l->tlm_count,
@@ -2917,6 +2919,8 @@ int elrs_proto_links_json(struct elrs_proto *p, char *dst, size_t cap)
 				       l->link_uplink_lq, l->link_uplink_snr);
 		}
 		elrs_sb_puts(&isb, "}");
+		if (isb.truncated)
+			continue;
 		if (sb.len + isb.len + 2 >= sb.cap)
 			break;
 		elrs_sb_puts(&sb, isb.buf);

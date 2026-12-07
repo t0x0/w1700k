@@ -1025,13 +1025,17 @@ static inline uint32_t read_le32(const uint8_t *p)
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static inline float read_le_f32(const uint8_t *p)
+static inline float bits_to_f32(uint32_t u)
 {
-	uint32_t u = read_le32(p);
 	float f = 0.0f;
 
 	memcpy(&f, &u, sizeof(f));
 	return f;
+}
+
+static inline double mesh_fin(double v)
+{
+	return isfinite(v) ? v : 0.0;
 }
 
 int mesh_parse_ota_hdr(const uint8_t *frame, size_t len, struct mesh_ota_hdr *hdr)
@@ -1303,7 +1307,7 @@ static int decode_dev_metrics_pb(const uint8_t *buf, size_t len, struct mesh_dec
 			out->battery_level = (uint32_t)vi;
 			got_any = 1;
 		} else if (f == 2 && wt == 5) {
-			float v = read_le_f32((const uint8_t *)&f32);
+			float v = bits_to_f32(f32);
 
 			if (!isfinite(v) || v < 0.0f || v > 30.0f)
 				return 0;
@@ -1311,7 +1315,7 @@ static int decode_dev_metrics_pb(const uint8_t *buf, size_t len, struct mesh_dec
 			out->voltage = v;
 			got_any = 1;
 		} else if (f == 3 && wt == 5) {
-			float v = read_le_f32((const uint8_t *)&f32);
+			float v = bits_to_f32(f32);
 
 			if (!isfinite(v) || v < 0.0f || v > 100.0f)
 				return 0;
@@ -1319,7 +1323,7 @@ static int decode_dev_metrics_pb(const uint8_t *buf, size_t len, struct mesh_dec
 			out->channel_utilization = v;
 			got_any = 1;
 		} else if (f == 4 && wt == 5) {
-			float v = read_le_f32((const uint8_t *)&f32);
+			float v = bits_to_f32(f32);
 
 			if (!isfinite(v) || v < 0.0f || v > 100.0f)
 				return 0;
@@ -1350,7 +1354,7 @@ static int decode_env_metrics_pb(const uint8_t *buf, size_t len, struct mesh_dec
 
 	while ((r = pb_next(&c, &f, &wt, &vi, &b, &bl, &f32)) > 0) {
 		if (f == 1 && wt == 5) {
-			float v = read_le_f32((const uint8_t *)&f32);
+			float v = bits_to_f32(f32);
 
 			if (!isfinite(v) || v < -60.0f || v > 120.0f)
 				return 0;
@@ -1358,7 +1362,7 @@ static int decode_env_metrics_pb(const uint8_t *buf, size_t len, struct mesh_dec
 			out->temperature = v;
 			got_any = 1;
 		} else if (f == 2 && wt == 5) {
-			float v = read_le_f32((const uint8_t *)&f32);
+			float v = bits_to_f32(f32);
 
 			if (!isfinite(v) || v < 0.0f || v > 100.0f)
 				return 0;
@@ -1366,7 +1370,7 @@ static int decode_env_metrics_pb(const uint8_t *buf, size_t len, struct mesh_dec
 			out->relative_humidity = v;
 			got_any = 1;
 		} else if (f == 3 && wt == 5) {
-			float v = read_le_f32((const uint8_t *)&f32);
+			float v = bits_to_f32(f32);
 
 			if (!isfinite(v) || v < 200.0f || v > 1200.0f)
 				return 0;
@@ -1913,13 +1917,13 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 			       "\"want_ack\":%s,\"via_mqtt\":%s,"
 			       "\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"portnum\":%u,\"port_name\":\"%s\"",
 			       (unsigned long long)t_ns, mesh_preset_name(phy->preset),
-			       freq_hz, phy->sf, 4 + phy->cr,
+			       mesh_fin(freq_hz), phy->sf, 4 + phy->cr,
 			       dec.hdr.id, dec.hdr.from, dec.hdr.to,
 			       (unsigned)dec.hdr.channel_hash, hops_away,
 			       (unsigned)dec.hdr.hop_limit, (unsigned)dec.hdr.hop_start,
 			       dec.hdr.want_ack ? "true" : "false",
 			       dec.hdr.via_mqtt ? "true" : "false",
-			       (double)rssi_dbm, (double)phy->snr_db,
+			       mesh_fin((double)rssi_dbm), mesh_fin((double)phy->snr_db),
 			       dec.portnum, port_name_str(dec.portnum));
 		if (from_name[0]) {
 			elrs_sb_puts(&sb, ",\"from_name\":");
@@ -1933,7 +1937,7 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 			elrs_sb_printf(&sb,
 				       ",\"position\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%d,"
 				       "\"precision_bits\":%u,\"time\":%u,\"sats\":%u}",
-				       dec.lat, dec.lon, (int)dec.alt_m,
+				       mesh_fin(dec.lat), mesh_fin(dec.lon), (int)dec.alt_m,
 				       dec.precision_bits, dec.pos_time, dec.sats_in_view);
 		}
 		if (dec.has_nodeinfo) {
@@ -1952,15 +1956,15 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 				first = 0;
 			}
 			if (dec.has_voltage) {
-				elrs_sb_printf(&sb, "%s\"voltage_v\":%.2f", first ? "" : ",", (double)dec.voltage);
+				elrs_sb_printf(&sb, "%s\"voltage_v\":%.2f", first ? "" : ",", mesh_fin((double)dec.voltage));
 				first = 0;
 			}
 			if (dec.has_ch_util) {
-				elrs_sb_printf(&sb, "%s\"ch_util\":%.2f", first ? "" : ",", (double)dec.channel_utilization);
+				elrs_sb_printf(&sb, "%s\"ch_util\":%.2f", first ? "" : ",", mesh_fin((double)dec.channel_utilization));
 				first = 0;
 			}
 			if (dec.has_air_util) {
-				elrs_sb_printf(&sb, "%s\"air_util_tx\":%.2f", first ? "" : ",", (double)dec.air_util_tx);
+				elrs_sb_printf(&sb, "%s\"air_util_tx\":%.2f", first ? "" : ",", mesh_fin((double)dec.air_util_tx));
 				first = 0;
 			}
 			if (dec.has_uptime) {
@@ -1968,20 +1972,21 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 				first = 0;
 			}
 			if (dec.has_temp) {
-				elrs_sb_printf(&sb, "%s\"temp_c\":%.2f", first ? "" : ",", (double)dec.temperature);
+				elrs_sb_printf(&sb, "%s\"temp_c\":%.2f", first ? "" : ",", mesh_fin((double)dec.temperature));
 				first = 0;
 			}
 			if (dec.has_humidity) {
-				elrs_sb_printf(&sb, "%s\"humidity_pct\":%.1f", first ? "" : ",", (double)dec.relative_humidity);
+				elrs_sb_printf(&sb, "%s\"humidity_pct\":%.1f", first ? "" : ",", mesh_fin((double)dec.relative_humidity));
 				first = 0;
 			}
 			if (dec.has_pressure) {
-				elrs_sb_printf(&sb, "%s\"pressure_hpa\":%.1f", first ? "" : ",", (double)dec.barometric_pressure);
+				elrs_sb_printf(&sb, "%s\"pressure_hpa\":%.1f", first ? "" : ",", mesh_fin((double)dec.barometric_pressure));
 			}
 			elrs_sb_puts(&sb, "}");
 		}
 		elrs_sb_puts(&sb, "}");
-		st->emit(st->emit_ctx, ev, sb.len);
+		if (!sb.truncated)
+			st->emit(st->emit_ctx, ev, sb.len);
 	}
 	return 1;
 }
@@ -2067,33 +2072,34 @@ size_t mesh_state_json(const struct mesh_state *st, const char *mode_str, char *
 		elrs_sb_printf(&sb, ",\"hw_model\":%u", n->hw_model);
 		if (n->has_pos)
 			elrs_sb_printf(&sb, ",\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%d,\"precision_bits\":%u",
-				       n->lat, n->lon, (int)n->alt_m, n->precision_bits);
+				       mesh_fin(n->lat), mesh_fin(n->lon), (int)n->alt_m, n->precision_bits);
 		if (n->has_battery)
 			elrs_sb_printf(&sb, ",\"battery_pct\":%u", n->battery_pct);
 		if (n->has_voltage)
-			elrs_sb_printf(&sb, ",\"voltage_v\":%.2f", (double)n->voltage_v);
+			elrs_sb_printf(&sb, ",\"voltage_v\":%.2f", mesh_fin((double)n->voltage_v));
 		if (n->has_ch_util)
-			elrs_sb_printf(&sb, ",\"ch_util\":%.2f", (double)n->ch_util);
+			elrs_sb_printf(&sb, ",\"ch_util\":%.2f", mesh_fin((double)n->ch_util));
 		if (n->has_air_util)
-			elrs_sb_printf(&sb, ",\"air_util_tx\":%.2f", (double)n->air_util_tx);
+			elrs_sb_printf(&sb, ",\"air_util_tx\":%.2f", mesh_fin((double)n->air_util_tx));
 		if (n->has_uptime)
 			elrs_sb_printf(&sb, ",\"uptime_s\":%u", n->uptime_s);
 		if (n->has_temp)
-			elrs_sb_printf(&sb, ",\"temp_c\":%.2f", (double)n->temp_c);
+			elrs_sb_printf(&sb, ",\"temp_c\":%.2f", mesh_fin((double)n->temp_c));
 		if (n->has_humidity)
-			elrs_sb_printf(&sb, ",\"humidity_pct\":%.1f", (double)n->humidity_pct);
+			elrs_sb_printf(&sb, ",\"humidity_pct\":%.1f", mesh_fin((double)n->humidity_pct));
 		if (n->has_pressure)
-			elrs_sb_printf(&sb, ",\"pressure_hpa\":%.1f", (double)n->pressure_hpa);
+			elrs_sb_printf(&sb, ",\"pressure_hpa\":%.1f", mesh_fin((double)n->pressure_hpa));
 		elrs_sb_printf(&sb,
 			       ",\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"hops_away\":%d,"
 			       "\"channel_hash\":%u,\"packets\":%u,\"last_seen_ns\":%llu}",
-			       (double)n->rssi_dbm, (double)n->snr_db, n->hops_away,
+			       mesh_fin((double)n->rssi_dbm), mesh_fin((double)n->snr_db), n->hops_away,
 			       (unsigned)n->channel_hash, n->packets,
 			       (unsigned long long)n->last_seen_ns);
 
-		if (sb.len + reserve >= sb.cap) {
+		if (sb.truncated || sb.len + reserve >= sb.cap) {
 			sb.len = mark;
 			sb.buf[sb.len] = '\0';
+			sb.truncated = 0;
 			truncated = 1;
 			break;
 		}
@@ -2123,14 +2129,15 @@ size_t mesh_state_json(const struct mesh_state *st, const char *mode_str, char *
 			       m->to, (unsigned)m->channel_hash, m->hops_away,
 			       m->want_ack ? "true" : "false",
 			       m->via_mqtt ? "true" : "false",
-			       (double)m->rssi_dbm, (double)m->snr_db,
+			       mesh_fin((double)m->rssi_dbm), mesh_fin((double)m->snr_db),
 			       (unsigned long long)m->t_ns);
 		elrs_sb_put_json_str(&sb, m->text);
 		elrs_sb_puts(&sb, "}");
 
-		if (sb.len + 48 >= sb.cap) {
+		if (sb.truncated || sb.len + 48 >= sb.cap) {
 			sb.len = mark;
 			sb.buf[sb.len] = '\0';
+			sb.truncated = 0;
 			truncated = 1;
 			break;
 		}

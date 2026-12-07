@@ -308,6 +308,13 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 		free(raw);
 		return -1;
 	}
+	if (gh.linktype != ESBV_LINKTYPE_USER0) {
+		snprintf(err_buf, err_cap, "unsupported pcap linktype %u (expected DLT_USER0=%u)",
+			 gh.linktype, ESBV_LINKTYPE_USER0);
+		free(br);
+		free(raw);
+		return -1;
+	}
 
 	set_connected(s, gh.linktype);
 	fprintf(stderr, "[source] connected to %s (PCAP v%u.%u, linktype=%u)\n",

@@ -23,6 +23,12 @@ static void put_le32(uint8_t *p, uint32_t v)
 
 static int8_t clamp_i8(float v)
 {
+	if (!isfinite(v))
+		return 0;
+	if (v <= -128.0f)
+		return -128;
+	if (v >= 127.0f)
+		return 127;
 	long x = lroundf(v);
 
 	if (x < -128)

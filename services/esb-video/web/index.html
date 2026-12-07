@@ -481,7 +481,8 @@ html, body {
   function esc(s) {
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
   function fmtInt(n) { return Number(n || 0).toLocaleString('en-US'); }
   function fmt1(n) { return Number(n || 0).toFixed(1); }
@@ -689,7 +690,7 @@ html, body {
         hud.style.display = '';
         ph.style.display = 'none';
         let hudHtml = `<span>Ch ${esc(dev.current_channel)} (${esc(dev.current_freq_mhz)} MHz)</span>` +
-                      `<span>RSSI ${esc(dev.avg_rssi)} dBm (SNR +${esc(dev.avg_snr)} dB)</span>`;
+                      `<span>RSSI ${esc(dev.avg_rssi)} dBm (SNR ${Number(dev.avg_snr) >= 0 ? '+' : ''}${esc(dev.avg_snr)} dB)</span>`;
         if (vs.quality_byte) hudHtml += `<span>Q=${esc(fmtHex8(vs.quality_byte))}</span>`;
         hudHtml += `<span>${esc(fmtBytes(vs.last_frame_bytes))}</span>`;
         hud.innerHTML = hudHtml;

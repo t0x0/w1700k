@@ -45,6 +45,7 @@
 #define CLIENTS_MAX SERVER_CLIENTS_MAX
 #define TICK_MS 20
 #define REBIND_MS 1000
+#define CLIENT_STALL_TIMEOUT_MS 15000
 #define CHUNK_BYTES 65536
 #define SUN_PATH_CAP sizeof(((struct sockaddr_un *)0)->sun_path)
 
@@ -52,6 +53,7 @@ struct client {
 	int fd;
 	uint64_t at;		/* the ring offset it has been sent up to */
 	size_t lead;		/* bytes of the preamble sent */
+	uint64_t stall_since_ms;
 };
 
 struct server {
@@ -224,7 +226,7 @@ static void take_from(struct server *s, int listener, int is_tcp)
 }
 
 /* Whatever the connection has not had yet. 1: its socket is full and more is waiting. */
-static int feed(struct server *s, struct client *c)
+static int feed(struct server *s, struct client *c, uint64_t now)
 {
 	uint8_t scrap[256];
 	ssize_t n;
@@ -248,6 +250,7 @@ static int feed(struct server *s, struct client *c)
 		if (n <= 0)
 			goto blocked;
 		c->lead += (size_t)n;
+		c->stall_since_ms = 0;
 	}
 	for (;;) {
 		size_t take = 0, more = 0;
@@ -274,8 +277,10 @@ static int feed(struct server *s, struct client *c)
 
 		if (overflowed)
 			break;
-		if (take == 0)
+		if (take == 0) {
+			c->stall_since_ms = 0;
 			return 0;
+		}
 #ifdef MSG_MORE
 		n = send(c->fd, s->chunk, take, MSG_NOSIGNAL | (more ? MSG_MORE : 0));
 #else
@@ -285,6 +290,7 @@ static int feed(struct server *s, struct client *c)
 		if (n <= 0)
 			goto blocked;
 		c->at += (uint64_t)n;
+		c->stall_since_ms = 0;
 		atomic_fetch_add(&s->sent, (uint64_t)n);
 		if ((size_t)n < take)
 			return 1;
@@ -293,8 +299,18 @@ static int feed(struct server *s, struct client *c)
 	drop(s, c);
 	return 0;
 blocked:
-	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+		if (!c->stall_since_ms) {
+			c->stall_since_ms = now ? now : 1;
+			return 1;
+		}
+		if (now >= c->stall_since_ms && now - c->stall_since_ms >= CLIENT_STALL_TIMEOUT_MS) {
+			atomic_fetch_add(&s->dropped, 1);
+			drop(s, c);
+			return 0;
+		}
 		return 1;
+	}
 	drop(s, c);
 	return 0;
 }
@@ -348,7 +364,7 @@ static void *serve(void *arg)
 
 			if (c->fd < 0)
 				continue;
-			int want_out = feed(s, c);
+			int want_out = feed(s, c, now_t);
 			if (c->fd < 0)
 				continue;
 			fds[n++] = (struct pollfd){ .fd = c->fd, .events = (short)(POLLIN | (want_out ? POLLOUT : 0)) };

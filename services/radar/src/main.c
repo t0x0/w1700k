@@ -95,6 +95,7 @@ struct app_ctx {
 
 	pthread_t http_thr;
 	int http_started;
+	int state_owned;
 	pthread_t dsp_thr;
 	int dsp_started;
 	atomic_int dsp_stop;
@@ -555,7 +556,7 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 	struct radar_config cfg;
 	struct radar_stats st;
 	struct aoa_cal aoa_cal;
-	char state_s[32], err_s[256], err_esc[280];
+	char state_s[32], err_s[256], err_esc[241];
 
 	if (!f)
 		return 0;
@@ -581,7 +582,7 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 	int band = (cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G;
 	const struct aoa_band_cal *bc = &aoa_cal.band[band];
 	int n = snprintf(buf, cap,
-			 "{\"state\":\"%.31s\",\"error\":\"%.240s\",\"clients\":%d,"
+			 "{\"state\":\"%.31s\",\"error\":\"%s\",\"clients\":%d,"
 			 "\"config\":{\"band\":%d,\"channel\":%d,\"freq_mhz\":%.1f,"
 			 "\"dual_rx\":%s,\"csi_mode\":%d,\"sense_mode\":%d,\"doppler_span_hz\":%.1f,"
 			 "\"sensitivity\":%.2f,\"gain_auto\":%s,\"lna\":%d,\"lpf\":%d,"
@@ -613,123 +614,313 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 	return (n > 0 && (size_t)n < cap) ? n : 0;
 }
 
-static int json_get_int(const char *s, const char *key, int *out)
+static const char *json_skip_ws(const char *p)
 {
-	char pat[64];
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	return p;
+}
 
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
+static int json_parse_string(const char **pp, char *out, size_t cap)
+{
+	const char *p = *pp;
 
-	if (!p)
-		return 0;
-	p = strchr(p + strlen(pat), ':');
-	if (!p)
+	if (*p != '"')
 		return 0;
 	p++;
-	while (*p && isspace((unsigned char)*p))
-		p++;
-	if (!strncmp(p, "true", 4)) {
-		*out = 1;
-		return 1;
-	}
-	if (!strncmp(p, "false", 5)) {
-		*out = 0;
-		return 1;
-	}
-	char *end = NULL;
-	long v = strtol(p, &end, 10);
+	size_t i = 0;
 
-	if (end == p)
+	while (*p && *p != '"') {
+		if (*p == '\\') {
+			p++;
+			if (!*p)
+				return 0;
+			char ch;
+
+			switch (*p) {
+			case '"': ch = '"'; break;
+			case '\\': ch = '\\'; break;
+			case '/': ch = '/'; break;
+			case 'b': ch = '\b'; break;
+			case 'f': ch = '\f'; break;
+			case 'n': ch = '\n'; break;
+			case 'r': ch = '\r'; break;
+			case 't': ch = '\t'; break;
+			default: return 0;
+			}
+			if (i + 1 >= cap)
+				return 0;
+			out[i++] = ch;
+			p++;
+			continue;
+		}
+		if ((unsigned char)*p < 0x20 || i + 1 >= cap)
+			return 0;
+		out[i++] = *p++;
+	}
+	if (*p != '"')
 		return 0;
-	*out = (int)v;
+	out[i] = '\0';
+	*pp = p + 1;
 	return 1;
 }
 
-static int json_get_double(const char *s, const char *key, double *out)
+static int json_parse_bool(const char **pp, int *out)
 {
-	char pat[64];
+	const char *p = *pp;
 
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
+	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4]) && p[4] != '_') {
+		*out = 1;
+		*pp = p + 4;
+		return 1;
+	}
+	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5]) && p[5] != '_') {
+		*out = 0;
+		*pp = p + 5;
+		return 1;
+	}
+	return 0;
+}
 
-	if (!p)
+static int json_parse_int(const char **pp, int *out)
+{
+	const char *p = *pp;
+
+	if (*p != '-' && !isdigit((unsigned char)*p))
 		return 0;
-	p = strchr(p + strlen(pat), ':');
-	if (!p)
+	errno = 0;
+	char *end = NULL;
+	long v = strtol(p, &end, 10);
+
+	if (end == p || errno == ERANGE || v < -2147483647L || v > 2147483647L)
 		return 0;
-	p++;
-	while (*p && isspace((unsigned char)*p))
-		p++;
+	if (*end == '.' || *end == 'e' || *end == 'E' || isalnum((unsigned char)*end) || *end == '_')
+		return 0;
+	*out = (int)v;
+	*pp = end;
+	return 1;
+}
+
+static int json_parse_double(const char **pp, double *out)
+{
+	const char *p = *pp;
+
+	if (*p != '-' && !isdigit((unsigned char)*p))
+		return 0;
+	errno = 0;
 	char *end = NULL;
 	double v = strtod(p, &end);
 
-	if (end == p)
+	if (end == p || errno == ERANGE || !isfinite(v))
+		return 0;
+	if (isalnum((unsigned char)*end) || *end == '_' || *end == '.')
 		return 0;
 	*out = v;
+	*pp = end;
 	return 1;
+}
+
+static int json_parse_flag(const char **pp, int *out)
+{
+	int bv = 0, iv = 0;
+
+	if (json_parse_bool(pp, &bv)) {
+		*out = bv ? 1 : 0;
+		return 1;
+	}
+	if (json_parse_int(pp, &iv) && (iv == 0 || iv == 1)) {
+		*out = iv;
+		return 1;
+	}
+	return 0;
 }
 
 static int http_on_control(void *ctx, const char *body, char *err, size_t err_cap)
 {
 	struct app_ctx *app = ctx;
-	int iv;
-	double dv;
+	int has_band = 0, req_band = 0;
+	int has_ch = 0, req_ch = 0;
+	int has_csi = 0, req_csi = 0;
+	int has_sense = 0, req_sense = 0;
+	int has_span = 0;
+	double req_span = 0.0;
+	int has_sens = 0;
+	double req_sens = 0.0;
+	int has_target = 0, req_target = 0;
+	int has_gain_auto = 0, req_gain_auto = 0;
+	int has_lna = 0, req_lna = 0;
+	int has_lpf = 0, req_lpf = 0;
+	int req_reset = 0;
+
+	const char *p = json_skip_ws(body ? body : "");
+
+	if (*p != '{') {
+		snprintf(err, err_cap, "invalid JSON object");
+		return -1;
+	}
+	p = json_skip_ws(p + 1);
+	if (*p != '}') {
+		for (;;) {
+			char key[32];
+			int iv = 0;
+			double dv = 0.0;
+
+			if (!json_parse_string(&p, key, sizeof(key))) {
+				snprintf(err, err_cap, "invalid JSON key");
+				return -1;
+			}
+			p = json_skip_ws(p);
+			if (*p != ':') {
+				snprintf(err, err_cap, "expected ':'");
+				return -1;
+			}
+			p = json_skip_ws(p + 1);
+
+			if (!strcmp(key, "band")) {
+				if (!json_parse_int(&p, &iv) || iv < 0 || iv > 2) {
+					snprintf(err, err_cap, "band must be 0, 1, or 2");
+					return -1;
+				}
+				has_band = 1;
+				req_band = iv;
+			} else if (!strcmp(key, "channel")) {
+				if (!json_parse_int(&p, &iv)) {
+					snprintf(err, err_cap, "channel must be an integer");
+					return -1;
+				}
+				has_ch = 1;
+				req_ch = iv;
+			} else if (!strcmp(key, "csi_mode")) {
+				if (!json_parse_int(&p, &iv) || iv < 0 || iv > 2) {
+					snprintf(err, err_cap, "csi_mode must be 0, 1, or 2");
+					return -1;
+				}
+				has_csi = 1;
+				req_csi = iv;
+			} else if (!strcmp(key, "sense_mode")) {
+				if (!json_parse_int(&p, &iv) || (iv != RADAR_MODE_DETAIL && iv != RADAR_MODE_RANGE)) {
+					snprintf(err, err_cap, "sense_mode must be 0 (detail) or 1 (range)");
+					return -1;
+				}
+				has_sense = 1;
+				req_sense = iv;
+			} else if (!strcmp(key, "doppler_span_hz")) {
+				if (!json_parse_double(&p, &dv) || dv < 5.0 || dv > 100.0) {
+					snprintf(err, err_cap, "doppler_span_hz must be between 5 and 100");
+					return -1;
+				}
+				has_span = 1;
+				req_span = dv;
+			} else if (!strcmp(key, "sensitivity")) {
+				if (!json_parse_double(&p, &dv) || dv < 0.25 || dv > 4.0) {
+					snprintf(err, err_cap, "sensitivity must be between 0.25 and 4.0");
+					return -1;
+				}
+				has_sens = 1;
+				req_sens = dv;
+			} else if (!strcmp(key, "target_source_id")) {
+				if (!json_parse_int(&p, &iv) || iv < -1) {
+					snprintf(err, err_cap, "target_source_id must be >= -1");
+					return -1;
+				}
+				has_target = 1;
+				req_target = iv;
+			} else if (!strcmp(key, "gain_auto")) {
+				if (!json_parse_flag(&p, &iv)) {
+					snprintf(err, err_cap, "gain_auto must be boolean or 0/1");
+					return -1;
+				}
+				has_gain_auto = 1;
+				req_gain_auto = iv;
+			} else if (!strcmp(key, "lna")) {
+				if (!json_parse_int(&p, &iv) || iv < 0 || iv > 4) {
+					snprintf(err, err_cap, "lna must be between 0 and 4");
+					return -1;
+				}
+				has_lna = 1;
+				req_lna = iv;
+			} else if (!strcmp(key, "lpf")) {
+				if (!json_parse_int(&p, &iv) || iv < 0 || iv > 9) {
+					snprintf(err, err_cap, "lpf must be between 0 and 9");
+					return -1;
+				}
+				has_lpf = 1;
+				req_lpf = iv;
+			} else if (!strcmp(key, "reset")) {
+				if (!json_parse_flag(&p, &iv)) {
+					snprintf(err, err_cap, "reset must be boolean or 0/1");
+					return -1;
+				}
+				if (iv)
+					req_reset = 1;
+			} else {
+				snprintf(err, err_cap, "unknown control key: %s", key);
+				return -1;
+			}
+
+			p = json_skip_ws(p);
+			if (*p == ',') {
+				p = json_skip_ws(p + 1);
+				continue;
+			}
+			if (*p == '}')
+				break;
+			snprintf(err, err_cap, "malformed JSON object");
+			return -1;
+		}
+	}
+	p = json_skip_ws(p + 1);
+	if (*p != '\0') {
+		snprintf(err, err_cap, "trailing data after JSON object");
+		return -1;
+	}
 
 	pthread_mutex_lock(&app->lock);
 	struct radar_config nc = app->cfg;
-	int band_changed = 0, ch_changed = 0, gain_changed = 0, reset_dopp = 0;
+	int band_changed = 0, ch_changed = 0, gain_changed = 0, reset_dopp = req_reset;
 
-	if (json_get_int(body, "band", &iv)) {
-		if (iv < 0 || iv > 2) {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(err, err_cap, "band must be 0, 1, or 2");
-			return -1;
-		}
-		if (iv != nc.band) {
-			nc.band = iv;
-			nc.channel = radar_default_channel(iv);
-			band_changed = 1;
-			reset_dopp = 1;
-		}
+	if (has_band && req_band != nc.band) {
+		nc.band = req_band;
+		nc.channel = radar_default_channel(req_band);
+		band_changed = 1;
+		reset_dopp = 1;
 	}
-	if (json_get_int(body, "channel", &iv)) {
-		if (!is_valid_channel(nc.band, iv)) {
+	if (has_ch) {
+		if (!is_valid_channel(nc.band, req_ch)) {
 			pthread_mutex_unlock(&app->lock);
-			snprintf(err, err_cap, "invalid channel %d for band %d", iv, nc.band);
+			snprintf(err, err_cap, "invalid channel %d for band %d", req_ch, nc.band);
 			return -1;
 		}
-		if (iv != nc.channel) {
-			nc.channel = iv;
+		if (req_ch != nc.channel) {
+			nc.channel = req_ch;
 			ch_changed = 1;
 			reset_dopp = 1;
 		}
 	}
 	nc.freq_mhz = radar_channel_freq_mhz(nc.band, nc.channel);
 
-	if (json_get_int(body, "csi_mode", &iv) && iv >= 0 && iv <= 2)
-		nc.csi_mode = iv;
-	if (json_get_int(body, "sense_mode", &iv) && (iv == RADAR_MODE_DETAIL || iv == RADAR_MODE_RANGE))
-		nc.sense_mode = iv;
-	if (json_get_double(body, "doppler_span_hz", &dv) && dv >= 5.0 && dv <= 100.0)
-		nc.doppler_span_hz = (float)dv;
-	if (json_get_double(body, "sensitivity", &dv) && dv >= 0.25 && dv <= 4.0)
-		nc.sensitivity = (float)dv;
-	if (json_get_int(body, "target_source_id", &iv))
-		nc.target_source_id = iv;
-	if (json_get_int(body, "gain_auto", &iv)) {
-		nc.gain_auto = iv ? 1 : 0;
+	if (has_csi)
+		nc.csi_mode = req_csi;
+	if (has_sense)
+		nc.sense_mode = req_sense;
+	if (has_span)
+		nc.doppler_span_hz = (float)req_span;
+	if (has_sens)
+		nc.sensitivity = (float)req_sens;
+	if (has_target)
+		nc.target_source_id = req_target;
+	if (has_gain_auto) {
+		nc.gain_auto = req_gain_auto;
 		gain_changed = 1;
 	}
-	if (json_get_int(body, "lna", &iv) && iv >= 0 && iv <= 4) {
-		nc.lna = iv;
+	if (has_lna) {
+		nc.lna = req_lna;
 		gain_changed = 1;
 	}
-	if (json_get_int(body, "lpf", &iv) && iv >= 0 && iv <= 9) {
-		nc.lpf = iv;
+	if (has_lpf) {
+		nc.lpf = req_lpf;
 		gain_changed = 1;
 	}
-	if (json_get_int(body, "reset", &iv) && iv)
-		reset_dopp = 1;
 
 	app->cfg = nc;
 	if (band_changed)
@@ -782,62 +973,146 @@ static int http_on_aoa(void *ctx, const char *method, const char *body, char *re
 	int req_band = -1, src_id = -1;
 	double new_d_mm = 0.0, cal_phi_rad = 0.0;
 
-	if (json_get_int(body, "band", &iv)) {
-		if (iv < 0 || iv >= AOA_BAND_COUNT) {
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or 2\"}\n");
+	const char *bp = json_skip_ws(body ? body : "");
+
+	if (*bp == '\0') {
+		do_cal = 1;
+	} else {
+		if (*bp != '{') {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON object\"}\n");
 			return 400;
 		}
-		req_band = iv;
-	}
-	if (json_get_int(body, "reset", &iv)) {
-		any_key = 1;
-		if (iv)
-			do_reset = 1;
-	}
-	if (json_get_int(body, "reset_spacing", &iv)) {
-		any_key = 1;
-		if (iv)
-			reset_sp = 1;
-	}
-	if (json_get_double(body, "d_mm", &dv)) {
-		any_key = 1;
-		has_d = 1;
-		new_d_mm = dv;
-	}
-	if (json_get_double(body, "phase_rad", &dv)) {
-		any_key = 1;
-		has_ph = 1;
-		cal_phi_rad = dv;
-	} else if (json_get_double(body, "phase_deg", &dv)) {
-		any_key = 1;
-		has_ph = 1;
-		cal_phi_rad = dv * (M_PI / 180.0);
-	}
-	if (json_get_int(body, "source_id", &iv)) {
-		any_key = 1;
-		has_src = 1;
-		src_id = iv;
-	}
-	if (json_get_int(body, "calibrate", &iv)) {
-		any_key = 1;
-		if (iv)
+		bp = json_skip_ws(bp + 1);
+		if (*bp != '}') {
+			for (;;) {
+				char key[32];
+
+				if (!json_parse_string(&bp, key, sizeof(key))) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON key\"}\n");
+					return 400;
+				}
+				bp = json_skip_ws(bp);
+				if (*bp != ':') {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected ':'\"}\n");
+					return 400;
+				}
+				bp = json_skip_ws(bp + 1);
+
+				if (!strcmp(key, "band")) {
+					if (!json_parse_int(&bp, &iv) || iv < 0 || iv >= AOA_BAND_COUNT) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band must be 0, 1, or 2\"}\n");
+						return 400;
+					}
+					req_band = iv;
+				} else if (!strcmp(key, "reset")) {
+					if (!json_parse_flag(&bp, &iv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"reset must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (iv)
+						do_reset = 1;
+				} else if (!strcmp(key, "reset_spacing")) {
+					if (!json_parse_flag(&bp, &iv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"reset_spacing must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (iv)
+						reset_sp = 1;
+				} else if (!strcmp(key, "d_mm")) {
+					if (!json_parse_double(&bp, &dv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"d_mm must be a finite number\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_d = 1;
+					new_d_mm = dv;
+				} else if (!strcmp(key, "phase_rad")) {
+					if (!json_parse_double(&bp, &dv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"phase_rad must be a finite number\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_ph = 1;
+					cal_phi_rad = dv;
+				} else if (!strcmp(key, "phase_deg")) {
+					if (!json_parse_double(&bp, &dv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"phase_deg must be a finite number\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_ph = 1;
+					cal_phi_rad = dv * (M_PI / 180.0);
+				} else if (!strcmp(key, "source_id")) {
+					if (!json_parse_int(&bp, &iv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"source_id must be an integer\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_src = 1;
+					src_id = iv;
+				} else if (!strcmp(key, "calibrate")) {
+					if (!json_parse_flag(&bp, &iv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"calibrate must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (iv)
+						do_cal = 1;
+				} else if (!strcmp(key, "boresight")) {
+					if (!json_parse_flag(&bp, &iv)) {
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"boresight must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (iv)
+						do_cal = 1;
+				} else {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown aoa key\"}\n");
+					return 400;
+				}
+
+				bp = json_skip_ws(bp);
+				if (*bp == ',') {
+					bp = json_skip_ws(bp + 1);
+					continue;
+				}
+				if (*bp == '}')
+					break;
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+				return 400;
+			}
+		}
+		bp = json_skip_ws(bp + 1);
+		if (*bp != '\0') {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"trailing data after JSON object\"}\n");
+			return 400;
+		}
+		if (has_src && !has_ph)
 			do_cal = 1;
-	}
-	if (json_get_int(body, "boresight", &iv)) {
-		any_key = 1;
-		if (iv)
+		if (!any_key) {
+			if (req_band >= 0) {
+				snprintf(resp, resp_cap,
+					 "{\"ok\":false,\"error\":\"specify calibrate, phase_deg/phase_rad, d_mm, or reset\"}\n");
+				return 400;
+			}
 			do_cal = 1;
+		}
 	}
-	if (has_src && !has_ph)
-		do_cal = 1;
-	if (!any_key)
-		do_cal = 1;
 
 	pthread_mutex_lock(&app->lock);
 	struct aoa_cal cal = app->aoa_cal;
 	struct radar_config cfg = app->cfg;
-	int band = (req_band >= 0) ? req_band
-				   : ((cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G);
+	int active_band = (cfg.band >= 0 && cfg.band < AOA_BAND_COUNT) ? cfg.band : AOA_BAND_5G;
+	int band = (req_band >= 0) ? req_band : active_band;
+
+	if (do_cal && !has_ph && req_band >= 0 && req_band != active_band) {
+		pthread_mutex_unlock(&app->lock);
+		snprintf(resp, resp_cap,
+			 "{\"ok\":false,\"error\":\"cannot live-calibrate inactive band\"}\n");
+		return 400;
+	}
 
 	if (do_reset)
 		aoa_cal_reset_band(&cal, band, reset_sp);
@@ -902,6 +1177,121 @@ static void write_atomic_str(const char *path, const char *data, size_t len)
 		unlink(tmp);
 }
 
+static int state_owned_by_other(const char *path, const char *self_session, char *owner, size_t owner_cap)
+{
+	if (owner && owner_cap > 0)
+		owner[0] = '\0';
+	if (!path || !*path)
+		return 0;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	if (n == 0)
+		return 0;
+
+	char sess[32] = "", fboot[64] = "";
+	int pid = 0;
+	int have_sess = 0, have_boot = 0, have_pid = 0;
+	const char *p = json_skip_ws(buf);
+
+	if (*p != '{')
+		return 0;
+	p++;
+	int depth = 1;
+
+	while (*p && depth > 0) {
+		p = json_skip_ws(p);
+		if (*p == '{' || *p == '[') {
+			depth++;
+			p++;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			depth--;
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			char key[32];
+			const char *ks = p;
+
+			if (depth == 1 && json_parse_string(&p, key, sizeof(key))) {
+				const char *q = json_skip_ws(p);
+
+				if (*q == ':') {
+					q = json_skip_ws(q + 1);
+					if (!strcmp(key, "session") && json_parse_string(&q, sess, sizeof(sess))) {
+						have_sess = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "boot_id") && json_parse_string(&q, fboot, sizeof(fboot))) {
+						have_boot = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "pid") && json_parse_int(&q, &pid)) {
+						have_pid = 1;
+						p = q;
+						continue;
+					}
+				}
+			} else {
+				p = ks + 1;
+				while (*p && *p != '"') {
+					if (*p == '\\' && p[1])
+						p += 2;
+					else
+						p++;
+				}
+				if (*p == '"')
+					p++;
+			}
+			continue;
+		}
+		p++;
+	}
+	if (!have_sess || !sess[0] || !strcmp(sess, self_session))
+		return 0;
+	if (have_boot && fboot[0]) {
+		char cur_boot[64] = "";
+		FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+		if (bf) {
+			if (fscanf(bf, "%63s", cur_boot) != 1)
+				cur_boot[0] = '\0';
+			fclose(bf);
+		}
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+	if (have_pid && pid > 0) {
+		if (pid == (int)getpid())
+			return 0;
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism",
+	};
+
+	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+		if (!strcmp(sess, busy_sessions[i])) {
+			if (owner && owner_cap > 0)
+				snprintf(owner, owner_cap, "%s", sess);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static void write_status_file(struct app_ctx *app)
 {
 	if (app->o.status_path && *app->o.status_path) {
@@ -915,17 +1305,24 @@ static void write_status_file(struct app_ctx *app)
 			free(jbuf);
 		}
 	}
-	if (app->o.state_path && *app->o.state_path && !app->o.demo) {
+	if (app->state_owned && app->o.state_path && *app->o.state_path && !app->o.demo) {
 		struct radar_config cfg;
+		char boot[64] = "";
+		FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
 
+		if (bf) {
+			if (fscanf(bf, "%63s", boot) != 1)
+				boot[0] = '\0';
+			fclose(bf);
+		}
 		pthread_mutex_lock(&app->lock);
 		cfg = app->cfg;
 		pthread_mutex_unlock(&app->lock);
 		char sbuf[512];
 		int n = snprintf(sbuf, sizeof(sbuf),
-				 "{\"session\":\"radar\",\"owner\":\"w1700k-radar\",\"pid\":%ld,"
+				 "{\"boot_id\":\"%s\",\"session\":\"radar\",\"owner\":\"w1700k-radar\",\"pid\":%ld,"
 				 "\"port\":%d,\"band\":%d,\"channel\":%d,\"lo_hz\":%llu,\"dual_rx\":%s}\n",
-				 (long)getpid(), app->o.port, cfg.band, cfg.channel,
+				 boot, (long)getpid(), radar_http_bound_port(app->http), cfg.band, cfg.channel,
 				 (unsigned long long)llround(cfg.freq_mhz * 1e6),
 				 cfg.dual_rx ? "true" : "false");
 
@@ -1105,10 +1502,18 @@ static int run_replay(struct app_ctx *app)
 			break;
 		for (size_t i = 0; i < got; i++) {
 			if (dual) {
-				buf0[i] = raw[4 * i] + I * raw[4 * i + 1];
-				buf1[i] = raw[4 * i + 2] + I * raw[4 * i + 3];
+				float r0 = isfinite(raw[4 * i]) ? raw[4 * i] : 0.0f;
+				float i0 = isfinite(raw[4 * i + 1]) ? raw[4 * i + 1] : 0.0f;
+				float r1 = isfinite(raw[4 * i + 2]) ? raw[4 * i + 2] : 0.0f;
+				float i1 = isfinite(raw[4 * i + 3]) ? raw[4 * i + 3] : 0.0f;
+
+				buf0[i] = r0 + I * i0;
+				buf1[i] = r1 + I * i1;
 			} else {
-				buf0[i] = raw[2 * i] + I * raw[2 * i + 1];
+				float r0 = isfinite(raw[2 * i]) ? raw[2 * i] : 0.0f;
+				float i0 = isfinite(raw[2 * i + 1]) ? raw[2 * i + 1] : 0.0f;
+
+				buf0[i] = r0 + I * i0;
 			}
 		}
 		double t_start = (double)total_samp / RADAR_OFDM_FS_HZ;
@@ -1169,6 +1574,19 @@ static int run_live_session(struct app_ctx *app)
 		return 1;
 	}
 
+	char foreign_owner[32] = "";
+
+	if (state_owned_by_other(app->o.state_path, "radar", foreign_owner, sizeof(foreign_owner))) {
+		free(eeprom);
+		free(live_f);
+		pthread_mutex_lock(&app->lock);
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		snprintf(app->error_str, sizeof(app->error_str), "radio busy: owned by %s", foreign_owner);
+		pthread_mutex_unlock(&app->lock);
+		write_status_file(app);
+		return 1;
+	}
+
 	pthread_mutex_lock(&app->lock);
 	struct radar_config cfg = app->cfg;
 
@@ -1186,6 +1604,7 @@ static int run_live_session(struct app_ctx *app)
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "firmware load failed");
 		pthread_mutex_unlock(&app->lock);
+		write_status_file(app);
 		return 1;
 	}
 	if (read_eeprom(app->o.eeprom, eeprom) != 0) {
@@ -1195,6 +1614,7 @@ static int run_live_session(struct app_ctx *app)
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "cannot read EEPROM %s", app->o.eeprom);
 		pthread_mutex_unlock(&app->lock);
+		write_status_file(app);
 		return 1;
 	}
 	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
@@ -1204,6 +1624,7 @@ static int run_live_session(struct app_ctx *app)
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "acquire host: %s", strerror(errno));
 		pthread_mutex_unlock(&app->lock);
+		write_status_file(app);
 		return 1;
 	}
 	if (radio_bring_up_multiband(&io, &cfg, eeprom, &err) != 0 || dev_map(d) != 0) {
@@ -1213,13 +1634,19 @@ static int run_live_session(struct app_ctx *app)
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "bringup failed");
 		pthread_mutex_unlock(&app->lock);
+		write_status_file(app);
 		return 1;
 	}
 	free(eeprom);
 
 	app->csi = radar_csi_new(cfg.dual_rx, RADAR_RAW_FS_HZ, on_csi_obs, app);
 	if (!app->csi) {
+		dev_unmap(d);
 		free(live_f);
+		pthread_mutex_lock(&app->lock);
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		snprintf(app->error_str, sizeof(app->error_str), "out of memory for CSI engine");
+		pthread_mutex_unlock(&app->lock);
 		return 1;
 	}
 
@@ -1227,19 +1654,40 @@ static int run_live_session(struct app_ctx *app)
 		say("stream_start failed: %s", err.text);
 		radar_csi_free(app->csi);
 		app->csi = NULL;
+		dev_unmap(d);
 		free(live_f);
+		pthread_mutex_lock(&app->lock);
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "stream_start failed");
+		pthread_mutex_unlock(&app->lock);
 		return 1;
 	}
 	streaming = 1;
 	usleep(30000);
 	app->start_seq = ring_completed(d);
-	start_dsp_thread(app);
+	if (start_dsp_thread(app) != 0) {
+		say("cannot start DSP thread");
+		stream_stop(d, &io, stream_req);
+		radar_csi_free(app->csi);
+		app->csi = NULL;
+		dev_unmap(d);
+		free(live_f);
+		pthread_mutex_lock(&app->lock);
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		snprintf(app->error_str, sizeof(app->error_str), "cannot start DSP thread");
+		pthread_mutex_unlock(&app->lock);
+		return 1;
+	}
+
+	int session_rc = 0;
 
 	pthread_mutex_lock(&app->lock);
 	snprintf(app->state_str, sizeof(app->state_str), "running");
 	app->stats.eff_lna = cfg.gain_auto ? gain_ladder[0][0] : cfg.lna;
 	app->stats.eff_lpf = cfg.gain_auto ? gain_ladder[0][1] : cfg.lpf;
+	app->state_owned = 1;
 	pthread_mutex_unlock(&app->lock);
+	write_status_file(app);
 
 	double dt_slice = (cfg.dual_rx ? 1024.0 : 2048.0) / RADAR_RAW_FS_HZ;
 	double next_tick = mono_s();
@@ -1280,49 +1728,98 @@ static int run_live_session(struct app_ctx *app)
 			uint32_t nb = (uint32_t)ncfg.band;
 			uint64_t lo = (uint64_t)llround(ncfg.freq_mhz * 1e6);
 
-			radio_cmd(&io, "select", RADIO_OP_SELECT, nb, 0, 0, 0, 10000, &err);
-			radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, nb, (uint32_t)lo, (uint32_t)(lo >> 32), NULL, &err);
+			if (radio_cmd(&io, "select", RADIO_OP_SELECT, nb, 0, 0, 0, 10000, &err) != 0 ||
+			    radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, nb, (uint32_t)lo, (uint32_t)(lo >> 32), NULL, &err) < 0) {
+				say("band %u select/tune failed: %s", nb, err.text);
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "band switch failed");
+				pthread_mutex_unlock(&app->lock);
+				write_status_file(app);
+				session_rc = 1;
+				break;
+			}
 			app->gain_rung = 0;
 			int lna = ncfg.gain_auto ? gain_ladder[0][0] : ncfg.lna;
 			int lpf = ncfg.gain_auto ? gain_ladder[0][1] : ncfg.lpf;
+			int gain_ok = (radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, nb, (uint32_t)lna, (uint32_t)lpf, NULL, &err) == 0);
 
-			radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, nb, (uint32_t)lna, (uint32_t)lpf, NULL, &err);
+			if (!gain_ok)
+				say("band %u gain %d,%d failed: %s", nb, lna, lpf, err.text);
 			radar_csi_reset(app->csi);
 			radar_doppler_reset(app->dopp);
-			if (stream_start(d, &io, ncfg.dual_rx, &stream_req, &err) != 0)
+			if (stream_start(d, &io, ncfg.dual_rx, &stream_req, &err) != 0) {
+				say("band switch stream_start failed: %s", err.text);
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "band switch stream_start failed");
+				pthread_mutex_unlock(&app->lock);
+				write_status_file(app);
+				session_rc = 1;
 				break;
+			}
 			streaming = 1;
 			usleep(30000);
 			app->start_seq = ring_completed(d);
-			start_dsp_thread(app);
-			pthread_mutex_lock(&app->lock);
-			app->stats.eff_lna = lna;
-			app->stats.eff_lpf = lpf;
-			pthread_mutex_unlock(&app->lock);
+			if (start_dsp_thread(app) != 0) {
+				say("band switch DSP thread failed");
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "cannot start DSP thread");
+				pthread_mutex_unlock(&app->lock);
+				write_status_file(app);
+				session_rc = 1;
+				break;
+			}
+			if (gain_ok) {
+				pthread_mutex_lock(&app->lock);
+				app->stats.eff_lna = lna;
+				app->stats.eff_lpf = lpf;
+				pthread_mutex_unlock(&app->lock);
+			}
 			cfg = ncfg;
 			continue;
 		}
 		if (do_tune) {
 			uint64_t lo = (uint64_t)llround(ncfg.freq_mhz * 1e6);
 
-			radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)ncfg.band,
-				 (uint32_t)lo, (uint32_t)(lo >> 32), NULL, &err);
-			atomic_store_explicit(&app->dsp_reset_csi, 1, memory_order_release);
-			radar_doppler_reset(app->dopp);
-			cfg = ncfg;
+			if (radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)ncfg.band,
+				     (uint32_t)lo, (uint32_t)(lo >> 32), NULL, &err) < 0) {
+				say("retune ch %d failed: %s", ncfg.channel, err.text);
+				pthread_mutex_lock(&app->lock);
+				if (!app->pending_retune && !app->pending_band_switch) {
+					app->cfg.channel = cfg.channel;
+					app->cfg.freq_mhz = cfg.freq_mhz;
+				}
+				pthread_mutex_unlock(&app->lock);
+			} else {
+				atomic_store_explicit(&app->dsp_reset_csi, 1, memory_order_release);
+				radar_doppler_reset(app->dopp);
+				cfg = ncfg;
+			}
 		}
 		if (do_gain) {
 			int lna = ncfg.gain_auto ? gain_ladder[app->gain_rung][0] : ncfg.lna;
 			int lpf = ncfg.gain_auto ? gain_ladder[app->gain_rung][1] : ncfg.lpf;
 
-			radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)ncfg.band,
-				 (uint32_t)lna, (uint32_t)lpf, NULL, &err);
-			atomic_store_explicit(&app->dsp_reset_csi, 1, memory_order_release);
-			pthread_mutex_lock(&app->lock);
-			app->stats.eff_lna = lna;
-			app->stats.eff_lpf = lpf;
-			pthread_mutex_unlock(&app->lock);
-			cfg = ncfg;
+			if (radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)ncfg.band,
+				     (uint32_t)lna, (uint32_t)lpf, NULL, &err) == 0) {
+				atomic_store_explicit(&app->dsp_reset_csi, 1, memory_order_release);
+				pthread_mutex_lock(&app->lock);
+				app->stats.eff_lna = lna;
+				app->stats.eff_lpf = lpf;
+				pthread_mutex_unlock(&app->lock);
+				cfg = ncfg;
+			} else {
+				say("gain %d,%d failed: %s", lna, lpf, err.text);
+				pthread_mutex_lock(&app->lock);
+				if (!app->pending_gain) {
+					app->cfg.gain_auto = cfg.gain_auto;
+					app->cfg.lna = cfg.lna;
+					app->cfg.lpf = cfg.lpf;
+				}
+				pthread_mutex_unlock(&app->lock);
+			}
 		}
 
 		/* Compute 10 Hz radar frame at the DSP thread's current processed stream clock
@@ -1356,15 +1853,18 @@ static int run_live_session(struct app_ctx *app)
 				quiet_ticks = 0;
 			}
 			if (nr != app->gain_rung) {
-				app->gain_rung = nr;
 				int lna = gain_ladder[nr][0], lpf = gain_ladder[nr][1];
 
-				radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cfg.band,
-					 (uint32_t)lna, (uint32_t)lpf, NULL, &err);
-				atomic_store_explicit(&app->dsp_reset_csi, 1, memory_order_release);
-				radar_doppler_reset(app->dopp);
-				eff_lna = lna;
-				eff_lpf = lpf;
+				if (radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cfg.band,
+					     (uint32_t)lna, (uint32_t)lpf, NULL, &err) == 0) {
+					app->gain_rung = nr;
+					atomic_store_explicit(&app->dsp_reset_csi, 1, memory_order_release);
+					radar_doppler_reset(app->dopp);
+					eff_lna = lna;
+					eff_lpf = lpf;
+				} else {
+					say("auto gain %d,%d failed: %s", lna, lpf, err.text);
+				}
 			}
 		}
 
@@ -1399,10 +1899,24 @@ static int run_live_session(struct app_ctx *app)
 	radar_csi_free(app->csi);
 	app->csi = NULL;
 	dev_unmap(d);
-	return 0;
+	return session_rc;
 }
 
 /* ---- CLI Parsing & Main ----------------------------------------------------------------------- */
+
+static int parse_int_strict(const char *v, int lo, int hi, int *out)
+{
+	if (!v || !*v)
+		return -1;
+	errno = 0;
+	char *end = NULL;
+	long x = strtol(v, &end, 10);
+
+	if (end == v || *end != '\0' || errno == ERANGE || x < lo || x > hi)
+		return -1;
+	*out = (int)x;
+	return 0;
+}
 
 static int parse_args(int argc, char **argv, struct options *o)
 {
@@ -1415,9 +1929,9 @@ static int parse_args(int argc, char **argv, struct options *o)
 		} else if (!strcmp(a, "--listen") && v) {
 			o->listen = v; i++;
 		} else if (!strcmp(a, "--port") && v) {
-			int p = atoi(v);
+			int p = 0;
 
-			if (p < 0 || p > 65535) { say("invalid --port: %s", v); return -1; }
+			if (parse_int_strict(v, 0, 65535, &p) != 0) { say("invalid --port: %s", v); return -1; }
 			o->port = p; i++;
 		} else if (!strcmp(a, "--band") && v) {
 			if (!strcmp(v, "2g4") || !strcmp(v, "0")) o->cfg.band = 0;
@@ -1427,20 +1941,25 @@ static int parse_args(int argc, char **argv, struct options *o)
 			o->cfg.channel = radar_default_channel(o->cfg.band);
 			i++;
 		} else if (!strcmp(a, "--channel") && v) {
-			o->cfg.channel = atoi(v); i++;
+			int ch = 0;
+
+			if (parse_int_strict(v, 1, 233, &ch) != 0) { say("invalid --channel: %s", v); return -1; }
+			o->cfg.channel = ch; i++;
 		} else if (!strcmp(a, "--dual-rx")) {
 			o->cfg.dual_rx = 1;
 		} else if (!strcmp(a, "--single-rx")) {
 			o->cfg.dual_rx = 0;
 		} else if (!strcmp(a, "--doppler-span") && v) {
-			double sp = atof(v);
+			char *end = NULL;
+			double sp = strtod(v, &end);
 
-			if (!isfinite(sp) || sp < 5.0 || sp > 100.0) { say("invalid --doppler-span: %s", v); return -1; }
+			if (end == v || *end != '\0' || !isfinite(sp) || sp < 5.0 || sp > 100.0) { say("invalid --doppler-span: %s", v); return -1; }
 			o->cfg.doppler_span_hz = (float)sp; i++;
 		} else if (!strcmp(a, "--sensitivity") && v) {
-			double sens = atof(v);
+			char *end = NULL;
+			double sens = strtod(v, &end);
 
-			if (!isfinite(sens) || sens < 0.25 || sens > 4.0) { say("invalid --sensitivity: %s", v); return -1; }
+			if (end == v || *end != '\0' || !isfinite(sens) || sens < 0.25 || sens > 4.0) { say("invalid --sensitivity: %s", v); return -1; }
 			o->cfg.sensitivity = (float)sens; i++;
 		} else if (!strcmp(a, "--mode") && v) {
 			if (!strcmp(v, "detail") || !strcmp(v, "0")) o->cfg.sense_mode = RADAR_MODE_DETAIL;
@@ -1465,7 +1984,10 @@ static int parse_args(int argc, char **argv, struct options *o)
 			}
 			i++;
 		} else if (!strcmp(a, "--pump-cpu") && v) {
-			o->pump_cpu = atoi(v); i++;
+			int cpu = 0;
+
+			if (parse_int_strict(v, -1, 1024, &cpu) != 0) { say("invalid --pump-cpu: %s", v); return -1; }
+			o->pump_cpu = cpu; i++;
 		} else if (!strcmp(a, "--load") && v) {
 			o->load = v; i++;
 		} else if (!strcmp(a, "--eeprom") && v) {
@@ -1577,8 +2099,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	radar_http_set_aoa_cb(app->http, http_on_aoa);
-	if (pthread_create(&app->http_thr, NULL, http_thread_main, app) == 0)
-		app->http_started = 1;
+	if (pthread_create(&app->http_thr, NULL, http_thread_main, app) != 0) {
+		say("cannot start HTTP thread");
+		radar_http_free(app->http);
+		radar_doppler_free(app->dopp);
+		pthread_mutex_destroy(&app->lock);
+		free(app);
+		return 1;
+	}
+	app->http_started = 1;
 	say("listening on http://%s:%d/ (band=%d ch=%d %.1f MHz dual_rx=%d)",
 	    app->o.listen, radar_http_bound_port(app->http),
 	    app->cfg.band, app->cfg.channel, app->cfg.freq_mhz, app->cfg.dual_rx);
@@ -1601,9 +2130,9 @@ int main(int argc, char **argv)
 	g_stop = 1;
 	if (app->http_started)
 		pthread_join(app->http_thr, NULL);
-	if (app->o.status_path && *app->o.status_path)
+	if (rc == 0 && app->o.status_path && *app->o.status_path)
 		unlink(app->o.status_path);
-	if (app->o.state_path && *app->o.state_path && !app->o.demo)
+	if (app->state_owned && app->o.state_path && *app->o.state_path && !app->o.demo)
 		unlink(app->o.state_path);
 	radar_http_free(app->http);
 	radar_doppler_free(app->dopp);

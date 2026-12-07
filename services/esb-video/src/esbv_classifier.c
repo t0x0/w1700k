@@ -21,6 +21,11 @@
 #define MIN_VIDEOTX_PPS    12.0
 #define MAX_DEVICES        2048
 
+static inline double esbv_fin(double v)
+{
+	return isfinite(v) ? v : 0.0;
+}
+
 static const char hex_digits[] = "0123456789abcdef";
 
 static const char *const MODE_NAMES[4] = {
@@ -1142,7 +1147,8 @@ void esbv_stats_to_json(struct esbv_sbuf *b, const struct esbv_stats_snapshot *s
 		esbv_sbuf_printf(b, "%s{\"ts\":%lld,\"matched_pps\":%.1f,"
 				 "\"matched_kbps\":%.3f,\"filtered_pps\":%.1f}",
 				 i ? "," : "", (long long)pt->ts,
-				 pt->matched_pps, pt->matched_kbps, pt->filtered_pps);
+				 esbv_fin(pt->matched_pps), esbv_fin(pt->matched_kbps),
+				 esbv_fin(pt->filtered_pps));
 	}
 	esbv_sbuf_puts(b, "]}");
 }
@@ -1182,9 +1188,9 @@ void esbv_device_summary_to_json(struct esbv_sbuf *b, const struct esbv_device_s
 			 "\"large_payload_pct\":%.1f,\"no_ack_or_sb_pct\":%.1f,\"channels\":[",
 			 (unsigned long long)d->total_packets,
 			 (unsigned long long)d->total_bytes,
-			 d->packets_per_sec, d->bytes_per_sec, d->peak_pps,
-			 d->avg_payload_len, (unsigned)d->max_payload_len,
-			 d->large_payload_pct, d->no_ack_or_sb_pct);
+			 esbv_fin(d->packets_per_sec), esbv_fin(d->bytes_per_sec), esbv_fin(d->peak_pps),
+			 esbv_fin(d->avg_payload_len), (unsigned)d->max_payload_len,
+			 esbv_fin(d->large_payload_pct), esbv_fin(d->no_ack_or_sb_pct));
 	for (int i = 0; i < d->channel_count; i++)
 		esbv_sbuf_printf(b, "%s%d", i ? "," : "", d->channels[i]);
 	esbv_sbuf_puts(b, "],\"channel_counts\":{");
@@ -1199,8 +1205,8 @@ void esbv_device_summary_to_json(struct esbv_sbuf *b, const struct esbv_device_s
 			 "\"min_rssi\":%d,\"avg_rssi\":%.1f,\"max_rssi\":%d,"
 			 "\"avg_noise\":%.1f,\"avg_snr\":%.1f,\"mode_counts\":{",
 			 (unsigned)d->current_channel, d->current_freq_mhz,
-			 (int)d->min_rssi, d->avg_rssi, (int)d->max_rssi,
-			 d->avg_noise, d->avg_snr);
+			 (int)d->min_rssi, esbv_fin(d->avg_rssi), (int)d->max_rssi,
+			 esbv_fin(d->avg_noise), esbv_fin(d->avg_snr));
 	int first = 1;
 
 	for (int i = 0; i < 4; i++) {
@@ -1228,7 +1234,7 @@ void esbv_device_summary_to_json(struct esbv_sbuf *b, const struct esbv_device_s
 					 ",\"packet_count\":%llu,\"avg_rssi\":%.1f,"
 					 "\"min_rssi\":%d,\"max_rssi\":%d",
 					 (unsigned long long)pc->packet_count,
-					 pc->avg_rssi, (int)pc->min_rssi, (int)pc->max_rssi);
+					 esbv_fin(pc->avg_rssi), (int)pc->min_rssi, (int)pc->max_rssi);
 			if (pc->dir_type_count > 0) {
 				esbv_sbuf_puts(b, ",\"dir_types\":[");
 				for (int j = 0; j < pc->dir_type_count; j++) {

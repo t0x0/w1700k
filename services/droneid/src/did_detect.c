@@ -409,6 +409,13 @@ void did_detect_set_lo(struct did_detect *d, double lo_hz)
 	if (!d)
 		return;
 	did_detect_reset(d);
+	d->primed = 0;
+	d->dc_i = 0.0f;
+	d->dc_q = 0.0f;
+	memset(d->quarter, 0, sizeof(d->quarter));
+	memset(d->inv_quarter, 0, sizeof(d->inv_quarter));
+	atomic_store(&d->last_nb_sample, -1);
+	atomic_store(&d->last_wb_sample, -1);
 	d->cfg.lo_hz = lo_hz;
 }
 

@@ -456,6 +456,11 @@ int did_track_count(struct did_tracker *t)
 	return n;
 }
 
+static inline double did_fin(double v)
+{
+	return isfinite(v) ? v : 0.0;
+}
+
 static void sb_append_packet_fields(struct did_sb *sb, const struct did_packet *p, const struct did_rx_meta *m)
 {
 	did_sb_puts(sb, "\"serial\":");
@@ -478,19 +483,21 @@ static void sb_append_packet_fields(struct did_sb *sb, const struct did_packet *
 		      p->home_valid ? "true" : "false", p->uuid_valid ? "true" : "false",
 		      p->motor_on ? "true" : "false", p->in_air ? "true" : "false",
 		      p->gps_valid ? "true" : "false",
-		      p->lat_deg, p->lon_deg, p->alt_m, p->height_m,
-		      p->v_north_mps, p->v_east_mps, p->v_up_mps, p->yaw_deg,
+		      did_fin(p->lat_deg), did_fin(p->lon_deg), did_fin(p->alt_m), did_fin(p->height_m),
+		      did_fin(p->v_north_mps), did_fin(p->v_east_mps), did_fin(p->v_up_mps), did_fin(p->yaw_deg),
 		      (unsigned long long)p->gps_time_ms,
-		      p->app_lat_deg, p->app_lon_deg, p->home_lat_deg, p->home_lon_deg,
-		      m->center_hz / 1e6, m->cfo_hz, (double)m->rssi_dbfs, (double)m->noise_dbfs,
-		      (double)m->zc_snr_db, m->n_symbols, m->used_turbo ? "turbo" : "hard",
+		      did_fin(p->app_lat_deg), did_fin(p->app_lon_deg),
+		      did_fin(p->home_lat_deg), did_fin(p->home_lon_deg),
+		      did_fin(m->center_hz / 1e6), did_fin(m->cfo_hz),
+		      did_fin((double)m->rssi_dbfs), did_fin((double)m->noise_dbfs),
+		      did_fin((double)m->zc_snr_db), m->n_symbols, m->used_turbo ? "turbo" : "hard",
 		      m->turbo_iters, m->crc24a_ok ? "true" : "false", (unsigned long long)m->t_ns);
 	if (m->have_dbm)
 		did_sb_printf(sb, ",\"rssi_dbm\":%.1f,\"noise_dbm\":%.1f",
-			      (double)m->rssi_dbm, (double)m->noise_dbm);
+			      did_fin((double)m->rssi_dbm), did_fin((double)m->noise_dbm));
 	if (m->has_fix)
 		did_sb_printf(sb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
-			      m->fix.lat, m->fix.lon, m->fix.alt_m);
+			      did_fin(m->fix.lat), did_fin(m->fix.lon), did_fin(m->fix.alt_m));
 	if (p->uuid_len > 0) {
 		size_t ulen = p->uuid_len <= sizeof(p->uuid) ? p->uuid_len : sizeof(p->uuid);
 		int ascii = 1;
@@ -523,6 +530,11 @@ int did_packet_json(const struct did_packet *p, const struct did_rx_meta *m, cha
 	did_sb_puts(&sb, "{\"type\":\"droneid\",");
 	sb_append_packet_fields(&sb, p, m);
 	did_sb_puts(&sb, "}");
+	if (sb.truncated) {
+		if (buf && cap > 0)
+			buf[0] = '\0';
+		return 0;
+	}
 	return (int)sb.len;
 }
 

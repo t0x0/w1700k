@@ -602,21 +602,34 @@ struct byte_vec {
 	uint8_t *data;
 	size_t len;
 	size_t cap;
+	int oom;
 };
 
 static void bv_append(struct byte_vec *v, const uint8_t *src, size_t n)
 {
-	if (!n)
+	if (!n || v->oom)
 		return;
+	if (n > (size_t)-1 - v->len) {
+		v->oom = 1;
+		return;
+	}
 	if (v->len + n > v->cap) {
-		size_t ncap = v->cap ? v->cap * 2 : 512;
+		size_t need = v->len + n;
+		size_t ncap = v->cap ? v->cap : 512;
 
-		while (ncap < v->len + n)
+		while (ncap < need) {
+			if (ncap > (size_t)-1 / 2) {
+				ncap = need;
+				break;
+			}
 			ncap *= 2;
+		}
 		uint8_t *p = realloc(v->data, ncap);
 
-		if (!p)
+		if (!p) {
+			v->oom = 1;
 			return;
+		}
 		v->data = p;
 		v->cap = ncap;
 	}
@@ -1712,6 +1725,11 @@ static uint8_t *render_custom_params_locked(struct esbv_video_stream *d,
 
 	bv_append(&out, eoi, 2);
 	free(blk);
+	if (out.oom) {
+		free(out.data);
+		*out_len = 0;
+		return NULL;
+	}
 	*out_len = out.len;
 	return out.data;
 }
@@ -1815,10 +1833,10 @@ void esbv_video_stream_stats(struct esbv_video_stream *d, struct esbv_video_stat
 	snprintf(out->device_id, sizeof(out->device_id), "%s", d->device_id);
 	out->has_video = (d->frames_decoded > 0 || d->video_pkts > 0);
 	out->frames_decoded = d->frames_decoded;
-	out->fps = (double)((int)(fps * 10.0)) / 10.0;
+	out->fps = isfinite(fps) ? floor(fps * 10.0) / 10.0 : 0.0;
 	out->video_packets = d->video_pkts;
 	out->audio_packets = d->audio_pkts;
-	out->packet_loss_pct = (double)((int)(loss_pct * 10.0)) / 10.0;
+	out->packet_loss_pct = isfinite(loss_pct) ? floor(loss_pct * 10.0) / 10.0 : 0.0;
 	out->last_frame_bytes = d->last_frame_bytes;
 	out->last_slices = d->last_slices;
 	out->quality_byte = d->cur_quality;
@@ -1872,8 +1890,39 @@ static struct esbv_video_stream *mgr_find_locked(struct esbv_video_mgr *m, const
 		if (strcmp(m->streams[i]->device_id, device_id) == 0)
 			return m->streams[i];
 	}
-	if (!create || m->count >= MAX_STREAMS)
+	if (!create)
 		return NULL;
+	if (m->count >= MAX_STREAMS) {
+		/* Evict least-recently-active unsubscribed stream so long deployments
+		 * with transient RF addresses never permanently hit MAX_STREAMS. */
+		int victim = -1;
+		int64_t oldest_ms = 0;
+
+		for (int i = 0; i < m->count; i++) {
+			struct esbv_video_stream *cand = m->streams[i];
+
+			pthread_mutex_lock(&cand->mu);
+			int subs = cand->sub_count;
+			int64_t act = cand->last_pkt_ms;
+
+			if (cand->last_frame_ms > act)
+				act = cand->last_frame_ms;
+			if (cand->last_viewer_ms > act)
+				act = cand->last_viewer_ms;
+			pthread_mutex_unlock(&cand->mu);
+			if (subs == 0 && (victim < 0 || act < oldest_ms)) {
+				victim = i;
+				oldest_ms = act;
+			}
+		}
+		if (victim < 0)
+			return NULL;
+		esbv_video_stream_free(m->streams[victim]);
+		if (victim < m->count - 1)
+			memmove(&m->streams[victim], &m->streams[victim + 1],
+				(size_t)(m->count - 1 - victim) * sizeof(m->streams[0]));
+		m->streams[--m->count] = NULL;
+	}
 	struct esbv_video_stream *s = esbv_video_stream_new(device_id, m->params,
 							    m->on_frame, m->cb_ctx);
 	if (!s)
@@ -1926,7 +1975,7 @@ int esbv_video_mgr_sub_add(struct esbv_video_mgr *m, const char *device_id)
 	if (!m || !device_id || !device_id[0])
 		return 0;
 	pthread_mutex_lock(&m->mu);
-	struct esbv_video_stream *s = mgr_find_locked(m, device_id, 1);
+	struct esbv_video_stream *s = mgr_find_locked(m, device_id, 0);
 
 	if (s)
 		esbv_video_stream_sub_add(s);
@@ -2013,10 +2062,12 @@ void esbv_video_stats_to_json(struct esbv_sbuf *b, const struct esbv_video_stats
 			 "\"packet_loss_pct\":%.1f,\"last_frame_bytes\":%d,"
 			 "\"last_slices\":%d",
 			 vs->has_video ? "true" : "false",
-			 (unsigned long long)vs->frames_decoded, vs->fps,
+			 (unsigned long long)vs->frames_decoded,
+			 isfinite(vs->fps) ? vs->fps : 0.0,
 			 (unsigned long long)vs->video_packets,
 			 (unsigned long long)vs->audio_packets,
-			 vs->packet_loss_pct, vs->last_frame_bytes, vs->last_slices);
+			 isfinite(vs->packet_loss_pct) ? vs->packet_loss_pct : 0.0,
+			 vs->last_frame_bytes, vs->last_slices);
 	if (vs->quality_byte != 0)
 		esbv_sbuf_printf(b, ",\"quality_byte\":%u", (unsigned)vs->quality_byte);
 	if (vs->aligned_mode[0]) {

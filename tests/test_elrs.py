@@ -1581,12 +1581,27 @@ class HttpSseTest(unittest.TestCase):
                 self.assertEqual(code, 400)
                 code, _, _ = self.http_request(port, 'POST', '/api/control', '{"gain":"3,9x"}')
                 self.assertEqual(code, 400)
+                # Atomic validate-then-apply: invalid gain must NOT mutate mode
+                code, _, _ = self.http_request(port, 'POST', '/api/control', '{"mode":"tlm","gain":"bad"}')
+                self.assertEqual(code, 400)
+                code, _, body = self.http_request(port, 'GET', '/api/control')
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body)['mode'], 'all')
+                for bad_ctl in ('{garbage', '{"unknown":1}', '{"filter_mhz":"160"}', '{"filter_mhz":160}x'):
+                    code, _, _ = self.http_request(port, 'POST', '/api/control', bad_ctl)
+                    self.assertEqual(code, 400, bad_ctl)
+                code, _, _ = self.http_request(port, 'POST', '/api/meshtastic/psk', '{"bogus":"x"}')
+                self.assertEqual(code, 400)
                 code, _, _ = self.http_request(port, 'POST', '/api/control', '{"filter_mhz":160}')
                 self.assertEqual(code, 200)
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as s:
                     s.sendall(b'POST /api/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999\r\n\r\n')
                     resp413 = s.recv(4096).decode(errors='replace')
                 self.assertTrue(resp413.startswith('HTTP/1.1 413 '), resp413)
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as s:
+                    s.sendall(b'POST /api/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
+                    resp400 = s.recv(4096).decode(errors='replace')
+                self.assertTrue(resp400.startswith('HTTP/1.1 400 '), resp400)
 
                 # 4. Connect SSE client to /events (this unblocks --serve-clients 1 and streams replay events!)
                 sse_data = []

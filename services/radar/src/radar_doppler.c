@@ -86,14 +86,23 @@ struct radar_source {
 	float last_phase[RADAR_SUBCARRIERS];
 };
 
+struct radar_doppler_scratch {
+	float er[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
+	float ei[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
+	float R[NUFFT_MAX_M][VITALS_DIM];
+	float Rhp[NUFFT_MAX_M][VITALS_DIM];
+};
+
 struct radar_doppler {
 	pthread_mutex_t lock;
+	pthread_mutex_t compute_lock;
 	struct radar_config cfg;
 	struct aoa_cal aoa_cal;
 	struct radar_source srcs[SRC_TABLE_CAP];
 	struct radar_source work_set[RADAR_MAX_MONITORED];	/* Lock-free snapshots for NUFFT */
 	struct radar_source_info work_infos[SRC_TABLE_CAP];
 	float work_dopp[RADAR_MAX_MONITORED][RADAR_DOPPLER_BINS];
+	struct radar_doppler_scratch scratch;
 	int last_mon_ids[RADAR_MAX_MONITORED];
 	int last_mon_n;
 	int next_id;
@@ -142,8 +151,12 @@ static float median_f(float *vals, int n)
 }
 
 /* Convert raw dual-RX or single-RX 52-subcarrier CSI into a phase-coherent, gain-invariant vector. */
-static void build_csi_sample(const struct radar_csi_obs *obs, int csi_mode, struct csi_sample *s)
+static void build_csi_sample(const struct radar_csi_obs *obs, const struct radar_config *cfg, struct csi_sample *s)
 {
+	int csi_mode = cfg ? cfg->csi_mode : RADAR_CSI_AUTO;
+	int aoa_band = (cfg && cfg->band >= 0 && cfg->band < AOA_BAND_COUNT) ? cfg->band : AOA_BAND_5G;
+	double aoa_freq_hz = (cfg && cfg->freq_mhz > 0.0) ? (cfg->freq_mhz * 1e6) : AOA_NOMINAL_5G_HZ;
+
 	memset(s, 0, sizeof(*s));
 	s->t_s = obs->t_s;
 	s->snr_db = obs->snr_db;
@@ -183,7 +196,7 @@ static void build_csi_sample(const struct radar_csi_obs *obs, int csi_mode, stru
 
 		aoa_xcorr_reset(&xc);
 		aoa_xcorr_add_cf(&xc, obs->h0, obs->h1, RADAR_SUBCARRIERS);
-		if (aoa_estimate_xcorr(&xc, NULL, AOA_BAND_5G, AOA_NOMINAL_5G_HZ, &est) == 0 && est.valid) {
+		if (aoa_estimate_xcorr(&xc, NULL, aoa_band, aoa_freq_hz, &est) == 0 && est.valid) {
 			s->raw_phase_rad = est.raw_phase_rad;
 			s->phase_deg = est.raw_phase_deg;
 			s->coherence = est.coherence;
@@ -464,7 +477,7 @@ static int was_monitored_id(const struct radar_doppler *d, int id)
 /* Direct Irregular-Time Complex DFT (NUFFT) + Hampel outlier rejection + condo-hardened motion detector. */
 static void analyze_source(const struct radar_config *cfg, struct radar_source *s, double now_s,
 			   float dopp_db_out[RADAR_DOPPLER_BINS], int want_spectrum,
-			   int do_vitals, int coarse_mode)
+			   int do_vitals, int coarse_mode, struct radar_doppler_scratch *scratch)
 {
 	double span_hz = clamp_d((double)cfg->doppler_span_hz, 5.0, 100.0);
 	double fs_slow = 2.0 * span_hz;
@@ -598,8 +611,8 @@ static void analyze_source(const struct radar_config *cfg, struct radar_source *
 
 	/* 3. Direct Irregular-Time Complex DFT (NUFFT) across all 128 signed Doppler bins.
 	 *    Basis E[m][b] = wt[m] * exp(-j 2*pi * f_b * (t_m - now_s)) computed once via recurrence! */
-	static float er[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
-	static float ei[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
+	float (*er)[RADAR_DOPPLER_BINS] = scratch->er;
+	float (*ei)[RADAR_DOPPLER_BINS] = scratch->ei;
 	double df = fs_slow / (double)RADAR_DOPPLER_BINS;
 	double f0 = -span_hz;
 
@@ -785,7 +798,7 @@ static void analyze_source(const struct radar_config *cfg, struct radar_source *
 				delta = clamp_d(0.5 * (a - c) / den, -0.5, 0.5);
 		}
 		double f_peak = ((double)(peak_b - dc_bin) + delta) * df;
-		double lambda_m = C_LIGHT_MPS / (cfg->freq_mhz * 1e6);
+		double lambda_m = cfg->freq_mhz > 0.0 ? (C_LIGHT_MPS / (cfg->freq_mhz * 1e6)) : 0.0;
 
 		s->peak_doppler_hz = (float)f_peak;
 		s->peak_vel_ms = (float)(0.5 * f_peak * lambda_m);
@@ -820,8 +833,8 @@ static void analyze_source(const struct radar_config *cfg, struct radar_source *
 
 			if (bspan >= 7.0) {
 				vitals_ran = 1;
-				static float R[NUFFT_MAX_M][VITALS_DIM];
-				static float Rhp[NUFFT_MAX_M][VITALS_DIM];
+				float (*R)[VITALS_DIM] = scratch->R;
+				float (*Rhp)[VITALS_DIM] = scratch->Rhp;
 				double ts[NUFFT_MAX_M];
 				float bw[NUFFT_MAX_M], v_pc[VITALS_DIM], proj[NUFFT_MAX_M];
 				double bw_sum = 0.0, t_mean = 0.0;
@@ -1084,6 +1097,7 @@ struct radar_doppler *radar_doppler_new(void)
 	if (!d)
 		return NULL;
 	pthread_mutex_init(&d->lock, NULL);
+	pthread_mutex_init(&d->compute_lock, NULL);
 	d->next_id = 1;
 	d->last_auto_id = -1;
 	d->cfg.band = 1;
@@ -1102,6 +1116,7 @@ void radar_doppler_free(struct radar_doppler *d)
 {
 	if (!d)
 		return;
+	pthread_mutex_destroy(&d->compute_lock);
 	pthread_mutex_destroy(&d->lock);
 	free(d);
 }
@@ -1184,7 +1199,7 @@ int radar_doppler_get_source_raw_phase(struct radar_doppler *d, int source_id,
 
 void radar_doppler_push(struct radar_doppler *d, const struct radar_csi_obs *obs)
 {
-	if (!d || !obs)
+	if (!d || !obs || !isfinite(obs->t_s))
 		return;
 	pthread_mutex_lock(&d->lock);
 	struct radar_source *s = find_or_alloc_source(d, obs);
@@ -1192,16 +1207,19 @@ void radar_doppler_push(struct radar_doppler *d, const struct radar_csi_obs *obs
 	if (s) {
 		struct csi_sample samp;
 
-		build_csi_sample(obs, d->cfg.csi_mode, &samp);
+		build_csi_sample(obs, &d->cfg, &samp);
 		s->ring[s->head] = samp;
 		s->head = (s->head + 1) % SRC_RING_CAP;
 		if (s->count < SRC_RING_CAP)
 			s->count++;
 		s->frames++;
 		s->last_s = obs->t_s;
-		s->snr_ema += (obs->snr_db - s->snr_ema) * 0.1f;
-		s->rssi_ema += (obs->rssi0_dbfs - s->rssi_ema) * 0.1f;
-		s->cfo_ema += (obs->cfo_hz - s->cfo_ema) * 0.05f;
+		if (isfinite(obs->snr_db))
+			s->snr_ema += (obs->snr_db - s->snr_ema) * 0.1f;
+		if (isfinite(obs->rssi0_dbfs))
+			s->rssi_ema += (obs->rssi0_dbfs - s->rssi_ema) * 0.1f;
+		if (isfinite(obs->cfo_hz))
+			s->cfo_ema += (obs->cfo_hz - s->cfo_ema) * 0.05f;
 		s->phase_deg = samp.phase_deg;
 		s->coherence = samp.coherence;
 		if (samp.has_aoa) {
@@ -1224,6 +1242,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 	for (int b = 0; b < RADAR_DOPPLER_BINS; b++)
 		out->doppler_db[b] = -65.0f;
 
+	pthread_mutex_lock(&d->compute_lock);
 	pthread_mutex_lock(&d->lock);
 	struct radar_config cfg = d->cfg;
 
@@ -1355,7 +1374,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		analyze_source(&cfg, &d->work_set[m], now_s,
 			       d->work_dopp[m], 1,
 			       (!is_range && m == 0) ? 1 : 0,
-			       is_range);
+			       is_range, &d->scratch);
 
 	pthread_mutex_lock(&d->lock);
 	struct radar_source *best = NULL;
@@ -1597,4 +1616,5 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 	memcpy(out->sources, all_srcs, (size_t)ns * sizeof(struct radar_source_info));
 	out->n_sources = ns;
 	pthread_mutex_unlock(&d->lock);
+	pthread_mutex_unlock(&d->compute_lock);
 }
