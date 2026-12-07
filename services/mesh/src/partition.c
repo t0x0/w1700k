@@ -464,41 +464,58 @@ static void fill_auracast_ism_slot(struct mesh_band_partition *p, int slot, int 
 	p->band_mask = MESH_BAND_2G4;
 	p->band_id = 0;
 
+	if (is_auracast) {
+		/* w1700k-auracastd boxcar-decimates to a single 4 Msps BLE channel centered on --freq
+		 * and ble_freq_to_channel() requires exact even MHz BLE channels. Assign complementary
+		 * BLE Primary Advertising channels: ch 38 (2426), ch 39 (2480), ch 37 (2402). */
+		static const int adv_ch[3] = { 38, 39, 37 };
+		static const int adv_mhz[3] = { 2426, 2480, 2402 };
+		int idx = (count <= 1) ? 0 : (slot % 3);
+		int ch = adv_ch[idx];
+		int mhz = adv_mhz[idx];
+
+		p->freq_start_mhz = mhz - 2;
+		p->freq_end_mhz = mhz + 2;
+		p->lo_mhz = mhz;
+		p->filter_mhz = 40;
+		p->chan_start = ch;
+		p->chan_end = ch;
+		p->overlap_mhz = 0;
+		snprintf(p->band_mode, sizeof(p->band_mode), "ble-ch%d", ch);
+		snprintf(p->label, sizeof(p->label), "BLE ch %d (%d MHz)", ch, mhz);
+		return;
+	}
+
 	if (count <= 1) {
 		p->freq_start_mhz = 2400;
 		p->freq_end_mhz = 2484;
-		p->lo_mhz = is_auracast ? 2426 : 2440;
+		p->lo_mhz = 2440;
 		p->filter_mhz = 160;
-		p->chan_start = is_auracast ? 0 : -1;
-		p->chan_end = is_auracast ? 39 : -1;
+		p->chan_start = -1;
+		p->chan_end = -1;
 		p->overlap_mhz = 0;
 		snprintf(p->band_mode, sizeof(p->band_mode), "wide");
-		snprintf(p->label, sizeof(p->label), "%s 2400-2483.5 MHz",
-			 is_auracast ? "BLE" : "ISM");
+		snprintf(p->label, sizeof(p->label), "ISM 2400-2483.5 MHz");
 		return;
 	}
 
 	if (count == 2) {
 		p->overlap_mhz = 6;
 		p->filter_mhz = 80;
+		p->chan_start = -1;
+		p->chan_end = -1;
 		if (slot == 0) {
 			p->freq_start_mhz = 2400;
 			p->freq_end_mhz = 2444;
 			p->lo_mhz = 2422;
-			p->chan_start = is_auracast ? 0 : -1;
-			p->chan_end = is_auracast ? 19 : -1;
 			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-low");
-			snprintf(p->label, sizeof(p->label), "%s low 2400-2444 MHz",
-				 is_auracast ? "BLE" : "ISM");
+			snprintf(p->label, sizeof(p->label), "ISM low 2400-2444 MHz");
 		} else {
 			p->freq_start_mhz = 2438;
 			p->freq_end_mhz = 2484;
 			p->lo_mhz = 2461;
-			p->chan_start = is_auracast ? 17 : -1;
-			p->chan_end = is_auracast ? 39 : -1;
 			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-high");
-			snprintf(p->label, sizeof(p->label), "%s high 2438-2483.5 MHz",
-				 is_auracast ? "BLE" : "ISM");
+			snprintf(p->label, sizeof(p->label), "ISM high 2438-2483.5 MHz");
 		}
 		return;
 	}
@@ -522,18 +539,10 @@ static void fill_auracast_ism_slot(struct mesh_band_partition *p, int slot, int 
 	p->lo_mhz = (s + e + 1) / 2;
 	p->filter_mhz = (span <= 40) ? 40 : 80;
 	p->overlap_mhz = 6;
-	if (is_auracast) {
-		p->chan_start = (39 * slot) / count;
-		p->chan_end = (39 * (slot + 1)) / count;
-		if (p->chan_end > 39)
-			p->chan_end = 39;
-	} else {
-		p->chan_start = -1;
-		p->chan_end = -1;
-	}
+	p->chan_start = -1;
+	p->chan_end = -1;
 	snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-sub");
-	snprintf(p->label, sizeof(p->label), "%s %d-%d MHz",
-		 is_auracast ? "BLE" : "ISM", s, e);
+	snprintf(p->label, sizeof(p->label), "ISM %d-%d MHz", s, e);
 }
 
 static int radar_band_default_ch(int band)

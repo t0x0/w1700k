@@ -816,7 +816,9 @@ setInterval(pollStatus, 1000);
           if (!r.ok) return;
           const d = await r.json();
           for (const dev of (d.devices || d.tracks || [])) {
-            upsert(dev.addr || dev.address, p.node_id, dev.channel ?? dev.last_channel ?? '--', dev.rssi_dbm ?? dev.rssi ?? -100);
+            const ch = dev.channel ?? dev.last_channel ?? (Array.isArray(dev.channels) && dev.channels.length ? dev.channels[dev.channels.length - 1] : '--');
+            const rssi = dev.rssi_dbm ?? dev.rssi_dbfs ?? dev.rssi ?? -100;
+            upsert(dev.addr || dev.address, p.node_id, ch, rssi);
           }
         } catch(_){}
       }));

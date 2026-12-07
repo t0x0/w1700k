@@ -486,8 +486,9 @@ setInterval(poll, 1000);
       };
       const ingestScan = (d, nid) => {
         for (const c of (d.channels || d.results || [])) {
-          if (c.video_lock || c.locked || (Number(c.rssi_dbm ?? -120) > -85))
-            upsert(c.freq_mhz, c.id || c.channel, nid, c.rssi_dbm ?? c.rssi ?? -95, c.video_lock || c.locked);
+          const locked = Boolean(c.video || c.video_lock || c.locked);
+          if (locked || (Number(c.rssi_dbm ?? -120) > -85))
+            upsert(c.freq_mhz, c.id || c.channel, nid, c.rssi_dbm ?? c.rssi ?? -95, locked);
         }
       };
       const selfId = st.self?.node_id || 'local';

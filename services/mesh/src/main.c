@@ -54,6 +54,7 @@
 #define ESB_RELAY_STALL_MS 15000u
 #define MESH_ESB_UDP_SIZE 100u
 #define MESH_RADAR_UDP_SIZE 96u
+#define MESH_RADAR_MODE_UDP_SIZE 56u
 #define ESB_ACTIVE_WINDOW_MS 10000u
 
 struct mesh_lan_iface {
@@ -1753,10 +1754,14 @@ static void dispatch_pending_peer_roles(struct mesh_daemon *d, uint64_t now)
 	}
 }
 
+static void flush_runtime_files(struct mesh_daemon *d, uint64_t now);
 static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 			      uint32_t src_ip, uint64_t now);
 static void handle_radar_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 				uint32_t src_ip, uint64_t now);
+static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
+				     uint32_t src_ip, uint64_t now);
+static void broadcast_radar_mode_udp(struct mesh_daemon *d);
 
 static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 {
@@ -1781,6 +1786,11 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 		if ((size_t)n == MESH_RADAR_UDP_SIZE &&
 		    buf[0] == 'W' && buf[1] == '1' && buf[2] == '7' && buf[3] == 'R') {
 			handle_radar_udp_rx(d, buf, (size_t)n, src_ip, now);
+			continue;
+		}
+		if ((size_t)n == MESH_RADAR_MODE_UDP_SIZE &&
+		    buf[0] == 'W' && buf[1] == '1' && buf[2] == '7' && buf[3] == 'M') {
+			handle_radar_mode_udp_rx(d, buf, (size_t)n, src_ip, now);
 			continue;
 		}
 		if ((size_t)n != MESH_PACKET_SIZE && (size_t)n != MESH_PACKET_V1_SIZE)
@@ -2387,6 +2397,7 @@ static void send_esb_udp_to_leader(struct mesh_daemon *d, const struct mesh_esb_
 	d->fed.esb_relayed_out++;
 }
 
+static void flush_runtime_files(struct mesh_daemon *d, uint64_t now);
 static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 			      uint32_t src_ip, uint64_t now)
 {
@@ -2689,6 +2700,83 @@ static void handle_radar_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_
 	(void)mesh_geoloc_ingest_radar(&d->geoloc, &d->cl, &obs);
 }
 
+static void broadcast_radar_mode_udp(struct mesh_daemon *d)
+{
+	if (!d || !d->cl.is_leader)
+		return;
+	uint8_t frame[MESH_RADAR_MODE_UDP_SIZE];
+
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 'W';
+	frame[1] = '1';
+	frame[2] = '7';
+	frame[3] = 'M';
+	frame[4] = 1u;
+	uint8_t fl = (d->cl.trust_mode == MESH_TRUST_OPEN) ? MESH_FLAG_OPEN_TRUST : 0u;
+
+	if (d->cl.has_key)
+		fl |= MESH_FLAG_AUTH;
+	frame[5] = fl;
+	frame[6] = (d->geoloc.radar_mode == MESH_RADAR_MODE_MULTISTATIC) ? 1u : 0u;
+	frame[7] = (uint8_t)(d->geoloc.radar_target_band & 0xff);
+	size_t nlen = strnlen(d->cl.node_id, 8);
+
+	memcpy(frame + 8, d->cl.node_id, nlen);
+	frame[16] = (uint8_t)(d->geoloc.radar_target_channel & 0xff);
+	mesh_put_be32_u(frame + 20, (uint32_t)(d->cl.epoch & 0xffffffffu));
+	if (d->cl.has_key)
+		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 24u, frame + 24u);
+
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		const struct mesh_peer *p = &d->cl.peers[i];
+
+		if (!p->in_use || !p->paired || !p->online || p->ip == 0)
+			continue;
+		send_udp_raw(d, p->ip, p->mesh_port ? p->mesh_port : d->udp_port,
+			     frame, sizeof(frame));
+	}
+}
+
+static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
+				     uint32_t src_ip, uint64_t now)
+{
+	if (!d || !buf || len != MESH_RADAR_MODE_UDP_SIZE || buf[4] != 1u)
+		return;
+	if (d->cl.is_leader)
+		return;
+	char nid[MESH_NODE_ID_MAX];
+	size_t n = 0;
+
+	while (n < 8u && buf[8 + n] != '\0') {
+		nid[n] = (char)buf[8 + n];
+		n++;
+	}
+	nid[n] = '\0';
+
+	const struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5],
+							    buf, 24u, buf + 24u);
+
+	if (!peer || !d->cl.leader_id[0] || strcmp(peer->node_id, d->cl.leader_id) != 0)
+		return;
+	if (buf[6] > 1u || buf[7] > 2u || buf[16] < 1u || buf[16] > 233u)
+		return;
+
+	enum mesh_radar_part_mode rm = (buf[6] == 1u) ? MESH_RADAR_MODE_MULTISTATIC :
+							MESH_RADAR_MODE_DUAL_BAND;
+	int band = (int)buf[7];
+	int ch = (int)buf[16];
+
+	if (d->geoloc.radar_mode == rm &&
+	    d->geoloc.radar_target_band == band &&
+	    d->geoloc.radar_target_channel == ch)
+		return;
+	if (mesh_geoloc_set_radar_mode(&d->geoloc, rm, band, ch) == 0) {
+		(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
+		d->cl.state_json_dirty = 1;
+		flush_runtime_files(d, now);
+	}
+}
+
 static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 {
 	if (!d || !d->radar_status_file[0])
@@ -2697,6 +2785,17 @@ static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 
 	if (!f)
 		return;
+	struct stat st;
+
+	if (fstat(fileno(f), &st) == 0) {
+		time_t cur_t = time(NULL);
+
+		if (cur_t > st.st_mtime &&
+		    (uint64_t)(cur_t - st.st_mtime) * 1000u > MESH_RADAR_STALE_MS) {
+			fclose(f);
+			return;
+		}
+	}
 	size_t n = fread(d->api_buf, 1, sizeof(d->api_buf) - 1, f);
 
 	fclose(f);
@@ -2710,7 +2809,11 @@ static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 		if (strcmp(top_state, "stopped") == 0 ||
 		    strcmp(top_state, "not running") == 0 ||
 		    strcmp(top_state, "error") == 0 ||
-		    strcmp(top_state, "off") == 0)
+		    strcmp(top_state, "off") == 0 ||
+		    strcmp(top_state, "starting") == 0 ||
+		    strcmp(top_state, "loading") == 0 ||
+		    strcmp(top_state, "radio-busy") == 0 ||
+		    strcmp(top_state, "load-error") == 0)
 			return;
 	}
 
@@ -3913,6 +4016,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
 		d->cl.state_json_dirty = 1;
 		flush_runtime_files(d, now);
+		broadcast_radar_mode_udp(d);
 		int len = mesh_geoloc_format_radar_json(&d->geoloc, &d->cl, now,
 							d->api_buf, sizeof(d->api_buf));
 
@@ -4571,6 +4675,8 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			esb_relay_sync(d);
 			d->cl.state_json_dirty = 1;
 			flush_runtime_files(d, now);
+			if (has_rmode)
+				broadcast_radar_mode_udp(d);
 			int len = mesh_partition_format_json(&d->part_plan, d->api_buf,
 							     sizeof(d->api_buf));
 
@@ -5425,6 +5531,8 @@ int main(int argc, char **argv)
 			(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
 			esb_relay_sync(d);
 			refresh_local_radar_status(d, now);
+			if (d->cl.is_leader)
+				broadcast_radar_mode_udp(d);
 			if (new_net || telem_changed)
 				send_beacon(d, now);
 		}

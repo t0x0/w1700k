@@ -590,7 +590,7 @@ es.onmessage = ev => {
         const lr = await fetch('./api/status', {cache:'no-store'});
         if (lr.ok) {
           const ld = await lr.json();
-          for (const d of (ld.drones || [])) upsert(d.serial || d.uas_id || d.id, selfId, d.model || 'DJI', d.freq_mhz || '', d.rssi_dbm ?? -100);
+          for (const d of (ld.drones || [])) upsert(d.serial || d.uas_id || d.id, selfId, d.product || d.model || 'DJI', d.freq_mhz || '', d.rssi_dbm ?? d.rssi_dbfs ?? -100);
         }
       } catch(_){}
       const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
@@ -599,7 +599,7 @@ es.onmessage = ev => {
           const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/droneid/api/status', {cache:'no-store'});
           if (!r.ok) return;
           const pd = await r.json();
-          for (const d of (pd.drones || [])) upsert(d.serial || d.uas_id || d.id, p.node_id, d.model || 'DJI', d.freq_mhz || '', d.rssi_dbm ?? -100);
+          for (const d of (pd.drones || [])) upsert(d.serial || d.uas_id || d.id, p.node_id, d.product || d.model || 'DJI', d.freq_mhz || '', d.rssi_dbm ?? d.rssi_dbfs ?? -100);
         } catch(_){}
       }));
       statsEl.textContent = `${byId.size} merged drone(s) across ${st.cluster_size} units`;

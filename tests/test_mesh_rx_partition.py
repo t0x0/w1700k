@@ -155,13 +155,15 @@ int main(void)
 	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2442);
 	assert(plan.items[1].freq_start_mhz == 2438 && plan.items[1].freq_end_mhz == 2484);
 
-	/* 5. Auracast & ISM 2-node split: 2400-2444 vs 2438-2484 */
+	/* 5. Auracast (valid BLE Primary Adv ch 38=2426 / ch 39=2480 / ch 37=2402) & ISM 2-node split */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "auracast");
 	add_peer(&c, 0, "n02", 2, "auracast");
-	assert(mesh_partition_compute(&c, 1, "auracast", &plan) == 2);
-	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2444);
-	assert(plan.items[1].freq_start_mhz == 2438 && plan.items[1].freq_end_mhz == 2484);
+	add_peer(&c, 1, "n03", 3, "auracast");
+	assert(mesh_partition_compute(&c, 1, "auracast", &plan) == 3);
+	assert(plan.items[0].lo_mhz == 2426 && plan.items[0].chan_start == 38 && plan.items[0].chan_end == 38);
+	assert(plan.items[1].lo_mhz == 2480 && plan.items[1].chan_start == 39 && plan.items[1].chan_end == 39);
+	assert(plan.items[2].lo_mhz == 2402 && plan.items[2].chan_start == 37 && plan.items[2].chan_end == 37);
 
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "ism");
@@ -363,19 +365,24 @@ class WrapperSliceArgsTests(unittest.TestCase):
         self.assertEqual(self._arg_val(a1, '--band'), '2g4')
         self.assertEqual(self._arg_val(a1, '--channel'), '6')
 
-        # 8. Auracast
+        # 8. Auracast (complementary BLE Primary Advertising channels 38/39/37)
         parts_ac = [
-            {'node_id': 'aa01', 'role': 'auracast', 'slot': 0, 'slots': 2, 'band_mode': '2.4g-low',
-             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2422, 'chan_start': 0, 'chan_end': 19},
-            {'node_id': 'aa02', 'role': 'auracast', 'slot': 1, 'slots': 2, 'band_mode': '2.4g-high',
-             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2461, 'chan_start': 17, 'chan_end': 39},
+            {'node_id': 'aa01', 'role': 'auracast', 'slot': 0, 'slots': 3, 'band_mode': 'ble-ch38',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2426, 'chan_start': 38, 'chan_end': 38},
+            {'node_id': 'aa02', 'role': 'auracast', 'slot': 1, 'slots': 3, 'band_mode': 'ble-ch39',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2480, 'chan_start': 39, 'chan_end': 39},
+            {'node_id': 'aa03', 'role': 'auracast', 'slot': 2, 'slots': 3, 'band_mode': 'ble-ch37',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2402, 'chan_start': 37, 'chan_end': 37},
         ]
-        a0 = self._run_args('w1700k-auracast', self._write_state('aa01', 2, True, parts_ac))
-        a1 = self._run_args('w1700k-auracast', self._write_state('aa02', 2, True, parts_ac))
-        self.assertEqual(self._arg_val(a0, '--freq'), '2422')
+        a0 = self._run_args('w1700k-auracast', self._write_state('aa01', 3, True, parts_ac))
+        a1 = self._run_args('w1700k-auracast', self._write_state('aa02', 3, True, parts_ac))
+        a2 = self._run_args('w1700k-auracast', self._write_state('aa03', 3, True, parts_ac))
+        self.assertEqual(self._arg_val(a0, '--freq'), '2426')
         self.assertEqual(self._arg_val(a0, '--channel'), '38')
-        self.assertEqual(self._arg_val(a1, '--freq'), '2461')
+        self.assertEqual(self._arg_val(a1, '--freq'), '2480')
         self.assertEqual(self._arg_val(a1, '--channel'), '39')
+        self.assertEqual(self._arg_val(a2, '--freq'), '2402')
+        self.assertEqual(self._arg_val(a2, '--channel'), '37')
 
         # 9. ISM
         parts_ism = [

@@ -1122,11 +1122,15 @@ html, body {
       const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
       await Promise.all(peers.map(async p => {
         try {
-          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/esb-video/api/status', {cache:'no-store'});
+          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/esb-video/api/devices', {cache:'no-store'});
           if (!r.ok) return;
           const d = await r.json();
-          for (const tx of (d.transmitters || d.streams || [])) {
-            upsert(tx.addr || tx.address || tx.id, p.node_id, tx.channel ?? '--', tx.rssi_dbm ?? tx.rssi ?? -100);
+          const list = Array.isArray(d) ? d : (d.devices || d.transmitters || d.streams || []);
+          for (const tx of list) {
+            const addr = tx.display_addr || tx.addr || tx.address || tx.id;
+            const ch = tx.current_channel ?? tx.channel ?? (Array.isArray(tx.channels) && tx.channels.length ? tx.channels[tx.channels.length - 1] : '--');
+            const rssi = tx.max_rssi ?? tx.avg_rssi ?? tx.rssi_dbm ?? tx.rssi ?? -100;
+            upsert(addr, p.node_id, ch, rssi);
           }
         } catch(_){}
       }));

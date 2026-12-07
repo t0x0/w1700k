@@ -1855,7 +1855,7 @@ $('f-q').oninput = refreshSightings;
       };
       const ingest = (d, nid) => {
         for (const s of (d.sightings || d.items || [])) {
-          upsert(s.mac || s.bssid, nid, s.ssid || '', s.channel ?? s.freq_mhz, s.rssi_dbm ?? s.rssi ?? -100);
+          upsert(s.mac || s.bssid, nid, s.ssid || s.label || '', s.channel ?? s.freq_mhz, s.rssi_dbm ?? s.rssi ?? -100);
         }
       };
       const selfId = st.self?.node_id || 'local';

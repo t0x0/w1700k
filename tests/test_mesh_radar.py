@@ -313,10 +313,32 @@ class MeshRadarE2ETest(unittest.TestCase):
         self.assertEqual([x['band_mode'] for x in plan2['partitions']], ['multistatic', 'multistatic'])
         self.assertEqual([x['chan_start'] for x in plan2['partitions']], [44, 44])
 
-        # Switch back via POST /api/mesh/partition with radar_mode=dual_band
+        # Verify follower n2 automatically converges via authenticated W17M UDP propagation
+        def follower_multistatic():
+            s_r, _, r_r = _http_req(n2['http_port'], 'GET', '/api/radar')
+            s_p, _, r_p = _http_req(n2['http_port'], 'GET', '/api/plan?role=radar')
+            if s_r != 200 or s_p != 200:
+                return None
+            dr = json.loads(r_r)
+            dp = json.loads(r_p)
+            if dr.get('mode') == 'multistatic' and dr.get('target_channel') == 44 and dp.get('radar_mode') == 'multistatic':
+                return (dr, dp)
+            return None
+
+        f_dr, f_dp = _wait_until(follower_multistatic, timeout=4.0)
+        self.assertEqual([x['band_mode'] for x in f_dp['partitions']], ['multistatic', 'multistatic'])
+        self.assertEqual([x['chan_start'] for x in f_dp['partitions']], [44, 44])
+
+        # Switch back via POST /api/mesh/partition with radar_mode=dual_band and verify follower reverts
         st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/partition', {'radar_mode': 'dual_band'})
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)['radar_mode'], 'dual_band')
+
+        def follower_dual_band():
+            s_r, _, r_r = _http_req(n2['http_port'], 'GET', '/api/radar')
+            return json.loads(r_r) if s_r == 200 and json.loads(r_r).get('mode') == 'dual_band' else None
+
+        _wait_until(follower_dual_band, timeout=4.0)
 
         # Test explicit POST /api/mesh/radar ingestion validation
         st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/radar', {
