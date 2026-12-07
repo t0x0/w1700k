@@ -563,6 +563,47 @@ class TuiCoreLogicTest(unittest.TestCase):
         self.assertIn('--ota-verify', c_verify.argv)
         self.assertIn('--ota-confirm', c_verify.argv)
         self.assertTrue(c_verify.dangerous)
+        self.assertNotIn('sandbox_deploy', c_verify.summary)
+
+        # --ota-verify works on normal user checkouts when <repo>/.ssh/id_ed25519 does not exist
+        tui_mod = _load_script('tui_ota_verify_test', 'tools/w1700k_tui.py')
+        missing_repo_key = Path(tempfile.gettempdir()) / 'w1700k-nonexistent-repo-key-ed25519'
+        fake_ssh_proc = subprocess.CompletedProcess(
+            ['ssh'], 0, stdout='running=abc123\nboot=installed\n', stderr='',
+        )
+        with mock.patch.object(tui_mod, 'default_ssh_key_path', return_value=missing_repo_key), \
+             mock.patch.object(tui_mod.shutil, 'which', return_value='/usr/bin/ssh'), \
+             mock.patch.object(tui_mod.subprocess, 'run', return_value=fake_ssh_proc) as m_ssh:
+            rc = tui_mod.main(['--ota-verify', '--ip', '10.77.0.1'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            m_ssh.call_args[0][0],
+            ['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'root@10.77.0.1', 'system-update status'],
+        )
+        self.assertFalse(m_ssh.call_args[1].get('shell', False))
+
+        # When system `ssh` is absent, falls back cleanly to Paramiko look_for_keys=True, allow_agent=True
+        fake_stdout = mock.MagicMock()
+        fake_stdout.channel.recv_exit_status.return_value = 0
+        fake_stdout.read.return_value = b'confirmed=1\n'
+        fake_stderr = mock.MagicMock()
+        fake_stderr.read.return_value = b''
+        fake_client = mock.MagicMock()
+        fake_client.exec_command.return_value = (None, fake_stdout, fake_stderr)
+        fake_paramiko = types.ModuleType('paramiko')
+        fake_paramiko.SSHClient = mock.MagicMock(return_value=fake_client)
+        fake_paramiko.AutoAddPolicy = mock.MagicMock()
+        with mock.patch.object(tui_mod, 'default_ssh_key_path', return_value=missing_repo_key), \
+             mock.patch.object(tui_mod.shutil, 'which', return_value=None), \
+             mock.patch.dict(sys.modules, {'paramiko': fake_paramiko}):
+            rc_pm = tui_mod.main(['--ota-verify', '--ota-confirm', '--ip', '10.77.0.1'])
+        self.assertEqual(rc_pm, 0)
+        fake_client.connect.assert_called_once_with(
+            '10.77.0.1', username='root', look_for_keys=True, allow_agent=True, timeout=10,
+        )
+        fake_client.exec_command.assert_called_once_with(
+            'system-update confirm && system-update status', timeout=30,
+        )
 
         # Serial flash / install / provision
         c_flash = serial_command(

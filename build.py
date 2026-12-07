@@ -388,7 +388,7 @@ def _has_local_firmware_toolchain():
         import toolchain as fw_toolchain
         fw_toolchain.find_tools(('clang', 'ld.lld', 'llvm-objcopy'))
         return True
-    except BaseException:
+    except (SystemExit, Exception):
         return False
 
 
@@ -411,7 +411,7 @@ def image_tag():
 
 
 def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False, userns=None,
-                      packages=None, exclude_packages=None, profile=None):
+                      packages=None, exclude_packages=None, profile=None, without_tx=False):
     """The command that runs `targets` in the container."""
     command = [tool, 'run', '--rm', '--init', '-v', f'{ROOT}:{INSIDE_SOURCE}', '-v', f'{VOLUME}:{INSIDE_WORK}',
                '-e', f'HOME={INSIDE_WORK}/home']
@@ -437,6 +437,8 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
         command += ['--jobs', str(jobs)]
     if with_tx:
         command.append('--with-tx')
+    elif without_tx:
+        command.append('--without-tx')
     if profile:
         command += ['--profile', profile]
     for pkg in (packages or ()):
@@ -450,7 +452,8 @@ def volume_exists(tool):
     return subprocess.run([tool, 'volume', 'inspect', VOLUME], capture_output=True).returncode == 0
 
 
-def in_container(targets, jobs, with_tx=False, packages=None, exclude_packages=None, profile=None):
+def in_container(targets, jobs, with_tx=False, packages=None, exclude_packages=None, profile=None,
+                 without_tx=False):
     tool = engine()
     tag = image_tag()
     if subprocess.run([tool, 'image', 'inspect', tag], capture_output=True).returncode:
@@ -464,7 +467,8 @@ def in_container(targets, jobs, with_tx=False, packages=None, exclude_packages=N
         if _is_podman(tool) and os.getuid() != 0:
             userns = 'keep-id'
     command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx, userns=userns,
-                                packages=packages, exclude_packages=exclude_packages, profile=profile)
+                                packages=packages, exclude_packages=exclude_packages, profile=profile,
+                                without_tx=without_tx)
     if subprocess.run(command).returncode:
         raise Failed('the build in the container failed')
 
@@ -606,7 +610,8 @@ def main(argv=None):
             contained = [t for t in contained if t not in cleaning]
         if contained:
             in_container(contained, args.jobs, with_tx=effective_with_tx,
-                         packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
+                         packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile,
+                         without_tx=args.without_tx)
         here = [t for t in targets if t not in contained]
         if here:
             build(here, env, with_tx=effective_with_tx, selected_service_targets=selected_service_targets)

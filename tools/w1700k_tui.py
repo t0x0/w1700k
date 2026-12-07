@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import importlib.util
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,9 +41,87 @@ from tools.tui.commands import (  # noqa: E402
 )
 
 
-def _run_ota_verify(ip: str, key_path: Path, confirm: bool) -> int:
-    """Delegate post-boot OTA status/confirm strictly to tools/sandbox_deploy.py's Paramiko helpers."""
+def _run_ota_verify_user_ssh(host: str, cmd: str) -> int:
+    """Run post-boot OTA status/confirm using standard user SSH (~/.ssh, ssh-agent, or Paramiko)."""
+    ssh_bin = shutil.which('ssh')
+    if ssh_bin:
+        try:
+            res = subprocess.run(
+                [ssh_bin, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', f'root@{host}', cmd],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f'OTA verify failed connecting to {host}: {exc}', file=sys.stderr)
+            return 1
+        if res.stdout.strip():
+            print(res.stdout.strip())
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode
+
+    try:
+        import paramiko  # type: ignore[import-not-found]
+    except ImportError:
+        print(
+            f'OTA verify failed connecting to {host}: neither `ssh` nor `paramiko` is available',
+            file=sys.stderr,
+        )
+        return 1
+
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(
+            host,
+            username='root',
+            look_for_keys=True,
+            allow_agent=True,
+            timeout=10,
+        )
+    except Exception as exc:
+        print(f'OTA verify failed connecting to {host}: {exc}', file=sys.stderr)
+        return 1
+    try:
+        _, stdout, stderr = client.exec_command(cmd, timeout=30)
+        rc = stdout.channel.recv_exit_status()
+        out = stdout.read().decode(errors='replace').strip()
+        err = stderr.read().decode(errors='replace').strip()
+        if out:
+            print(out)
+        if err:
+            print(err, file=sys.stderr)
+        return rc
+    finally:
+        client.close()
+
+
+def _run_ota_verify(ip: str, key_path: Path | None, confirm: bool) -> int:
+    """Run post-boot OTA status/confirm over SSH (explicit key via sandbox_deploy, else user SSH)."""
     host = validate_host(ip, 'Target host')
+    cmd = 'system-update confirm && system-update status' if confirm else 'system-update status'
+    default_key = default_ssh_key_path(ROOT)
+
+    resolved_key: Path | None = None
+    if key_path is not None:
+        cand = Path(key_path).expanduser()
+        if cand.suffix == '.pub':
+            priv = cand.with_suffix('')
+            if priv.is_file():
+                cand = priv
+        if cand.is_file():
+            resolved_key = cand
+        elif cand != default_key:
+            print(f'OTA verify failed: SSH key not found: {cand}', file=sys.stderr)
+            return 1
+    elif default_key.is_file():
+        resolved_key = default_key
+
+    if resolved_key is None:
+        return _run_ota_verify_user_ssh(host, cmd)
+
     sd_path = ROOT / 'tools/sandbox_deploy.py'
     mod_name = 'w1700k_sandbox_deploy'
     spec = importlib.util.spec_from_file_location(mod_name, sd_path)
@@ -61,17 +141,11 @@ def _run_ota_verify(ip: str, key_path: Path, confirm: bool) -> int:
         print(f'ERROR: failed to load {sd_path}: {exc}', file=sys.stderr)
         return 1
     try:
-        resolved_key = key_path
-        if resolved_key.suffix == '.pub':
-            cand = resolved_key.with_suffix('')
-            if cand.is_file():
-                resolved_key = cand
         client = sd.ssh_connect(host, resolved_key)
     except BaseException as exc:
         print(f'OTA verify failed connecting to {host}: {exc}', file=sys.stderr)
         return 1
     try:
-        cmd = 'system-update confirm && system-update status' if confirm else 'system-update status'
         rc, out, err = sd.ssh_run(client, cmd)
         if out.strip():
             print(out.strip())
@@ -137,8 +211,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         '--key',
         type=Path,
-        default=default_ssh_key_path(ROOT),
-        help='SSH private key path for OTA operations',
+        default=None,
+        help='Optional SSH private key path for OTA operations (defaults to ~/.ssh / ssh-agent)',
     )
     p.add_argument(
         '--uart',
@@ -148,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         '--ota-verify',
         action='store_true',
-        help='Non-interactive helper: query `system-update status` via tools/sandbox_deploy.py and exit',
+        help='Non-interactive helper: query `system-update status` over SSH and exit',
     )
     p.add_argument(
         '--ota-confirm',

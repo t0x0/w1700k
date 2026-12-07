@@ -845,7 +845,7 @@ def ota_verify_command(
     confirm: bool = False,
     root: Path = ROOT,
 ) -> CommandSpec:
-    """Post-boot OTA status check / confirm delegating to sandbox_deploy.ssh_connect."""
+    """Post-boot OTA status check / confirm over SSH (user SSH or explicit --key)."""
     host = validate_host(target_ip, 'Target host')
     argv: list[str] = [
         'uv', 'run', '--with', 'paramiko>=3.4',
@@ -862,7 +862,7 @@ def ota_verify_command(
         label=f'Post-Boot OTA {"Confirm" if confirm else "Status"} ({host})',
         dangerous=confirm,
         summary=(
-            f'Connect via sandbox_deploy Paramiko SSH to {host} and run '
+            f'Connect over SSH to {host} and run '
             + ('`system-update confirm && system-update status`' if confirm else '`system-update status`')
         ),
     )

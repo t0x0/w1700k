@@ -717,6 +717,7 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
             m_cont.assert_called_once_with(
                 ['images'], 4, with_tx=False,
                 packages=None, exclude_packages=None, profile='counter-uas',
+                without_tx=True,
             )
 
             with mock.patch.object(build.platform, 'system', return_value=host_os), \
@@ -728,7 +729,38 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
             m_cont.assert_called_once_with(
                 ['all'], None, with_tx=False,
                 packages=['base,hub,ism'], exclude_packages=None, profile=None,
+                without_tx=True,
             )
+
+        # 5. Regression: --profile full --without-tx forwards --without-tx into container and resolves cleanly inside --inside
+        cmd_no_tx = build.container_command(
+            'docker', ['images'], None, False,
+            with_tx=False, without_tx=True, profile='full',
+        )
+        at_nt = cmd_no_tx.index(build.image_tag())
+        self.assertEqual(
+            cmd_no_tx[at_nt + 1:],
+            ['python3', '/src/build.py', '--inside', '--without-tx', '--profile', 'full', 'images'],
+        )
+        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
+             mock.patch.object(build, 'in_container') as m_cont, \
+             mock.patch.object(build, 'build') as m_local:
+            rc = build.main(['--without-tx', '--profile', 'full', 'images'])
+        self.assertEqual(rc, 0)
+        m_local.assert_not_called()
+        m_cont.assert_called_once_with(
+            ['images'], None, with_tx=False,
+            packages=None, exclude_packages=None, profile='full',
+            without_tx=True,
+        )
+        # Inside container: receiving --inside --without-tx --profile full images must NOT fail on tx!
+        with mock.patch.object(build, 'inside') as m_inside:
+            rc_inside = build.main(['--inside', '--without-tx', '--profile', 'full', 'images'])
+        self.assertEqual(rc_inside, 0)
+        m_inside.assert_called_once_with(
+            ['images'], None, with_tx=False,
+            packages=None, exclude_packages=None, profile='full',
+        )
 
     def test_non_linux_firmware_runs_locally_with_toolchain_and_falls_back_to_docker_without(self):
         from unittest import mock
@@ -756,6 +788,7 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
         m_cont.assert_called_once_with(
             ['firmware'], None, with_tx=True,
             packages=None, exclude_packages=None, profile=None,
+            without_tx=False,
         )
 
         # --native forces local execution even without toolchain
