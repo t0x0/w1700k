@@ -57,6 +57,7 @@ struct rtk_eph {
 	int valid;
 	uint8_t sys;            /* enum rtk_gnss_sys */
 	uint8_t prn;            /* GPS 1..32, GAL 1..36, BDS 1..63 */
+	uint8_t is_inav;        /* Galileo: 1 = 1046 I/NAV (authoritative E1-B), 0 = 1045 F/NAV */
 	uint16_t week;
 	uint8_t svh;            /* 0 = healthy */
 	uint16_t iode;          /* GPS IODE / GAL IODnav / BDS AODE */
@@ -175,6 +176,7 @@ struct rtk_kf_snap {
 	uint16_t prev_lock_r[RTK_MAX_SAT];
 	double prev_tow[RTK_MAX_SAT];
 	double prev_l_minus_p[RTK_MAX_SAT];
+	uint64_t cycle_slips;
 	enum rtk_sol_status last_status;
 };
 

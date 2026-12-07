@@ -560,8 +560,15 @@ static int decode_rtcm_1045_1046(struct rtk_solver *s, struct rtcm_bits *b,
 
 	struct rtk_eph *e = &s->eph[si];
 
+	/* Galileo 1045 (F/NAV) only carries E5a health/clock; never overwrite a fresh
+	 * authoritative 1046 (I/NAV, E1-B health/clock), whether healthy or unhealthy. */
+	if (mtype == 1045 && e->sys == RTK_SYS_GAL && e->is_inav &&
+	    e->rx_ms > 0 && now_ms <= e->rx_ms + 14400000ULL)
+		return 1045;
+
 	e->sys = RTK_SYS_GAL;
 	e->prn = (uint8_t)prn;
+	e->is_inav = (mtype == 1046) ? 1u : 0u;
 	e->week = (uint16_t)week;
 	e->svh = (uint8_t)svh;
 	e->iode = (uint16_t)iodnav;
@@ -1437,6 +1444,7 @@ static void kf_save_snap(const struct rtk_solver *s, struct rtk_kf_snap *sn)
 	memcpy(sn->prev_lock_r, s->prev_lock_r, sizeof(sn->prev_lock_r));
 	memcpy(sn->prev_tow, s->prev_tow, sizeof(sn->prev_tow));
 	memcpy(sn->prev_l_minus_p, s->prev_l_minus_p, sizeof(sn->prev_l_minus_p));
+	sn->cycle_slips = s->sol.cycle_slips;
 }
 
 static void kf_restore_snap(struct rtk_solver *s, const struct rtk_kf_snap *sn)
@@ -1453,6 +1461,7 @@ static void kf_restore_snap(struct rtk_solver *s, const struct rtk_kf_snap *sn)
 	memcpy(s->prev_lock_r, sn->prev_lock_r, sizeof(s->prev_lock_r));
 	memcpy(s->prev_tow, sn->prev_tow, sizeof(s->prev_tow));
 	memcpy(s->prev_l_minus_p, sn->prev_l_minus_p, sizeof(s->prev_l_minus_p));
+	s->sol.cycle_slips = sn->cycle_slips;
 }
 
 /* Joseph-form multi-constellation EKF measurement update (separate stack frame from LAMBDA).
@@ -1731,15 +1740,23 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	if (dt_obs > RTK_EPOCH_TOL_S)
 		return;
 	int cur_eph_cnt = rtk_solver_eph_count(s);
-	int same_pair = (s->have_solved_pair &&
-			 fabs(wrap_gps_dt(s->rover_obs.tow_s - s->last_solved_rover_tow)) < 1e-4 &&
+	int same_rover = (s->have_solved_pair &&
+			  fabs(wrap_gps_dt(s->rover_obs.tow_s - s->last_solved_rover_tow)) < 1e-4);
+	int same_base = (s->have_solved_pair &&
 			 fabs(wrap_gps_dt(s->base_obs.tow_s - s->last_solved_base_tow)) < 1e-4);
 
-	if (same_pair &&
-	    s->rover_obs.count == s->last_solved_rover_cnt &&
-	    s->base_obs.count == s->last_solved_base_cnt &&
-	    cur_eph_cnt == s->last_solved_eph_cnt)
-		return;
+	if (same_rover && same_base) {
+		if (s->rover_obs.count == s->last_solved_rover_cnt &&
+		    s->base_obs.count == s->last_solved_base_cnt &&
+		    cur_eph_cnt == s->last_solved_eph_cnt)
+			return;
+	} else if (same_rover && !same_base) {
+		double prev_dt = fabs(wrap_gps_dt(s->last_solved_rover_tow - s->last_solved_base_tow));
+
+		/* Never re-solve an already-solved rover epoch against a same-or-worse aligned base epoch */
+		if (dt_obs >= prev_dt - 1e-4)
+			return;
+	}
 
 	/* Match common GPS + Galileo + BeiDou satellites with valid ephemeris & el >= 10 deg */
 	struct rtk_match m[RTK_MAX_FILTER_SV];
@@ -1894,9 +1911,10 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	if (solve_dgps_wls(s->base_ecef, m, nm, piv, b_dgps, &rms_code) != 0)
 		return;
 
-	/* Latch solved epoch pair only after WLS succeeds. On same-pair re-evaluation (late eph),
-	 * roll back to pre-epoch prior so duplicate measurements never collapse kf_P covariance. */
-	int is_re_eval = (same_pair && s->pre_snap.valid);
+	/* Latch solved epoch pair only after WLS succeeds. On same-rover re-evaluation (closer base
+	 * or late ephemeris), roll back to pre-epoch prior so kf_P, epochs_solved, and cycle_slips
+	 * are never double-counted. */
+	int is_re_eval = (same_rover && s->pre_snap.valid);
 
 	if (is_re_eval)
 		kf_restore_snap(s, &s->pre_snap);
@@ -2266,6 +2284,7 @@ void rtk_solver_reset_filter(struct rtk_solver *s)
 	memset(s->kf_P, 0, sizeof(s->kf_P));
 	memset(s->prev_valid, 0, sizeof(s->prev_valid));
 	memset(&s->pre_snap, 0, sizeof(s->pre_snap));
+	s->have_solved_pair = 0;
 	s->kf_last_ms = 0;
 	s->kf_last_tow = 0.0;
 }

@@ -1116,24 +1116,32 @@ static void test_galileo_1046_1045_and_1097(void)
 
 	assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
 
-	/* Verify unhealthy/invalid E1B flags in 1046 mark ephemeris invalid */
-	flen = encode_1046(&ephs[0], 1, 0, frame, sizeof(frame));
-	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1046);
-	assert(rtk_solver_eph_count(&s) == 0);
-	flen = encode_1046(&ephs[0], 0, 1, frame, sizeof(frame));
-	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1046);
-	assert(rtk_solver_eph_count(&s) == 0);
-
-	/* Verify 1045 F/NAV decodes cleanly, then feed healthy 1046 I/NAV for all 6 SVs */
-	flen = encode_1045(&ephs[0], 0, 0, frame, sizeof(frame));
+	/* Verify 1045 F/NAV works as fallback on a fresh slot (ephs[1], no 1046 yet) */
+	flen = encode_1045(&ephs[1], 0, 0, frame, sizeof(frame));
 	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1045);
 	assert(rtk_solver_eph_count(&s) == 1);
 
+	/* Verify unhealthy/invalid E1B flags in 1046 mark ephemeris invalid, AND a subsequent
+	 * healthy 1045 F/NAV CANNOT resurrect an unhealthy E1-B SV! */
+	flen = encode_1046(&ephs[0], 1, 0, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1046);
+	assert(rtk_solver_eph_count(&s) == 1);
+	flen = encode_1045(&ephs[0], 0, 0, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1045);
+	assert(rtk_solver_eph_count(&s) == 1); /* 1045 must NOT overwrite unhealthy 1046 */
+	flen = encode_1046(&ephs[0], 0, 1, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1046);
+	assert(rtk_solver_eph_count(&s) == 1);
+
+	/* Feed healthy 1046 I/NAV for all 6 SVs, then verify unhealthy 1045 CANNOT disable healthy 1046 */
 	for (int i = 0; i < 6; i++) {
 		flen = encode_1046(&ephs[i], 0, 0, frame, sizeof(frame));
 		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
 	}
 	assert(rtk_solver_eph_count(&s) == 6);
+	flen = encode_1045(&ephs[0], 1, 1, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1045);
+	assert(rtk_solver_eph_count(&s) == 6); /* 1045 must NOT clobber healthy 1046 */
 
 	/* Code-only 1097 -> pure Galileo DGPS (< 0.5 m) */
 	double pr_b[6], pr_r[6], cp_b[6], cp_r[6];
@@ -1568,6 +1576,204 @@ static void test_mixed_constellation_2gps_3gal_2bds(void)
 	       dgps_err, fix_err, s.sol.ratio);
 }
 
+static void test_async_skew_and_reeval_regressions(void)
+{
+	/* Verify:
+	 *  (1) 10 epochs at 1 Hz with 20 ms Base-before-Rover skew -> epochs_solved == 10 (no backward
+	 *      stale (R=T-1, B=T) re-solve or double EKF fusion) and age_s == 0.0 on every epoch.
+	 *  (2) 10 epochs at 1 Hz with 20 ms Rover-before-Base skew -> epochs_solved == 10 (closer B=T
+	 *      cleanly rolls back (R=T, B=T-1) via pre_snap without double-counting epochs_solved).
+	 *  (3) Symmetric async dt_obs == prev_dt (rover=T+0.5 with base=T -> base=T+1) does NOT double-fuse.
+	 *  (4) 1 cycle slip followed by 3 late Galileo 1046 ephemerides counts cycle_slips == 1 (not 4). */
+	const double base_lat = 10.0, base_lon = 20.0, base_alt = 100.0;
+	const double true_enu[3] = { 9.500, -4.250, 1.100 };
+	double base_ecef[3], d_ecef[3], rover_ecef[3];
+
+	rtk_lla_to_ecef(base_lat, base_lon, base_alt, base_ecef);
+	enu_to_ecef_delta(base_lat, base_lon, true_enu, d_ecef);
+	for (int k = 0; k < 3; k++)
+		rover_ecef[k] = base_ecef[k] + d_ecef[k];
+
+	double tow0 = 300000.0;
+	const int g_prns[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	const int e_prns[3] = { 4, 23, 31 };
+	const double e_els[3] = { 66.0, 34.0, 44.0 };
+	const double e_azs[3] = { 45.0, 165.0, 285.0 };
+	const int g_amb[8] = { 50, -110, 220, -330, 80, -45, 175, -260 };
+	struct synth_eph g_eph[8], e_eph[3];
+
+	assert(build_constellation(base_ecef, tow0, g_eph) == 8);
+	build_constellation_sys(base_ecef, RTK_SYS_GAL, tow0, e_prns, e_els, e_azs, 3, 5440.6, 56.0, e_eph);
+
+	uint8_t bframe[1024], rframe[1024], frame[1024];
+
+	/* (1) Base-before-Rover 10 epochs & (2) Rover-before-Base 10 epochs (must match kf_P[0]!) */
+	double p00_by_mode[2] = { 0.0, 0.0 };
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct rtk_solver s;
+		uint64_t t_ms = 50000;
+
+		rtk_solver_init(&s);
+		size_t fl = encode_1005(42, base_ecef, frame, sizeof(frame));
+
+		assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms) == 1);
+		for (int i = 0; i < 8; i++) {
+			fl = encode_1019(&g_eph[i], frame, sizeof(frame));
+			assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms) == 1);
+		}
+
+		for (int ep = 1; ep <= 10; ep++) {
+			double tow = tow0 + (double)ep;
+			double pr_b[8], cp_b[8], pr_r[8], cp_r[8];
+			uint16_t lk[8];
+
+			for (int i = 0; i < 8; i++) {
+				double sat[3], dts = 0.0;
+
+				synth_sat_ecef(&g_eph[i], tow - 0.072, sat, &dts);
+				double rb0 = synth_geodist(sat, base_ecef);
+
+				synth_sat_ecef(&g_eph[i], tow - rb0 / CLIGHT, sat, &dts);
+				double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+				double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+				pr_b[i] = rb + 5.0 + 1000.0;
+				pr_r[i] = rr + 5.0 - 500.0;
+				cp_b[i] = (rb + 5.0 + 1000.0) / LAMBDA_L1;
+				cp_r[i] = (rr + 5.0 - 500.0) / LAMBDA_L1 + (double)g_amb[i];
+				lk[i] = (uint16_t)(100 + ep);
+			}
+			size_t bl = encode_msm(1077, 42, tow, g_prns, pr_b, cp_b, lk, 8, bframe, sizeof(bframe));
+			size_t rl = encode_msm(1077, 0, tow, g_prns, pr_r, cp_r, lk, 8, rframe, sizeof(rframe));
+
+			t_ms += 980;
+			if (mode == 0) {
+				/* Base arrives 20 ms BEFORE Rover: must NOT re-solve stale R=T-1 against B=T */
+				uint64_t before = s.sol.epochs_solved;
+
+				assert(rtk_solver_feed_base_bytes(&s, bframe, bl, t_ms) == 1);
+				assert(s.sol.epochs_solved == before);
+				t_ms += 20;
+				assert(rtk_solver_feed_rover_frame(&s, rframe, rl, t_ms) == 1);
+			} else {
+				/* Rover arrives 20 ms BEFORE Base: (R=T, B=T-1) solves, then B=T re-evals cleanly */
+				(void)rtk_solver_feed_rover_frame(&s, rframe, rl, t_ms);
+				t_ms += 20;
+				assert(rtk_solver_feed_base_bytes(&s, bframe, bl, t_ms) == 1);
+			}
+			assert(s.sol.epochs_solved == (uint64_t)ep);
+			assert(fabs(s.sol.age_s) < 1e-4);
+		}
+		assert(s.sol.epochs_solved == 10);
+		assert(s.sol.epochs_dgps + s.sol.epochs_float + s.sol.epochs_fixed == 10);
+		assert(s.sol.status == RTK_SOL_FIXED);
+		p00_by_mode[mode] = s.kf_P[0];
+	}
+	assert(fabs(p00_by_mode[0] - p00_by_mode[1]) < 1e-6);
+
+	/* (3) Symmetric async dt_obs == prev_dt (R=20.5 with B=20.0 -> B=21.0) must NOT double-fuse */
+	{
+		struct rtk_solver s;
+		uint64_t t_ms = 60000;
+
+		rtk_solver_init(&s);
+		size_t fl = encode_1005(42, base_ecef, frame, sizeof(frame));
+
+		assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms) == 1);
+		for (int i = 0; i < 6; i++) {
+			fl = encode_1019(&g_eph[i], frame, sizeof(frame));
+			assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms) == 1);
+		}
+		double pr_b1[6], cp_b1[6], pr_b2[6], cp_b2[6], pr_r[6], cp_r[6];
+		uint16_t lk[6] = { 100, 100, 100, 100, 100, 100 };
+		double tb1 = tow0 + 20.0, tr = tow0 + 20.5, tb2 = tow0 + 21.0;
+
+		for (int i = 0; i < 6; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&g_eph[i], tb1 - 0.072, sat, &dts);
+			double rb1 = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+
+			synth_sat_ecef(&g_eph[i], tr - 0.072, sat, &dts);
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+			synth_sat_ecef(&g_eph[i], tb2 - 0.072, sat, &dts);
+			double rb2 = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+
+			pr_b1[i] = rb1 + 5.0; cp_b1[i] = (rb1 + 5.0) / LAMBDA_L1;
+			pr_r[i] = rr + 5.0;   cp_r[i] = (rr + 5.0) / LAMBDA_L1 + (double)g_amb[i];
+			pr_b2[i] = rb2 + 5.0; cp_b2[i] = (rb2 + 5.0) / LAMBDA_L1;
+		}
+		size_t lb1 = encode_msm(1077, 42, tb1, g_prns, pr_b1, cp_b1, lk, 6, bframe, sizeof(bframe));
+		size_t lr = encode_msm(1077, 0, tr, g_prns, pr_r, cp_r, lk, 6, rframe, sizeof(rframe));
+
+		assert(rtk_solver_feed_base_bytes(&s, bframe, lb1, t_ms) == 1);
+		assert(rtk_solver_feed_rover_frame(&s, rframe, lr, t_ms + 500) == 1);
+		assert(s.sol.epochs_solved == 1);
+		double p00_before = s.kf_P[0];
+		size_t lb2 = encode_msm(1077, 42, tb2, g_prns, pr_b2, cp_b2, lk, 6, bframe, sizeof(bframe));
+
+		assert(rtk_solver_feed_base_bytes(&s, bframe, lb2, t_ms + 1000) == 1);
+		assert(s.sol.epochs_solved == 1);
+		assert(fabs(s.kf_P[0] - p00_before) < 1e-12); /* covariance untouched! */
+	}
+
+	/* (4) 1 cycle slip + 3 late Galileo 1046 ephemerides -> cycle_slips == 1 (never 4) */
+	{
+		struct rtk_solver s;
+		uint64_t t_ms = 70000;
+
+		rtk_solver_init(&s);
+		size_t fl = encode_1005(42, base_ecef, frame, sizeof(frame));
+
+		assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms) == 1);
+		for (int i = 0; i < 6; i++) {
+			fl = encode_1019(&g_eph[i], frame, sizeof(frame));
+			assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms) == 1);
+		}
+		for (int ep = 1; ep <= 2; ep++) {
+			double tow = tow0 + 30.0 + (double)ep;
+			double pr_b[6], cp_b[6], pr_r[6], cp_r[6];
+			uint16_t lkb[6], lkr[6];
+
+			t_ms += 1000;
+			for (int i = 0; i < 6; i++) {
+				double sat[3], dts = 0.0;
+
+				synth_sat_ecef(&g_eph[i], tow - 0.072, sat, &dts);
+				double rb0 = synth_geodist(sat, base_ecef);
+
+				synth_sat_ecef(&g_eph[i], tow - rb0 / CLIGHT, sat, &dts);
+				double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+				double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+				int slip = (ep == 2 && i == 2) ? 25 : 0;
+
+				pr_b[i] = rb + 5.0; pr_r[i] = rr + 5.0;
+				cp_b[i] = (rb + 5.0) / LAMBDA_L1;
+				cp_r[i] = (rr + 5.0) / LAMBDA_L1 + (double)(g_amb[i] + slip);
+				lkb[i] = (uint16_t)(100 + ep);
+				lkr[i] = (ep == 2 && i == 2) ? 1u : (uint16_t)(100 + ep);
+			}
+			size_t bl = encode_msm(1077, 42, tow, g_prns, pr_b, cp_b, lkb, 6, bframe, sizeof(bframe));
+			size_t rl = encode_msm(1077, 0, tow, g_prns, pr_r, cp_r, lkr, 6, rframe, sizeof(rframe));
+
+			assert(rtk_solver_feed_base_bytes(&s, bframe, bl, t_ms) == 1);
+			assert(rtk_solver_feed_rover_frame(&s, rframe, rl, t_ms) == 1);
+		}
+		assert(s.sol.cycle_slips == 1 && s.sol.epochs_solved == 2);
+
+		/* Now feed 3 late Galileo 1046 ephemerides triggering same-epoch re-evals */
+		for (int i = 0; i < 3; i++) {
+			fl = encode_1046(&e_eph[i], 0, 0, frame, sizeof(frame));
+			assert(rtk_solver_feed_base_bytes(&s, frame, fl, t_ms + 10u + (uint64_t)i) == 1);
+		}
+		assert(s.sol.cycle_slips == 1);
+		assert(s.sol.epochs_solved == 2);
+	}
+	printf("  [PASS] Async Base/Rover skew (10/10 epochs), symmetric dt guard & re-eval cycle_slips rollback\n");
+}
+
 static void test_fuzz_malformed_rtcm3(void)
 {
 	struct rtk_solver s;
@@ -1658,6 +1864,7 @@ int main(void)
 	test_galileo_1046_1045_and_1097();
 	test_beidou_1042_meo_geo_and_1127();
 	test_mixed_constellation_2gps_3gal_2bds();
+	test_async_skew_and_reeval_regressions();
 	test_fuzz_malformed_rtcm3();
 	printf("ALL RTK SOLVER C CHECKS PASSED!\n");
 	return 0;
