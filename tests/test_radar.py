@@ -454,18 +454,30 @@ class RadarTests(unittest.TestCase):
         ):
             bad = subprocess.run([str(BIN)] + bad_args, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0, bad_args)
-        # Failing live startup must NEVER unlink or overwrite another active owner's state.json
-        with tempfile.TemporaryDirectory() as td:
-            st_file = Path(td) / 'state.json'
-            st_file.write_text('{"session":"sniffer","pid":1}\n')
-            r = subprocess.run(
-                [str(BIN), '--device', '/nonexistent-w1700k-test-dev',
-                 '--listen', '127.0.0.1', '--port', '0', '--state', str(st_file)],
-                capture_output=True, text=True, timeout=5,
-            )
-            self.assertNotEqual(r.returncode, 0)
-            self.assertTrue(st_file.is_file(), 'failed startup must not unlink foreign state.json')
-            self.assertIn('"session":"sniffer"', st_file.read_text())
+        # Failing live startup (missing device OR active foreign owner incl. sdr) must NEVER clobber/unlink state.json
+        boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        for dev_path, foreign in (('/nonexistent-w1700k-test-dev', 'sniffer'), ('/dev/null', 'sdr'), ('/dev/null', 'radar')):
+            with tempfile.TemporaryDirectory() as td:
+                st_file = Path(td) / 'state.json'
+                status_file = Path(td) / 'status.json'
+                st_file.write_text(json.dumps({
+                    'boot_id': boot_id,
+                    'session': foreign,
+                    'pid': os.getpid(),
+                    'busy': 'active radio session with a long descriptive message exceeding 32 chars',
+                }) + '\n')
+                r = subprocess.run(
+                    [str(BIN), '--device', dev_path, '--load', '/bin/false',
+                     '--listen', '127.0.0.1', '--port', '0',
+                     '--state', str(st_file), '--status', str(status_file)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(r.returncode, 0)
+                self.assertTrue(st_file.is_file(), 'failed startup must not unlink foreign state.json')
+                self.assertEqual(json.loads(st_file.read_text())['session'], foreign)
+                if dev_path == '/dev/null':
+                    self.assertTrue(status_file.is_file())
+                    self.assertIn(f'owned by {foreign}', json.loads(status_file.read_text()).get('error', ''))
         help_out = subprocess.check_output([str(BIN), '--help'], text=True)
         self.assertIn('--mode', help_out)
 

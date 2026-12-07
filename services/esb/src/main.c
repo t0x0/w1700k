@@ -2066,6 +2066,7 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 		return 0;
 	p++;
 	int depth = 1;
+	int expect_key = 1;
 
 	while (*p && depth > 0) {
 		p = json_skip_ws(p);
@@ -2079,13 +2080,24 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 			p++;
 			continue;
 		}
+		if (depth == 1 && *p == ',') {
+			expect_key = 1;
+			p++;
+			continue;
+		}
+		if (depth == 1 && *p == ':') {
+			expect_key = 0;
+			p++;
+			continue;
+		}
 		if (*p == '"') {
 			char key[32];
 			const char *ks = p;
 
-			if (depth == 1 && json_parse_string(&p, key, sizeof(key))) {
+			if (depth == 1 && expect_key && json_parse_string(&p, key, sizeof(key))) {
 				const char *q = json_skip_ws(p);
 
+				expect_key = 0;
 				if (*q == ':') {
 					q = json_skip_ws(q + 1);
 					if (!strcmp(key, "session") && json_parse_string(&q, sess, sizeof(sess))) {
@@ -2119,7 +2131,9 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 		}
 		p++;
 	}
-	if (!have_sess || !sess[0] || !strcmp(sess, self_session))
+	if (!have_sess || !sess[0])
+		return 0;
+	if (!strcmp(sess, self_session) && (!have_pid || pid <= 0))
 		return 0;
 	if (have_boot && fboot[0]) {
 		char cur_boot[64] = "";
@@ -2141,7 +2155,7 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 	}
 	static const char *const busy_sessions[] = {
 		"sniffer", "elrs", "esb", "droneid", "spectrum",
-		"radar", "tx", "ddc", "fpv", "auracast", "ism",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism", "sdr",
 	};
 
 	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
@@ -2632,6 +2646,19 @@ int main(int argc, char **argv)
 	}
 
 	if (start_servers(&o, &sink, &app)) {
+		stop_servers(&sink, 0);
+		file_close(&sink);
+		return 1;
+	}
+	char foreign_owner[32] = "";
+
+	if (state_owned_by_other(o.state, "esb", foreign_owner, sizeof(foreign_owner))) {
+		say("radio busy: owned by %s", foreign_owner);
+		pthread_mutex_lock(&app.lock);
+		snprintf(app.state, sizeof(app.state), "error");
+		snprintf(app.error, sizeof(app.error), "radio busy: owned by %s", foreign_owner);
+		pthread_mutex_unlock(&app.lock);
+		write_status(&app);
 		stop_servers(&sink, 0);
 		file_close(&sink);
 		return 1;

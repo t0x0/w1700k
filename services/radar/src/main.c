@@ -1204,6 +1204,7 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 		return 0;
 	p++;
 	int depth = 1;
+	int expect_key = 1;
 
 	while (*p && depth > 0) {
 		p = json_skip_ws(p);
@@ -1217,13 +1218,24 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 			p++;
 			continue;
 		}
+		if (depth == 1 && *p == ',') {
+			expect_key = 1;
+			p++;
+			continue;
+		}
+		if (depth == 1 && *p == ':') {
+			expect_key = 0;
+			p++;
+			continue;
+		}
 		if (*p == '"') {
 			char key[32];
 			const char *ks = p;
 
-			if (depth == 1 && json_parse_string(&p, key, sizeof(key))) {
+			if (depth == 1 && expect_key && json_parse_string(&p, key, sizeof(key))) {
 				const char *q = json_skip_ws(p);
 
+				expect_key = 0;
 				if (*q == ':') {
 					q = json_skip_ws(q + 1);
 					if (!strcmp(key, "session") && json_parse_string(&q, sess, sizeof(sess))) {
@@ -1257,7 +1269,9 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 		}
 		p++;
 	}
-	if (!have_sess || !sess[0] || !strcmp(sess, self_session))
+	if (!have_sess || !sess[0])
+		return 0;
+	if (!strcmp(sess, self_session) && (!have_pid || pid <= 0))
 		return 0;
 	if (have_boot && fboot[0]) {
 		char cur_boot[64] = "";
@@ -1279,7 +1293,7 @@ static int state_owned_by_other(const char *path, const char *self_session, char
 	}
 	static const char *const busy_sessions[] = {
 		"sniffer", "elrs", "esb", "droneid", "spectrum",
-		"radar", "tx", "ddc", "fpv", "auracast", "ism",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism", "sdr",
 	};
 
 	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
@@ -2117,8 +2131,18 @@ int main(int argc, char **argv)
 	if (app->o.demo) {
 		rc = run_demo(app);
 	} else {
+		char foreign_owner[32] = "";
+
 		app->dev.cpu = app->o.pump_cpu;
-		if (dev_open(&app->dev, app->o.device) != 0) {
+		if (state_owned_by_other(app->o.state_path, "radar", foreign_owner, sizeof(foreign_owner))) {
+			say("radio busy: owned by %s", foreign_owner);
+			pthread_mutex_lock(&app->lock);
+			snprintf(app->state_str, sizeof(app->state_str), "error");
+			snprintf(app->error_str, sizeof(app->error_str), "radio busy: owned by %s", foreign_owner);
+			pthread_mutex_unlock(&app->lock);
+			write_status_file(app);
+			rc = 1;
+		} else if (dev_open(&app->dev, app->o.device) != 0) {
 			rc = 1;
 		} else {
 			rc = run_live_session(app);

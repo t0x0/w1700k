@@ -961,6 +961,32 @@ int main(void) {
                            '--band', 'auto', '--lo', '5785000000', '--port', '0')
         self.assertNotIn('--lo: 2080 to 2740', res_auto.stderr)
 
+    def test_state_owned_by_other_blocks_foreign_owner_without_hang(self):
+        """Realistic state.json with 36-char boot_id & long busy string must block takeover cleanly (incl. sdr)."""
+        boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        for foreign in ('sniffer', 'sdr', 'droneid'):
+            with tempfile.TemporaryDirectory() as tmp:
+                st_file = Path(tmp) / 'state.json'
+                status_file = Path(tmp) / 'status.json'
+                st_file.write_text(json.dumps({
+                    'boot_id': boot_id,
+                    'loaded': True,
+                    'session': foreign,
+                    'pid': os.getpid(),
+                    'busy': 'active radio session with a long descriptive message exceeding 32 chars',
+                }))
+                r = subprocess.run(
+                    [str(DID_BIN), '--device', '/dev/null', '--listen', '127.0.0.1', '--port', '0',
+                     '--load', '/bin/false', '--state', str(st_file), '--status', str(status_file)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(r.returncode, 0)
+                self.assertTrue(status_file.is_file(), f'expected status.json (stderr={r.stderr!r})')
+                cur = json.loads(status_file.read_text())
+                self.assertIn(f'owned by {foreign}', cur.get('error', ''))
+                self.assertTrue(st_file.is_file(), 'must not unlink foreign state.json')
+                self.assertEqual(json.loads(st_file.read_text())['session'], foreign)
+
     @unittest.skipUnless(Path('/dev/full').exists(), 'needs /dev/full')
     def test_disk_full_write_error_returns_nonzero(self):
         if np is None:
