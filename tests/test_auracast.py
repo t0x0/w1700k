@@ -78,7 +78,7 @@ class AuracastTest(unittest.TestCase):
             exe = Path(td) / 'auracast_check'
             cmd = [
                 'gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
                 f'-I{SERVICE_DIR / "src"}',
                 f'-I{ROOT / "include"}',
                 str(ROOT / 'tests/auracast_check.c'),

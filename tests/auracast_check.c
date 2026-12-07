@@ -391,8 +391,8 @@ static void test_mt7996_iq_word_and_40msps_multislice(void)
 	assert(hw_words && slice_iq);
 
 	for (size_t i = 0; i < np4; i++) {
-		int32_t vi = (int32_t)bb4[i * 2u] << 6;
-		int32_t vq = (int32_t)bb4[i * 2u + 1u] << 6;
+		int32_t vi = (int32_t)bb4[i * 2u] * 64;
+		int32_t vq = (int32_t)bb4[i * 2u + 1u] * 64;
 		uint32_t word = MT7996_IQ_WORD(vi, vq);
 		size_t base = (14000u + i) * 10u;
 
