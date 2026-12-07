@@ -7,7 +7,9 @@
  * far off it may be). The sentences are checked and taken apart by minmea
  * (third_party/minmea); what is here is which of them make a fix, and when.
  *
- * Nothing is ever written to the receiver.
+ * This reader opens the port read-only for streaming NMEA sentences; on direct /dev/ttyS2
+ * acquisition it performs a one-shot volatile WAAS enable write ($PAIR410/$PAIR400) before
+ * returning the read-only descriptor (w1700k-gpsd handles full PAIR/RTCM3 control separately).
  */
 #ifndef SNIFFER_GPS_H
 #define SNIFFER_GPS_H

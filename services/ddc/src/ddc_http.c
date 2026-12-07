@@ -150,6 +150,55 @@ int ddc_valid_unicast_ipv4(const char *ip, struct in_addr *out)
 
 /* ---- Minimal top-level JSON extractors ------------------------------------------------------- */
 
+/* Strict balanced top-level JSON object validator (rejects truncated/malformed/trailing garbage). */
+static int j_valid_obj(const char *body)
+{
+	if (!body)
+		return 0;
+	const char *p = body;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	int depth = 0;
+
+	while (*p) {
+		if (*p == '"') {
+			p++;
+			while (*p && *p != '"') {
+				if ((unsigned char)*p < 0x20u)
+					return 0;
+				if (*p == '\\') {
+					p++;
+					if (!*p)
+						return 0;
+				}
+				p++;
+			}
+			if (*p != '"')
+				return 0;
+			p++;
+			continue;
+		}
+		if (*p == '{' || *p == '[') {
+			depth++;
+		} else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth < 0)
+				return 0;
+			if (depth == 0) {
+				p++;
+				while (*p && isspace((unsigned char)*p))
+					p++;
+				return *p == '\0';
+			}
+		}
+		p++;
+	}
+	return 0;
+}
+
 static const char *j_val(const char *body, const char *key)
 {
 	if (!body || !key)
@@ -236,7 +285,7 @@ static int j_dbl(const char *body, const char *key, double *out)
 {
 	const char *p = j_val(body, key);
 
-	if (!p || (*p != '-' && *p != '+' && !isdigit((unsigned char)*p)))
+	if (!p || (*p != '-' && !isdigit((unsigned char)*p)))
 		return 0;
 	char *end = NULL;
 
@@ -257,11 +306,13 @@ static int j_bool(const char *body, const char *key, int *out)
 
 	if (!p)
 		return 0;
-	if (strncmp(p, "true", 4) == 0) {
+	if (strncmp(p, "true", 4) == 0 &&
+	    (!p[4] || isspace((unsigned char)p[4]) || p[4] == ',' || p[4] == '}')) {
 		*out = 1;
 		return 1;
 	}
-	if (strncmp(p, "false", 5) == 0) {
+	if (strncmp(p, "false", 5) == 0 &&
+	    (!p[5] || isspace((unsigned char)p[5]) || p[5] == ',' || p[5] == '}')) {
 		*out = 0;
 		return 1;
 	}
@@ -294,10 +345,13 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 	dsb_json_str(&sb, app->state_str[0] ? app->state_str : "starting");
 	dsb_puts(&sb, ",\"mode\":");
 	dsb_json_str(&sb, mode_s);
+	double lo_out = isfinite(app->lo_hz) ? app->lo_hz : 0.0;
+	double fs_out = isfinite(app->fs_in) ? app->fs_in : 0.0;
+
 	dsb_printf(&sb, ",\"band\":%d,\"lo_hz\":%.0f,\"rate_msps\":%.3f,\"fs_in\":%.0f,"
 			"\"http_port\":%d,\"active_vfos\":%d,\"clients\":%d,"
 			"\"slices_in\":%" PRIu64 ",\"slices_gap\":%" PRIu64,
-		   app->band, app->lo_hz, app->fs_in / 1e6, app->fs_in,
+		   app->band, lo_out, fs_out / 1e6, fs_out,
 		   app->http_bound_port ? app->http_bound_port : app->http_port,
 		   active_vfos, total_clients, app->slices_in, app->slices_gap);
 	if (app->error_str[0]) {
@@ -324,11 +378,14 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 				ncli++;
 		if (i > 0)
 			dsb_puts(&sb, ",");
+		double v_off = isfinite(v->offset_hz) ? v->offset_hz : 0.0;
+		double v_ctr = isfinite(lo_out + v_off) ? (lo_out + v_off) : 0.0;
+		double v_rate = (v->decim && isfinite(fs_out)) ? (fs_out / (double)v->decim) : fs_out;
+
 		dsb_printf(&sb, "{\"id\":%d,\"enabled\":%s,\"offset_hz\":%.1f,\"center_hz\":%.1f,"
 				"\"decim\":%u,\"out_rate_hz\":%.1f,\"format\":",
-			   v->id, v->enabled ? "true" : "false", v->offset_hz,
-			   app->lo_hz + v->offset_hz, v->decim,
-			   v->decim ? (app->fs_in / (double)v->decim) : app->fs_in);
+			   v->id, v->enabled ? "true" : "false", v_off,
+			   v_ctr, v->decim, v_rate);
 		dsb_json_str(&sb, ddc_fmt_name(v->fmt));
 		dsb_printf(&sb, ",\"tcp_port\":%d,\"clients\":%d,\"udp_enabled\":%s,\"udp_host\":",
 			   v->tcp_port, ncli, v->udp_enabled ? "true" : "false");
@@ -364,7 +421,7 @@ static void send_http(struct http_conn *c, int code, const char *reason,
 			    "Content-Type: %s\r\n"
 			    "Content-Length: %zu\r\n"
 			    "Cache-Control: no-cache\r\n"
-			    "Access-Control-Allow-Origin: *\r\n"
+			    "X-Content-Type-Options: nosniff\r\n"
 			    "Connection: close\r\n\r\n",
 			    code, reason, ctype, blen);
 
@@ -390,6 +447,12 @@ static void send_http(struct http_conn *c, int code, const char *reason,
 
 static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char *body)
 {
+	if (!j_valid_obj(body)) {
+		const char *e = "{\"ok\":false,\"error\":\"invalid json\"}\n";
+
+		send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+		return;
+	}
 	int64_t vid = -1;
 
 	if (!j_i64(body, "vfo", &vid) || vid < 0 || vid >= DDC_MAX_VFOS) {
@@ -495,8 +558,13 @@ static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char
 		v->offset_hz = off;
 	if (have_dec)
 		v->decim = (unsigned)dec;
-	if (have_fmt)
+	if (have_fmt) {
+		if (fmt != v->fmt) {
+			for (int k = 0; k < DDC_MAX_CLIENTS_PER_VFO; k++)
+				v->clients[k].rem_len = 0;
+		}
 		v->fmt = fmt;
+	}
 	if (have_off || have_dec || have_fmt)
 		ddc_dsp_init(&v->dsp, app->fs_in, v->offset_hz, v->decim, v->fmt);
 	if (have_udp_host) {
@@ -532,6 +600,12 @@ static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char
 
 static void handle_radio_post(struct ddc_app *app, struct http_conn *c, const char *body)
 {
+	if (!j_valid_obj(body)) {
+		const char *e = "{\"ok\":false,\"error\":\"invalid json\"}\n";
+
+		send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+		return;
+	}
 	double lo_hz = 0.0;
 
 	if (!j_dbl(body, "lo_hz", &lo_hz) || !ddc_valid_lo_for_band(app->band, lo_hz)) {
@@ -569,21 +643,6 @@ static void dispatch_http(struct ddc_app *app, struct http_conn *c, const char *
 	if (q)
 		*q = '\0';
 
-	if (strcmp(method, "OPTIONS") == 0) {
-		const char *r =
-			"HTTP/1.1 204 No Content\r\n"
-			"Access-Control-Allow-Origin: *\r\n"
-			"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-			"Access-Control-Allow-Headers: Content-Type\r\n"
-			"Connection: close\r\n\r\n";
-
-		free(c->resp);
-		c->resp = (uint8_t *)strdup(r);
-		c->resp_len = c->resp ? strlen(r) : 0;
-		c->resp_sent = 0;
-		c->sending = 1;
-		return;
-	}
 	if (strcmp(method, "GET") == 0 && (strcmp(target, "/") == 0 || strcmp(target, "/index.html") == 0)) {
 		send_http(c, 200, "OK", "text/html; charset=utf-8",
 			  ddc_web_index_html, ddc_web_index_html_len);
@@ -600,7 +659,13 @@ static void dispatch_http(struct ddc_app *app, struct http_conn *c, const char *
 		}
 		size_t n = ddc_build_status_json(app, jbuf, 16384);
 
-		send_http(c, 200, "OK", "application/json", jbuf, n);
+		if (n == 0) {
+			const char *e = "{\"error\":\"status overflow\"}\n";
+
+			send_http(c, 500, "Internal Server Error", "application/json", e, strlen(e));
+		} else {
+			send_http(c, 200, "OK", "application/json", jbuf, n);
+		}
 		free(jbuf);
 		return;
 	}
@@ -610,6 +675,13 @@ static void dispatch_http(struct ddc_app *app, struct http_conn *c, const char *
 	}
 	if (strcmp(method, "POST") == 0 && strcmp(target, "/api/radio") == 0) {
 		handle_radio_post(app, c, hdr_end + 4);
+		return;
+	}
+	if (strcmp(method, "OPTIONS") == 0 ||
+	    (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0)) {
+		const char *me = "{\"error\":\"method not allowed\"}\n";
+
+		send_http(c, 405, "Method Not Allowed", "application/json", me, strlen(me));
 		return;
 	}
 	const char *nf = "{\"error\":\"not found\"}\n";
@@ -634,7 +706,7 @@ static ssize_t parse_cl(const char *req, const char *hdr_end)
 		size_t llen = (size_t)(eol - p);
 
 		if (llen >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0)
-			return -1;
+			return -3;
 		if (llen >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
 			if (seen_cl)
 				return -1;
@@ -777,14 +849,31 @@ void *ddc_http_thread(void *arg)
 							ssize_t cl = parse_cl(c->req, hend);
 							size_t hlen = (size_t)((hend + 4) - c->req);
 
-							if (cl < 0 || hlen + (size_t)cl >= sizeof(c->req)) {
+							if (cl == -3) {
+								const char *e = "{\"error\":\"transfer-encoding not supported\"}\n";
+
+								send_http(c, 501, "Not Implemented",
+									  "application/json", e, strlen(e));
+							} else if (cl == -1) {
+								const char *e = "{\"error\":\"bad content-length\"}\n";
+
+								send_http(c, 400, "Bad Request",
+									  "application/json", e, strlen(e));
+							} else if (cl == -2 || hlen + (size_t)cl >= sizeof(c->req)) {
 								const char *e = "{\"error\":\"request too large\"}\n";
 
 								send_http(c, 413, "Payload Too Large",
 									  "application/json", e, strlen(e));
 							} else if (c->req_len >= hlen + (size_t)cl) {
-								c->req[hlen + (size_t)cl] = '\0';
-								dispatch_http(app, c, hend);
+								if (memchr(c->req, '\0', hlen + (size_t)cl) != NULL) {
+									const char *e = "{\"error\":\"nul byte in request\"}\n";
+
+									send_http(c, 400, "Bad Request",
+										  "application/json", e, strlen(e));
+								} else {
+									c->req[hlen + (size_t)cl] = '\0';
+									dispatch_http(app, c, hend);
+								}
 							}
 						} else if (c->req_len >= sizeof(c->req) - 1) {
 							const char *e = "{\"error\":\"request too large\"}\n";

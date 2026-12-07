@@ -4,6 +4,7 @@
  * payload dissector, and dynamic JSON string buffer helpers.
  */
 #define _GNU_SOURCE
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -555,7 +556,8 @@ void esbv_packet_to_json(struct esbv_sbuf *b, const struct esbv_packet *p)
 			 "\"received_at\":\"%s\",\"version\":%u,\"channel\":%u,\"freq_mhz\":%d,"
 			 "\"addr_len\":%u,\"flags\":%u,\"crc_ok\":%s,\"is_esb\":%s,"
 			 "\"no_ack\":%s,\"rate_2mbps\":%s,\"mode\":",
-			 (unsigned long long)p->id, p->ts_sec, p->ts_usec, p->timestamp,
+			 (unsigned long long)p->id, p->ts_sec, p->ts_usec,
+			 isfinite(p->timestamp) ? p->timestamp : 0.0,
 			 ts_iso, (unsigned)p->version, (unsigned)p->channel, p->freq_mhz,
 			 (unsigned)p->addr_len, (unsigned)p->flags,
 			 p->crc_ok ? "true" : "false",

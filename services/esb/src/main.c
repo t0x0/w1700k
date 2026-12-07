@@ -87,7 +87,7 @@ struct options {
 struct locator {
 	const struct options *o;
 	pthread_t thread;
-	int started;
+	atomic_int started;
 	atomic_int quit;
 	int fresh;
 	uint64_t read_ns;
@@ -733,21 +733,24 @@ static void locator_stream(struct esb_pipe *p)
 static int locator_report(char *text, size_t size)
 {
 	struct locator *l = &locator;
-	const uint64_t now = mono_ns();
 	const char *state;
 	char error[96] = "";
 	struct esb_sb sb;
 
 	esb_sb_init(&sb, text, size);
 	pthread_mutex_lock(&l->lock);
-	if (!l->started) {
+	const uint64_t now = mono_ns();
+	const uint64_t heard_age = (l->heard_ns && now >= l->heard_ns) ? (now - l->heard_ns) : 0;
+	const uint64_t fix_age = (l->have_fix && now >= l->fix_ns) ? (now - l->fix_ns) : 0;
+
+	if (!atomic_load(&l->started)) {
 		state = "off";
 	} else if (!l->open) {
 		state = l->err == EBUSY ? "busy" : "absent";
 		snprintf(error, sizeof(error), "%s", l->err ? strerror(l->err) : (l->ended ? "port closed" : ""));
-	} else if (!l->heard_ns || now - l->heard_ns > GPS_SILENT_NS) {
+	} else if (!l->heard_ns || heard_age > GPS_SILENT_NS) {
 		state = "silent";
-	} else if (l->have_fix && now - l->fix_ns <= (uint64_t)(ESB_FIX_KEEPS_S * 1e9)) {
+	} else if (l->have_fix && fix_age <= (uint64_t)(ESB_FIX_KEEPS_S * 1e9)) {
 		state = "fix";
 	} else {
 		state = "searching";
@@ -759,7 +762,7 @@ static int locator_report(char *text, size_t size)
 		      "\"fix_age_s\":%.1f,\"sentences\":%llu,\"fixes\":%llu}",
 		      !strcmp(state, "fix") ? l->fix.dims : 0,
 		      !strcmp(state, "fix") ? l->fix.satellites : 0,
-		      l->have_fix ? (double)(now - l->fix_ns) / 1e9 : -1.0,
+		      l->have_fix ? (double)fix_age / 1e9 : -1.0,
 		      (unsigned long long)l->stats.sentences, (unsigned long long)l->stats.fixes);
 	pthread_mutex_unlock(&l->lock);
 	return (int)sb.len;
@@ -997,110 +1000,123 @@ static int on_http_rc(void *ctx, char *buf, size_t cap)
 	return build_rc_json((struct app_ctx *)ctx, buf, cap);
 }
 
-static const char *json_find_val(const char *body, const char *key)
+static const char *json_skip_ws(const char *p)
 {
-	char pat[64];
-	int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
-
-	if (plen <= 0 || (size_t)plen >= sizeof(pat))
-		return NULL;
-	for (const char *p = body; (p = strstr(p, pat)) != NULL; p += plen) {
-		if (p > body) {
-			const char *prev = p - 1;
-
-			while (prev > body && isspace((unsigned char)*prev))
-				prev--;
-			if (*prev != '{' && *prev != ',')
-				continue;
-		}
-		const char *after = p + plen;
-
-		while (*after && isspace((unsigned char)*after))
-			after++;
-		if (*after != ':')
-			continue;
-		after++;
-		while (*after && isspace((unsigned char)*after))
-			after++;
-		return after;
-	}
-	return NULL;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	return p;
 }
 
-static int json_get_str(const char *body, const char *key, char *out, size_t cap)
+static int json_parse_string(const char **pp, char *out, size_t cap)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p || *p != '"')
+	if (*p != '"')
 		return 0;
 	p++;
 	size_t i = 0;
 
-	while (*p && *p != '"' && i + 1 < cap)
+	while (*p && *p != '"') {
+		if (*p == '\\') {
+			p++;
+			if (!*p)
+				return 0;
+			char ch;
+
+			switch (*p) {
+			case '"': ch = '"'; break;
+			case '\\': ch = '\\'; break;
+			case '/': ch = '/'; break;
+			case 'b': ch = '\b'; break;
+			case 'f': ch = '\f'; break;
+			case 'n': ch = '\n'; break;
+			case 'r': ch = '\r'; break;
+			case 't': ch = '\t'; break;
+			default: return 0;
+			}
+			if (i + 1 >= cap)
+				return 0;
+			out[i++] = ch;
+			p++;
+			continue;
+		}
+		if ((unsigned char)*p < 0x20 || i + 1 >= cap)
+			return 0;
 		out[i++] = *p++;
+	}
+	if (*p != '"')
+		return 0;
 	out[i] = '\0';
-	return *p == '"';
+	*pp = p + 1;
+	return 1;
 }
 
-static int json_get_bool(const char *body, const char *key, int *out)
+static int json_parse_bool(const char **pp, int *out)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p)
-		return 0;
-	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4])) {
+	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4]) && p[4] != '_') {
 		*out = 1;
+		*pp = p + 4;
 		return 1;
 	}
-	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5])) {
+	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5]) && p[5] != '_') {
 		*out = 0;
+		*pp = p + 5;
 		return 1;
 	}
 	return 0;
 }
 
-static int json_get_int(const char *body, const char *key, long *out)
+static int json_parse_int(const char **pp, long *out)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p)
+	if (*p != '-' && !isdigit((unsigned char)*p))
 		return 0;
-	char *end;
+	errno = 0;
+	char *end = NULL;
 	long v = strtol(p, &end, 10);
 
-	if (end == p)
+	if (end == p || errno == ERANGE)
+		return 0;
+	if (*end == '.' || *end == 'e' || *end == 'E' || isalnum((unsigned char)*end) || *end == '_')
 		return 0;
 	*out = v;
+	*pp = end;
 	return 1;
 }
 
-static int json_get_double(const char *body, const char *key, double *out)
+static int json_parse_double(const char **pp, double *out)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p)
+	if (*p != '-' && !isdigit((unsigned char)*p))
 		return 0;
-	char *end;
 	errno = 0;
+	char *end = NULL;
 	double v = strtod(p, &end);
 
 	if (end == p || errno == ERANGE || !isfinite(v))
 		return 0;
+	if (isalnum((unsigned char)*end) || *end == '_' || *end == '.')
+		return 0;
 	*out = v;
+	*pp = end;
 	return 1;
 }
 
-static int json_get_flag(const char *body, const char *key, int *out)
+static int json_parse_flag(const char **pp, int *out)
 {
 	int bv = 0;
 	long iv = 0;
 
-	if (json_get_bool(body, key, &bv)) {
+	if (json_parse_bool(pp, &bv)) {
 		*out = bv ? 1 : 0;
 		return 1;
 	}
-	if (json_get_int(body, key, &iv)) {
-		*out = iv ? 1 : 0;
+	if (json_parse_int(pp, &iv) && (iv == 0 || iv == 1)) {
+		*out = (int)iv;
 		return 1;
 	}
 	return 0;
@@ -1152,47 +1168,117 @@ static int on_http_aoa(void *ctx, const char *method, const char *body, char *re
 	double new_d_mm = 0.0, cal_phi_rad = 0.0;
 	char target_addr[32] = "";
 
-	if (json_get_flag(body, "reset", &bv)) {
-		any_key = 1;
-		if (bv)
-			do_reset = 1;
-	}
-	if (json_get_flag(body, "reset_spacing", &bv)) {
-		any_key = 1;
-		if (bv)
-			reset_sp = 1;
-	}
-	if (json_get_double(body, "d_mm", &dv)) {
-		any_key = 1;
-		has_d = 1;
-		new_d_mm = dv;
-	}
-	if (json_get_double(body, "phase_rad", &dv)) {
-		any_key = 1;
-		has_ph = 1;
-		cal_phi_rad = dv;
-	} else if (json_get_double(body, "phase_deg", &dv)) {
-		any_key = 1;
-		has_ph = 1;
-		cal_phi_rad = dv * (M_PI / 180.0);
-	}
-	if (json_get_str(body, "addr", target_addr, sizeof(target_addr)))
-		any_key = 1;
-	if (json_get_flag(body, "calibrate", &bv)) {
-		any_key = 1;
-		if (bv)
+	const char *bp = json_skip_ws(body ? body : "");
+
+	if (*bp == '\0') {
+		do_cal = 1;
+	} else {
+		if (*bp != '{') {
+			esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"invalid JSON object\"}\n");
+			return 400;
+		}
+		bp = json_skip_ws(bp + 1);
+		if (*bp != '}') {
+			for (;;) {
+				char key[32];
+
+				if (!json_parse_string(&bp, key, sizeof(key))) {
+					esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"invalid JSON key\"}\n");
+					return 400;
+				}
+				bp = json_skip_ws(bp);
+				if (*bp != ':') {
+					esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"expected ':'\"}\n");
+					return 400;
+				}
+				bp = json_skip_ws(bp + 1);
+				if (!strcmp(key, "reset")) {
+					if (!json_parse_flag(&bp, &bv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"reset must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (bv)
+						do_reset = 1;
+				} else if (!strcmp(key, "reset_spacing")) {
+					if (!json_parse_flag(&bp, &bv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"reset_spacing must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (bv)
+						reset_sp = 1;
+				} else if (!strcmp(key, "d_mm")) {
+					if (!json_parse_double(&bp, &dv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"d_mm must be a finite number\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_d = 1;
+					new_d_mm = dv;
+				} else if (!strcmp(key, "phase_rad")) {
+					if (!json_parse_double(&bp, &dv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"phase_rad must be a finite number\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_ph = 1;
+					cal_phi_rad = dv;
+				} else if (!strcmp(key, "phase_deg")) {
+					if (!json_parse_double(&bp, &dv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"phase_deg must be a finite number\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					has_ph = 1;
+					cal_phi_rad = dv * (M_PI / 180.0);
+				} else if (!strcmp(key, "addr")) {
+					if (!json_parse_string(&bp, target_addr, sizeof(target_addr))) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"addr must be a string\"}\n");
+						return 400;
+					}
+					any_key = 1;
+				} else if (!strcmp(key, "calibrate")) {
+					if (!json_parse_flag(&bp, &bv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"calibrate must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (bv)
+						do_cal = 1;
+				} else if (!strcmp(key, "boresight")) {
+					if (!json_parse_flag(&bp, &bv)) {
+						esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"boresight must be boolean or 0/1\"}\n");
+						return 400;
+					}
+					any_key = 1;
+					if (bv)
+						do_cal = 1;
+				} else {
+					esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"unknown aoa key\"}\n");
+					return 400;
+				}
+				bp = json_skip_ws(bp);
+				if (*bp == ',') {
+					bp = json_skip_ws(bp + 1);
+					continue;
+				}
+				if (*bp == '}')
+					break;
+				esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+				return 400;
+			}
+		}
+		bp = json_skip_ws(bp + 1);
+		if (*bp != '\0') {
+			esb_sb_puts(&sb, "{\"ok\":false,\"error\":\"trailing data after JSON object\"}\n");
+			return 400;
+		}
+		if (target_addr[0] && !has_ph)
+			do_cal = 1;
+		if (!any_key)
 			do_cal = 1;
 	}
-	if (target_addr[0] && !has_ph)
-		do_cal = 1;
-	/* Empty POST {} or {"boresight":true/1} triggers 0-deg boresight calibration from current phase. */
-	if (json_get_flag(body, "boresight", &bv)) {
-		any_key = 1;
-		if (bv)
-			do_cal = 1;
-	}
-	if (!any_key)
-		do_cal = 1;
 
 	pthread_mutex_lock(&app->lock);
 	struct aoa_cal cal = app->aoa_cal;
@@ -1267,9 +1353,6 @@ static int on_http_aoa(void *ctx, const char *method, const char *body, char *re
 static int on_http_control(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
 {
 	struct app_ctx *app = ctx;
-	char val[64];
-	int bv = 0;
-	long num = 0;
 
 	if (!strcmp(method, "GET")) {
 		pthread_mutex_lock(&app->lock);
@@ -1291,33 +1374,137 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		return 200;
 	}
 
-	pthread_mutex_lock(&app->lock);
 	int f_pay = -1, f_xn = -1, f_leg = -1, f_crc8 = -1, f_rc = -1, f_dsss = -1;
+	int have_gain = 0, new_gm = GAIN_AUTO, new_lna = 0, new_lpf = 0;
+	int have_filter = 0, new_filter = 0;
+	int clear_devices = 0;
 
-	if (json_get_bool(body, "payloads", &bv)) {
-		app->o->pipe.include_payload = bv;
-		f_pay = bv;
+	const char *p = json_skip_ws(body ? body : "");
+
+	if (*p != '{') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON object\"}\n");
+		return 400;
 	}
-	if (json_get_bool(body, "xn297", &bv)) {
-		app->o->pipe.scan.try_xn297 = bv;
-		f_xn = bv;
+	p = json_skip_ws(p + 1);
+	if (*p != '}') {
+		for (;;) {
+			char key[32];
+			int bv = 0;
+
+			if (!json_parse_string(&p, key, sizeof(key))) {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON key\"}\n");
+				return 400;
+			}
+			p = json_skip_ws(p);
+			if (*p != ':') {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected ':'\"}\n");
+				return 400;
+			}
+			p = json_skip_ws(p + 1);
+
+			if (!strcmp(key, "payloads")) {
+				if (!json_parse_bool(&p, &bv)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"payloads must be boolean\"}\n");
+					return 400;
+				}
+				f_pay = bv;
+			} else if (!strcmp(key, "xn297")) {
+				if (!json_parse_bool(&p, &bv)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"xn297 must be boolean\"}\n");
+					return 400;
+				}
+				f_xn = bv;
+			} else if (!strcmp(key, "legacy")) {
+				if (!json_parse_bool(&p, &bv)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"legacy must be boolean\"}\n");
+					return 400;
+				}
+				f_leg = bv;
+			} else if (!strcmp(key, "crc8")) {
+				if (!json_parse_bool(&p, &bv)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"crc8 must be boolean\"}\n");
+					return 400;
+				}
+				f_crc8 = bv;
+			} else if (!strcmp(key, "rc_gfsk")) {
+				if (!json_parse_bool(&p, &bv)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"rc_gfsk must be boolean\"}\n");
+					return 400;
+				}
+				f_rc = bv;
+			} else if (!strcmp(key, "rc_dsss")) {
+				if (!json_parse_bool(&p, &bv)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"rc_dsss must be boolean\"}\n");
+					return 400;
+				}
+				f_dsss = bv;
+			} else if (!strcmp(key, "gain")) {
+				char val[32];
+
+				if (!json_parse_string(&p, val, sizeof(val))) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+					return 400;
+				}
+				if (!strcmp(val, "auto")) {
+					new_gm = GAIN_AUTO;
+				} else if (!strcmp(val, "agc")) {
+					new_gm = GAIN_AGC;
+				} else if (parse_gain_pair(val, &new_lna, &new_lpf) == 0) {
+					new_gm = GAIN_FIXED;
+				} else {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+					return 400;
+				}
+				have_gain = 1;
+			} else if (!strcmp(key, "filter_mhz")) {
+				long num = 0;
+
+				if (!json_parse_int(&p, &num) || !valid_filter_mhz(num)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
+					return 400;
+				}
+				have_filter = 1;
+				new_filter = (int)num;
+			} else if (!strcmp(key, "clear_devices")) {
+				if (!json_parse_bool(&p, &clear_devices)) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"clear_devices must be boolean\"}\n");
+					return 400;
+				}
+			} else {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown control key\"}\n");
+				return 400;
+			}
+
+			p = json_skip_ws(p);
+			if (*p == ',') {
+				p = json_skip_ws(p + 1);
+				continue;
+			}
+			if (*p == '}')
+				break;
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+			return 400;
+		}
 	}
-	if (json_get_bool(body, "legacy", &bv)) {
-		app->o->pipe.scan.try_legacy = bv;
-		f_leg = bv;
+	p = json_skip_ws(p + 1);
+	if (*p != '\0') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"trailing data after JSON object\"}\n");
+		return 400;
 	}
-	if (json_get_bool(body, "crc8", &bv)) {
-		app->o->pipe.scan.crc8 = bv;
-		f_crc8 = bv;
-	}
-	if (json_get_bool(body, "rc_gfsk", &bv)) {
-		app->o->pipe.try_rc_gfsk = bv;
-		f_rc = bv;
-	}
-	if (json_get_bool(body, "rc_dsss", &bv)) {
-		app->o->pipe.try_rc_dsss = bv;
-		f_dsss = bv;
-	}
+
+	pthread_mutex_lock(&app->lock);
+	if (f_pay >= 0)
+		app->o->pipe.include_payload = f_pay;
+	if (f_xn >= 0)
+		app->o->pipe.scan.try_xn297 = f_xn;
+	if (f_leg >= 0)
+		app->o->pipe.scan.try_legacy = f_leg;
+	if (f_crc8 >= 0)
+		app->o->pipe.scan.crc8 = f_crc8;
+	if (f_rc >= 0)
+		app->o->pipe.try_rc_gfsk = f_rc;
+	if (f_dsss >= 0)
+		app->o->pipe.try_rc_dsss = f_dsss;
 	if (app->pipe && (f_pay >= 0 || f_xn >= 0 || f_leg >= 0 || f_crc8 >= 0))
 		esb_pipe_set_flags(app->pipe, f_pay, f_xn, f_leg, f_crc8);
 	if (app->pipe && f_rc >= 0)
@@ -1325,46 +1512,24 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (app->pipe && f_dsss >= 0)
 		esb_pipe_set_rc_dsss(app->pipe, f_dsss);
 
-	if (json_get_str(body, "gain", val, sizeof(val))) {
-		int lna = 0, lpf = 0;
-
-		if (!strcmp(val, "auto")) {
-			app->o->gain_mode = GAIN_AUTO;
-			app->req_gain_mode = GAIN_AUTO;
-			app->pending_gain_change = 1;
-		} else if (!strcmp(val, "agc")) {
-			app->o->gain_mode = GAIN_AGC;
-			app->req_gain_mode = GAIN_AGC;
-			app->pending_gain_change = 1;
-		} else if (parse_gain_pair(val, &lna, &lpf) == 0) {
-			app->o->gain_mode = GAIN_FIXED;
-			app->o->lna = lna;
-			app->o->lpf = lpf;
-			app->req_gain_mode = GAIN_FIXED;
-			app->req_lna = lna;
-			app->req_lpf = lpf;
-			app->pending_gain_change = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
-			return 400;
+	if (have_gain) {
+		app->o->gain_mode = new_gm;
+		if (new_gm == GAIN_FIXED) {
+			app->o->lna = new_lna;
+			app->o->lpf = new_lpf;
+			app->req_lna = new_lna;
+			app->req_lpf = new_lpf;
 		}
+		app->req_gain_mode = new_gm;
+		app->pending_gain_change = 1;
 	}
-	if (json_get_int(body, "filter_mhz", &num)) {
-		if (valid_filter_mhz(num)) {
-			app->o->filter_mhz = (int)num;
-			app->req_filter_mhz = (int)num;
-			app->pending_filter = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
-			return 400;
-		}
+	if (have_filter) {
+		app->o->filter_mhz = new_filter;
+		app->req_filter_mhz = new_filter;
+		app->pending_filter = 1;
 	}
-	if (json_get_bool(body, "clear_devices", &bv) && bv) {
-		if (app->pipe)
-			esb_pipe_clear_devices(app->pipe);
-	}
+	if (clear_devices && app->pipe)
+		esb_pipe_clear_devices(app->pipe);
 	int gm = app->o->gain_mode;
 	int f = app->o->filter_mhz;
 	int inc_pay = app->o->pipe.include_payload;
@@ -1557,8 +1722,10 @@ static int replay(struct app_ctx *app)
 		uint64_t ns = n * ESB_SLICE_SAMPLES;
 
 		for (uint64_t i = 0; i < ns; i++) {
-			int vi = (int)lroundf(fl[2 * i] * 8191.0f);
-			int vq = (int)lroundf(fl[2 * i + 1] * 8191.0f);
+			float fi = fl[2 * i] * 8191.0f;
+			float fq = fl[2 * i + 1] * 8191.0f;
+			int vi = isfinite(fi) ? (fi > 8191.0f ? 8191 : fi < -8192.0f ? -8192 : (int)lroundf(fi)) : 0;
+			int vq = isfinite(fq) ? (fq > 8191.0f ? 8191 : fq < -8192.0f ? -8192 : (int)lroundf(fq)) : 0;
 
 			cf32_packed[i] = pack14(vi, vq);
 		}
@@ -1872,8 +2039,138 @@ static void write_status(struct app_ctx *app)
 	free(buf);
 }
 
-static void publish_state(const struct options *o, int up)
+static int state_owned_by_other(const char *path, const char *self_session, char *owner, size_t owner_cap)
 {
+	if (owner && owner_cap > 0)
+		owner[0] = '\0';
+	if (!path || !*path)
+		return 0;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	if (n == 0)
+		return 0;
+
+	char sess[32] = "", fboot[64] = "";
+	long pid = 0;
+	int have_sess = 0, have_boot = 0, have_pid = 0;
+	const char *p = json_skip_ws(buf);
+
+	if (*p != '{')
+		return 0;
+	p++;
+	int depth = 1;
+	int expect_key = 1;
+
+	while (*p && depth > 0) {
+		p = json_skip_ws(p);
+		if (*p == '{' || *p == '[') {
+			depth++;
+			p++;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			depth--;
+			p++;
+			continue;
+		}
+		if (depth == 1 && *p == ',') {
+			expect_key = 1;
+			p++;
+			continue;
+		}
+		if (depth == 1 && *p == ':') {
+			expect_key = 0;
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			char key[32];
+			const char *ks = p;
+
+			if (depth == 1 && expect_key && json_parse_string(&p, key, sizeof(key))) {
+				const char *q = json_skip_ws(p);
+
+				expect_key = 0;
+				if (*q == ':') {
+					q = json_skip_ws(q + 1);
+					if (!strcmp(key, "session") && json_parse_string(&q, sess, sizeof(sess))) {
+						have_sess = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "boot_id") && json_parse_string(&q, fboot, sizeof(fboot))) {
+						have_boot = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "pid") && json_parse_int(&q, &pid)) {
+						have_pid = 1;
+						p = q;
+						continue;
+					}
+				}
+			} else {
+				p = ks + 1;
+				while (*p && *p != '"') {
+					if (*p == '\\' && p[1])
+						p += 2;
+					else
+						p++;
+				}
+				if (*p == '"')
+					p++;
+			}
+			continue;
+		}
+		p++;
+	}
+	if (!have_sess || !sess[0])
+		return 0;
+	if (!strcmp(sess, self_session) && (!have_pid || pid <= 0))
+		return 0;
+	if (have_boot && fboot[0]) {
+		char cur_boot[64] = "";
+		FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+		if (bf) {
+			if (fscanf(bf, "%63s", cur_boot) != 1)
+				cur_boot[0] = '\0';
+			fclose(bf);
+		}
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+	if (have_pid && pid > 0) {
+		if (pid == (long)getpid())
+			return 0;
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism", "sdr",
+	};
+
+	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+		if (!strcmp(sess, busy_sessions[i])) {
+			if (owner && owner_cap > 0)
+				snprintf(owner, owner_cap, "%s", sess);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void publish_state(struct app_ctx *app, int up)
+{
+	const struct options *o = app->o;
 	char text[1536], boot[64] = "";
 	struct timespec t;
 	FILE *f;
@@ -1884,6 +2181,12 @@ static void publish_state(const struct options *o, int up)
 		unlink(o->state);
 		return;
 	}
+	pthread_mutex_lock(&app->lock);
+	double lo_hz = o->pipe.lo_hz;
+	double fs = o->pipe.fs;
+	int gain_mode = o->gain_mode;
+	int filter_mhz = o->filter_mhz;
+	pthread_mutex_unlock(&app->lock);
 	f = fopen("/proc/sys/kernel/random/boot_id", "r");
 	if (f) {
 		if (fscanf(f, "%63s", boot) != 1)
@@ -1901,12 +2204,12 @@ static void publish_state(const struct options *o, int up)
 		 "\"0\": {\"lo_hz\": %.0f, \"agc\": %s, \"lna\": null, \"lpf\": null, \"filter_mhz\": %d}, "
 		 "\"1\": {\"lo_hz\": 5250000000, \"agc\": true, \"lna\": null, \"lpf\": null, \"filter_mhz\": 320}, "
 		 "\"2\": {\"lo_hz\": 6105000000, \"agc\": true, \"lna\": null, \"lpf\": null, \"filter_mhz\": 320}}, "
-		 "\"synth_locked\": [true, true, true], \"session\": \"esb\", "
+		 "\"synth_locked\": [true, true, true], \"session\": \"esb\", \"pid\": %ld, "
 		 "\"busy\": \"sniffing nRF24/ESB on the unit (w1700k-esb stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->pipe.lo_hz, o->pipe.fs, o->pipe.fs, o->pipe.lo_hz,
-		 o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
-		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
+		 boot, lo_hz, fs, fs, lo_hz,
+		 gain_mode == GAIN_AGC ? "true" : "false", filter_mhz,
+		 (long)getpid(), (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
@@ -1953,8 +2256,14 @@ static int session(struct app_ctx *app)
 	struct esb_pipe *p = NULL;
 	uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1;
+	int rung = 0, quiet = 0, streaming = 0, again = 1, state_owned = 0;
+	char foreign_owner[32] = "";
 
+	if (state_owned_by_other(o->state, "esb", foreign_owner, sizeof(foreign_owner))) {
+		free(eeprom);
+		set_error(app, "radio busy: owned by %s", foreign_owner);
+		return 1;
+	}
 	if (!eeprom) {
 		set_error(app, "out of memory for EEPROM buffer");
 		return 1;
@@ -1969,6 +2278,8 @@ static int session(struct app_ctx *app)
 		.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf,
 	};
 	int init_gm = o->gain_mode, init_lna = o->lna, init_lpf = o->lpf;
+	int active_gm = init_gm, active_lna = init_lna, active_lpf = init_lpf;
+	int active_filter_mhz = o->filter_mhz;
 	struct esb_pipe_cfg cfg = o->pipe;
 
 	snprintf(app->state, sizeof(app->state), "loading");
@@ -2012,6 +2323,7 @@ static int session(struct app_ctx *app)
 	p = esb_pipe_new(&cfg, &d->view, emit_pcap, emit_event, app->sink);
 	if (!p) {
 		set_error(app, "no memory for pipeline");
+		dev_unmap(d);
 		return 1;
 	}
 	if (init_gm == GAIN_AGC)
@@ -2041,7 +2353,8 @@ static int session(struct app_ctx *app)
 			}
 		}
 		locator_stream(p);
-		publish_state(o, 1);
+		publish_state(app, 1);
+		state_owned = 1;
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state, sizeof(app->state), "sniffing");
 		app->error[0] = '\0';
@@ -2065,28 +2378,57 @@ static int session(struct app_ctx *app)
 			pthread_mutex_unlock(&app->lock);
 
 			if (do_filter) {
-				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0)
+				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0) {
 					say("filter %d MHz failed: %s", rf_mhz, err.text);
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_filter)
+						app->o->filter_mhz = active_filter_mhz;
+					pthread_mutex_unlock(&app->lock);
+				} else {
+					active_filter_mhz = rf_mhz;
+				}
 			}
 			if (do_gain) {
+				int gain_ok = 0;
+
 				if (gm == GAIN_AGC) {
-					if (!radio_gain(&io, -1, 0, &err))
+					if (!radio_gain(&io, -1, 0, &err)) {
 						esb_pipe_gain(p, esb_pipe_newest(p), ESB_GAIN_UNKNOWN);
-					else
+						gain_ok = 1;
+					} else {
 						say("gain agc failed: %s", err.text);
+					}
 				} else if (gm == GAIN_FIXED) {
-					if (!radio_gain(&io, rlna, rlpf, &err))
+					if (!radio_gain(&io, rlna, rlpf, &err)) {
 						esb_pipe_gain(p, esb_pipe_newest(p), fixed_gain_less_db(rlna, rlpf));
-					else
+						gain_ok = 1;
+					} else {
 						say("gain %d,%d failed: %s", rlna, rlpf, err.text);
+					}
 				} else {
 					if (!radio_gain(&io, ladder[0][0], ladder[0][1], &err)) {
 						rung = 0;
 						quiet = 0;
 						esb_pipe_gain(p, esb_pipe_newest(p), ladder_less_db[0]);
+						gain_ok = 1;
 					} else {
 						say("gain auto failed: %s", err.text);
 					}
+				}
+				if (gain_ok) {
+					active_gm = gm;
+					if (gm == GAIN_FIXED) {
+						active_lna = rlna;
+						active_lpf = rlpf;
+					}
+				} else {
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_gain_change) {
+						app->o->gain_mode = active_gm;
+						app->o->lna = active_lna;
+						app->o->lpf = active_lpf;
+					}
+					pthread_mutex_unlock(&app->lock);
 				}
 			} else if (cur_gm == GAIN_AUTO) {
 				int to = rung;
@@ -2111,7 +2453,7 @@ static int session(struct app_ctx *app)
 			pthread_mutex_unlock(&app->lock);
 			write_status(app);
 			if (do_filter || do_gain)
-				publish_state(o, 1);
+				publish_state(app, 1);
 		}
 		locator_stream(NULL);
 		esb_pipe_stop(p);
@@ -2139,7 +2481,8 @@ static int session(struct app_ctx *app)
 	app->pipe = NULL;
 	pthread_mutex_unlock(&app->lock);
 	esb_pipe_free(p);
-	publish_state(o, 0);
+	if (state_owned)
+		publish_state(app, 0);
 	dev_unmap(d);
 	return again;
 }
@@ -2244,7 +2587,7 @@ int main(int argc, char **argv)
 			return usage();
 		if (pthread_create(&locator.thread, NULL, locator_main, &locator))
 			return 1;
-		locator.started = 1;
+		atomic_store(&locator.started, 1);
 		while (!stopping) {
 			sleep(1);
 			locator_report(text, sizeof(text));
@@ -2307,6 +2650,19 @@ int main(int argc, char **argv)
 		file_close(&sink);
 		return 1;
 	}
+	char foreign_owner[32] = "";
+
+	if (state_owned_by_other(o.state, "esb", foreign_owner, sizeof(foreign_owner))) {
+		say("radio busy: owned by %s", foreign_owner);
+		pthread_mutex_lock(&app.lock);
+		snprintf(app.state, sizeof(app.state), "error");
+		snprintf(app.error, sizeof(app.error), "radio busy: owned by %s", foreign_owner);
+		pthread_mutex_unlock(&app.lock);
+		write_status(&app);
+		stop_servers(&sink, 0);
+		file_close(&sink);
+		return 1;
+	}
 	dev.cpu = o.pump_cpu;
 	o.pipe.pump_cpu = o.pump_cpu;
 	if (dev_open(&dev, o.device)) {
@@ -2314,11 +2670,8 @@ int main(int argc, char **argv)
 		file_close(&sink);
 		return 1;
 	}
-	if (o.gps && !pthread_create(&locator.thread, NULL, locator_main, &locator)) {
-		pthread_mutex_lock(&locator.lock);
-		locator.started = 1;
-		pthread_mutex_unlock(&locator.lock);
-	}
+	if (o.gps && !pthread_create(&locator.thread, NULL, locator_main, &locator))
+		atomic_store(&locator.started, 1);
 
 	while (!stopping && session(&app)) {
 		char err_copy[256];
@@ -2333,7 +2686,7 @@ int main(int argc, char **argv)
 			sleep(1);
 		wait_s = wait_s < 60 ? 2 * wait_s : 60;
 	}
-	if (locator.started) {
+	if (atomic_load(&locator.started)) {
 		atomic_store(&locator.quit, 1);
 		pthread_join(locator.thread, NULL);
 	}

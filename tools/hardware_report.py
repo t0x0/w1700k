@@ -8,7 +8,8 @@
 # ///
 """Host-side read-only hardware report generator for a live W1700K / W1700K2 / XR1710G.
 
-Runs purely from the host over SSH (no reflashing, no radio disruption, no flash writes)
+Runs purely from the host over SSH (no reflashing, no radio disruption, no rootfs writes;
+note `system-update status` briefly opens `/durable` via `durable-run` to read slot state)
 and produces a sanitized Markdown or JSON hardware report suitable for diagnostics or
 upstream hardware-support issues.
 
@@ -27,6 +28,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 try:
     import paramiko
 except ImportError:
@@ -37,6 +39,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # Patterns redacted by default so reports are safe to paste into public GitHub issues.
 SERIAL_RE = re.compile(r'\b(W1700K|W1701K|XR1710G)[A-Z0-9]{6,}\b', re.I)
 MAC_RE = re.compile(r'\b([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b')
+SECRET_ARG_RE = re.compile(
+    r'(--(?:code|key|ctl-token|token|psk|password|secret)(?:=|\s+))(\S+)',
+    re.I,
+)
+CMDLINE_SECRET_RE = re.compile(r'(\bw1700k\.key=)(\S+)', re.I)
 
 REMOTE_PROBE = r"""
 emit() { printf '<<<SECTION:%s>>>\n' "$1"; }
@@ -211,7 +218,16 @@ def ssh_connect(host, user, port, key_path, timeout):
 def sanitize(text):
     text = SERIAL_RE.sub(lambda m: f'{m.group(1).upper()}<REDACTED>', text)
     text = MAC_RE.sub('XX:XX:XX:XX:XX:XX', text)
+    text = SECRET_ARG_RE.sub(r'\1<REDACTED>', text)
+    text = CMDLINE_SECRET_RE.sub(r'\1<REDACTED>', text)
     return text
+
+
+def _safe_int(val, default=0):
+    try:
+        return int(str(val).strip())
+    except (ValueError, TypeError):
+        return default
 
 
 def parse_sections(raw):
@@ -270,16 +286,16 @@ def build_report_data(sections, host, redact=True):
         if len(cols) >= 7:
             mtd_parts.append({
                 'dev': cols[0], 'name': cols[1],
-                'size': int(cols[2]), 'erasesize': int(cols[3]),
-                'writesize': int(cols[4]), 'oobsize': int(cols[5]),
-                'subpagesize': int(cols[6]),
+                'size': _safe_int(cols[2]), 'erasesize': _safe_int(cols[3]),
+                'writesize': _safe_int(cols[4]), 'oobsize': _safe_int(cols[5]),
+                'subpagesize': _safe_int(cols[6]),
             })
 
     ubi_vols = []
     for ln in sections.get('ubi', '').splitlines():
         cols = ln.split('\t')
         if len(cols) >= 5:
-            rsvd, eb, data_b = int(cols[2]), int(cols[3]), int(cols[4])
+            rsvd, eb, data_b = _safe_int(cols[2]), _safe_int(cols[3]), _safe_int(cols[4])
             cap = rsvd * eb
             ubi_vols.append({
                 'dev': cols[0], 'name': cols[1],
@@ -351,7 +367,7 @@ def build_report_data(sections, host, redact=True):
     for ln in sections.get('installed_bins', '').splitlines():
         cols = ln.split('\t')
         if len(cols) >= 2:
-            installed_bins[cols[0]] = int(cols[1])
+            installed_bins[cols[0]] = _safe_int(cols[1])
 
     dmesg_lines = [clean(ln) for ln in sections.get('dmesg_hw', '').splitlines() if ln.strip()]
     nand_line = next((ln for ln in dmesg_lines if 'spi-nand' in ln.lower() and 'block size' in ln.lower()), '')
@@ -452,16 +468,20 @@ def render_markdown(r):
                 f'| `{d["slot"]}` | `{d["vendor"]}:{d["device"]}` | '
                 f'`{d["subsys_vendor"]}:{d["subsys_device"]}` | {d["speed"]} x{d["width"]} | `{d["driver"]}` |'
             )
-    if r['firmware'] and r['firmware'].get('images'):
-        imgs = r['firmware']['images']
-        lines.append('')
-        lines.append(f'**Staged Firmware Bundle** (schema `{r["firmware"].get("schema", "?")}`):')
-        if isinstance(imgs, list):
-            for img in imgs:
-                lines.append(f'- `{img.get("role")}` (`{img.get("file")}`): `{img.get("sha256", "")[:16]}…`')
-        elif isinstance(imgs, dict):
-            for fname, entry in sorted(imgs.items()):
-                lines.append(f'- `{entry.get("role", "?")}` (`{fname}`): `{entry.get("sha256", "")[:16]}…`')
+    fw = r.get('firmware')
+    if isinstance(fw, dict):
+        imgs = fw.get('containers') or fw.get('images')
+        if imgs:
+            lines.append('')
+            lines.append(f'**Staged Firmware Bundle** (schema `{fw.get("schema", "?")}`):')
+            if isinstance(imgs, list):
+                for img in imgs:
+                    if isinstance(img, dict):
+                        lines.append(f'- `{img.get("role")}` (`{img.get("file")}`): `{str(img.get("sha256", ""))[:16]}…`')
+            elif isinstance(imgs, dict):
+                for fname, entry in sorted(imgs.items()):
+                    if isinstance(entry, dict):
+                        lines.append(f'- `{entry.get("role", "?")}` (`{fname}`): `{str(entry.get("sha256", ""))[:16]}…`')
     lines.append('')
 
     lines.append('## Ethernet, Switch & 10 GbE PHYs')
@@ -527,8 +547,19 @@ def main(argv=None):
     client = ssh_connect(args.host, args.user, args.port, args.key, args.timeout)
     try:
         _, stdout, stderr = client.exec_command(REMOTE_PROBE)
+        err_holder = []
+
+        def _read_err():
+            try:
+                err_holder.append(stderr.read().decode(errors='replace').strip())
+            except Exception as exc:
+                err_holder.append(str(exc))
+
+        err_thr = threading.Thread(target=_read_err, daemon=True)
+        err_thr.start()
         raw = stdout.read().decode(errors='replace')
-        err = stderr.read().decode(errors='replace').strip()
+        err_thr.join(timeout=max(5, args.timeout))
+        err = err_holder[0] if err_holder else ''
         rc = stdout.channel.recv_exit_status()
         if rc != 0 and not raw:
             sys.exit(f'hardware_report: remote probe failed ({rc}): {err}')

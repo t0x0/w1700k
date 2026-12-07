@@ -52,7 +52,10 @@ def tool(name, default):
 
 
 def have(command):
-    return shutil.which(command[0] if isinstance(command, (list, tuple)) else command) is not None
+    if not command:
+        return False
+    exe = command[0] if isinstance(command, (list, tuple)) else command
+    return bool(exe) and shutil.which(exe) is not None
 
 
 def exe_name(name, kind='host'):

@@ -682,12 +682,20 @@ class MockGnssPty:
             termios.tcsetattr(fd, termios.TCSANOW, attrs)
         self.slave_path = os.ttyname(self.slave_fd)
         self.stop_ev = threading.Event()
+        self._pair_buf = ''
         self.thread = threading.Thread(target=self._run, name='mock-gnss-pty', daemon=True)
         self.thread.start()
 
     def _ack_pair_commands(self, chunk: bytes) -> None:
-        for line in chunk.decode('ascii', errors='ignore').splitlines():
-            line = line.strip()
+        self._pair_buf += chunk.decode('ascii', errors='ignore')
+        if len(self._pair_buf) > 16384:
+            self._pair_buf = self._pair_buf[-4096:]
+        while '\n' in self._pair_buf or '\r' in self._pair_buf:
+            idx_n = self._pair_buf.find('\n')
+            idx_r = self._pair_buf.find('\r')
+            cut = min(i for i in (idx_n, idx_r) if i != -1)
+            line = self._pair_buf[:cut].strip()
+            self._pair_buf = self._pair_buf[cut + 1:]
             if line.startswith('$PAIR') and '*' in line:
                 body = line[1:line.index('*')]
                 cmd_str = body[4:].split(',')[0]
@@ -797,6 +805,19 @@ class MockGnssHttpServer:
         self.rtcm_thr = threading.Thread(target=self._rtcm_loop, name='mock-gnss-rtcm', daemon=True)
         self.rtcm_thr.start()
 
+    def _serve_rtcm_client(self, conn: socket.socket, pkt: bytes) -> None:
+        try:
+            conn.sendall(pkt)
+            while not self.stop_ev.wait(1.0):
+                conn.sendall(pkt)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def _rtcm_loop(self) -> None:
         pkt = _rtcm3_frame(1074)
         while not self.stop_ev.is_set():
@@ -806,17 +827,8 @@ class MockGnssHttpServer:
                 continue
             except OSError:
                 break
-            try:
-                conn.sendall(pkt)
-                while not self.stop_ev.wait(1.0):
-                    conn.sendall(pkt)
-            except OSError:
-                pass
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+            t = threading.Thread(target=self._serve_rtcm_client, args=(conn, pkt), daemon=True)
+            t.start()
 
     def close(self) -> None:
         self.stop_ev.set()
@@ -1270,7 +1282,13 @@ class DevSandbox:
             self.feeds.append(ble_pty)
 
         # Allocate distinct free loopback TCP ports for daemons without --port-file
+        # (and pre-reserve an ephemeral Hub port when hub_requested_port == 0 so meshd advertises the real Hub port).
         radar_port, sigwatch_port, esbv_port = allocate_free_tcp_ports(3, '127.0.0.1')
+        effective_hub_port = (
+            self.hub_requested_port
+            if self.hub_requested_port > 0
+            else allocate_free_tcp_ports(1, self.listen)[0]
+        )
         self.ports['radar'] = radar_port
         self.ports['sigwatch'] = sigwatch_port
         self.ports['esb-video'] = esbv_port
@@ -1386,7 +1404,7 @@ class DevSandbox:
                 '--mac', mac,
                 '--alias', f'Sandbox Unit {idx + 1}',
                 '--advertise-ip', '127.0.0.1',
-                '--hub-port', str(self.hub_requested_port if self.hub_requested_port > 0 else 8080),
+                '--hub-port', str(effective_hub_port),
                 '--udp-bind', '127.0.0.1',
                 '--udp-port', str(mesh_udp_ports[idx]),
                 '--no-mcast',
@@ -1440,7 +1458,7 @@ class DevSandbox:
         hub_argv = [
             str(bins['hub']),
             '--listen', self.listen,
-            '--port', str(self.hub_requested_port),
+            '--port', str(effective_hub_port),
             '--state', str(self.run_dir / 'w1700k-state.json'),
             '--net-state', str(net_state_file),
             '--mesh-state', str(primary_mesh['state_file']),

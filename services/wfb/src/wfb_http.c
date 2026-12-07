@@ -7,7 +7,9 @@
  *   GET  /events       -> SSE stream pushing live telemetry JSON
  *   POST /api/control  -> Channel filter, stats reset, demo mode, codec hint
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "wfb.h"
 
 #include <arpa/inet.h>
@@ -32,6 +34,7 @@ extern const size_t wfb_web_index_html_len;
 #define HTTP_BODY_MAX      2048u
 #define HTTP_REQ_TIMEOUT   5000u
 #define HTTP_RESP_TIMEOUT  15000u
+#define STREAM_STALL_TIMEOUT_DEFAULT 10000u
 #define WS_OUT_CAP         (256u * 1024u)
 #define WS_IN_CAP          2048u
 #define SSE_OUT_CAP        16384u
@@ -165,6 +168,7 @@ struct http_client {
 	size_t out_cap;
 	size_t out_len;
 	size_t out_sent;
+	uint64_t stall_since_ms;
 
 	/* Incoming WS frame parser buffer */
 	uint8_t ws_in[WS_IN_CAP];
@@ -177,6 +181,7 @@ struct wfb_http_srv {
 	int listen_fd;
 	struct http_client clients[WFB_HTTP_CLIENTS_MAX];
 	uint64_t last_sse_ms;
+	uint64_t stall_timeout_ms;
 	uint64_t ws_drops;
 	char json_buf[JSON_BUF_CAP];
 	char sse_buf[JSON_BUF_CAP + 128u];
@@ -401,8 +406,10 @@ static int json_get_str(const char *body, const char *key, char *out, size_t cap
 {
 	const char *p = json_find_key(body, key);
 
-	if (!p || *p != '"' || cap == 0)
+	if (!p)
 		return 0;
+	if (*p != '"' || cap == 0)
+		return -1;
 	p++;
 	size_t i = 0;
 
@@ -515,6 +522,8 @@ static int out_append(struct http_client *c, const uint8_t *data, size_t len)
 {
 	if (!c->out_buf || !out_compact_and_space(c, len))
 		return -1;
+	if (len > 0 && c->out_sent == c->out_len && c->stall_since_ms == 0)
+		c->stall_since_ms = wfb_now_ms();
 	memcpy(c->out_buf + c->out_len, data, len);
 	c->out_len += len;
 	return 0;
@@ -557,6 +566,8 @@ static int ws_enqueue_nal(struct http_client *c, enum wfb_codec codec, uint8_t f
 
 	if (!c->out_buf || !out_compact_and_space(c, total))
 		return -1;
+	if (c->out_sent == c->out_len && c->stall_since_ms == 0)
+		c->stall_since_ms = wfb_now_ms();
 
 	uint8_t vh[WFB_WS_HDR_LEN + 4u];
 
@@ -586,6 +597,8 @@ static void ws_enqueue_ctrl(struct http_client *c, uint8_t opcode,
 
 	if (!c->out_buf || !out_compact_and_space(c, 2u + len))
 		return;
+	if (c->out_sent == c->out_len && c->stall_since_ms == 0)
+		c->stall_since_ms = wfb_now_ms();
 	memcpy(c->out_buf + c->out_len, hdr, 2u);
 	c->out_len += 2u;
 	if (len > 0 && payload) {
@@ -675,11 +688,11 @@ static int validate_request_headers(const char *hdrs, size_t hdr_len,
 
 		if (llen == 0)
 			break;
-		if (llen > 18u && strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
+		if (llen >= 18u && strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
 			*err_code_out = 501;
 			return -1;
 		}
-		if (llen > 15u && strncasecmp(line, "Content-Length:", 15) == 0) {
+		if (llen >= 15u && strncasecmp(line, "Content-Length:", 15) == 0) {
 			if (seen_cl) {
 				*err_code_out = 400;
 				return -1;
@@ -1079,6 +1092,16 @@ struct wfb_http_srv *wfb_http_create(struct wfb_app *app)
 		return NULL;
 	srv->app = app;
 	srv->listen_fd = -1;
+	srv->stall_timeout_ms = STREAM_STALL_TIMEOUT_DEFAULT;
+	const char *stall_env = getenv("W1700K_WFB_STALL_MS");
+
+	if (stall_env && isdigit((unsigned char)stall_env[0])) {
+		char *end = NULL;
+		unsigned long v = strtoul(stall_env, &end, 10);
+
+		if (end && *end == '\0' && v >= 200ul && v <= 60000ul)
+			srv->stall_timeout_ms = (uint64_t)v;
+	}
 	for (int i = 0; i < WFB_HTTP_CLIENTS_MAX; i++)
 		srv->clients[i].fd = -1;
 	return srv;
@@ -1333,6 +1356,7 @@ static void service_client(struct wfb_http_srv *srv, struct http_client *c,
 
 			if (n > 0) {
 				c->out_sent += (size_t)n;
+				c->stall_since_ms = (c->out_sent < c->out_len) ? now : 0;
 			} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
 				break;
 			} else {
@@ -1343,8 +1367,17 @@ static void service_client(struct wfb_http_srv *srv, struct http_client *c,
 		if (c->out_sent == c->out_len) {
 			c->out_sent = 0;
 			c->out_len = 0;
+			c->stall_since_ms = 0;
 			if (c->ws_closing)
 				close_client(c);
+		} else {
+			if (c->stall_since_ms == 0) {
+				c->stall_since_ms = now;
+			} else if (now >= c->stall_since_ms &&
+				   now - c->stall_since_ms >= srv->stall_timeout_ms) {
+				close_client(c);
+				return;
+			}
 		}
 	}
 }
@@ -1420,13 +1453,11 @@ void wfb_http_step(struct wfb_http_srv *srv, int extra_fd, short extra_ev,
 				service_client(srv, &srv->clients[pmap[k]], pfds[k].revents, now);
 		}
 	} else {
-		/* Enforce client request/response/ws-closing timeouts even when idle */
+		/* Enforce client request/response/stream stall timeouts even when idle */
 		for (int i = 0; i < WFB_HTTP_CLIENTS_MAX; i++) {
 			struct http_client *c = &srv->clients[i];
 
-			if (c->fd >= 0 &&
-			    (c->mode == CLI_REQ || c->mode == CLI_RESP ||
-			     (c->mode == CLI_WS && c->ws_closing)))
+			if (c->fd >= 0)
 				service_client(srv, c, 0, now);
 		}
 	}

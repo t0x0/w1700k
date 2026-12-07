@@ -266,6 +266,8 @@ int netd_dhcp_parse_bootp(const uint8_t *pkt, size_t len,
 		return -1;
 	if (pkt[0] != 2)	/* BOOTREPLY only */
 		return -1;
+	if (pkt[1] != 1 || pkt[2] != 6)	/* Ethernet htype=1, hlen=6 */
+		return -1;
 	if (memcmp(pkt + 236, DHCP_MAGIC, 4) != 0)
 		return -1;
 
@@ -273,6 +275,8 @@ int netd_dhcp_parse_bootp(const uint8_t *pkt, size_t len,
 	out->xid = get_be32(pkt + 4);
 	out->yiaddr = get_be32(pkt + 16);
 	out->siaddr = get_be32(pkt + 20);
+	memcpy(out->chaddr, pkt + 28, 6);
+	out->has_chaddr = 1;
 	if (src_mac)
 		memcpy(out->src_mac, src_mac, 6);
 
@@ -361,6 +365,8 @@ int netd_dhcp_parse_eth_frame(const uint8_t *frame, size_t len,
 		return -1;
 	if (ip[9] != 17) /* UDP */
 		return -1;
+	if ((get_be16(ip + 6) & 0x3fffu) != 0) /* Reject IPv4 fragments (MF or non-zero offset) */
+		return -1;
 	uint16_t ip_tot = get_be16(ip + 2);
 
 	if (ip_tot < ihl + UDP_HDR_LEN || ETH_HDR_LEN + ip_tot > len)
@@ -378,6 +384,22 @@ int netd_dhcp_parse_eth_frame(const uint8_t *frame, size_t len,
 
 	return netd_dhcp_parse_bootp(udp + UDP_HDR_LEN, (size_t)ulen - UDP_HDR_LEN,
 				     frame + 6, out);
+}
+
+int netd_ipv4_is_valid_host(uint32_t ip, uint8_t prefix)
+{
+	uint32_t first = (ip >> 24) & 0xffu;
+
+	if (ip == 0 || first == 0u || first == 127u || first >= 224u)
+		return 0;
+	if (prefix > 0 && prefix < 31) {
+		uint32_t mask = netd_prefix_to_mask(prefix);
+		uint32_t host = ip & ~mask;
+
+		if (host == 0u || host == ~mask)
+			return 0;
+	}
+	return 1;
 }
 
 static size_t build_arp_frame(uint8_t *out, size_t cap,

@@ -10,12 +10,14 @@ import asyncio
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import signal
 from typing import Awaitable, Callable
 
 from .commands import CommandSpec
 
 LineCallback = Callable[[str], None]
 RunnerOverride = Callable[[CommandSpec, LineCallback], Awaitable['RunResult']]
+MAX_LINE_BYTES = 65_536
 
 
 @dataclass(frozen=True)
@@ -42,22 +44,38 @@ class AsyncCommandRunner:
         return self._proc is not None and self._proc.returncode is None
 
     async def cancel(self) -> bool:
-        """Terminate the active subprocess cleanly (SIGTERM, then SIGKILL if stuck)."""
+        """Terminate the active subprocess (and its POSIX process group) cleanly: SIGTERM then SIGKILL."""
         proc = self._proc
         if proc is None or proc.returncode is not None:
             return False
         self._cancelled = True
         try:
-            proc.terminate()
+            if os.name == 'posix':
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
         except ProcessLookupError:
             return True
+        except OSError:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                return True
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except asyncio.TimeoutError:
             try:
-                proc.kill()
+                if os.name == 'posix':
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
             except ProcessLookupError:
                 pass
+            except OSError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
             await proc.wait()
         return True
 
@@ -87,12 +105,17 @@ class AsyncCommandRunner:
         env.update(spec.env_overrides)
 
         try:
+            exec_kwargs: dict[str, object] = {
+                'cwd': str(Path(spec.cwd)),
+                'env': env,
+                'stdout': asyncio.subprocess.PIPE,
+                'stderr': asyncio.subprocess.STDOUT,
+            }
+            if os.name == 'posix':
+                exec_kwargs['start_new_session'] = True
             proc = await asyncio.create_subprocess_exec(
                 *spec.argv,
-                cwd=str(Path(spec.cwd)),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+                **exec_kwargs,  # type: ignore[arg-type]
             )
         except FileNotFoundError as exc:
             on_line(f'ERROR: executable not found: {exc}')
@@ -115,6 +138,11 @@ class AsyncCommandRunner:
                     cr = buf.find(b'\r')
                     candidates = [i for i in (nl, cr) if i != -1]
                     if not candidates:
+                        if len(buf) >= MAX_LINE_BYTES:
+                            line = buf[:MAX_LINE_BYTES].decode('utf-8', errors='replace').rstrip()
+                            buf = buf[MAX_LINE_BYTES:]
+                            if line:
+                                on_line(line)
                         break
                     cut = min(candidates)
                     line = buf[:cut].decode('utf-8', errors='replace').rstrip()

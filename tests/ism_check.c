@@ -377,6 +377,37 @@ static void test_zigbee_end_to_end(void)
 	assert(eng->key_in_clear_cnt == 1u);
 	assert(cap.alerts == 1 && strcmp(cap.alert_codes[0], "zigbee_key_in_clear") == 0);
 
+	/* 3b-bis. Zigbee Pro §3.3.1.1 NWK Multicast (bit 8, +1B) + Source Route (bit 10, +2+2*2=6B)
+	 * + End Device Initiator (bit 13, 0B) -> APS Transport-Key MUST still be detected! */
+	uint8_t tkey_sr[36];
+
+	memset(tkey_sr, 0, sizeof(tkey_sr));
+	wr_le16(tkey_sr + 0, 0x8841u);
+	tkey_sr[2] = 0x23u;
+	wr_le16(tkey_sr + 3, 0x1234u);
+	wr_le16(tkey_sr + 5, 0x1002u);
+	wr_le16(tkey_sr + 7, 0x0000u);
+	/* NWK FC: type=0, ver=2 (0x0008) | multicast(bit 8=0x0100) | src_route(bit 10=0x0400) | ed_init(bit 13=0x2000) */
+	wr_le16(tkey_sr + 9, 0x2508u);
+	wr_le16(tkey_sr + 11, 0x1002u);
+	wr_le16(tkey_sr + 13, 0x0000u);
+	tkey_sr[15] = 0x1eu;
+	tkey_sr[16] = 0x02u;
+	tkey_sr[17] = 0x00u;           /* 1B Multicast Control */
+	tkey_sr[18] = 0x02u;           /* Source Route relay_cnt = 2 */
+	tkey_sr[19] = 0x00u;           /* relay_idx = 0 */
+	wr_le16(tkey_sr + 20, 0x2001u);
+	wr_le16(tkey_sr + 22, 0x2002u);
+	tkey_sr[24] = 0x01u;           /* APS Command, sec=0 */
+	tkey_sr[25] = 0x06u;           /* APS Counter */
+	tkey_sr[26] = 0x05u;           /* APS Transport-Key */
+	tkey_sr[27] = 0x01u;
+	wr_le16(tkey_sr + 30, ism_zb_crc16(tkey_sr, 30u));
+
+	n = ism_zb_synth_iq(re, im, iq_cap, ISM_BB_RATE_HZ, tkey_sr, 32u, 1.0f, 1500.0f, 0.5f);
+	assert(ism_zb_demod_bb(eng, re, im, n, ISM_BB_RATE_HZ, 15u, -51.0f, -95.0f, 250u, 2500u) == 1);
+	assert(eng->key_in_clear_cnt == 2u);
+
 	/* 3c. Channel 20: Rogue PAN conflict Beacon on PAN 0x1234 */
 	uint8_t rogue[24];
 

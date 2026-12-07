@@ -182,6 +182,15 @@ status) status ;;
 args) arguments ;;
 selftest) selftest "$@" ;;
 bench|autocal|vna|radar|relay|tx|bringup|serve)
+	is_synth=0
+	if [ "$1" = "serve" ]; then
+		for arg in "$@"; do
+			[ "$arg" = "--synthetic" ] && is_synth=1
+		done
+	fi
+	if [ "$is_synth" -eq 0 ] && radio_busy_other; then
+		die "$1 rejected: radio is held by another service (stop it first)"
+	fi
 	exec "$DAEMON" "$@"
 	;;
 *)

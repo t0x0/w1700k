@@ -762,18 +762,19 @@ void sw_json_audit(struct sw_engine *e, struct sw_sb *sb)
 		     sum.esb.unencrypted_devices, sum.esb.mousejack_exposed);
 
 	int first_et = 1;
+	int any_trunc = 0;
 
 	for (int i = 0; i < SW_MAX_AUDIT_APS; i++) {
 		const struct sw_audit_ap *ap = &e->audit_aps[i];
 
 		if (!ap->used || !ap->et_flagged)
 			continue;
+		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(ap->bssid, mac);
 		if (!first_et)
 			sw_sb_puts(sb, ",");
-		first_et = 0;
 		sw_sb_printf(sb, "{\"bssid\":\"%s\",\"ssid\":", mac);
 		sw_sb_put_json_str(sb, ap->ssid);
 		sw_sb_printf(sb,
@@ -785,6 +786,9 @@ void sw_json_audit(struct sw_engine *e, struct sw_sb *sb)
 			     ap->rssi_samples ? ap->rssi_max : -128);
 		put_evidence_array(sb, ap->et_evidence);
 		sw_sb_puts(sb, "}");
+		if (!sw_sb_try_commit(sb, mark, 64u, &any_trunc))
+			break;
+		first_et = 0;
 	}
 
 	sw_sb_puts(sb, "],\"aps\":[");
@@ -795,12 +799,12 @@ void sw_json_audit(struct sw_engine *e, struct sw_sb *sb)
 
 		if (!ap->used)
 			continue;
+		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(ap->bssid, mac);
 		if (!first_ap)
 			sw_sb_puts(sb, ",");
-		first_ap = 0;
 		double age_s = now >= ap->last_seen_ms ? (double)(now - ap->last_seen_ms) / 1000.0 : 0.0;
 
 		sw_sb_printf(sb, "{\"bssid\":\"%s\",\"ssid\":", mac);
@@ -824,8 +828,13 @@ void sw_json_audit(struct sw_engine *e, struct sw_sb *sb)
 		sw_sb_puts(sb, ",\"evidence\":");
 		put_evidence_array(sb, ap->et_evidence);
 		sw_sb_puts(sb, "}");
+		if (!sw_sb_try_commit(sb, mark, 32u, &any_trunc))
+			break;
+		first_ap = 0;
 	}
 	sw_sb_puts(sb, "]}");
+	if (any_trunc)
+		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
 }
 

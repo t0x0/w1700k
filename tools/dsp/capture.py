@@ -14,12 +14,20 @@ Source and destination are read back after DMA solely for byte-for-byte validati
 import argparse
 import json
 from pathlib import Path
+import sys
 import time
-from common import read, write, unpack, packed, healthy, emit, ready
-from w1700k import config
-from w1700k.controller import Controller
-from w1700k.unit import Unit
-from w1700k.wm import Wm
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+for p in (str(HERE), str(ROOT / 'host')):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from common import read, write, unpack, packed, healthy, emit, ready  # noqa: E402
+from w1700k import config  # noqa: E402
+from w1700k.controller import Controller  # noqa: E402
+from w1700k.unit import Unit  # noqa: E402
+from w1700k.wm import Wm  # noqa: E402
 
 
 def main():

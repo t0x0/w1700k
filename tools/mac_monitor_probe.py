@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 # /// script
 # requires-python = ">=3.10"
-# dependencies = []
+# dependencies = [
+#     "paramiko>=3.4",
+# ]
 # ///
 """Live-unit hardware probe for MT7996 silicon offload experiments (docs/wifi-silicon-offload.md).
 
@@ -25,8 +27,10 @@ Use --dry-run on any subcommand to inspect the exact register plan without conne
 """
 import argparse
 import json
+import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -146,9 +150,22 @@ class _ParamikoUnit:
         self._ssh = paramiko.SSHClient()
         self._ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         kf = str(key_path) if key_path else unit_cfg.ssh_key
-        if not kf and (ROOT / '.ssh' / 'id_ed25519').exists():
-            kf = str(ROOT / '.ssh' / 'id_ed25519')
-        self._ssh.connect(unit_cfg.host, username=unit_cfg.user, key_filename=kf, timeout=5)
+        if not kf:
+            for cand in (ROOT / '.ssh' / 'id_ed25519', ROOT.parent / '.ssh' / 'id_ed25519'):
+                if cand.is_file():
+                    kf = str(cand)
+                    break
+        if kf:
+            with tempfile.TemporaryDirectory(prefix='w1700k-probe-ssh-') as td:
+                os.chmod(td, 0o700)
+                tmp_key = Path(td) / 'id'
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+                fd = os.open(tmp_key, flags, 0o600)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(Path(kf).read_bytes())
+                self._ssh.connect(unit_cfg.host, username=unit_cfg.user, key_filename=str(tmp_key), timeout=5)
+        else:
+            self._ssh.connect(unit_cfg.host, username=unit_cfg.user, timeout=5)
 
     def tool(self, name):
         return f'{self._bin_dir.rstrip("/")}/{name}'
@@ -176,18 +193,43 @@ def open_wm(args):
         unit_cfg = replace(unit_cfg, ssh_key=str(args.key))
     use_paramiko = (shutil.which('ssh') is None)
     unit = _ParamikoUnit(unit_cfg, args.key) if use_paramiko else Unit(unit_cfg)
-    w = wm.Wm(unit)
-    st = w.status()
-    if st['magic'] != wm.MAGIC or st['state'] != wm.STATE_RUNNING:
-        w.close()
+    w = None
+    did_unlock = False
+    try:
+        w = wm.Wm(unit)
+        st = w.status()
+        if st['magic'] != wm.MAGIC or st['state'] != wm.STATE_RUNNING:
+            raise SystemExit(
+                f'Our WM is not running on {unit_cfg.host} (magic={st["magic"]:#010x} state={st["state"]}). '
+                'Start a radio session or run `w1700k load` first.'
+            )
+        if w.locked() and getattr(args, 'unlock', False):
+            w.unlock()
+            did_unlock = True
+    except BaseException:
+        if w is not None:
+            if did_unlock:
+                try:
+                    w.session.ctl([(wm.UNLOCK, 0)])
+                except Exception:
+                    pass
+            w.close()
         unit.close()
-        raise SystemExit(
-            f'Our WM is not running on {unit_cfg.host} (magic={st["magic"]:#010x} state={st["state"]}). '
-            'Start a radio session or run `w1700k load` first.'
-        )
-    if w.locked() and getattr(args, 'unlock', False):
-        w.unlock()
+        raise
+    w._probe_relock = did_unlock
     return unit, w
+
+
+def close_wm(unit, w):
+    """Re-lock WM hardware guard (WM_UNLOCK=0) if this session unlocked it, then close handles."""
+    try:
+        if getattr(w, '_probe_relock', False):
+            w.session.ctl([(wm.UNLOCK, 0)])
+    finally:
+        try:
+            w.close()
+        finally:
+            unit.close()
 
 
 def fmt_hex(val):
@@ -240,8 +282,7 @@ def cmd_profile5(args):
         cr9_t1 = w.read([ICAP0_CR9])[0]
         locked = w.locked()
     finally:
-        w.close()
-        unit.close()
+        close_wm(unit, w)
 
     res = dict(zip([n for n, _ in addrs], vals))
     res['icap0_cr9_t1'] = cr9_t1
@@ -265,7 +306,7 @@ def cmd_profile5(args):
     print(f'UMAC PP:  TXP_CFG={fmt_hex(res["pp_txp_cfg"])} CSO_CTRL={fmt_hex(res["pp_cso_ctrl"])}')
     print(f'MLO SCR0: {fmt_hex(res["mlo_scr0"])}')
     cr0 = res['icap0_cr0'] or 0
-    ring_en = bool(cr0 & 0x2003 == 0x2003)
+    ring_en = bool((cr0 & 0x2003) == 0x2003)
     cr9_delta = None
     if res['icap0_cr9_t0'] is not None and cr9_t1 is not None:
         cr9_delta = (cr9_t1 - res['icap0_cr9_t0']) & 0x3FFFF
@@ -398,8 +439,7 @@ def cmd_subband(args):
                 restore_ops.append(rf.w32(addr_wfc, saved_wfc))
             w.run(restore_ops)
     finally:
-        w.close()
-        unit.close()
+        close_wm(unit, w)
 
     report = {
         'band': band,
@@ -467,6 +507,11 @@ def cmd_sx1(args):
             orig_k4_en = snapshot['k4_021']
             orig_k2_src = snapshot['k2_002']
             orig_k3_src = snapshot['k3_002']
+            if any(v is None for v in (orig_k4_en, orig_k2_src, orig_k3_src)):
+                raise SystemExit(
+                    'One or more MT7976 A-die registers faulted on read (None); '
+                    'aborting --probe-write before modifying hardware state.'
+                )
             try:
                 # Test waking k=4 SX1 bank and checking LO_SRC without setting BIT(24) (5G path)
                 test_src = 0x02300000  # SEL low nibble 3 (SX1) while keeping BIT(24)=0 (2.4 GHz RF path)
@@ -495,8 +540,7 @@ def cmd_sx1(args):
                     rf.aw(rf.reg(0, 4, MT7976_LO_EN), orig_k4_en),
                 ])
     finally:
-        w.close()
-        unit.close()
+        close_wm(unit, w)
 
     out = {
         'snapshot': {k: fmt_hex(v) for k, v in snapshot.items()},

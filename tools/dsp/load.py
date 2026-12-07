@@ -12,11 +12,19 @@ normal firmware set before restarting the viewer removes the test program.
 import argparse
 import hashlib
 from pathlib import Path
-from w1700k import config, firmware, rf
-from w1700k.controller import Controller
-from w1700k.unit import Unit
-from w1700k.wm import Wm
-from common import emit, healthy
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+for p in (str(HERE), str(ROOT / 'host')):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from w1700k import config, firmware, rf  # noqa: E402
+from w1700k.controller import Controller  # noqa: E402
+from w1700k.unit import Unit  # noqa: E402
+from w1700k.wm import Wm  # noqa: E402
+from common import emit, healthy  # noqa: E402
 
 
 def main():

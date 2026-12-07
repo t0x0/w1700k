@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,8 +31,11 @@
 struct esbv_source {
 	char source_addr[256];
 	char dial_addr[256];
+	char mesh_sock[256];
+	char local_sock[256];
 	char pcap_file[256];
 	int is_unix;
+	int auto_mesh_unix;
 	int is_file;
 
 	esbv_packet_cb on_packet;
@@ -54,12 +58,22 @@ struct buf_reader {
 	size_t len;
 };
 
+static int unix_sock_ready(const char *path)
+{
+	struct stat st;
+
+	return path && path[0] && stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
 static int br_read_full(struct buf_reader *r, atomic_int *stopping, uint8_t *dst, size_t need,
-			int *out_eof, char *err_buf, size_t err_cap)
+			int *out_eof, const char *promote_sock, int *out_promote,
+			char *err_buf, size_t err_cap)
 {
 	size_t got = 0;
 
 	*out_eof = 0;
+	if (out_promote)
+		*out_promote = 0;
 	while (got < need) {
 		if (r->pos < r->len) {
 			size_t avail = r->len - r->pos;
@@ -73,6 +87,25 @@ static int br_read_full(struct buf_reader *r, atomic_int *stopping, uint8_t *dst
 		if (atomic_load(stopping)) {
 			*out_eof = 1;
 			return -1;
+		}
+		if (promote_sock) {
+			struct pollfd pfd = { .fd = r->fd, .events = POLLIN };
+			int pr = poll(&pfd, 1, 250);
+
+			if (pr == 0) {
+				if (unix_sock_ready(promote_sock)) {
+					if (out_promote)
+						*out_promote = 1;
+					return -1;
+				}
+				continue;
+			}
+			if (pr < 0) {
+				if (errno == EINTR)
+					continue;
+				snprintf(err_buf, err_cap, "poll error: %s", strerror(errno));
+				return -1;
+			}
 		}
 		ssize_t n = read(r->fd, r->buf, sizeof(r->buf));
 
@@ -279,11 +312,14 @@ static int dial_tcp(const char *addr, atomic_int *stopping, char *err_buf, size_
 }
 
 static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
+			   const char *promote_sock, int *out_promote,
 			   int *out_eof, char *err_buf, size_t err_cap)
 {
 	struct buf_reader *br = calloc(1, sizeof(*br));
 	uint8_t *raw = malloc(ESBV_MAX_PACKET_BYTES);
 
+	if (out_promote)
+		*out_promote = 0;
 	if (!br || !raw) {
 		free(br);
 		free(raw);
@@ -294,7 +330,8 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 
 	uint8_t gh_buf[24];
 
-	if (br_read_full(br, &s->stopping, gh_buf, sizeof(gh_buf), out_eof, err_buf, err_cap) != 0) {
+	if (br_read_full(br, &s->stopping, gh_buf, sizeof(gh_buf), out_eof,
+			 promote_sock, out_promote, err_buf, err_cap) != 0) {
 		free(br);
 		free(raw);
 		return -1;
@@ -308,6 +345,13 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 		free(raw);
 		return -1;
 	}
+	if (gh.linktype != ESBV_LINKTYPE_USER0) {
+		snprintf(err_buf, err_cap, "unsupported pcap linktype %u (expected DLT_USER0=%u)",
+			 gh.linktype, ESBV_LINKTYPE_USER0);
+		free(br);
+		free(raw);
+		return -1;
+	}
 
 	set_connected(s, gh.linktype);
 	fprintf(stderr, "[source] connected to %s (PCAP v%u.%u, linktype=%u)\n",
@@ -316,11 +360,32 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 	double last_ts = 0.0;
 	int64_t cached_now = 0;
 	uint32_t now_tick = 0;
+	struct timespec last_probe = { 0, 0 };
+
+	if (promote_sock)
+		clock_gettime(CLOCK_MONOTONIC, &last_probe);
 
 	while (!atomic_load(&s->stopping)) {
+		if (promote_sock && (now_tick & 15u) == 0) {
+			struct timespec cur;
+
+			clock_gettime(CLOCK_MONOTONIC, &cur);
+			int64_t dms = (int64_t)(cur.tv_sec - last_probe.tv_sec) * 1000 +
+				      (int64_t)(cur.tv_nsec - last_probe.tv_nsec) / 1000000;
+
+			if (dms >= 500) {
+				last_probe = cur;
+				if (unix_sock_ready(promote_sock)) {
+					if (out_promote)
+						*out_promote = 1;
+					break;
+				}
+			}
+		}
 		uint8_t rh[16];
 
-		if (br_read_full(br, &s->stopping, rh, sizeof(rh), out_eof, err_buf, err_cap) != 0)
+		if (br_read_full(br, &s->stopping, rh, sizeof(rh), out_eof,
+				 promote_sock, out_promote, err_buf, err_cap) != 0)
 			break;
 
 		uint32_t ts_sec = 0, ts_sub = 0, incl_len = 0;
@@ -332,7 +397,8 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 			break;
 		}
 		if (incl_len > 0 &&
-		    br_read_full(br, &s->stopping, raw, incl_len, out_eof, err_buf, err_cap) != 0)
+		    br_read_full(br, &s->stopping, raw, incl_len, out_eof,
+				 promote_sock, out_promote, err_buf, err_cap) != 0)
 			break;
 
 		struct esbv_packet pkt;
@@ -397,7 +463,7 @@ static void *source_thread(void *arg)
 			int eof = 0;
 			char err_buf[160] = "";
 
-			consume_pcap_fd(s, fd, 1, &eof, err_buf, sizeof(err_buf));
+			consume_pcap_fd(s, fd, 1, NULL, NULL, &eof, err_buf, sizeof(err_buf));
 
 			pthread_mutex_lock(&s->mu);
 			s->active_fd = -1;
@@ -421,9 +487,35 @@ static void *source_thread(void *arg)
 
 	while (!atomic_load(&s->stopping)) {
 		char err_buf[160] = "";
-		int fd = s->is_unix
-			? dial_unix(s->dial_addr, &s->stopping, err_buf, sizeof(err_buf))
-			: dial_tcp(s->dial_addr, &s->stopping, err_buf, sizeof(err_buf));
+		int fd = -1;
+		int on_mesh = 0;
+
+		if (s->is_unix && s->auto_mesh_unix) {
+			if (unix_sock_ready(s->mesh_sock)) {
+				fd = dial_unix(s->mesh_sock, &s->stopping, err_buf, sizeof(err_buf));
+				if (fd >= 0) {
+					on_mesh = 1;
+					pthread_mutex_lock(&s->mu);
+					snprintf(s->status.address, sizeof(s->status.address),
+						 "unix://%.240s", s->mesh_sock);
+					pthread_mutex_unlock(&s->mu);
+				}
+			}
+			if (fd < 0 && !atomic_load(&s->stopping)) {
+				fd = dial_unix(s->local_sock, &s->stopping, err_buf, sizeof(err_buf));
+				if (fd >= 0) {
+					on_mesh = 0;
+					pthread_mutex_lock(&s->mu);
+					snprintf(s->status.address, sizeof(s->status.address),
+						 "unix://%.240s", s->local_sock);
+					pthread_mutex_unlock(&s->mu);
+				}
+			}
+		} else {
+			fd = s->is_unix
+				? dial_unix(s->dial_addr, &s->stopping, err_buf, sizeof(err_buf))
+				: dial_tcp(s->dial_addr, &s->stopping, err_buf, sizeof(err_buf));
+		}
 
 		if (fd < 0) {
 			if (atomic_load(&s->stopping))
@@ -442,8 +534,10 @@ static void *source_thread(void *arg)
 		pthread_mutex_unlock(&s->mu);
 
 		int eof = 0;
+		int promote = 0;
+		const char *psock = (s->auto_mesh_unix && !on_mesh) ? s->mesh_sock : NULL;
 
-		consume_pcap_fd(s, fd, 0, &eof, err_buf, sizeof(err_buf));
+		consume_pcap_fd(s, fd, 0, psock, &promote, &eof, err_buf, sizeof(err_buf));
 
 		pthread_mutex_lock(&s->mu);
 		s->active_fd = -1;
@@ -452,9 +546,17 @@ static void *source_thread(void *arg)
 
 		if (atomic_load(&s->stopping))
 			return NULL;
+		if (promote) {
+			/* Seamless promotion from local /tmp/esb.sock -> /tmp/esb-mesh.sock */
+			continue;
+		}
 		const char *msg = (!eof && err_buf[0]) ? err_buf : "upstream closed connection";
 
 		set_disconnected(s, msg, 1);
+		if (on_mesh && s->auto_mesh_unix) {
+			/* Immediate fallback to local /tmp/esb.sock when mesh relay closes */
+			continue;
+		}
 		sleep_interruptible_ms(&s->stopping, 1000);
 	}
 	return NULL;
@@ -493,6 +595,18 @@ struct esbv_source *esbv_source_new(const char *source_addr, const char *pcap_fi
 		} else {
 			snprintf(s->dial_addr, sizeof(s->dial_addr), "%s", src);
 			snprintf(s->status.mode, sizeof(s->status.mode), "tcp");
+		}
+		if (s->is_unix) {
+			const char *env_mesh = getenv("W1700K_ESB_MESH_SOCK");
+			const char *env_loc = getenv("W1700K_ESB_LOCAL_SOCK");
+			const char *ms = (env_mesh && env_mesh[0]) ? env_mesh : "/tmp/esb-mesh.sock";
+			const char *ls = (env_loc && env_loc[0]) ? env_loc : "/tmp/esb.sock";
+
+			if (strcmp(s->dial_addr, ls) == 0 || strcmp(s->dial_addr, ms) == 0) {
+				s->auto_mesh_unix = 1;
+				snprintf(s->mesh_sock, sizeof(s->mesh_sock), "%s", ms);
+				snprintf(s->local_sock, sizeof(s->local_sock), "%s", ls);
+			}
 		}
 	}
 	return s;

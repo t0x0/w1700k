@@ -108,11 +108,11 @@ LINUX_ONLY = {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper
               'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'hub', 'netd', 'mesh', 'tx'}
 CLEAN = ('platform/build/buildroot', 'platform/build/linux', 'platform/build/loader', 'platform/build/dumper',
          'platform/build/restorer', 'platform/build/mkimage', 'platform/build/bootstrap', 'platform/build/images',
-         'platform/build/rootfs-overlay', 'platform/build/logs', 'firmware/build', 'kernel/w1700k_sdr/build',
+         'platform/build/rootfs-overlay', 'platform/build/logs', 'firmware/build', 'firmware/npu/build', 'kernel/w1700k_sdr/build',
          'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
          'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/ddc/build', 'services/fpv/build', 'services/wfb/build', 'services/auracast/build', 'services/tap/build', 'services/ism/build', 'services/hub/build', 'services/netd/build', 'services/mesh/build', 'services/tx/build',
          'tools/dsp/build', 'tests/build')
-DISTCLEAN = ('platform/build', 'firmware/build', 'kernel/w1700k_sdr/build',
+DISTCLEAN = ('platform/build', 'firmware/build', 'firmware/npu/build', 'kernel/w1700k_sdr/build',
              'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
              'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/ddc/build', 'services/fpv/build', 'services/wfb/build', 'services/auracast/build', 'services/tap/build', 'services/ism/build', 'services/hub/build', 'services/netd/build', 'services/mesh/build', 'services/tx/build',
              'tools/dsp/build', 'tests/build')
@@ -147,7 +147,10 @@ ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/
              ('services/netd/build/host', ('w1700k-netd',)), ('services/netd/build/unit', ('w1700k-netd',)),
              ('services/mesh/build/host', ('w1700k-meshd',)), ('services/mesh/build/unit', ('w1700k-meshd',)),
              ('services/tx/build/host', ('w1700k-txd',)), ('services/tx/build/unit', ('w1700k-txd',)),
-             ('kernel/w1700k_sdr/build', ('w1700k_sdr.ko',)), ('platform/build/logs', None))
+             ('kernel/w1700k_sdr/build', ('w1700k_sdr.ko', 'mt7996-probe', 'mt7996-download',
+                                          'mt7996-stream', 'mt7996-ctl', 'w1700k-led', 'w1700k-key',
+                                          'w1700k-gps-line', 'w1700k-efr32-line', 'w1700k-port-link')),
+             ('platform/build/logs', None))
 
 
 class Failed(RuntimeError):
@@ -597,7 +600,8 @@ def main(argv=None):
         )]
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:
-            # the container's tree is build output too
+            # the container's tree is build output too; clean both container and host before
+            # running contained build targets so freshly exported artifacts are not wiped.
             tool = engine() if args.docker else _find_engine()
             if tool and volume_exists(tool):
                 if 'distclean' in cleaning:
@@ -607,12 +611,13 @@ def main(argv=None):
                         raise Failed(f'could not remove container volume {VOLUME}: {(rm.stderr or rm.stdout).strip()}')
                 else:
                     in_container(['clean'], args.jobs, with_tx=effective_with_tx)
+            build(cleaning, env, with_tx=effective_with_tx, selected_service_targets=selected_service_targets)
             contained = [t for t in contained if t not in cleaning]
         if contained:
             in_container(contained, args.jobs, with_tx=effective_with_tx,
                          packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile,
                          without_tx=args.without_tx)
-        here = [t for t in targets if t not in contained]
+        here = [t for t in targets if t not in contained and not (elsewhere and t in cleaning)]
         if here:
             build(here, env, with_tx=effective_with_tx, selected_service_targets=selected_service_targets)
     except Failed as failure:

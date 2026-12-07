@@ -25,6 +25,7 @@ FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
+MESH_SLICE=${W1700K_MESH_SLICE:-/usr/sbin/w1700k-mesh-slice}
 HOLD=$RUN/hold
 DAEMON=w1700k-ismd
 
@@ -40,12 +41,37 @@ settings() {
 
 arguments() {
 	settings
+	ism_lo=${ISM_LO_MHZ:-2440}
+	ism_flt=${ISM_FILTER_MHZ:-160}
+	if [ "${ISM_MESH_PARTITION:-1}" != 0 ] && [ -x "$MESH_SLICE" ]; then
+		ms_out=$("$MESH_SLICE" ism 2>/dev/null) || ms_out=""
+		if [ -n "$ms_out" ]; then
+			ms_lo="" ms_flt=""
+			while IFS='=' read -r k v; do
+				case "$k" in
+				MESH_SLICE_LO_MHZ) ms_lo=$v ;;
+				MESH_SLICE_FILTER_MHZ) ms_flt=$v ;;
+				esac
+			done <<EOF
+$ms_out
+EOF
+			case "$ms_lo" in
+			''|*[!0-9]*) ;;
+			*) [ "$ism_lo" = "2440" ] && [ "$ms_lo" -gt 0 ] && ism_lo="$ms_lo" ;;
+			esac
+			case "$ms_flt" in
+			20|40|80|160|320)
+				[ "$ism_flt" = "160" ] && ism_flt="$ms_flt"
+				;;
+			esac
+		fi
+	fi
 	printf '%s\n' --device "$DEV" --bind "$listen" \
 		--port "${ISM_PORT:-57034}" \
 		--pcap-port "${ISM_PCAP_PORT:-57035}" \
-		--lo-mhz "${ISM_LO_MHZ:-2440}" \
+		--lo-mhz "$ism_lo" \
 		--rate "${ISM_RATE:-160000000}" \
-		--filter-mhz "${ISM_FILTER_MHZ:-160}" \
+		--filter-mhz "$ism_flt" \
 		--captures-dir "${ISM_CAPTURES_DIR:-/work/captures/ism}" \
 		--captures-cap-mb "${ISM_CAPTURES_CAP_MB:-64}" \
 		--load-cmd "$SNIFFER load" --eeprom "$SNIFFER_RUN/eeprom.bin" \

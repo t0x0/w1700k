@@ -7,6 +7,7 @@
 #include "fpv.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <string.h>
 
 static const uint8_t k_zigzag[64] = {
@@ -84,7 +85,7 @@ struct huff_lut {
 	uint8_t size[256];
 };
 
-static int g_huff_init;
+static pthread_once_t g_huff_once = PTHREAD_ONCE_INIT;
 static struct huff_lut g_dc_luma, g_dc_chroma, g_ac_luma, g_ac_chroma;
 
 static void build_huff_lut(struct huff_lut *lut, const uint8_t bits[16], const uint8_t *vals)
@@ -105,15 +106,17 @@ static void build_huff_lut(struct huff_lut *lut, const uint8_t bits[16], const u
 	}
 }
 
-static void ensure_huff_luts(void)
+static void init_huff_luts(void)
 {
-	if (g_huff_init)
-		return;
 	build_huff_lut(&g_dc_luma, k_dc_luma_bits, k_dc_luma_val);
 	build_huff_lut(&g_dc_chroma, k_dc_chroma_bits, k_dc_chroma_val);
 	build_huff_lut(&g_ac_luma, k_ac_luma_bits, k_ac_luma_val);
 	build_huff_lut(&g_ac_chroma, k_ac_chroma_bits, k_ac_chroma_val);
-	g_huff_init = 1;
+}
+
+static void ensure_huff_luts(void)
+{
+	pthread_once(&g_huff_once, init_huff_luts);
 }
 
 struct jwriter {
@@ -290,14 +293,28 @@ static int encode_block(struct jwriter *w, float block[64], const float fquant[6
 
 	for (int i = 0; i < 64; i++) {
 		float v = block[i] * fquant[i];
+		int qv = 0;
 
-		zz[k_zigzag[i]] = (int16_t)(v >= 0.0f ? (int)(v + 0.5f) : (int)(v - 0.5f));
+		if (isfinite(v)) {
+			if (v > 1023.0f)
+				qv = 1023;
+			else if (v < -1023.0f)
+				qv = -1023;
+			else
+				qv = (v >= 0.0f) ? (int)(v + 0.5f) : (int)(v - 0.5f);
+		}
+		zz[k_zigzag[i]] = (int16_t)qv;
 	}
 
 	int dc = zz[0];
 	int diff = dc - prev_dc;
 	int cat = bit_category(diff);
 
+	if (cat > 11) {
+		cat = 11;
+		diff = (diff < 0) ? -2047 : 2047;
+		dc = prev_dc + diff;
+	}
 	jw_put_bits(w, dc_lut->code[cat], dc_lut->size[cat]);
 	if (cat > 0) {
 		uint32_t bits = (uint32_t)(diff < 0 ? (diff + ((1 << cat) - 1)) : diff);
@@ -329,6 +346,11 @@ static int encode_block(struct jwriter *w, float block[64], const float fquant[6
 		}
 		int v = zz[i++];
 		int c = bit_category(v);
+
+		if (c > 10) {
+			c = 10;
+			v = (v < 0) ? -1023 : 1023;
+		}
 		uint8_t sym = (uint8_t)((zeros << 4) | c);
 
 		jw_put_bits(w, ac_lut->code[sym], ac_lut->size[sym]);

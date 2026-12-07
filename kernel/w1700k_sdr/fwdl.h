@@ -109,4 +109,8 @@ int sdr_fwdl_run_image(struct sdr_fwdl *loader, const void *image, size_t bytes,
 int sdr_fwdl_stream_begin(struct sdr_fwdl *loader, struct sdr_dma_ring **rx);
 void sdr_fwdl_stream_end(struct sdr_fwdl *loader);
 
+/* True when WM RAM has been downloaded and started in this session and the
+ * session has not been latched spent by a failed download. */
+bool sdr_fwdl_tx_ready(const struct sdr_fwdl *loader);
+
 #endif

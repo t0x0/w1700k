@@ -702,13 +702,13 @@ static void emit_sigwatch_rc_event(struct esb_pipe *p, const struct esb_rc_frame
 		      meta->channel, 2400 + meta->channel, (unsigned)rcf->num_channels,
 		      (unsigned long long)meta->t_ns);
 	if (meta->have_dbm)
-		esb_sb_printf(&sb, ",\"rssi_dbm\":%.1f", (double)meta->rssi_dbm);
+		esb_sb_printf(&sb, ",\"rssi_dbm\":%.1f", isfinite(meta->rssi_dbm) ? (double)meta->rssi_dbm : 0.0);
 	else
-		esb_sb_printf(&sb, ",\"rssi_dbfs\":%.1f", (double)meta->rssi_dbfs);
+		esb_sb_printf(&sb, ",\"rssi_dbfs\":%.1f", isfinite(meta->rssi_dbfs) ? (double)meta->rssi_dbfs : 0.0);
 	if (rcf->has_lqi)
 		esb_sb_printf(&sb, ",\"lq\":%u", (unsigned)rcf->rx_lqi);
 	if (meta->has_aoa)
-		esb_sb_printf(&sb, ",\"aoa_deg\":%.1f", (double)meta->aoa_bearing_deg);
+		esb_sb_printf(&sb, ",\"aoa_deg\":%.1f", isfinite(meta->aoa_bearing_deg) ? (double)meta->aoa_bearing_deg : 0.0);
 	esb_sb_puts(&sb, "}\n");
 	if (sb.truncated)
 		return;

@@ -80,6 +80,13 @@ class FirmwareAesTest(unittest.TestCase):
                 aes.cbc_zero(bytes(bad_len), encrypt=True)
             with self.assertRaises(ValueError):
                 aes._cbc_pure_python(bytes(bad_len), encrypt=False)
+        for bad_key_iv in (b'', b'short', b'x' * 15, b'x' * 17, b'x' * 32):
+            with self.assertRaises(ValueError):
+                aes._cbc_pure_python(bytes(16), encrypt=True, key=bad_key_iv)
+            with self.assertRaises(ValueError):
+                aes._cbc_pure_python(bytes(16), encrypt=True, iv=bad_key_iv)
+            with self.assertRaises(ValueError):
+                aes._cbc_pure_python(b'', encrypt=True, iv=bad_key_iv)
 
     def test_byte_for_byte_identity_across_all_available_backends(self):
         rng = random.Random(0x1700A5E)

@@ -130,6 +130,7 @@ typedef void (*pair_ack_cb)(void *ctx, int cmd_id, int result);
 typedef void (*rtcm_frame_cb)(void *ctx, const uint8_t *frame, size_t len);
 typedef void (*jam_done_cb)(void *ctx);
 typedef void (*wf_sweep_cb)(void *ctx, int band, const struct wf_sweep *sw);
+typedef void (*unexpected_jam_cb)(void *ctx);
 
 struct gnss_state {
 	/* Fix & Position */
@@ -233,7 +234,8 @@ struct gnss_state {
 	uint64_t jam_last_ms;
 	int jam_recorded;
 	int jam_seq_stride;     /* 10 for GPS L1 / BDS B1I, 5 for GLONASS G1 (auto-detected) */
-	int jam_in_scan_mode;   /* 1 while AG3352 is in $PAIR392 scan mode (needs $PAIR004 on exit) */
+	int jam_want_scan;      /* 1 only while actively expecting $PAIRJAM for a requested scan */
+	int jam_in_scan_mode;   /* 1 while AG3352 is in $PAIR392 scan mode (cleared on $PAIR004 ACK) */
 	int jam_got_hdr;        /* 1 once $PAIRJAM,1 header received for the active scan */
 
 	/* Continuous Multi-Band L1 RF Waterfall (opt-in, OFF on boot) */
@@ -279,6 +281,7 @@ struct gnss_state {
 	rtcm_frame_cb on_rtcm;
 	jam_done_cb on_jam_done;
 	wf_sweep_cb on_wf_sweep;
+	unexpected_jam_cb on_unexpected_jam;
 	void *cb_ctx;
 	int dirty;
 	uint64_t last_fix_ms;

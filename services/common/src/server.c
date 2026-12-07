@@ -45,6 +45,7 @@
 #define CLIENTS_MAX SERVER_CLIENTS_MAX
 #define TICK_MS 20
 #define REBIND_MS 1000
+#define CLIENT_STALL_TIMEOUT_MS 15000
 #define CHUNK_BYTES 65536
 #define SUN_PATH_CAP sizeof(((struct sockaddr_un *)0)->sun_path)
 
@@ -52,6 +53,7 @@ struct client {
 	int fd;
 	uint64_t at;		/* the ring offset it has been sent up to */
 	size_t lead;		/* bytes of the preamble sent */
+	uint64_t stall_since_ms;
 };
 
 struct server {
@@ -65,6 +67,7 @@ struct server {
 	int started;
 	int listener;		/* TCP listener (the thread's, as the connections are) */
 	int unix_listener;	/* optional AF_UNIX listener sharing the same ring */
+	int unix_bound;		/* 1 only if this server bound unix_path (safe to unlink) */
 	atomic_int stopping, flush_ms;	/* asked to stop, and how long the connections may still catch up */
 	struct client clients[CLIENTS_MAX];
 	_Atomic uint64_t accepted, dropped, sent;
@@ -157,22 +160,38 @@ static void listen_on(struct server *s)
 static void listen_unix(struct server *s)
 {
 	struct sockaddr_un uaddr;
-	int fd;
+	int fd, probe;
 
 	if (!s->unix_path[0] || s->unix_listener >= 0)
 		return;
-	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	if (fd < 0)
+	/* Never touch a shared UNIX socket path unless our primary TCP listener is bound
+	 * (prevents a duplicate daemon that failed TCP bind with EADDRINUSE from hijacking
+	 * or deleting a live sibling's UNIX socket under /tmp). */
+	if (s->listener < 0)
 		return;
 	memset(&uaddr, 0, sizeof(uaddr));
 	uaddr.sun_family = AF_UNIX;
 	memcpy(uaddr.sun_path, s->unix_path, strlen(s->unix_path) + 1);
+	/* Probe before unlinking: if another live process is accepting on this path, leave it alone. */
+	probe = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (probe >= 0) {
+		int rc = connect(probe, (const struct sockaddr *)&uaddr, sizeof(uaddr));
+		int err = errno;
+
+		close(probe);
+		if (rc == 0 || err == EINPROGRESS || err == EAGAIN)
+			return;
+	}
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return;
 	unlink(s->unix_path);
 	if (bind(fd, (const struct sockaddr *)&uaddr, sizeof(uaddr)) || listen(fd, 8)) {
 		close(fd);
 		return;
 	}
 	s->unix_listener = fd;
+	s->unix_bound = 1;
 }
 
 static void drop(struct server *s, struct client *c)
@@ -207,15 +226,22 @@ static void take_from(struct server *s, int listener, int is_tcp)
 }
 
 /* Whatever the connection has not had yet. 1: its socket is full and more is waiting. */
-static int feed(struct server *s, struct client *c)
+static int feed(struct server *s, struct client *c, uint64_t now)
 {
 	uint8_t scrap[256];
 	ssize_t n;
 
-	/* It has nothing to say; what it says is taken off the socket, and its end noticed. */
-	while ((n = recv(c->fd, scrap, sizeof(scrap), 0)) > 0)
-		;
-	if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+	/* It has nothing to say; drain up to 4 KiB per tick so a noisy peer cannot starve others
+	 * or block server_stop(). */
+	n = -1;
+	errno = EAGAIN;
+	for (int drain = 0; drain < 16 && !atomic_load(&s->stopping); drain++) {
+		n = recv(c->fd, scrap, sizeof(scrap), 0);
+		if (n <= 0)
+			break;
+	}
+	if (!atomic_load(&s->stopping) &&
+	    (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))) {
 		drop(s, c);
 		return 0;
 	}
@@ -224,6 +250,7 @@ static int feed(struct server *s, struct client *c)
 		if (n <= 0)
 			goto blocked;
 		c->lead += (size_t)n;
+		c->stall_since_ms = 0;
 	}
 	for (;;) {
 		size_t take = 0, more = 0;
@@ -250,8 +277,10 @@ static int feed(struct server *s, struct client *c)
 
 		if (overflowed)
 			break;
-		if (take == 0)
+		if (take == 0) {
+			c->stall_since_ms = 0;
 			return 0;
+		}
 #ifdef MSG_MORE
 		n = send(c->fd, s->chunk, take, MSG_NOSIGNAL | (more ? MSG_MORE : 0));
 #else
@@ -261,6 +290,7 @@ static int feed(struct server *s, struct client *c)
 		if (n <= 0)
 			goto blocked;
 		c->at += (uint64_t)n;
+		c->stall_since_ms = 0;
 		atomic_fetch_add(&s->sent, (uint64_t)n);
 		if ((size_t)n < take)
 			return 1;
@@ -269,8 +299,18 @@ static int feed(struct server *s, struct client *c)
 	drop(s, c);
 	return 0;
 blocked:
-	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+		if (!c->stall_since_ms) {
+			c->stall_since_ms = now ? now : 1;
+			return 1;
+		}
+		if (now >= c->stall_since_ms && now - c->stall_since_ms >= CLIENT_STALL_TIMEOUT_MS) {
+			atomic_fetch_add(&s->dropped, 1);
+			drop(s, c);
+			return 0;
+		}
 		return 1;
+	}
 	drop(s, c);
 	return 0;
 }
@@ -324,9 +364,10 @@ static void *serve(void *arg)
 
 			if (c->fd < 0)
 				continue;
-			fds[n++] = (struct pollfd){ .fd = c->fd, .events = (short)(POLLIN | (feed(s, c) ? POLLOUT : 0)) };
+			int want_out = feed(s, c, now_t);
 			if (c->fd < 0)
-				n--;
+				continue;
+			fds[n++] = (struct pollfd){ .fd = c->fd, .events = (short)(POLLIN | (want_out ? POLLOUT : 0)) };
 		}
 		/* Asked to stop: the connections get the chance to take what is still in the ring,
 		 * for as long as whoever asked allows, and nothing more is written to it. */
@@ -366,8 +407,10 @@ int server_start(struct server *s)
 		if (s->unix_listener >= 0) {
 			close(s->unix_listener);
 			s->unix_listener = -1;
-			if (s->unix_path[0])
+			if (s->unix_bound && s->unix_path[0]) {
 				unlink(s->unix_path);
+				s->unix_bound = 0;
+			}
 		}
 		atomic_store(&s->listening, 0);
 		return -1;
@@ -393,7 +436,7 @@ void server_stop(struct server *s, int flush_ms)
 		close(s->listener);
 	if (s->unix_listener >= 0) {
 		close(s->unix_listener);
-		if (s->unix_path[0])
+		if (s->unix_bound && s->unix_path[0])
 			unlink(s->unix_path);
 	}
 	pthread_mutex_destroy(&s->lock);

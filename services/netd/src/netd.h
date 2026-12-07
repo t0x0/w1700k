@@ -149,7 +149,9 @@ struct netd_dhcp_msg {
 	uint32_t t1_s;			/* Option 58 */
 	uint32_t t2_s;			/* Option 59 */
 	uint16_t mtu;			/* Option 26 (0 if absent) */
-	uint8_t src_mac[6];		/* Ethernet/chaddr source MAC */
+	uint8_t src_mac[6];		/* Ethernet source MAC */
+	uint8_t chaddr[6];		/* BOOTP chaddr (client hardware address) */
+	int has_chaddr;
 	int is_w1700k_fallback;		/* Option 60 starts with "w1700k-fallback" */
 	int has_peer_mac;		/* Parsed MAC from Option 60 "w1700k-fallback:<mac>" */
 	uint8_t peer_mac[6];
@@ -219,6 +221,7 @@ struct netd_iface {
 	int raw_dhcp_fd;
 	int raw_arp_fd;
 	pid_t udhcpd_pid;
+	uint64_t udhcpd_last_try_ms;
 	int lease_count;
 };
 
@@ -297,6 +300,7 @@ int netd_dhcp_parse_bootp(const uint8_t *pkt, size_t len,
 			  const uint8_t src_mac[6], struct netd_dhcp_msg *out);
 int netd_dhcp_parse_eth_frame(const uint8_t *frame, size_t len,
 			      struct netd_dhcp_msg *out);
+int netd_ipv4_is_valid_host(uint32_t ip, uint8_t prefix);
 size_t netd_arp_build_probe(uint8_t *out, size_t cap,
 			    const uint8_t src_mac[6], uint32_t target_ip);
 size_t netd_arp_build_garp(uint8_t *out, size_t cap,
@@ -321,6 +325,13 @@ size_t netd_mdns_handle_iface_query(struct netd_mdns_ctx *ctx,
 				    const uint8_t *pkt, size_t len,
 				    int is_llmnr,
 				    uint8_t *resp, size_t resp_cap);
+size_t netd_mdns_handle_iface_query_ex(struct netd_mdns_ctx *ctx,
+				       const struct netd_iface *ic,
+				       const uint32_t *local_ips, size_t n_local_ips,
+				       const uint8_t *pkt, size_t len,
+				       int is_llmnr,
+				       uint8_t *resp, size_t resp_cap,
+				       int *conflict_changed);
 size_t netd_mdns_build_iface_announce(const struct netd_mdns_ctx *ctx,
 				      const struct netd_iface *ic,
 				      int floating_only, int goodbye,

@@ -222,11 +222,13 @@ static int obj_get_bool(const char *obj, const char *end, const char *key, int *
 
 	if (!p || p >= end || !out)
 		return 0;
-	if ((size_t)(end - p) >= 4 && strncmp(p, "true", 4) == 0) {
+	if ((size_t)(end - p) >= 4 && strncmp(p, "true", 4) == 0 &&
+	    (p + 4 == end || (!isalnum((unsigned char)p[4]) && p[4] != '_'))) {
 		*out = 1;
 		return 1;
 	}
-	if ((size_t)(end - p) >= 5 && strncmp(p, "false", 5) == 0) {
+	if ((size_t)(end - p) >= 5 && strncmp(p, "false", 5) == 0 &&
+	    (p + 5 == end || (!isalnum((unsigned char)p[5]) && p[5] != '_'))) {
 		*out = 0;
 		return 1;
 	}
@@ -493,12 +495,13 @@ int sigmf_fetch_gps_url(const char *url, int timeout_ms, struct sigmf_geo *out,
 		return -1;
 
 	char req[512];
+	const int is_v6 = strchr(host, ':') != NULL;
 	int rlen = snprintf(req, sizeof(req),
 			    "GET %s HTTP/1.1\r\n"
-			    "Host: %s:%s\r\n"
+			    "Host: %s%s%s:%s\r\n"
 			    "Accept: application/json\r\n"
 			    "Connection: close\r\n\r\n",
-			    path, host, port);
+			    path, is_v6 ? "[" : "", host, is_v6 ? "]" : "", port);
 	if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
 		close(fd);
 		return -1;

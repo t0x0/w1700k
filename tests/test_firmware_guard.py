@@ -80,6 +80,7 @@ class Guard(unittest.TestCase):
     def test_the_front_ends_pins_and_the_words_that_lock_a_die_are_not_written(self):
         for die in range(3):
             self.denied(('AW', areg(die, TOP, 0x490), 1), ('AW', areg(die, TOP, 0x4A4), 0x10000), ('AW', areg(die, TOP, 0x4A6), 0),
+                        ('AW', areg(die, TOP, 0x4A8), 1), ('ARMW', areg(die, TOP, 0x4A8), 0xF, 1),
                         ('ARMW', areg(die, TOP, 0x49C), 0xF, 1), ('AW', areg(die, TOP, 0x744), 0),
                         ('AW', areg(die, TOP, 0x060), 0), ('AW', areg(die, TOP, 0x664), 0), ('ARMW', areg(die, TOP, 0x060), 0xFFFFFFFF, 0))
             self.run_(('AW', areg(die, TOP, 0x48F), 1), ('AW', areg(die, TOP, 0x4A7), 1), ('AW', areg(die, TOP, 0x060), 0x06002010),
@@ -117,11 +118,12 @@ class Guard(unittest.TestCase):
                 self.judge(('AW', enable, 0x01F823C5),     # ADIE_CHAIN_EN_TX (external TX)
                            ('ARMW', enable, 0, 0x40FBFBCF), # partial ARMW rejected
                            ('AW', areg(die, TOP, 0x490), 1),
+                           ('AW', areg(die, TOP, 0x4A8), 1), # MT7977_TOP_EPA
                            ('AW', areg(die, TOP, 0x744), 3),
                            ('W32', 0x70021008, 0x400000C0),
                            ('W32', 0x820E3000, 0),
                            loopback=True),
-                [True, True, True, True, True, True])
+                [True, True, True, True, True, True, True])
 
 
 if __name__ == '__main__':

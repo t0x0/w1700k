@@ -407,6 +407,29 @@ int mesh_coord_eval_failover(struct mesh_coord *co, const struct mesh_cluster *c
 		return 0;
 	int emitted = 0;
 
+	/* Prune health entries for peers no longer present/paired so slots cannot exhaust */
+	for (int i = 0; i < co->health_count; ) {
+		int alive = (strcmp(co->health[i].node_id, c->node_id) == 0);
+
+		if (!alive) {
+			for (int j = 0; j < MESH_MAX_PEERS; j++) {
+				if (c->peers[j].in_use && c->peers[j].paired &&
+				    strcmp(c->peers[j].node_id, co->health[i].node_id) == 0) {
+					alive = 1;
+					break;
+				}
+			}
+		}
+		if (!alive) {
+			if (i + 1 < co->health_count)
+				memmove(&co->health[i], &co->health[i + 1],
+					(size_t)(co->health_count - i - 1) * sizeof(co->health[0]));
+			co->health_count--;
+		} else {
+			i++;
+		}
+	}
+
 	/* Check self (always online locally) */
 	check_single_node_health(co, c, c->node_id, 1, c->has_temp, (int)c->temp_c,
 				 effective_role(c->active_svc, c->assigned_role),

@@ -130,7 +130,10 @@ def run(settings, serial=None, authorized_key=None, link=None, clock=time.monoto
         print('  rootfs: already written, by a run that did not get to confirm it')
         return confirm(link, digest)       # (its storage was checked when it booted)
     if state.get('staged') or state.get('tried') or state.get('failed'):
-        print('  clearing an earlier update that was left staged')
+        if state.get('no_rollback') == '1' and state['running'] == state.get('staged'):
+            print('  clearing an earlier unconfirmed --no-rollback update')
+        else:
+            print('  clearing an earlier update that was left staged')
         cancel(link)
     if state['running'] == digest:
         print('  rootfs: already current')
@@ -254,7 +257,10 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
             print('  already written, by a run that did not get to confirm it')
             return confirm_joint(link, root if state.get('staged') else None,
                                  loader if state.get('loader_staged') else None)
-        print('  clearing an earlier update that was left staged')
+        if state.get('no_rollback') == '1' and state['running'] == state.get('staged'):
+            print('  clearing an earlier unconfirmed --no-rollback update')
+        else:
+            print('  clearing an earlier update that was left staged')
         cancel(link)
     if not need_root and not need_loader:
         print('  loader and rootfs: already current')

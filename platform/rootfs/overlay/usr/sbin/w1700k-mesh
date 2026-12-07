@@ -5,7 +5,9 @@
 #   w1700k-mesh run               what init runs (inittab): w1700k-meshd in the foreground
 #   w1700k-mesh start|stop|status standard lifecycle controls
 #   w1700k-mesh args              print the command line `run` would use
-#   w1700k-mesh apply-role ROLE   switch local RF service (respects single /dev/w1700k-sdr owner)
+#   w1700k-mesh apply-role ROLE [--rebalance]
+#                                 switch local RF service (respects single /dev/w1700k-sdr owner)
+#   w1700k-mesh rebalance ROLE    restart only an active partitioned RX daemon to apply its new slice
 #   w1700k-mesh save-key          persist /run/w1700k-mesh/mesh.key to /durable/w1700k/mesh.key
 #   w1700k-mesh load-key          explicitly restore /durable/w1700k/mesh.key into /run/w1700k-mesh/mesh.key
 set -u
@@ -137,11 +139,113 @@ run_ctl() {
 	[ -x "$bin" ] && "$bin" "$act" >/dev/null 2>&1 || true
 }
 
-apply_role() {
+rebalance_role() {
 	role=${1:-}
 	case "$role" in
+	esb|esb-video)
+		svc=esb
+		daemon=w1700k-esbd
+		srun=${W1700K_ESB_RUN:-/run/w1700k-esb}
+		;;
+	sniffer|sniffer+sigwatch)
+		svc=sniffer
+		daemon=w1700k-sniffd
+		srun=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
+		;;
+	droneid)
+		svc=droneid
+		daemon=w1700k-droneidd
+		srun=${W1700K_DRONEID_RUN:-/run/w1700k-droneid}
+		;;
+	fpv)
+		svc=fpv
+		daemon=w1700k-fpvd
+		srun=${W1700K_FPV_RUN:-/run/w1700k-fpv}
+		;;
+	spectrum)
+		svc=spectrum
+		daemon=w1700k-specd
+		srun=${W1700K_SPECTRUM_RUN:-/run/w1700k-spectrum}
+		;;
+	elrs)
+		svc=elrs
+		daemon=w1700k-elrsd
+		srun=${W1700K_ELRS_RUN:-/run/w1700k-elrs}
+		;;
+	radar)
+		svc=radar
+		daemon=w1700k-radard
+		srun=${W1700K_RADAR_RUN:-/run/w1700k-radar}
+		;;
+	auracast)
+		svc=auracast
+		daemon=w1700k-auracastd
+		srun=${W1700K_AURACAST_RUN:-/run/w1700k-auracast}
+		;;
+	ism)
+		svc=ism
+		daemon=w1700k-ismd
+		srun=${W1700K_ISM_RUN:-/run/w1700k-ism}
+		;;
+	*)
+		die "unknown rebalance role: $role"
+		;;
+	esac
+
+	# Never rebalance when auto_partition is disabled or self is idle in state.json
+	if [ -r "$RUN/state.json" ]; then
+		grep -q '"auto_partition"[[:space:]]*:[[:space:]]*true' "$RUN/state.json" 2>/dev/null || return 0
+		if sed 's/,"peers":.*//' "$RUN/state.json" 2>/dev/null | grep -q '"active_service"[[:space:]]*:[[:space:]]*"idle"'; then
+			return 0
+		fi
+	fi
+	# Never restart a service that has been explicitly stopped/held
+	[ -e "$srun/hold" ] && return 0
+	# Never restart when radio state explicitly indicates idle
+	if [ -r "$RADIO_STATE" ] && grep -q '"session"[[:space:]]*:[[:space:]]*"idle"' "$RADIO_STATE" 2>/dev/null; then
+		return 0
+	fi
+
+	# Restart ONLY the active radio daemon without touching $srun/hold or companion
+	# services (e.g. w1700k-esb-video / w1700k-sigwatch stay alive and reconnect).
+	# BusyBox inittab respawns `w1700k-<svc> run` immediately on exit, re-evaluating
+	# `w1700k-mesh-slice <svc>` against the freshly flushed state.json.
+	old_pids=$(pidof "$daemon" 2>/dev/null) || return 0
+	[ -n "$old_pids" ] || return 0
+
+	n=0
+	while :; do
+		alive=""
+		for p in $old_pids; do
+			if kill -0 "$p" 2>/dev/null; then
+				alive="$alive $p"
+			fi
+		done
+		[ -n "$alive" ] || break
+		if [ "$n" -eq 0 ] || [ "$n" -eq 30 ] || [ "$n" -eq 60 ]; then
+			kill -TERM $alive 2>/dev/null || true
+		elif [ "$n" -ge 80 ]; then
+			kill -KILL $alive 2>/dev/null || true
+		fi
+		[ "$n" -lt 120 ] || die "$daemon ($svc) did not exit for rebalance"
+		sleep 0.1
+		n=$((n + 1))
+	done
+	return 0
+}
+
+apply_role() {
+	role=${1:-}
+	mode=${2:-}
+	if [ "$mode" = "--rebalance" ]; then
+		rebalance_role "$role"
+		return $?
+	elif [ -n "$mode" ]; then
+		die "unknown apply-role option: $mode"
+	fi
+	case "$role" in
 	idle)
-		for s in sniffer sigwatch droneid spectrum elrs esb esb-video fpv radar sdr; do
+		for s in sniffer sigwatch droneid spectrum elrs esb esb-video fpv ddc auracast ism radar sdr tx; do
 			run_ctl "$s" stop
 		done
 		;;
@@ -149,7 +253,7 @@ apply_role() {
 		run_ctl sniffer start
 		run_ctl sigwatch start
 		;;
-	sniffer|sigwatch|droneid|spectrum|elrs|esb|esb-video|fpv|radar|sdr|gpsview)
+	sniffer|sigwatch|droneid|spectrum|elrs|esb|esb-video|fpv|ddc|auracast|ism|radar|sdr|gpsview)
 		run_ctl "$role" start
 		;;
 	*)
@@ -218,11 +322,12 @@ start) start ;;
 stop) stop ;;
 status) status ;;
 args) arguments ;;
-apply-role) apply_role "${2:-}" ;;
+apply-role) apply_role "${2:-}" "${3:-}" ;;
+rebalance) rebalance_role "${2:-}" ;;
 save-key) save_key ;;
 load-key) load_key ;;
 *)
-	echo "usage: w1700k-mesh run|start|stop|status|args|apply-role|save-key|load-key" >&2
+	echo "usage: w1700k-mesh run|start|stop|status|args|apply-role|rebalance|save-key|load-key" >&2
 	exit 2
 	;;
 esac

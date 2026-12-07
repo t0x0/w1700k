@@ -403,15 +403,31 @@ private:
         const StreamClient::Position p = stream_.position();
         // A two-channel run's slot holds half as many sample times, of both channels; the dump is
         // then a sample time at a time, channel 0's I and Q and channel 1's (as sdr-recv records).
+        if (!view || !p.run || p.channels == 0 || !std::isfinite(options_.dump_seconds) ||
+            options_.dump_seconds <= 0.0 || !std::isfinite(now.sample_rate) || now.sample_rate <= 0.0) {
+            std::fprintf(stderr, "dump: not enough stream (or invalid rate/duration)\n");
+            return;
+        }
         const unsigned per = kSliceSamples / p.channels;
-        const uint64_t n = uint64_t(options_.dump_seconds * now.sample_rate / per);
-        // The buffer first: filling it takes long enough for the ring to move on.
-        std::vector<int16_t> samples(n * kSliceSamples * 2);
-        if (!view || !p.run || !n || p.newest < n + 64 || n + 64 > view->capacity() * 3 / 4) {
+        const double raw_n = options_.dump_seconds * now.sample_rate / double(per);
+        const uint64_t cap_limit = view->capacity() * 3 / 4;
+        if (!std::isfinite(raw_n) || raw_n < 1.0 || raw_n > double(cap_limit)) {
             std::fprintf(stderr, "dump: not enough stream (or more than the ring holds)\n");
             return;
         }
-        const uint64_t first = p.newest - 64 - n;
+        const uint64_t n = uint64_t(raw_n);
+        if (!n || n + 64 > cap_limit || p.newest < n + 64) {
+            std::fprintf(stderr, "dump: not enough stream (or more than the ring holds)\n");
+            return;
+        }
+        // The buffer first (bounded above by ring capacity): filling it takes long enough for the ring to move on.
+        std::vector<int16_t> samples(n * kSliceSamples * 2);
+        const StreamClient::Position p2 = stream_.position();
+        if (p2.run != p.run || p2.newest < n + 64) {
+            std::fprintf(stderr, "dump: stream restarted before snapshot could begin\n");
+            return;
+        }
+        const uint64_t first = p2.newest - 64 - n;
         std::vector<uint64_t> missing;
         uint64_t events = 0, kept = 0, flattened = 0;
         for (uint64_t k = 0; k < n; ++k) {
@@ -528,33 +544,55 @@ private:
             if (m.kind != JsonValue::Object) throw std::runtime_error("bad message: not an object");
             const std::string type = m.string_or("t");
             if (type == "ack") {
-                acknowledge(client, v, uint32_t(m.number_or("seq", 0)));
+                const double seq = m.number_or("seq", 0);
+                if (!std::isfinite(seq) || seq < 0.0 || seq > 4294967295.0)
+                    throw std::runtime_error("ack seq out of range");
+                acknowledge(client, v, uint32_t(seq));
             } else if (type == "ping") {
                 web_.send_text(client, "{\"t\":\"pong\",\"c\":" + json_number(m.number_or("c", 0)) +
                                            ",\"s\":" + json_number(wall_ms()) + "}");
             } else if (type == "view") {
-                v.start_hz = m.number_or("start", 0);
-                v.stop_hz = m.number_or("stop", 0);
-                v.bins = unsigned(std::clamp(m.number_or("bins", 1024), 16.0, double(kMaxBins)));
+                const double start = m.number_or("start", 0);
+                const double stop = m.number_or("stop", 0);
+                const double bins = m.number_or("bins", 1024);
+                const double fps = m.number_or("fps", 0);
+                const double kbps = m.number_or("kbps", 0);
+                if (!std::isfinite(start) || !std::isfinite(stop) || !std::isfinite(bins) ||
+                    !std::isfinite(fps) || !std::isfinite(kbps))
+                    throw std::runtime_error("view parameters must be finite");
+                v.start_hz = start;
+                v.stop_hz = stop;
+                v.bins = unsigned(std::clamp(bins, 16.0, double(kMaxBins)));
                 v.auto_bins = m.boolean_or("auto", true);
                 if (!v.auto_bins) v.bins_cap = 0;
-                v.max_fps = std::clamp(m.number_or("fps", 0), 0.0, 100.0);
-                v.max_kbps = std::clamp(m.number_or("kbps", 0), 0.0, 1e6);
+                v.max_fps = std::clamp(fps, 0.0, 100.0);
+                v.max_kbps = std::clamp(kbps, 0.0, 1e6);
                 try_send(client, v);
             } else if (type == "set") {
                 receiver_set(m);
             } else if (type == "run") {
-                receiver_run(m.boolean_or("on", !streaming_), unsigned(m.number_or("channels", 1)));
+                const double ch = m.number_or("channels", 1);
+                if (!std::isfinite(ch) || ch < 1.0 || ch > 2.0 || std::floor(ch) != ch)
+                    throw std::runtime_error("channels must be 1 or 2");
+                receiver_run(m.boolean_or("on", !streaming_), unsigned(ch));
             } else if (type == "fft") {
                 SpectrumSettings s = engine_.settings();
-                s.size = unsigned(m.number_or("size", s.size));
+                const double sz = m.number_or("size", s.size);
+                const double rt = m.number_or("rate", s.rate);
+                const double avg = m.number_or("averaging", s.averaging);
+                const double ch = m.number_or("channel", s.channel);
+                if (!std::isfinite(sz) || sz < 0.0 || sz > 1e7 ||
+                    !std::isfinite(rt) || !std::isfinite(avg) || avg < 0.0 || avg > 1e7 ||
+                    !std::isfinite(ch) || ch < 0.0 || ch > 16.0)
+                    throw std::runtime_error("fft parameters must be finite and in range");
+                s.size = unsigned(sz);
                 if (std::string w = m.string_or("window"); !w.empty()) s.window = w;
-                s.rate = m.number_or("rate", s.rate);
-                s.averaging = unsigned(std::max(0.0, m.number_or("averaging", s.averaging)));
+                s.rate = rt;
+                s.averaging = unsigned(avg);
                 s.peak = m.boolean_or("peak", s.peak);
                 s.remove_dc = m.boolean_or("dc", s.remove_dc);
                 const unsigned shown = s.channel;
-                s.channel = unsigned(std::max(0.0, m.number_or("channel", s.channel)));
+                s.channel = unsigned(ch);
                 s.validate();
                 if (s.channel != shown) {  // what waited is of the channels shown before
                     for (unsigned c = 0; c < 2; ++c) {
@@ -606,7 +644,13 @@ private:
                 if (dump_thread_.joinable()) dump_thread_.join();  // finished: returns at once
                 dumping_ = true;
                 dump_thread_ = std::thread([this] {
-                    dump();
+                    try {
+                        dump();
+                    } catch (const std::exception &e) {
+                        std::fprintf(stderr, "dump: %s\n", e.what());
+                    } catch (...) {
+                        std::fprintf(stderr, "dump: unexpected error\n");
+                    }
                     dumping_ = false;
                 });
             }

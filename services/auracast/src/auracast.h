@@ -91,6 +91,7 @@ struct auracast_stream {
 	uint64_t plc_frames;
 	uint64_t decrypt_errors;
 	uint64_t last_seen_ms;
+	uint64_t last_bis_ms;
 	int      have_last_cnt;
 	uint64_t last_bis_cnt;
 };

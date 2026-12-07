@@ -17,6 +17,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -249,11 +250,123 @@ static int read_state_file_json(const char *path, char *out, size_t cap)
 	return in_str ? 0 : 1;
 }
 
+static const char *match_autonomous_radio_session(const char *sess, int block_sdr)
+{
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism",
+	};
+
+	if (!sess || !sess[0])
+		return NULL;
+	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+		if (strcmp(sess, busy_sessions[i]) == 0)
+			return busy_sessions[i];
+	}
+	if (block_sdr && strcmp(sess, "sdr") == 0)
+		return "sdr";
+	return NULL;
+}
+
+/*
+ * Extract top-level "session" from state_file JSON; returns 1 if an autonomous on-unit
+ * radio daemon owns /dev/w1700k-sdr (and writes its sanitized allowlisted name into owner).
+ * Allows "sdr" (w1700k-sdrd idle stream control plane, except rate mutations) and host
+ * Controller sessions (8-hex-char session tokens) so w1700k-ctld remains operational.
+ */
+static int radio_owned_by_service(const struct ctld_server *s, int block_sdr,
+				  char *owner, size_t owner_cap,
+				  char *st_buf, size_t st_cap, int *have_state_out)
+{
+	char local_buf[4096];
+	char *buf = st_buf ? st_buf : local_buf;
+	size_t bcap = st_buf ? st_cap : sizeof(local_buf);
+	int have = read_state_file_json(s->state_file, buf, bcap);
+
+	if (have_state_out)
+		*have_state_out = have;
+	if (owner && owner_cap > 0)
+		owner[0] = '\0';
+	if (!have)
+		return 0;
+
+	/* Flat top-level object key lookup for "session": "..." */
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p) {
+		if (*p == '{' || *p == '[') {
+			depth++;
+			p++;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			depth--;
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			const char *ks = p + 1;
+			const char *ke = ks;
+
+			while (*ke && *ke != '"') {
+				if (*ke == '\\' && ke[1])
+					ke += 2;
+				else
+					ke++;
+			}
+			const char *after = (*ke == '"') ? (ke + 1) : ke;
+
+			if (depth == 1 && (size_t)(ke - ks) == 7 && memcmp(ks, "session", 7) == 0) {
+				while (*after == ' ' || *after == '\t')
+					after++;
+				if (*after == ':') {
+					after++;
+					while (*after == ' ' || *after == '\t')
+						after++;
+					if (*after == '"') {
+						after++;
+						char sess[32];
+						size_t o = 0;
+
+						while (*after && *after != '"' && o + 1 < sizeof(sess)) {
+							if (*after == '\\' && after[1])
+								after++;
+							sess[o++] = *after++;
+						}
+						sess[o] = '\0';
+						const char *matched = match_autonomous_radio_session(sess, block_sdr);
+
+						if (matched) {
+							if (owner && owner_cap > 0)
+								snprintf(owner, owner_cap, "%s", matched);
+							return 1;
+						}
+					}
+					return 0;
+				}
+			}
+			p = after;
+			continue;
+		}
+		p++;
+	}
+	return 0;
+}
+
 static int hw_backend_status(void *ctx, int band, char *out, size_t cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
-	char st_buf[1536];
-	int have_state = read_state_file_json(s->state_file, st_buf, sizeof(st_buf));
+	char st_buf[4096];
+	char owner[32] = "";
+	int have_state = 0;
+
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), st_buf, sizeof(st_buf), &have_state)) {
+		/* An autonomous radio daemon owns /dev/w1700k-sdr: serve cached state without poking CTL mailbox. */
+		snprintf(out, cap, "\"radio_available\":false,\"busy\":true,\"owner\":\"%s\",\"state\":%s",
+			 owner, have_state ? st_buf : "null");
+		return 0;
+	}
 	int fd = open((s->device_path && s->device_path[0]) ? s->device_path : "/dev/w1700k-sdr",
 		      O_RDWR | O_CLOEXEC);
 
@@ -310,6 +423,12 @@ static int hw_backend_tune(void *ctx, int band, uint64_t freq_hz, uint64_t *actu
 			   int *locked, char *err, size_t err_cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
+	char owner[32] = "";
+
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), NULL, 0, NULL)) {
+		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
+		return -1;
+	}
 	int fd = open_sdr_device(s, err, err_cap);
 
 	if (fd < 0)
@@ -340,9 +459,14 @@ static int hw_backend_gain(void *ctx, int band, int agc, int lna, int lpf, int c
 			   char *err, size_t err_cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
+	char owner[32] = "";
 
 	if (chain >= 0) {
 		snprintf(err, err_cap, "per-chain gain is not supported by hardware RF_GAIN (omit chain)");
+		return -1;
+	}
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), NULL, 0, NULL)) {
+		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
 		return -1;
 	}
 	int fd = open_sdr_device(s, err, err_cap);
@@ -367,6 +491,12 @@ static int hw_backend_gain(void *ctx, int band, int agc, int lna, int lpf, int c
 static int hw_backend_filter(void *ctx, int band, int mhz, char *err, size_t err_cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
+	char owner[32] = "";
+
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), NULL, 0, NULL)) {
+		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
+		return -1;
+	}
 	int fd = open_sdr_device(s, err, err_cap);
 
 	if (fd < 0)
@@ -387,7 +517,13 @@ static int hw_backend_filter(void *ctx, int band, int mhz, char *err, size_t err
 static int hw_backend_rate(void *ctx, int band, int msps, int bw, char *err, size_t err_cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
+	char owner[32] = "";
+
 	(void)msps;
+	if (radio_owned_by_service(s, 1, owner, sizeof(owner), NULL, 0, NULL)) {
+		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
+		return -1;
+	}
 	int fd = open_sdr_device(s, err, err_cap);
 
 	if (fd < 0)
@@ -395,10 +531,10 @@ static int hw_backend_rate(void *ctx, int band, int msps, int bw, char *err, siz
 	struct hw_radio_ctx hc = { .fd = fd };
 	struct radio_io io = { .ctl = hw_ctl_cb, .nap = hw_nap_cb, .ctx = &hc };
 	struct radio_err rerr;
-	int rc = radio_cmd(&io, "rate", RADIO_OP_RATE, (uint32_t)band, (uint32_t)bw, 0, 0, 5000, &rerr);
+	int rc = radio_cmd(&io, "rate", RADIO_OP_RATE, (uint32_t)band, (uint32_t)bw, 0, 0, 1500, &rerr);
 
 	if (rc == 0)
-		rc = radio_cmd(&io, "capture", RADIO_OP_CAPTURE, (uint32_t)band, (uint32_t)bw, 0, 0, 5000, &rerr);
+		rc = radio_cmd(&io, "capture", RADIO_OP_CAPTURE, (uint32_t)band, (uint32_t)bw, 0, 0, 1500, &rerr);
 	close(fd);
 	if (rc < 0) {
 		snprintf(err, err_cap, "%s", rerr.text[0] ? rerr.text : "rate failed");
@@ -1029,9 +1165,10 @@ static void write_port_file(const char *path, int port)
 {
 	if (!path || !*path || port <= 0)
 		return;
-	char tmp[320];
+	char tmp[PATH_MAX];
+	int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-	if (snprintf(tmp, sizeof(tmp), "%.300s.tmp", path) >= (int)sizeof(tmp))
+	if (n < 0 || (size_t)n >= sizeof(tmp))
 		return;
 	FILE *f = fopen(tmp, "wb");
 

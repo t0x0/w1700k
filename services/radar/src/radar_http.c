@@ -30,6 +30,7 @@ extern const size_t radar_web_index_html_len;
 #define HTTP_JSON_BUF_CAP  28672
 #define HTTP_PING_MS       15000
 #define HTTP_REQ_TIMEOUT_MS 5000
+#define HTTP_SSE_STALL_MS  15000
 
 struct http_client {
 	int fd;
@@ -43,6 +44,7 @@ struct http_client {
 	char *sse_buf;
 	size_t sse_len;
 	uint64_t last_tx_ms;
+	uint64_t stall_since_ms;
 	uint64_t req_start_ms;
 };
 
@@ -69,12 +71,17 @@ static uint64_t mono_ms(void)
 	return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-static void set_nonblock(int fd)
+static const char *http_status_text(int code)
 {
-	int fl = fcntl(fd, F_GETFL, 0);
-
-	if (fl >= 0)
-		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	switch (code) {
+	case 200: return "OK";
+	case 204: return "No Content";
+	case 400: return "Bad Request";
+	case 404: return "Not Found";
+	case 413: return "Payload Too Large";
+	case 500: return "Internal Server Error";
+	default: return code >= 500 ? "Internal Server Error" : "Bad Request";
+	}
 }
 
 static const char *state_name(int st)
@@ -296,19 +303,16 @@ struct radar_http *radar_http_new(const char *listen_ip, int port,
 	h->frame_buf = malloc(HTTP_FRAME_MSG_CAP);
 	if (!h->frame_buf)
 		goto fail;
-	if (pipe(h->wake_pipe) == 0) {
-		set_nonblock(h->wake_pipe[0]);
-		set_nonblock(h->wake_pipe[1]);
-	}
+	if (pipe2(h->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0)
+		h->wake_pipe[0] = h->wake_pipe[1] = -1;
 
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
 	if (fd < 0)
 		goto fail;
 	int one = 1;
 
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	set_nonblock(fd);
 
 	struct sockaddr_in sa;
 
@@ -375,8 +379,8 @@ int radar_http_client_count(const struct radar_http *h)
 	return h ? __atomic_load_n(&h->sse_count, __ATOMIC_RELAXED) : 0;
 }
 
-static void queue_resp(struct http_client *c, int code, const char *status,
-		       const char *ctype, const void *body, size_t body_len)
+static int queue_resp(struct http_client *c, int code, const char *status,
+		      const char *ctype, const void *body, size_t body_len)
 {
 	char hdr[512];
 	int hlen = snprintf(hdr, sizeof(hdr),
@@ -390,11 +394,11 @@ static void queue_resp(struct http_client *c, int code, const char *status,
 			    "Connection: close\r\n\r\n",
 			    code, status, ctype, body_len);
 	if (hlen < 0 || (size_t)hlen >= sizeof(hdr))
-		return;
+		return 0;
 	uint8_t *buf = malloc((size_t)hlen + body_len);
 
 	if (!buf)
-		return;
+		return 0;
 	memcpy(buf, hdr, (size_t)hlen);
 	if (body_len && body)
 		memcpy(buf + hlen, body, body_len);
@@ -403,19 +407,23 @@ static void queue_resp(struct http_client *c, int code, const char *status,
 	c->static_ptr = buf;
 	c->out_len = (size_t)hlen + body_len;
 	c->out_sent = 0;
+	return 1;
 }
 
 static void sse_append_locked(struct http_client *c, const char *data, size_t len, uint64_t now)
 {
-	if (!c->sse_buf || !len)
+	if (!c->sse_buf || !len || len > HTTP_SSE_BUF_CAP)
 		return;
-	if (c->sse_len + len > HTTP_SSE_BUF_CAP)
-		c->sse_len = 0;
-	if (len <= HTTP_SSE_BUF_CAP) {
-		memcpy(c->sse_buf + c->sse_len, data, len);
-		c->sse_len += len;
-		c->last_tx_ms = now;
+	if (c->sse_len + len > HTTP_SSE_BUF_CAP) {
+		if (!c->stall_since_ms)
+			c->stall_since_ms = now ? now : 1;
+		return;
 	}
+	if (c->sse_len == 0)
+		c->stall_since_ms = now ? now : 1;
+	memcpy(c->sse_buf + c->sse_len, data, len);
+	c->sse_len += len;
+	c->last_tx_ms = now;
 }
 
 void radar_http_broadcast_frame(struct radar_http *h, const struct radar_frame *f)
@@ -540,10 +548,10 @@ static void handle_request(struct radar_http *h, int idx)
 				queue_resp(c, 200, "OK", "application/json", "{\"ok\":true}\n", 12);
 			free(jbuf);
 		} else {
-			char err_esc[280], resp[320];
+			char err_esc[241], resp[320];
 
 			json_escape(err[0] ? err : "invalid control request", err_esc, sizeof(err_esc));
-			int rlen = snprintf(resp, sizeof(resp), "{\"error\":\"%.240s\"}\n", err_esc);
+			int rlen = snprintf(resp, sizeof(resp), "{\"error\":\"%s\"}\n", err_esc);
 
 			queue_resp(c, 400, "Bad Request", "application/json", resp, (size_t)(rlen > 0 ? rlen : 0));
 		}
@@ -555,7 +563,7 @@ static void handle_request(struct radar_http *h, int idx)
 		char resp[2048] = "{\"ok\":false,\"error\":\"no handler\"}\n";
 		int code = h->on_aoa ? h->on_aoa(h->cb_ctx, method, body, resp, sizeof(resp)) : 500;
 
-		queue_resp(c, code, code == 200 ? "OK" : "Bad Request", "application/json", resp, strlen(resp));
+		queue_resp(c, code, http_status_text(code), "application/json", resp, strlen(resp));
 		return;
 	}
 	queue_resp(c, 404, "Not Found", "text/plain", "not found\n", 10);
@@ -563,15 +571,21 @@ static void handle_request(struct radar_http *h, int idx)
 
 static int parse_content_length(const char *hdr, const char *hdr_end, size_t *out)
 {
-	const char *p = hdr;
+	const char *p = strstr(hdr, "\r\n");
+	int seen = 0;
 
 	*out = 0;
-	while (p < hdr_end) {
+	while (p && p < hdr_end) {
+		p += 2;
+		if (p >= hdr_end)
+			break;
 		const char *eol = strstr(p, "\r\n");
 
 		if (!eol || eol > hdr_end)
-			break;
-		if (!strncasecmp(p, "Content-Length:", 15)) {
+			eol = hdr_end;
+		if ((size_t)(eol - p) >= 15 && !strncasecmp(p, "Content-Length:", 15)) {
+			if (seen)
+				return -1;
 			const char *v = p + 15;
 
 			while (v < eol && (*v == ' ' || *v == '\t'))
@@ -589,9 +603,9 @@ static int parse_content_length(const char *hdr, const char *hdr_end, size_t *ou
 			if (end != eol)
 				return -1;
 			*out = (size_t)cl;
-			return 0;
+			seen = 1;
 		}
-		p = eol + 2;
+		p = eol;
 	}
 	return 0;
 }
@@ -621,6 +635,11 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 		if (c->fd < 0)
 			continue;
 		if (!c->is_sse && c->req_start_ms && now - c->req_start_ms >= HTTP_REQ_TIMEOUT_MS) {
+			close_client_locked(h, i);
+			continue;
+		}
+		if (c->is_sse && c->sse_len > 0 && c->stall_since_ms &&
+		    now >= c->stall_since_ms && now - c->stall_since_ms >= HTTP_SSE_STALL_MS) {
 			close_client_locked(h, i);
 			continue;
 		}
@@ -655,7 +674,7 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 		}
 		if (id == -1) {
 			for (;;) {
-				int cfd = accept(h->listen_fd, NULL, NULL);
+				int cfd = accept4(h->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 
 				if (cfd < 0)
 					break;
@@ -674,7 +693,6 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 				int one = 1;
 
 				setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-				set_nonblock(cfd);
 				h->cli[slot].fd = cfd;
 				h->cli[slot].req_start_ms = mono_ms();
 			}
@@ -714,9 +732,15 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 					size_t hlen = (size_t)((hdr_end + 4) - c->req);
 
 					if (parse_content_length(c->req, hdr_end, &cl) < 0) {
-						queue_resp(c, 400, "Bad Request", "text/plain", "bad content-length\n", 19);
+						if (!queue_resp(c, 400, "Bad Request", "text/plain", "bad content-length\n", 19)) {
+							close_client_locked(h, id);
+							continue;
+						}
 					} else if (cl > sizeof(c->req) - 1 - hlen) {
-						queue_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10);
+						if (!queue_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10)) {
+							close_client_locked(h, id);
+							continue;
+						}
 					} else if (c->req_len >= hlen + cl) {
 						c->req[hlen + cl] = '\0';
 						pthread_mutex_unlock(&h->lock);
@@ -724,14 +748,23 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 						pthread_mutex_lock(&h->lock);
 						if (h->cli[id].fd < 0)
 							continue;
+						if (!h->cli[id].is_sse && h->cli[id].out_len == 0) {
+							close_client_locked(h, id);
+							continue;
+						}
 					}
 				} else if (c->req_len >= sizeof(c->req) - 1) {
-					queue_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10);
+					if (!queue_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10)) {
+						close_client_locked(h, id);
+						continue;
+					}
 				}
 			}
 		}
 		if (c->fd >= 0 && ((pfds[p].revents & POLLOUT) || (!c->is_sse && c->out_len > 0) ||
 				   (c->is_sse && c->sse_len > 0))) {
+			uint64_t ev_now = mono_ms();
+
 			if (c->is_sse && c->sse_len > 0) {
 				ssize_t w = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
@@ -739,7 +772,11 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 					if ((size_t)w < c->sse_len)
 						memmove(c->sse_buf, c->sse_buf + w, c->sse_len - (size_t)w);
 					c->sse_len -= (size_t)w;
-				} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+					c->stall_since_ms = c->sse_len > 0 ? (ev_now ? ev_now : 1) : 0;
+				} else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+					if (!c->stall_since_ms)
+						c->stall_since_ms = ev_now ? ev_now : 1;
+				} else {
 					close_client_locked(h, id);
 				}
 			} else if (!c->is_sse && c->out_sent < c->out_len) {
@@ -750,7 +787,7 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 					c->out_sent += (size_t)w;
 					if (c->out_sent >= c->out_len)
 						close_client_locked(h, id);
-				} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
 					close_client_locked(h, id);
 				}
 			}

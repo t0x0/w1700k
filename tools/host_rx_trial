@@ -28,15 +28,15 @@ command -v ethtool >/dev/null 2>&1 || { echo "$0: requires ethtool" >&2; exit 1;
 iface=$1 seconds=${2:-20}
 net=/sys/class/net/$iface
 [ -e "$net" ] || { echo "$0: no interface $iface" >&2; exit 1; }
-ethtool -S "$iface" 2>/dev/null | grep -q rx_missed ||
+ethtool -S "$iface" 2>/dev/null | awk '$1 == "rx_missed:" { found = 1 } END { exit !found }' ||
 	{ echo "$0: $iface does not count missed datagrams (ethtool -S, rx_missed)" >&2; exit 1; }
 
 cpus=$(nproc)
 last=$((cpus - 1))
 # The interrupt behind the interface: its own, or the one of the controller it hangs from.
-dev=$(readlink -f "$net/device")
+dev=$(readlink -f "$net/device" 2>/dev/null || true)
 irq=
-while [ "$dev" != /sys/devices ] && [ "$dev" != / ]; do
+while [ -n "$dev" ] && [ "$dev" != /sys/devices ] && [ "$dev" != / ]; do
 	if [ -d "$dev/msi_irqs" ]; then irq=$(ls "$dev/msi_irqs" | head -1); break; fi
 	if [ -r "$dev/irq" ] && [ "$(cat "$dev/irq")" != 0 ]; then irq=$(cat "$dev/irq"); break; fi
 	# A USB controller that is no PCI device shows neither: its interrupt is listed under the
@@ -60,8 +60,22 @@ restore() {
 }
 trap restore EXIT INT TERM
 
-# Every CPU but one, as a hexadecimal mask.
-mask_without() { printf '%x' $(( ((1 << cpus) - 1) & ~(1 << $1) )); }
+# Every CPU but one, as a Linux comma-separated 32-bit hexadecimal cpumask (safe for >32 CPUs).
+mask_without() {
+	awk -v cpus="$cpus" -v skip="$1" 'BEGIN {
+		groups = int((cpus + 31) / 32)
+		out = ""
+		for (g = groups - 1; g >= 0; g--) {
+			v = 0
+			for (b = 0; b < 32; b++) {
+				c = g * 32 + b
+				if (c < cpus && c != skip) v += 2 ^ b
+			}
+			out = (out == "" ? sprintf("%08x", v) : out "," sprintf("%08x", v))
+		}
+		print out
+	}'
+}
 count() { ethtool -S "$iface" | awk -v k="$1" '$1 == k ":" { print $2 }'; }
 
 measure() {

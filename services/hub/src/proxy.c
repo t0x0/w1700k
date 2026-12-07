@@ -19,7 +19,7 @@ static int is_allowed_peer_port(uint16_t port)
 	return port == 80u || port >= 1024u;
 }
 
-static int is_valid_unicast_ipv4(const char *ip_s, uint32_t *out_be)
+static int is_valid_unicast_ipv4(const char *ip_s, int allow_loopback, uint32_t *out_be)
 {
 	struct in_addr a;
 
@@ -27,8 +27,10 @@ static int is_valid_unicast_ipv4(const char *ip_s, uint32_t *out_be)
 		return 0;
 	uint32_t h = ntohl(a.s_addr);
 
-	/* Reject 0.0.0.0/8, multicast 224.0.0.0/4, broadcast/reserved 240.0.0.0/4 */
+	/* Reject 0.0.0.0/8, loopback 127.0.0.0/8 (unless loopback test bind), multicast/reserved >= 224.0.0.0/4 */
 	if ((h & 0xff000000u) == 0u)
+		return 0;
+	if (!allow_loopback && (h & 0xff000000u) == 0x7f000000u)
 		return 0;
 	if ((h & 0xe0000000u) == 0xe0000000u)
 		return 0;
@@ -186,8 +188,8 @@ int hub_proxy_node_id_valid(const char *id)
 	return 1;
 }
 
-int hub_mesh_lookup_peer(const char *mesh_json, const char *node_id,
-			 struct hub_peer_entry *out)
+int hub_mesh_lookup_peer_ex(const char *mesh_json, const char *node_id,
+			    struct hub_peer_entry *out, int allow_loopback)
 {
 	if (!mesh_json || !hub_proxy_node_id_valid(node_id) || !out)
 		return -1;
@@ -228,7 +230,7 @@ int hub_mesh_lookup_peer(const char *mesh_json, const char *node_id,
 			obj_get_u16(p, obj_end + 1, "http_port", &port);
 
 			if (!paired || !online || !is_allowed_peer_port(port) ||
-			    !is_valid_unicast_ipv4(ip_s, &ip_be))
+			    !is_valid_unicast_ipv4(ip_s, allow_loopback, &ip_be))
 				return -1;
 
 			snprintf(out->node_id, sizeof(out->node_id), "%s", id);
@@ -244,7 +246,13 @@ int hub_mesh_lookup_peer(const char *mesh_json, const char *node_id,
 	return -1;
 }
 
-int hub_mesh_parse_leader(const char *mesh_json, struct hub_leader_info *out)
+int hub_mesh_lookup_peer(const char *mesh_json, const char *node_id,
+			 struct hub_peer_entry *out)
+{
+	return hub_mesh_lookup_peer_ex(mesh_json, node_id, out, 0);
+}
+
+int hub_mesh_parse_leader_ex(const char *mesh_json, struct hub_leader_info *out, int allow_loopback)
 {
 	if (!mesh_json || !out)
 		return -1;
@@ -268,13 +276,20 @@ int hub_mesh_parse_leader(const char *mesh_json, struct hub_leader_info *out)
 	uint32_t ip_be = 0;
 
 	if (!obj_get_str(ldr, ldr_end + 1, "ip", ip_s, sizeof(ip_s)) ||
-	    !is_valid_unicast_ipv4(ip_s, &ip_be))
+	    !is_valid_unicast_ipv4(ip_s, allow_loopback, &ip_be))
 		return -1;
 	(void)obj_get_u16(ldr, ldr_end + 1, "http_port", &port);
+	if (!is_allowed_peer_port(port))
+		return -1;
 	snprintf(out->ip_str, sizeof(out->ip_str), "%s", ip_s);
-	out->http_port = port ? port : 80;
+	out->http_port = port;
 	out->valid = 1;
 	return 0;
+}
+
+int hub_mesh_parse_leader(const char *mesh_json, struct hub_leader_info *out)
+{
+	return hub_mesh_parse_leader_ex(mesh_json, out, 0);
 }
 
 int hub_proxy_path_safe(const char *target)
@@ -301,11 +316,17 @@ int hub_proxy_path_safe(const char *target)
 			if (left_sep && right_sep)
 				return 0;
 		}
-		/* Reject percent-encoded dots (%2e / %2E) or slashes (%2f / %2F) */
-		if (target[i] == '%' && i + 2 < plen) {
+		/* Reject truncated/non-hex escapes, NUL (%00), dots (%2e), slashes (%2f), and backslashes (%5c) */
+		if (target[i] == '%') {
+			if (i + 2 >= plen ||
+			    !isxdigit((unsigned char)target[i + 1]) ||
+			    !isxdigit((unsigned char)target[i + 2]))
+				return 0;
 			char h1 = (char)tolower((unsigned char)target[i + 1]);
 			char h2 = (char)tolower((unsigned char)target[i + 2]);
 
+			if (h1 == '0' && h2 == '0')
+				return 0;
 			if (h1 == '2' && (h2 == 'e' || h2 == 'f'))
 				return 0;
 			if (h1 == '5' && h2 == 'c')
@@ -325,7 +346,8 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 		"esb", "tracks", "spectrum", "events",
 		"cue", "policy", "telemetry",
 		"geoloc", "aoa", "tdoa", "rtk", "ota",
-		"ingest/esb", "ingest/track", "ingest/spectrum"
+		"radar", "radar/mode",
+		"ingest/esb", "ingest/track", "ingest/spectrum", "ingest/radar"
 	};
 
 	if (!sub || !sub[0])
@@ -377,6 +399,20 @@ static int hdr_line_safe(const char *line, size_t len)
 	return 1;
 }
 
+static const char *find_crlf(const char *p, const char *end)
+{
+	while (p && p + 1 < end) {
+		const char *cr = memchr(p, '\r', (size_t)(end - p - 1));
+
+		if (!cr)
+			return NULL;
+		if (cr[1] == '\n')
+			return cr;
+		p = cr + 1;
+	}
+	return NULL;
+}
+
 int hub_proxy_is_ws_upgrade(const char *orig_hdrs, size_t orig_hdr_len)
 {
 	if (!orig_hdrs || orig_hdr_len == 0)
@@ -384,15 +420,15 @@ int hub_proxy_is_ws_upgrade(const char *orig_hdrs, size_t orig_hdr_len)
 	int has_upgrade = 0;
 	int has_key = 0;
 	const char *end = orig_hdrs + orig_hdr_len;
-	const char *line = strstr(orig_hdrs, "\r\n");
+	const char *line = find_crlf(orig_hdrs, end);
 
 	while (line && line < end) {
 		line += 2;
 		if (line >= end)
 			break;
-		const char *eol = strstr(line, "\r\n");
+		const char *eol = find_crlf(line, end);
 
-		if (!eol || eol > end)
+		if (!eol)
 			eol = end;
 		size_t llen = (size_t)(eol - line);
 		const char *colon = memchr(line, ':', llen);
@@ -477,15 +513,15 @@ uint8_t *hub_proxy_build_request(const char *method,
 	/* Forward only whitelisted single-line headers with zero bare CR/LF/CTL bytes */
 	if (orig_hdrs && orig_hdr_len > 0) {
 		const char *end = orig_hdrs + orig_hdr_len;
-		const char *line = strstr(orig_hdrs, "\r\n");
+		const char *line = find_crlf(orig_hdrs, end);
 
 		while (line && line < end) {
 			line += 2;
 			if (line >= end)
 				break;
-			const char *eol = strstr(line, "\r\n");
+			const char *eol = find_crlf(line, end);
 
-			if (!eol || eol > end)
+			if (!eol)
 				eol = end;
 			size_t llen = (size_t)(eol - line);
 			const char *colon = memchr(line, ':', llen);
@@ -506,7 +542,11 @@ uint8_t *hub_proxy_build_request(const char *method,
 		}
 	}
 
-	if (body_len > 0) {
+	int needs_cl = (body_len > 0) ||
+		       (strcmp(method, "POST") == 0) ||
+		       (strcmp(method, "PUT") == 0) ||
+		       (strcmp(method, "PATCH") == 0);
+	if (needs_cl) {
 		n = snprintf((char *)buf + pos, cap - pos, "Content-Length: %zu\r\n", body_len);
 		if (n <= 0 || (size_t)n >= cap - pos) {
 			free(buf);

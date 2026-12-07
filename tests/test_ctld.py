@@ -294,6 +294,73 @@ class CtldEndToEndTest(unittest.TestCase):
                 proc.wait(timeout=5)
                 proc.stderr.close()
 
+    @unittest.skipUnless(CC, 'no C compiler')
+    def test_hw_backend_ownership_gate_allows_sdr_and_controller_blocks_autonomous_daemons(self):
+        """Autonomous unit daemons (e.g. sniffer) must block hw ctld mutations & mailbox probes,
+        while w1700k-sdrd ('sdr', except rate) and host Controller 8-hex sessions stay allowed."""
+        with tempfile.TemporaryDirectory(prefix='w1700k-ctld-own-') as td:
+            td = Path(td)
+            tok_file = td / 'ctl.token'
+            tok_file.write_text(TEST_TOKEN + '\n', encoding='utf-8')
+            tok_file.chmod(0o600)
+            ctl_pf = td / 'ctl.port'
+            state_file = td / 'state.json'
+            proc, _ = self._spawn_hub(
+                td,
+                ['--ctl-token', str(tok_file), '--ctl-port', '0',
+                 '--ctl-port-file', str(ctl_pf),
+                 '--ctl-device', str(td / 'no-such-device')],
+            )
+            try:
+                ctl_port = _wait_port(ctl_pf)
+                # Realistic ~950-byte state.json with "session" near byte ~850 (matching sniffd/sdrd/controller.py)
+                pad_bands = {str(b): {'freq_hz': 2442000000 + b * 1000, 'rate_msps': 160, 'bw_mhz': 160,
+                                      'agc': True, 'lna': 4, 'lpf': 9, 'filter_mhz': 160,
+                                      'notes': 'x' * 160} for b in range(3)}
+
+                def write_state(sess):
+                    doc = {'version': 1, 'bands': pad_bands, 'rf': {'locked': [True, True, True]}, 'session': sess}
+                    raw = json.dumps(doc)
+                    self.assertGreater(len(raw), 750)
+                    state_file.write_text(raw + '\n', encoding='utf-8')
+
+                with CtlClient('127.0.0.1', ctl_port, TEST_TOKEN) as cli:
+                    # 1. Autonomous sniffer owns radio -> status reports busy without poking hw; tune rejected as busy
+                    write_state('sniffer')
+                    st = cli.status(0)
+                    self.assertTrue(st.get('busy'))
+                    self.assertEqual(st.get('owner'), 'sniffer')
+                    with self.assertRaises(CtlClientError) as ctx:
+                        cli.tune(0, freq_mhz=2442.0)
+                    self.assertIn('radio busy (owned by sniffer)', str(ctx.exception))
+
+                    # 2. w1700k-sdrd ('sdr') -> tune passes ownership gate (hits missing device), rate rejected as busy
+                    write_state('sdr')
+                    st_sdr = cli.status(0)
+                    self.assertFalse(st_sdr.get('busy', False))
+                    with self.assertRaises(CtlClientError) as ctx:
+                        cli.tune(0, freq_mhz=2442.0)
+                    self.assertNotIn('radio busy', str(ctx.exception))
+                    self.assertIn('radio device unavailable', str(ctx.exception))
+                    with self.assertRaises(CtlClientError) as ctx:
+                        cli.rate(0, 160)
+                    self.assertIn('radio busy (owned by sdr)', str(ctx.exception))
+
+                    # 3. Host Controller 8-hex-char session token -> tune & rate both pass ownership gate
+                    write_state('a1b2c3d4')
+                    st_ctl = cli.status(0)
+                    self.assertFalse(st_ctl.get('busy', False))
+                    with self.assertRaises(CtlClientError) as ctx:
+                        cli.tune(0, freq_mhz=2442.0)
+                    self.assertNotIn('radio busy', str(ctx.exception))
+                    with self.assertRaises(CtlClientError) as ctx:
+                        cli.rate(0, 160)
+                    self.assertNotIn('radio busy', str(ctx.exception))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                proc.stderr.close()
+
     def test_ctl_client_transparent_reconnect_after_server_fin(self):
         import threading
 

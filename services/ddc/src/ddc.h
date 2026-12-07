@@ -95,6 +95,7 @@ struct ddc_tcp_client {
 	int fd;
 	uint8_t rem[DDC_TCP_REM_MAX];
 	uint8_t rem_len;
+	uint64_t stall_since_ms;
 };
 
 struct rtltcp_cmd {

@@ -131,6 +131,25 @@ static void usage(void)
 		"  -min-confidence N     Minimum confidence score 0-100 for video TX (default 50)\n");
 }
 
+static int parse_int_arg(const char *opt, const char *val, int lo, int hi, int *out)
+{
+	if (!val || !*val) {
+		fprintf(stderr, "w1700k-esb-videod: invalid -%s value\n", opt);
+		return -1;
+	}
+	errno = 0;
+	char *end = NULL;
+	long v = strtol(val, &end, 10);
+
+	if (end == val || *end != '\0' || errno == ERANGE || v < lo || v > hi) {
+		fprintf(stderr, "w1700k-esb-videod: -%s must be an integer in %d..%d (got '%s')\n",
+			opt, lo, hi, val);
+		return -1;
+	}
+	*out = (int)v;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *source_addr = "10.77.0.1:57014";
@@ -165,14 +184,20 @@ int main(int argc, char **argv)
 			if (m < 0) { usage(); return 2; }
 			status_file = val;
 		} else if ((m = match_opt(a, "min-payload", &val, &i, argc, argv)) != 0) {
-			if (m < 0) { usage(); return 2; }
-			cfg.min_payload_len = atoi(val);
+			if (m < 0 || parse_int_arg("min-payload", val, 0, 255, &cfg.min_payload_len) != 0) {
+				usage();
+				return 2;
+			}
 		} else if ((m = match_opt(a, "min-packets", &val, &i, argc, argv)) != 0) {
-			if (m < 0) { usage(); return 2; }
-			cfg.min_packets = atoi(val);
+			if (m < 0 || parse_int_arg("min-packets", val, 1, 1000000, &cfg.min_packets) != 0) {
+				usage();
+				return 2;
+			}
 		} else if ((m = match_opt(a, "min-confidence", &val, &i, argc, argv)) != 0) {
-			if (m < 0) { usage(); return 2; }
-			cfg.min_confidence = atoi(val);
+			if (m < 0 || parse_int_arg("min-confidence", val, 0, 100, &cfg.min_confidence) != 0) {
+				usage();
+				return 2;
+			}
 		} else {
 			fprintf(stderr, "w1700k-esb-videod: unknown option %s\n", a);
 			usage();

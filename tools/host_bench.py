@@ -103,14 +103,20 @@ def busy_percent(before, after):
 
 
 def clock_ghz():
-    values = [int(read(p, '0')) for p in Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpufreq/scaling_cur_freq')]
+    values = []
+    for p in Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpufreq/scaling_cur_freq'):
+        raw = read(p, '')
+        if raw.isdigit():
+            values.append(int(raw))
     return round(sum(values) / len(values) / 1e6, 2) if values else None
 
 
 def package_celsius():
     for zone in sorted(Path('/sys/class/thermal').glob('thermal_zone*')):
         if read(zone / 'type') == 'x86_pkg_temp':
-            return int(read(zone / 'temp', '0')) // 1000
+            raw = read(zone / 'temp', '')
+            if raw.lstrip('-').isdigit():
+                return int(raw) // 1000
     return None
 
 
@@ -165,11 +171,14 @@ def process_ticks():
     for stat in Path('/proc').glob('[0-9]*/stat'):
         try:
             text = stat.read_text()
-        except OSError:
+            lparen = text.index('(')
+            rparen = text.rindex(')')
+            name = text[lparen + 1:rparen]
+            fields = text[rparen + 2:].split()
+            if len(fields) > 12:
+                out[int(stat.parent.name)] = (name, int(fields[11]) + int(fields[12]))
+        except (OSError, ValueError):
             continue
-        name = text[text.index('(') + 1:text.rindex(')')]
-        fields = text[text.rindex(')') + 2:].split()
-        out[int(stat.parent.name)] = (name, int(fields[11]) + int(fields[12]))
     return out
 
 
@@ -266,7 +275,8 @@ def text_report(report):
         lines += [f"    slices {t['slices']}, lost {t['lost']} ({t['lost_percent']} %), late {t['late']}, "
                   f"dropped at the sockets {t['socket_drops']}, bad datagrams {t['bad']}",
                   f"    the adapter missed {t['adapter_missed']} datagrams"
-                  + (f" ({t['adapter_missed'] / t['seconds']:.2f} a second)" if t['adapter_missed'] is not None else ''),
+                  + (f" ({t['adapter_missed'] / t['seconds']:.2f} a second)"
+                     if (t['adapter_missed'] is not None and t['seconds'] > 0) else ''),
                   f"    samples (about a second each) with any loss: {t['samples_with_loss']} of {t['samples']}; "
                   f"the worst lost {t['worst_sample']} slices; longest stretch without loss "
                   f"{t['longest_clean_seconds']:.0f} s",
@@ -350,8 +360,9 @@ def drive(cfg, interface, mtu, rates, seconds_first, out):
     ctl = Controller(cfg, emit=events.append)
     ctl.attach()
     found = ctl.state()
-    was = (found['radio']['band'], found['radio']['sample_rate'], found['radio']['lo_hz'],
-           found['radio']['capture_rate'], found['stream']['running'])
+    was = (found['radio']['loaded'], found['radio']['band'], found['radio']['sample_rate'],
+           found['radio']['lo_hz'], found['radio']['capture_rate'], found['stream']['running'],
+           found['stream'].get('packing'), found['stream'].get('channels') or 1)
     report = new_report(cfg, interface, mtu, service is not None)
     try:
         if found['stream']['running']:
@@ -392,10 +403,11 @@ def drive(cfg, interface, mtu, rates, seconds_first, out):
             report['runs'].append(run)
     finally:
         try:                                        # as it was found
-            band, rate, lo, capture, running = was
-            ctl.configure(band, rate, lo, capture if capture != rate else None)
-            if running:
-                ctl.start()
+            was_loaded, band, rate, lo, capture, running, was_packing, was_channels = was
+            if was_loaded and band is not None and rate is not None:
+                ctl.configure(band, rate, lo, capture if capture != rate else None)
+                if running:
+                    ctl.start(was_packing, was_channels)
         except Exception as error:
             print(f'host_bench: the receiver could not be put back as it was: {error}')
         ctl.close()

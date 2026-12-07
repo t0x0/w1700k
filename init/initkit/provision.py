@@ -15,6 +15,7 @@ result is written to UBI volume `rootfs` in place of the generic image.
       rootfs.squashfs             the unit's root, rebuilt by every install/update
 """
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -36,7 +37,8 @@ SNIFFER = 'sniffer.conf'
 UNIT_CONFIGS = (
     NETWORK, SNIFFER, 'hub.conf', 'sdr.conf', 'sigwatch.conf', 'gpsview.conf',
     'elrs.conf', 'esb.conf', 'esb-video.conf', 'droneid.conf', 'spectrum.conf',
-    'radar.conf', 'tx.conf',
+    'radar.conf', 'mesh.conf', 'ddc.conf', 'fpv.conf', 'wfb.conf',
+    'auracast.conf', 'tap.conf', 'ism.conf', 'tx.conf',
 )
 IMAGE = 'rootfs.squashfs'
 # The options Buildroot uses for the generic image (128 KiB blocks, zstd).
@@ -55,8 +57,13 @@ class ProvisionError(ValueError):
 
 
 def _string(data, offset):
+    if offset < 0 or offset + 4 > len(data):
+        raise ProvisionError('truncated key data')
     length, = struct.unpack_from('>I', data, offset)
-    return data[offset + 4:offset + 4 + length], offset + 4 + length
+    end = offset + 4 + length
+    if end > len(data):
+        raise ProvisionError('truncated key field')
+    return data[offset + 4:end], end
 
 
 def _wire(*fields):
@@ -72,7 +79,10 @@ def dropbear_from_openssh(text):
     if lines[:1] != ['-----BEGIN OPENSSH PRIVATE KEY-----'] or \
             lines[-1:] != ['-----END OPENSSH PRIVATE KEY-----']:
         raise ProvisionError('not an OpenSSH private key')
-    blob = base64.b64decode(''.join(lines[1:-1]))
+    try:
+        blob = base64.b64decode(''.join(lines[1:-1]), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ProvisionError('invalid base64 in OpenSSH private key') from exc
     magic = b'openssh-key-v1\0'
     if not blob.startswith(magic):
         raise ProvisionError('not an openssh-key-v1 private key')
@@ -82,11 +92,17 @@ def dropbear_from_openssh(text):
     _options, offset = _string(blob, offset)
     if cipher != b'none':
         raise ProvisionError('the host key must not have a passphrase')
+    if offset + 4 > len(blob):
+        raise ProvisionError('truncated OpenSSH key count')
     count, = struct.unpack_from('>I', blob, offset)
     offset += 4
+    if count < 1:
+        raise ProvisionError('OpenSSH private key contains no keys')
     for _ in range(count):
         _public, offset = _string(blob, offset)
     private, offset = _string(blob, offset)
+    if len(private) < 8:
+        raise ProvisionError('truncated OpenSSH private section')
     cursor = 8                                   # two copies of a check integer
     kind, cursor = _string(private, cursor)
     if kind != b'ssh-ed25519':
@@ -108,7 +124,13 @@ def host_public_key(dropbear_key):
 
 
 def fingerprint(public_line):
-    blob = base64.b64decode(public_line.split()[1])
+    parts = public_line.split()
+    if len(parts) < 2:
+        raise ProvisionError('malformed SSH public key line')
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ProvisionError('invalid base64 in SSH public key') from exc
     return 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')
 
 

@@ -33,16 +33,20 @@ struct hub_proxy_target {
 	uint32_t dst_ip_be;	/* network byte order */
 	char dst_ip_str[20];
 	uint16_t dst_port;
-	char upstream_path[512];
+	char upstream_path[544];
 	char prefix[64];
 };
 
 /* Parse a paired+online peer strictly from mesh state.json (SSRF allowlist). */
 int hub_mesh_lookup_peer(const char *mesh_json, const char *node_id,
 			 struct hub_peer_entry *out);
+int hub_mesh_lookup_peer_ex(const char *mesh_json, const char *node_id,
+			    struct hub_peer_entry *out, int allow_loopback);
 
 /* Extract leader redirect info from mesh state.json for GET /cluster. */
 int hub_mesh_parse_leader(const char *mesh_json, struct hub_leader_info *out);
+int hub_mesh_parse_leader_ex(const char *mesh_json, struct hub_leader_info *out,
+			     int allow_loopback);
 
 /* Validate raw request target and check for path traversal / control chars. */
 int hub_proxy_path_safe(const char *target);

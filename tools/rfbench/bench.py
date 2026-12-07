@@ -37,8 +37,12 @@ from w1700k import config as config_mod          # noqa: E402
 from w1700k.controller import Controller         # noqa: E402
 
 SHM = '/dev/shm/w1700k-stream'
+SHM_MAGIC = 0x4D525453                            # "STRM" (w1700k_stream.h)
+SHM_VERSION = 2
 SLICE = 2048
 FULL_SCALE = 8192.0
+POS_SEQ_AT = 128                                  # w1700k_stream_header.position_seq
+RUN_CHANNELS_AT = 176                             # w1700k_stream_header.run_channels
 FLATTEN_AT = 504                                  # w1700k_stream_header.flatten
 N = 1 << 17                                       # samples per measurement: 0.8 ms at 160 Msps
 
@@ -49,7 +53,11 @@ class Tone:
     def __init__(self, hz, gain):
         self.p = subprocess.Popen([str(HERE / 'hrftone'), str(int(hz)), str(gain)], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True)
-        self._answer()
+        try:
+            self._answer()
+        except Exception:
+            self.close()
+            raise
 
     def _answer(self):
         line = self.p.stdout.readline().strip()
@@ -74,24 +82,82 @@ class Tone:
                 self.p.wait(5)
             except (OSError, subprocess.TimeoutExpired):
                 self.p.kill()
+                try:
+                    self.p.wait(2)
+                except subprocess.TimeoutExpired:
+                    pass
+        for pipe in (self.p.stdin, self.p.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 class Ring:
-    def __init__(self):
-        f = open(SHM, 'r+b')
-        self.m = mmap.mmap(f.fileno(), f.seek(0, 2))
-        self.ring, self.tags, self.samples = struct.unpack_from('<3Q', self.m, 16)
-        struct.pack_into('<Q', self.m, FLATTEN_AT, 0)     # the samples as received
+    def __init__(self, shm_path=SHM):
+        with open(shm_path, 'r+b') as f:
+            size = f.seek(0, 2)
+            if size < 4096:
+                raise RuntimeError(f'{shm_path}: shared memory too small ({size} B)')
+            self.m = mmap.mmap(f.fileno(), size)
+        try:
+            magic, version, _hdr_bytes, slice_samples = struct.unpack_from('<4I', self.m, 0)
+            if magic != SHM_MAGIC or version != SHM_VERSION or slice_samples != SLICE:
+                raise RuntimeError(
+                    f'{shm_path}: incompatible stream SHM header '
+                    f'(magic={magic:#x}, version={version}, slice_samples={slice_samples})'
+                )
+            self.ring, self.tags, self.samples = struct.unpack_from('<3Q', self.m, 16)
+            if self.ring == 0 or (self.ring & (self.ring - 1)) != 0:
+                raise RuntimeError(f'{shm_path}: invalid ring_slices={self.ring}')
+            self._prev_flatten = struct.unpack_from('<Q', self.m, FLATTEN_AT)[0]
+            struct.pack_into('<Q', self.m, FLATTEN_AT, 0)     # the samples as received
+        except Exception:
+            self.m.close()
+            self.m = None
+            raise
+
+    def close(self):
+        if self.m is not None:
+            try:
+                struct.pack_into('<Q', self.m, FLATTEN_AT, self._prev_flatten)
+            except (ValueError, OSError):
+                pass
+            try:
+                self.m.close()
+            finally:
+                self.m = None
+
+    def _read_layout(self):
+        """Read (run, newest, run_channels) coherently using the header position_seq seqlock."""
+        for _ in range(64):
+            s0 = struct.unpack_from('<Q', self.m, POS_SEQ_AT)[0]
+            if s0 & 1:
+                continue
+            run, newest = struct.unpack_from('<2Q', self.m, POS_SEQ_AT + 8)
+            channels = struct.unpack_from('<Q', self.m, RUN_CHANNELS_AT)[0]
+            s1 = struct.unpack_from('<Q', self.m, POS_SEQ_AT)[0]
+            if s0 == s1:
+                return run, newest, channels
+        raise RuntimeError('stream SHM position_seq seqlock did not stabilize')
 
     def grab(self, count=N):
-        """The newest `count` samples, complex64 on the 14-bit scale."""
+        """The newest `count` samples (positive multiple of SLICE), complex64 on the 14-bit scale."""
+        if count <= 0 or (count % SLICE) != 0:
+            raise ValueError(f'count must be a positive multiple of {SLICE} (got {count})')
         slices = count // SLICE
         for _ in range(40):
-            _, run, newest = struct.unpack_from('<3Q', self.m, 128)
+            run, newest, channels = self._read_layout()
+            if channels == 2:
+                raise RuntimeError('bench.py requires a 1-channel stream (2-channel stream active)')
             first = newest - slices - 8
+            if run == 0 or first <= 0:
+                time.sleep(0.05)
+                continue
             out = np.empty(count, dtype=np.complex64)
-            ok = first > 0
-            for k in range(slices if ok else 0):
+            ok = True
+            for k in range(slices):
                 i = first + k
                 slot = i & (self.ring - 1)
                 tag = struct.unpack_from('<Q', self.m, self.tags + 8 * slot)[0]
@@ -130,15 +196,29 @@ def floor(db):
 class Bench:
     def __init__(self, lna, lpf):
         self.ctl = Controller(config_mod.load(None))
-        self.ctl.attach()
-        state = self.ctl.state()
-        if not state['radio']['loaded'] or not state['stream']['running']:
-            raise SystemExit('load the radio and start a stream first')
-        self.band = state['radio']['band']
-        self.rate = state['stream']['sample_rate']
-        self.lo_range = state['rf']['lo_range_hz']
-        self.ctl.gain(False, lna, lpf)
-        self.ring = Ring()
+        self.ring = None
+        gain_changed = False
+        try:
+            self.ctl.attach()
+            state = self.ctl.state()
+            if not state['radio']['loaded'] or not state['stream']['running']:
+                raise SystemExit('load the radio and start a stream first')
+            self.band = state['radio']['band']
+            self.rate = state['stream']['sample_rate']
+            self.lo_range = state['rf']['lo_range_hz']
+            self.ctl.gain(False, lna, lpf)
+            gain_changed = True
+            self.ring = Ring()
+        except BaseException:
+            if self.ring is not None:
+                self.ring.close()
+            if gain_changed:
+                try:
+                    self.ctl.gain(True)
+                except Exception:
+                    pass
+            self.ctl.close()
+            raise
 
     def tune(self, hz):
         self.ctl.tune(hz)
@@ -146,8 +226,14 @@ class Bench:
         return self.ctl.state()['rf']['lo_hz']
 
     def close(self):
-        self.ctl.gain(True)
-        self.ctl.close()
+        try:
+            if self.ring is not None:
+                self.ring.close()
+        finally:
+            try:
+                self.ctl.gain(True)
+            finally:
+                self.ctl.close()
 
 
 def level(bench, args):
@@ -250,6 +336,8 @@ def main():
     args = ap.parse_args()
     if not 0 <= args.tx_gain <= 30:
         raise SystemExit('--tx-gain 0..30')
+    if args.samples <= 0 or (args.samples % SLICE) != 0:
+        raise SystemExit(f'--samples must be a positive multiple of {SLICE}')
     bench = Bench(args.lna, args.lpf)
     try:
         {'level': level, 'ghosts': ghosts, 'filters': filters, 'sweep': sweep}[args.what](bench, args)

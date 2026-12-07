@@ -146,12 +146,17 @@ static void sha256_final(struct sha256_ctx *ctx, uint8_t out[32])
 	}
 }
 
-static void secure_zero(void *ptr, size_t len)
+void mesh_secure_zero(void *ptr, size_t len)
 {
 	volatile uint8_t *p = (volatile uint8_t *)ptr;
 
 	while (len--)
 		*p++ = 0;
+}
+
+static void secure_zero(void *ptr, size_t len)
+{
+	mesh_secure_zero(ptr, len);
 }
 
 void mesh_sha256(const uint8_t *data, size_t len, uint8_t out[32])

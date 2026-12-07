@@ -27,6 +27,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -85,10 +86,22 @@ def _run_ota_verify_user_ssh(host: str, cmd: str) -> int:
         print(f'OTA verify failed connecting to {host}: {exc}', file=sys.stderr)
         return 1
     try:
+        import threading
         _, stdout, stderr = client.exec_command(cmd, timeout=30)
-        rc = stdout.channel.recv_exit_status()
+        err_box: list[bytes] = []
+
+        def _drain_err() -> None:
+            try:
+                err_box.append(stderr.read())
+            except Exception:
+                err_box.append(b'')
+
+        t_err = threading.Thread(target=_drain_err, daemon=True)
+        t_err.start()
         out = stdout.read().decode(errors='replace').strip()
-        err = stderr.read().decode(errors='replace').strip()
+        t_err.join(timeout=10.0)
+        err = (err_box[0] if err_box else b'').decode(errors='replace').strip()
+        rc = stdout.channel.recv_exit_status()
         if out:
             print(out)
         if err:
@@ -100,7 +113,11 @@ def _run_ota_verify_user_ssh(host: str, cmd: str) -> int:
 
 def _run_ota_verify(ip: str, key_path: Path | None, confirm: bool) -> int:
     """Run post-boot OTA status/confirm over SSH (explicit key via sandbox_deploy, else user SSH)."""
-    host = validate_host(ip, 'Target host')
+    try:
+        host = validate_host(ip, 'Target host')
+    except ValueError as exc:
+        print(f'OTA verify failed: {exc}', file=sys.stderr)
+        return 1
     cmd = 'system-update confirm && system-update status' if confirm else 'system-update status'
     default_key = default_ssh_key_path(ROOT)
 
@@ -170,13 +187,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         '--profile',
         default=None,
-        help='Preselect a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, full)',
+        help='Preselect a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, fpv, audio, netops, full)',
     )
     p.add_argument(
         '--packages',
         action='append',
         default=None,
         help='Preselect comma-separated package IDs',
+    )
+    p.add_argument(
+        '--exclude-packages',
+        action='append',
+        default=None,
+        help='Exclude comma-separated optional package IDs from the initial selection',
     )
     p.add_argument(
         '--with-tx',
@@ -261,12 +284,28 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    catalog = CatalogAdapter(root=ROOT)
+    if args.profile and catalog.get_profile(args.profile) is None:
+        valid = ', '.join(p.id for p in catalog.list_profiles())
+        parser.error(f'Unknown --profile "{args.profile}". Available profiles: {valid}')
+
+    init_pkgs = _parse_packages(args.packages)
+    exc_pkgs = _parse_packages(args.exclude_packages)
+    if exc_pkgs:
+        res = catalog.resolve_selection(
+            selected_ids=init_pkgs,
+            profile=args.profile,
+            exclude_ids=exc_pkgs,
+            with_tx=True if args.with_tx else None,
+        )
+        init_pkgs = list(res.resolved_ids)
+
     app = W1700KTuiApp(
         root=ROOT,
-        catalog=CatalogAdapter(root=ROOT),
+        catalog=catalog,
         initial_tab=args.tab,
-        initial_profile=args.profile,
-        initial_packages=_parse_packages(args.packages),
+        initial_profile=None if exc_pkgs else args.profile,
+        initial_packages=init_pkgs,
         initial_with_tx=args.with_tx,
         initial_build_mode=args.mode,
         initial_ota_method=args.ota_method,

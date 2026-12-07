@@ -276,6 +276,27 @@ tr:hover td{background:#1b222c}
     <p class="note">Opt-in continuous rotation switches <code>$PAIR392</code> directly across selected bands (GPS L1, GLONASS G1, BeiDou B1I) in scan mode and runs <code>$PAIR004</code> nav/AGC recovery when stopped, keeping 64 sweeps/band in RAM (zero NAND writes; OFF at boot).</p>
   </section>
 
+  <!-- On-Device Mesh RTK Solver -->
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">On-Device Mesh RTK Solver (L1 DGPS / Float / Fixed)</span>
+      <div class="brand">
+        <span id="rtk-sol-pill" class="pill dim">IDLE</span>
+        <span id="rtk-link-pill" class="pill dim">No Base</span>
+        <input id="inp-rtk-base" type="text" placeholder="base-ip:57020" style="width:140px;font-size:12px;padding:3px 7px">
+        <button id="btn-rtk-connect" class="sm">Use Base</button>
+        <button id="btn-rtk-auto" class="sm">Auto Mesh</button>
+        <button id="btn-rtk-toggle" class="sm">Disable</button>
+      </div>
+    </div>
+    <div class="kv-grid4">
+      <div class="kv"><span>Solution / Link</span><b id="v-rtks-state">IDLE</b><small id="v-rtks-base">Source: off</small></div>
+      <div class="kv"><span>Solved Position (WGS-84)</span><b id="v-rtks-pos">—</b><small id="v-rtks-alt">Ellip / MSL: —</small></div>
+      <div class="kv"><span>Baseline (ΔE, ΔN, ΔU)</span><b id="v-rtks-enu">—</b><small id="v-rtks-len">Length: —</small></div>
+      <div class="kv"><span>Common SVs / Ratio</span><b id="v-rtks-sats">0 common · 0 phase</b><small id="v-rtks-rms">Ratio: — · RMS: —</small></div>
+    </div>
+  </section>
+
   <!-- Centimeter-Level RTK Baseline & Drift Oscilloscope -->
   <section class="card">
     <div class="card-head">
@@ -1339,6 +1360,7 @@ function render(d) {
   $('v-srv-alt').textContent = srv.count ? `Mean Alt MSL: ${srv.alt.toFixed(2)} m` : 'Alt: —';
   $('v-srv-span').textContent = srv.count > 1 ? `${srv.span_n_m.toFixed(2)} × ${srv.span_e_m.toFixed(2)} m` : '—';
   renderScatter(srv);
+  renderRtkSolver(d.rtk_solver);
   renderRtkScope(d.rtk_scope);
   updateGpsMap(f, srv);
 
@@ -1628,6 +1650,51 @@ if (gpsGeoMap) {
     W1700KGeo.downloadText('w1700k-gps-track.kml', 'application/vnd.google-earth.kml+xml', txt);
   });
 }
+
+function renderRtkSolver(rs) {
+  const s = rs || {};
+  const st = s.status || 'IDLE';
+  const pill = $('rtk-sol-pill');
+  pill.textContent = st;
+  pill.className = 'pill ' + (st === 'FIXED' ? 'ok' : (st === 'FLOAT' || st === 'DGPS' ? 'info' : (st === 'CONNECTING' || st === 'WAIT_OBS' ? 'warn' : 'dim')));
+  const lp = $('rtk-link-pill');
+  lp.textContent = s.base_endpoint ? `${s.link_state || 'IDLE'} · ${s.base_node_id ? s.base_node_id + ' ' : ''}${s.base_endpoint}` : (s.auto_mode ? 'Auto Mesh (waiting)' : 'Disabled');
+  lp.className = 'pill ' + (s.link_state === 'CONNECTED' ? 'ok' : (s.link_state === 'CONNECTING' ? 'warn' : 'dim'));
+  $('v-rtks-state').textContent = `${st} (${s.link_state || 'IDLE'})`;
+  $('v-rtks-base').textContent = s.last_error
+    ? `Err: ${s.last_error}`
+    : `Src: ${s.source || 'off'}${s.auto_switched_msm7 ? ' · auto-MSM7' : ''} · ${s.base_frames || 0} base frames`;
+  if (s.valid) {
+    $('v-rtks-pos').textContent = `${Number(s.lat || 0).toFixed(7)}°, ${Number(s.lon || 0).toFixed(7)}°`;
+    $('v-rtks-alt').textContent = `Ellip ${Number(s.alt_ellip || 0).toFixed(3)} m · MSL ${Number(s.alt_msl || 0).toFixed(3)} m`;
+    $('v-rtks-enu').textContent = `${Number(s.de_m || 0) >= 0 ? '+' : ''}${Number(s.de_m || 0).toFixed(4)}, ${Number(s.dn_m || 0) >= 0 ? '+' : ''}${Number(s.dn_m || 0).toFixed(4)}, ${Number(s.du_m || 0) >= 0 ? '+' : ''}${Number(s.du_m || 0).toFixed(4)} m`;
+    $('v-rtks-len').textContent = `Length: ${Number(s.baseline_m || 0).toFixed(4)} m · σ ${Number(s.pos_std_m || 0).toFixed(3)} m`;
+  } else {
+    $('v-rtks-pos').textContent = '—';
+    $('v-rtks-alt').textContent = s.base_have_arp ? `Base ARP: ${Number(s.base_lat || 0).toFixed(6)}°, ${Number(s.base_lon || 0).toFixed(6)}°` : 'Waiting for Base ARP (1005) + MSM7';
+    $('v-rtks-enu').textContent = '—';
+    $('v-rtks-len').textContent = `Epochs: ${s.epochs_solved || 0} (Fix ${s.epochs_fixed || 0} / Flt ${s.epochs_float || 0} / DGPS ${s.epochs_dgps || 0})`;
+  }
+  $('v-rtks-sats').textContent = `${s.common_sats || 0} common · ${s.phase_sats || 0} phase · ${s.eph_count || 0} eph`;
+  $('v-rtks-rms').textContent = `Ratio: ${s.ratio ? Number(s.ratio).toFixed(2) : '—'} · Code ${Number(s.rms_code_m || 0).toFixed(3)} m · Phase ${Number(s.rms_phase_m || 0).toFixed(4)} m`;
+  const btnT = $('btn-rtk-toggle');
+  const activeOrAuto = !!(s.enabled || s.auto_mode);
+  btnT.textContent = activeOrAuto ? 'Disable' : 'Enable Auto';
+  btnT.dataset.active = activeOrAuto ? '1' : '0';
+}
+
+$('btn-rtk-connect').addEventListener('click', () => {
+  const base = $('inp-rtk-base').value.trim();
+  if (!base) { toast('Enter Base IPv4[:port]', false); return; }
+  postControl({ action: 'rtk_solve', enabled: true, base }, `RTK solver connecting to ${base}`);
+});
+$('btn-rtk-auto').addEventListener('click', () => {
+  postControl({ action: 'rtk_solve', enabled: true, auto: true }, 'RTK solver switched to Mesh Auto-Discovery');
+});
+$('btn-rtk-toggle').addEventListener('click', () => {
+  const isOn = $('btn-rtk-toggle').dataset.active === '1';
+  postControl({ action: 'rtk_solve', enabled: !isOn }, isOn ? 'RTK solver disabled' : 'RTK solver enabled (Mesh Auto)');
+});
 
 startStream();
 </script>

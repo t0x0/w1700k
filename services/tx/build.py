@@ -31,7 +31,7 @@ NAME = 'w1700k-txd'
 SOURCES = ('main.c', 'selftest.c')
 SHARED_COMMON = ('services/common/src/radio.c',)
 INCLUDES = ('services/tx/src', 'services/common/src', 'include', 'include/uapi', 'firmware')
-CFLAGS = ('-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread')
+CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-pthread')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'
 

@@ -25,6 +25,7 @@ DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
 FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
+MESH_SLICE=${W1700K_MESH_SLICE:-/usr/sbin/w1700k-mesh-slice}
 HOLD=$RUN/hold
 DAEMON=${W1700K_RADAR_BIN:-w1700k-radard}
 DAEMON_NAME=w1700k-radard
@@ -41,8 +42,40 @@ settings() {
 
 arguments() {
 	settings
+	radar_band=${RADAR_BAND:-5g}
+	radar_channel=${RADAR_CHANNEL:-36}
+	if [ "${RADAR_MESH_PARTITION:-1}" != 0 ] && [ -x "$MESH_SLICE" ] &&
+	   [ "$radar_band" = "5g" ] && [ "$radar_channel" = "36" ]; then
+		ms_out=$("$MESH_SLICE" radar 2>/dev/null) || ms_out=""
+		if [ -n "$ms_out" ]; then
+			ms_bid="" ms_cs=""
+			while IFS='=' read -r k v; do
+				case "$k" in
+				MESH_SLICE_BAND_ID) ms_bid=$v ;;
+				MESH_SLICE_CHAN_START) ms_cs=$v ;;
+				esac
+			done <<EOF
+$ms_out
+EOF
+			case "$ms_bid" in
+			0) radar_band="2g4"; radar_channel="6" ;;
+			1) radar_band="5g"; radar_channel="36" ;;
+			2) radar_band="6g"; radar_channel="37" ;;
+			esac
+			case "$ms_cs" in
+			''|*[!0-9]*) ;;
+			*)
+				case "$radar_band" in
+				2g4) [ "$ms_cs" -ge 1 ] && [ "$ms_cs" -le 14 ] && radar_channel="$ms_cs" ;;
+				5g) [ "$ms_cs" -ge 32 ] && [ "$ms_cs" -le 177 ] && radar_channel="$ms_cs" ;;
+				6g) [ "$ms_cs" -ge 1 ] && [ "$ms_cs" -le 233 ] && radar_channel="$ms_cs" ;;
+				esac
+				;;
+			esac
+		fi
+	fi
 	printf '%s\n' --device "$DEV" --listen "$listen" --port "${RADAR_PORT:-57023}" \
-		--band "${RADAR_BAND:-5g}" --channel "${RADAR_CHANNEL:-36}" \
+		--band "$radar_band" --channel "$radar_channel" \
 		--mode "${RADAR_MODE:-detail}"
 	if [ "${RADAR_DUAL_RX:-1}" = 0 ]; then
 		printf '%s\n' --single-rx

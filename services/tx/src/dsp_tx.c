@@ -174,6 +174,8 @@ static void run_play_ring(int packed_i8)
 	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)BOX->reg_addr;
 	volatile uint32_t *ring = BUF;
 	uint32_t mask = BOX->ring_mask;
+	if (mask == 0u || mask > 8191u || (mask & (mask + 1u)) != 0u)
+		mask = 8191u;
 	uint32_t period = BOX->period_cycles;
 	uint32_t idle = BOX->idle_word;
 	int32_t ib = BOX->i_bias, qb = BOX->q_bias;
@@ -459,6 +461,8 @@ static void run_mod_lora(void)
 	uint32_t loop = (BOX->mod_param2 >> 16) & 1u;
 	uint32_t sw = BOX->mod_param3;
 	uint32_t n_pay = BOX->buf_len;
+	if (n_pay > DSP_TX_BUF_MAX_W * 2u)
+		n_pay = DSP_TX_BUF_MAX_W * 2u;
 	int32_t f0 = BOX->mod_f0_inc;
 	int32_t amp = (int32_t)BOX->mod_amp;
 	int32_t ib = BOX->i_bias, qb = BOX->q_bias;
@@ -515,6 +519,8 @@ static void run_mod_fm_ring(void)
 	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)BOX->reg_addr;
 	volatile uint32_t *ring = BUF;
 	uint32_t mask = BOX->ring_mask;
+	if (mask == 0u || mask > 8191u || (mask & (mask + 1u)) != 0u)
+		mask = 8191u;
 	uint32_t period = BOX->period_cycles;
 	if (period < 64u) period = 80u; /* 8 Msps RF output */
 	uint32_t osr = BOX->mod_param0; /* e.g. 160 for 50 ksps audio -> 8 Msps RF! */

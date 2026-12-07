@@ -20,11 +20,13 @@
 #include "w1700k_sdr.h"
 #include "wm/wm.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -34,6 +36,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -133,15 +136,257 @@ static void write_file_atomic(const char *path, const char *text)
 	(void)rename(tmp, path);
 }
 
+static void read_boot_id(char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "rb");
+
+	if (!f)
+		return;
+	size_t n = fread(out, 1u, cap - 1u, f);
+
+	fclose(f);
+	out[n] = '\0';
+	while (n > 0 && isspace((unsigned char)out[n - 1u]))
+		out[--n] = '\0';
+}
+
+static int json_top_str(const char *buf, const char *key, char *out, size_t cap)
+{
+	if (!buf || !key || !out || cap == 0)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '"')
+					return 0;
+				a++;
+				size_t i = 0;
+
+				while (*a && *a != '"') {
+					if (*a == '\\' && a[1])
+						a++;
+					if (i + 1u < cap)
+						out[i++] = *a;
+					a++;
+				}
+				if (*a != '"')
+					return 0;
+				out[i] = '\0';
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int json_top_i64(const char *buf, const char *key, long long *out)
+{
+	if (!buf || !key || !out)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '-' && !isdigit((unsigned char)*a))
+					return 0;
+				char *end = NULL;
+
+				errno = 0;
+				long long v = strtoll(a, &end, 10);
+
+				if (end == a || errno == ERANGE)
+					return 0;
+				if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
+					return 0;
+				*out = v;
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int state_owned_by_other(const char *state_file, const char *self_session,
+				char *owner_out, size_t owner_cap)
+{
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum", "radar",
+		"sdr", "tx", "ddc", "fpv", "auracast", "ism", "load"
+	};
+
+	if (owner_out && owner_cap > 0)
+		owner_out[0] = '\0';
+	if (!state_file || !state_file[0])
+		return 0;
+	FILE *f = fopen(state_file, "rb");
+
+	if (!f)
+		return 0;
+	char buf[2048];
+	size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+
+	fclose(f);
+	buf[n] = '\0';
+
+	char fboot[64] = "";
+
+	if (json_top_str(buf, "boot_id", fboot, sizeof(fboot)) && fboot[0]) {
+		char cur_boot[64];
+
+		read_boot_id(cur_boot, sizeof(cur_boot));
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+
+	long long fpid = 0;
+	int have_pid = json_top_i64(buf, "pid", &fpid);
+
+	if (have_pid) {
+		if (fpid <= 1 || fpid > INT_MAX)
+			return 0;
+		if ((pid_t)fpid == getpid())
+			return 0;
+		if (kill((pid_t)fpid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+
+	char sess[64] = "";
+
+	if (json_top_str(buf, "session", sess, sizeof(sess)) && sess[0]) {
+		if (strcmp(sess, self_session) == 0) {
+			if (have_pid) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+			return 0;
+		}
+		for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+			if (strcmp(sess, busy_sessions[i]) == 0) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+		}
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", sess);
+		return 1;
+	}
+
+	char busy[64] = "";
+
+	if (json_top_str(buf, "busy", busy, sizeof(busy)) && busy[0]) {
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", busy);
+		return 1;
+	}
+	return 0;
+}
+
+static int parse_u64_strict(const char *s, uint64_t *out)
+{
+	if (!s || !isdigit((unsigned char)*s))
+		return -1;
+	char *end = NULL;
+
+	errno = 0;
+	unsigned long long v = strtoull(s, &end, 10);
+
+	if (end == s || *end != '\0' || errno == ERANGE)
+		return -1;
+	*out = (uint64_t)v;
+	return 0;
+}
+
 static void write_radio_state(const char *state_file, uint32_t lo_mhz, uint32_t rate_hz)
 {
 	if (!state_file || !state_file[0])
 		return;
-	char buf[256];
+	char buf[384];
+	char boot_id[64];
 
+	read_boot_id(boot_id, sizeof(boot_id));
 	snprintf(buf, sizeof(buf),
 		 "{\"session\":\"ism\",\"busy\":\"w1700k-ismd (2.4 GHz BLE + 802.15.4 ISM Sniffer)\","
+		 "\"pid\":%ld,\"boot_id\":\"%s\","
 		 "\"loaded\":true,\"band\":0,\"lo_hz\":%llu,\"sample_rate\":%u}\n",
+		 (long)getpid(), boot_id,
 		 (unsigned long long)lo_mhz * 1000000ull, (unsigned)rate_hz);
 	write_file_atomic(state_file, buf);
 }
@@ -515,8 +760,11 @@ static void run_demo_loop(struct ism_app *app, int no_radio)
 		pthread_mutex_lock(&app->mu);
 		int demo_on = app->demo_enabled;
 
-		snprintf(app->radio_state, sizeof(app->radio_state), "%s",
-			 demo_on ? "demo" : (no_radio ? "no_radio" : "idle"));
+		if (demo_on)
+			snprintf(app->radio_state, sizeof(app->radio_state), "demo");
+		else if (strcmp(app->radio_state, "radio-busy") != 0)
+			snprintf(app->radio_state, sizeof(app->radio_state), "%s",
+				 no_radio ? "no_radio" : "idle");
 		pthread_mutex_unlock(&app->mu);
 
 		if (demo_on)
@@ -575,8 +823,17 @@ static void run_replay_loop(struct ism_app *app, const struct ism_cfg *cfg)
 static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 {
 	struct radio_dev dev;
+	int state_owned = 0;
+	char owner[64] = "";
 
 	memset(&dev, 0, sizeof(dev));
+	if (state_owned_by_other(cfg->state_file, "ism", owner, sizeof(owner))) {
+		say("radio busy (owned by %s)", owner[0] ? owner : "other");
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-busy");
+		pthread_mutex_unlock(&app->mu);
+		return -1;
+	}
 	dev.fd = open(cfg->dev_path, O_RDWR | O_CLOEXEC);
 	if (dev.fd < 0) {
 		say("cannot open %s: %s", cfg->dev_path, strerror(errno));
@@ -587,8 +844,15 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	memset(&info, 0, sizeof(info));
 	if (ioctl(dev.fd, W1700K_SDR_GET_INFO, &info) < 0 ||
 	    info.abi_version != W1700K_SDR_ABI_VERSION ||
-	    (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY)) {
-		say("driver ABI mismatch or busy");
+	    ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0) {
+		int saved = errno;
+
+		say("driver ABI mismatch or host acquire busy: %s", strerror(saved));
+		if (saved == EBUSY) {
+			pthread_mutex_lock(&app->mu);
+			snprintf(app->radio_state, sizeof(app->radio_state), "radio-busy");
+			pthread_mutex_unlock(&app->mu);
+		}
 		close(dev.fd);
 		return -1;
 	}
@@ -608,8 +872,11 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 
 	/* Try warm-radio fast handoff first; fall back to cold load + BRINGUP */
 	if (try_warm_handoff(&io, &plan, &rerr) != 0) {
-		if (cfg->load_cmd[0])
-			(void)run_load_cmd(cfg->load_cmd);
+		if (cfg->load_cmd[0] && run_load_cmd(cfg->load_cmd) != 0) {
+			say("firmware load command failed: %s", cfg->load_cmd);
+			close(dev.fd);
+			return -1;
+		}
 		uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
 
 		if (!eeprom || read_eeprom_strict(cfg->eeprom_path, eeprom) != 0 ||
@@ -625,7 +892,8 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	struct w1700k_sdr_stream_rx g;
 
 	memset(&g, 0, sizeof(g));
-	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 || g.slice_bytes != ISM_SLICE_BYTES) {
+	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 ||
+	    g.slices == 0 || g.slice_bytes != ISM_SLICE_BYTES) {
 		close(dev.fd);
 		return -1;
 	}
@@ -702,6 +970,7 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	snprintf(app->radio_state, sizeof(app->radio_state), "streaming");
 	pthread_mutex_unlock(&app->mu);
 	write_radio_state(cfg->state_file, cfg->lo_mhz, cfg->rate_hz);
+	state_owned = 1;
 
 	uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
 	/* Use the full DMA ring window (~800 ms at 160 Msps) minus in-flight DMA slots so
@@ -712,11 +981,44 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	uint64_t last_now_ms = ism_now_ms();
 	uint64_t last_ts_ns = ism_realtime_ns();
 	uint32_t clk_tick = 0;
+	const size_t demo_cap = 40960u;
+	float *demo_re = NULL;
+	float *demo_im = NULL;
+	uint64_t demo_tick = 0;
+	int in_demo = 0;
 
 	while (!atomic_load(&app->stop_flag) && !atomic_load(&dev.done)) {
+		if (in_demo || (clk_tick & 63u) == 0u) {
+			pthread_mutex_lock(&app->mu);
+			int demo_on = app->demo_enabled;
+
+			if (demo_on && !in_demo) {
+				snprintf(app->radio_state, sizeof(app->radio_state), "demo");
+				in_demo = 1;
+			} else if (!demo_on && in_demo) {
+				snprintf(app->radio_state, sizeof(app->radio_state), "streaming");
+				in_demo = 0;
+				seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
+				ism_detector_reset_open(det);
+			}
+			pthread_mutex_unlock(&app->mu);
+		}
+		if (in_demo) {
+			if (!demo_re)
+				demo_re = malloc(demo_cap * sizeof(float));
+			if (!demo_im)
+				demo_im = malloc(demo_cap * sizeof(float));
+			if (demo_re && demo_im)
+				run_demo_tick(app, demo_tick++, demo_re, demo_im, demo_cap);
+			seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
+			usleep(120000);
+			continue;
+		}
+
 		uint64_t comp = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
 
 		if (comp <= seq) {
+			clk_tick = 0;
 			usleep(200);
 			continue;
 		}
@@ -735,7 +1037,12 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 		}
 
 		uint32_t idx = (uint32_t)(seq % dev.n_slices);
+		uint32_t sbytes = (ring->ctrl[idx] >> 16) & 0x3fffu;
 		const uint32_t *w = (const uint32_t *)(dev.slices + (size_t)idx * ISM_SLICE_BYTES);
+
+		seq++;
+		if (sbytes != ISM_SLICE_BYTES)
+			continue;
 
 		if (cfg->dual_rx) {
 			ism_unpack_mt7996_2rx(w, ISM_SLICE_SAMPLES_1RX, iq0, iq1);
@@ -745,7 +1052,6 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 			ism_detector_feed_i16(det, iq0, NULL, ISM_SLICE_SAMPLES_1RX, last_now_ms, last_ts_ns);
 		}
 		atomic_fetch_add(&app->slices, 1u);
-		seq++;
 	}
 
 	pthread_mutex_lock(&app->mu);
@@ -753,6 +1059,8 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	pthread_mutex_unlock(&app->mu);
 	ism_detector_destroy(det);
 	free(det);
+	free(demo_re);
+	free(demo_im);
 	free(iq0);
 	free(iq1);
 	stop_pump(&dev);
@@ -760,7 +1068,7 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 		usleep(100000);
 	munmap(dev.map, dev.map_len);
 	close(dev.fd);
-	if (cfg->state_file[0])
+	if (state_owned && cfg->state_file[0])
 		unlink(cfg->state_file);
 	return 0;
 }
@@ -854,10 +1162,22 @@ int main(int argc, char **argv)
 			snprintf(cfg.bind_addr, sizeof(cfg.bind_addr), "%s", v);
 			i++;
 		} else if (strcmp(a, "--port") == 0) {
-			cfg.http_port = (uint16_t)strtoul(v, NULL, 10);
+			uint64_t val = 0;
+
+			if (parse_u64_strict(v, &val) != 0 || val > 65535u) {
+				say("invalid --port '%s'", v);
+				return 2;
+			}
+			cfg.http_port = (uint16_t)val;
 			i++;
 		} else if (strcmp(a, "--pcap-port") == 0) {
-			cfg.pcap_port = (uint16_t)strtoul(v, NULL, 10);
+			uint64_t val = 0;
+
+			if (parse_u64_strict(v, &val) != 0 || val > 65535u) {
+				say("invalid --pcap-port '%s'", v);
+				return 2;
+			}
+			cfg.pcap_port = (uint16_t)val;
 			i++;
 		} else if (strcmp(a, "--device") == 0) {
 			snprintf(cfg.dev_path, sizeof(cfg.dev_path), "%s", v);
@@ -878,21 +1198,43 @@ int main(int argc, char **argv)
 			snprintf(cfg.cap_dir, sizeof(cfg.cap_dir), "%s", v);
 			i++;
 		} else if (strcmp(a, "--captures-cap-mb") == 0) {
-			cfg.cap_max_mb = strtoull(v, NULL, 10);
-			if (cfg.cap_max_mb < 1u)
-				cfg.cap_max_mb = 1u;
+			uint64_t val = 0;
+
+			if (parse_u64_strict(v, &val) != 0 || val < 1u || val > 1048576u) {
+				say("invalid --captures-cap-mb '%s'", v);
+				return 2;
+			}
+			cfg.cap_max_mb = val;
 			i++;
 		} else if (strcmp(a, "--events-sock") == 0) {
 			snprintf(cfg.events_sock, sizeof(cfg.events_sock), "%s", v);
 			i++;
 		} else if (strcmp(a, "--lo-mhz") == 0) {
-			cfg.lo_mhz = (uint32_t)strtoul(v, NULL, 10);
+			uint64_t val = 0;
+
+			if (parse_u64_strict(v, &val) != 0 || val < 2080u || val > 2750u) {
+				say("invalid --lo-mhz '%s'", v);
+				return 2;
+			}
+			cfg.lo_mhz = (uint32_t)val;
 			i++;
 		} else if (strcmp(a, "--rate") == 0) {
-			cfg.rate_hz = (uint32_t)strtoul(v, NULL, 10);
+			uint64_t val = 0;
+
+			if (parse_u64_strict(v, &val) != 0 || val < 1000000u || val > 320000000u) {
+				say("invalid --rate '%s'", v);
+				return 2;
+			}
+			cfg.rate_hz = (uint32_t)val;
 			i++;
 		} else if (strcmp(a, "--filter-mhz") == 0) {
-			cfg.filter_mhz = (uint32_t)strtoul(v, NULL, 10);
+			uint64_t val = 0;
+
+			if (parse_u64_strict(v, &val) != 0 || val < 1u || val > 320u) {
+				say("invalid --filter-mhz '%s'", v);
+				return 2;
+			}
+			cfg.filter_mhz = (uint32_t)val;
 			i++;
 		} else if (strcmp(a, "--replay") == 0 || strcmp(a, "--input-file") == 0) {
 			snprintf(cfg.replay_path, sizeof(cfg.replay_path), "%s", v);
@@ -954,6 +1296,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	struct sockaddr_in bound_sa;
+	socklen_t bound_len = sizeof(bound_sa);
+
+	if (getsockname(http_fd, (struct sockaddr *)&bound_sa, &bound_len) == 0)
+		app->http_port = ntohs(bound_sa.sin_port);
+	bound_len = sizeof(bound_sa);
+	if (getsockname(pcap_fd, (struct sockaddr *)&bound_sa, &bound_len) == 0)
+		app->pcap_port = ntohs(bound_sa.sin_port);
+
 	struct worker_args wa = { .app = app, .cfg = cfg };
 	pthread_t dsp_thr;
 
@@ -974,6 +1325,8 @@ int main(int argc, char **argv)
 	pthread_join(dsp_thr, NULL);
 	close(pcap_fd);
 	close(http_fd);
+	if (cfg.status_file[0])
+		unlink(cfg.status_file);
 	ism_app_destroy(app);
 	free(app);
 	return 0;

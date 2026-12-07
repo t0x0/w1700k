@@ -52,7 +52,9 @@
 #define NPU_DDC_POOL_BSS_DONE_ADDR      (NPU_DDC_POOL_SYNC_BASE + 0x00u)
 #define NPU_DDC_POOL_CLAIM_TAIL_ADDR    (NPU_DDC_POOL_SYNC_BASE + 0x40u)
 #define NPU_DDC_POOL_MBQ8_SEQ_ADDR      (NPU_DDC_POOL_SYNC_BASE + 0x80u)
+#define NPU_DDC_POOL_MBQ8_LOCK_ADDR     (NPU_DDC_POOL_SYNC_BASE + 0xc0u)
 #define NPU_DDC_POOL_BSS_DONE_MAGIC     0x52445931u /* "RDY1" */
+#define NPU_DDC_MIB_BOOT_TOKEN          12u         /* per-boot nonce written by A53 before BOOT_TRIGGER */
 
 /* Maximum raw firmware image size budget (< 16 KiB). */
 #define NPU_DDC_FW_MAX_BYTES            16384u
@@ -103,6 +105,7 @@ NPU_DDC_ASSERT_SAFE_A53_OFFSET(AN7581_NPU_MBOX_INT_STATUS);
 NPU_DDC_ASSERT_SAFE_A53_OFFSET(AN7581_NPU_MBQ0_CTRL(0u));
 NPU_DDC_ASSERT_SAFE_A53_OFFSET(AN7581_NPU_MBQ8_CTRL(3u));
 NPU_DDC_ASSERT_SAFE_A53_OFFSET(AN7581_NPU_MIB(AN7581_NPU_MIB_DRAM_SCRATCH));
+NPU_DDC_ASSERT_SAFE_A53_OFFSET(AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN));
 NPU_DDC_ASSERT_SAFE_A53_OFFSET(AN7581_NPU_L2C_EN);
 NPU_DDC_ASSERT_SAFE_A53_PHYS((uint64_t)AN7581_NPU_BASE + (uint64_t)AN7581_NPU_BOOT_TRIGGER);
 
@@ -268,8 +271,27 @@ struct npu_ddc_ctrl {
 	uint32_t dram_base;        /* +0x10: lowest permitted DRAM phys for job buffers */
 	uint32_t dram_limit;       /* +0x14: exclusive upper DRAM phys bound (<= 0xffffffc0) */
 	uint32_t host_flags;       /* +0x18: NPU_DDC_CTRL_* */
-	uint32_t reserved[9];      /* +0x1c..0x3f */
+	uint32_t ring_phys;        /* +0x1c: DRAM phys addr of this ring (0 if unset) */
+	uint32_t fw_phys;          /* +0x20: DRAM phys addr of NPU firmware (0 if unset) */
+	uint32_t fw_bytes;         /* +0x24: NPU firmware footprint bytes (0 if unset) */
+	uint32_t reserved[6];      /* +0x28..0x3f */
 };
+
+/* Return 1 iff [a_addr, a_addr+a_len) and [b_addr, b_addr+b_len) overlap on any
+ * 64-byte non-coherent cache line. */
+static inline int npu_ddc_ranges_overlap_cl(uint32_t a_addr, uint32_t a_len,
+					    uint32_t b_addr, uint32_t b_len)
+{
+	if (a_len == 0u || b_len == 0u)
+		return 0;
+	uint64_t mask = (uint64_t)(NPU_DDC_CACHE_LINE - 1u);
+	uint64_t a0 = (uint64_t)a_addr & ~mask;
+	uint64_t a1 = ((uint64_t)a_addr + (uint64_t)a_len + mask) & ~mask;
+	uint64_t b0 = (uint64_t)b_addr & ~mask;
+	uint64_t b1 = ((uint64_t)b_addr + (uint64_t)b_len + mask) & ~mask;
+
+	return (a0 < b1 && b0 < a1) ? 1 : 0;
+}
 
 struct npu_ddc_prod_line {
 	uint32_t submit_head;      /* +0x00: monotonic count of submitted jobs (A53-written) */

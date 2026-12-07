@@ -442,6 +442,7 @@ struct sw_engine {
 	pthread_mutex_t lock;
 	struct sw_rule rules[SW_MAX_RULES];
 	int n_rules;
+	uint32_t next_custom_id;
 	struct sw_allow_entry allow[SW_MAX_ALLOW];
 	int n_allow;
 	struct sw_sighting sightings[SW_MAX_SIGHTINGS];
@@ -546,6 +547,10 @@ void sw_sb_init(struct sw_sb *sb, char *buf, size_t cap);
 void sw_sb_puts(struct sw_sb *sb, const char *s);
 void sw_sb_printf(struct sw_sb *sb, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void sw_sb_put_json_str(struct sw_sb *sb, const char *s);
+int sw_sb_try_commit(struct sw_sb *sb, size_t mark, size_t tail_reserve, int *any_trunc);
+int sw_parse_hex_u16(const char *s, uint16_t *out);
+int sw_json_get_str(const char *obj, const char *key, char *out, size_t cap);
+int sw_json_get_int(const char *obj, const char *key, int def);
 
 /* Engine (engine.c) */
 void sw_engine_init(struct sw_engine *e, const char *rules_path);
@@ -641,6 +646,7 @@ void sw_ble_stop(struct sw_ble_thread *bt);
 /* Band-0 WF4 DFS / RDD background radar ingest (dfs_ingest.c) */
 int sw_dfs_decode_raw(uint32_t w0, uint32_t w1, uint32_t meta, uint32_t seq,
 		      uint64_t ts_ms, uint64_t wall_ms, struct sw_dfs_pulse *out);
+int sw_dfs_radio_session_state(const char *state_path);
 
 struct sw_dfs_thread {
 	struct sw_engine *engine;

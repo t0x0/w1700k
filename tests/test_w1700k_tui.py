@@ -2650,6 +2650,99 @@ class AsyncRunnerCancellationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runner.running)
         self.assertIn('READY', lines)
 
+    @unittest.skipUnless(sys.platform != 'win32', 'POSIX process-group kill test')
+    async def test_cancel_terminates_grandchild_process_group(self):
+        import asyncio
+        import os
+
+        runner = AsyncCommandRunner()
+        child_pid_box: list[int] = []
+        ready = asyncio.Event()
+
+        def on_line(line: str) -> None:
+            if line.startswith('CHILD_PID='):
+                child_pid_box.append(int(line.split('=', 1)[1]))
+                ready.set()
+
+        code = (
+            'import subprocess, sys, time; '
+            'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+            'print(f"CHILD_PID={p.pid}", flush=True); '
+            'p.wait()'
+        )
+        spec = CommandSpec(argv=(sys.executable, '-u', '-c', code), cwd=ROOT, label='pgroup-test')
+        task = asyncio.create_task(runner.run(spec, on_line))
+        await asyncio.wait_for(ready.wait(), timeout=5.0)
+        child_pid = child_pid_box[0]
+        await runner.cancel()
+        result = await asyncio.wait_for(task, timeout=5.0)
+        self.assertTrue(result.cancelled)
+        # Wait briefly for kernel to reap grandchild in terminated process group
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            await asyncio.sleep(0.05)
+        self.assertFalse(alive, f'grandchild PID {child_pid} was orphaned after cancel()')
+
+
+class TuiBatch6RegressionTest(unittest.TestCase):
+    """Regression tests for Batch 6 TUI fixes: led target, symlink gate, fallback catalog, CLI validation."""
+
+    def test_sandbox_unit_targets_includes_led_and_fallback_catalog_synced(self):
+        from tools.tui.commands import SANDBOX_UNIT_TARGETS
+        from tools.tui.catalog import FALLBACK_MANIFEST
+
+        self.assertIn('led', SANDBOX_UNIT_TARGETS)
+        pkg_ids = {p['id'] for p in FALLBACK_MANIFEST['packages']}
+        for required_id in ('netd', 'mesh', 'ddcd', 'fpvd', 'wfb', 'auracast', 'tap', 'ism'):
+            self.assertIn(required_id, pkg_ids)
+        for prof_id in ('fpv', 'audio', 'netops'):
+            self.assertIn(prof_id, FALLBACK_MANIFEST['profiles'])
+
+    @unittest.skipUnless(sys.platform != 'win32', 'POSIX symlink test')
+    def test_inspect_ota_safety_gates_rejects_symlink_in_unit_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            sc = Path(td) / 'scratch'
+            prov = sc / 'provision'
+            unit = sc / 'rootfs_new_unit'
+            prov.mkdir(parents=True)
+            (unit / 'root/.ssh').mkdir(parents=True)
+            (unit / 'etc/w1700k').mkdir(parents=True)
+            auth = b'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnly test@example\n'
+            net = b'EXPORT_ADDRESS=10.77.0.1/24\n'
+            (prov / 'authorized_keys').write_bytes(auth)
+            (prov / 'network.conf').write_bytes(net)
+            (prov / 'rootfs-10.77.0.1.squashfs').write_bytes(b'hsqs')
+            outside = Path(td) / 'outside_auth'
+            outside.write_bytes(auth)
+            (unit / 'root/.ssh/authorized_keys').symlink_to(outside)
+            (unit / 'etc/w1700k/network.conf').write_bytes(net)
+
+            gates = inspect_ota_safety_gates(sc, 4_000_000)
+            gate2 = next(g for g in gates if g.id == 'provisioned')
+            self.assertEqual(gate2.status, 'fail')
+            self.assertIn('symlink', gate2.detail.lower())
+
+    def test_w1700k_tui_cli_rejects_unknown_profile(self):
+        tui_mod = _load_script('w1700k_tui_cli_test', 'tools/w1700k_tui.py')
+        with mock.patch('sys.stderr'), self.assertRaises(SystemExit) as cm:
+            tui_mod.main(['--profile', 'does-not-exist-profile'])
+        self.assertEqual(cm.exception.code, 2)
+
+    @unittest.skipUnless(HAS_TEXTUAL, 'textual not installed in this Python interpreter')
+    def test_tui_app_resets_invalid_profile_and_rematches_with_tx(self):
+        app_bad = W1700KTuiApp(root=ROOT, initial_profile='nonexistent_profile')
+        self.assertEqual(app_bad.active_profile, 'custom')
+
+        # Selecting default + --with-tx should not stay labeled 'default' (which excludes tx)
+        app_tx = W1700KTuiApp(root=ROOT, initial_profile='default', initial_with_tx=True)
+        self.assertIn('tx', app_tx.selected_ids)
+        self.assertNotEqual(app_tx.active_profile, 'default')
+
 
 if __name__ == '__main__':
     unittest.main()

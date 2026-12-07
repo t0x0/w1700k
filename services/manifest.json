@@ -281,7 +281,7 @@
     {
       "id": "esb",
       "name": "nRF24 / ESB / XN297 Sniffer",
-      "description": "Dual-RX 160 Msps 2.4 GHz Enhanced ShockBurst / nRF24 / XN297 sniffer with live pcapng (:57014), Unix socket (/tmp/esb.sock), and Web UI (:57015).",
+      "description": "Dual-RX 160 Msps 2.4 GHz Enhanced ShockBurst / nRF24 / XN297 sniffer with live classic PCAP (:57014), Unix socket (/tmp/esb.sock), and Web UI (:57015).",
       "category": "ism",
       "required": false,
       "default_selected": true,
@@ -490,6 +490,7 @@
       ],
       "overlay_files": [
         "usr/sbin/w1700k-mesh",
+        "usr/sbin/w1700k-mesh-slice",
         "etc/w1700k/mesh.conf"
       ],
       "inittab_entries": [
@@ -577,7 +578,7 @@
       "opt_in": false,
       "status": "implemented",
       "roadmap_id": "T1-07",
-      "ports": [57025, 57026, 1234],
+      "ports": [57025, 57026, 57027, 57028, 57029, 1234],
       "binaries": [
         "usr/sbin/w1700k-ddcd"
       ],

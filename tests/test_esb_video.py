@@ -270,11 +270,23 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(parse_jpeg_sof0(jpg_custom), (640, 480))
 
-                # Missing device_id -> 400; unknown device -> 404
+                # Missing device_id -> 400; unknown device -> 404 (both snapshot and MJPEG)
                 code, _, _ = http_req(f'{base}/api/video/frame.jpg')
                 self.assertEqual(code, 400)
                 code, _, _ = http_req(f'{base}/api/video/frame.jpg?device_id=unknown')
                 self.assertEqual(code, 404)
+                code, _, _ = http_req(f'{base}/api/video/mjpg?device_id=nonexistent_probe')
+                self.assertEqual(code, 404)
+
+                # Reject malformed / negative / duplicate Content-Length with 400
+                for bad_cl in (
+                    b'POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n',
+                    b'POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -5\r\n\r\n',
+                    b'POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n',
+                ):
+                    with socket.create_connection(('127.0.0.1', port), timeout=2) as s:
+                        s.sendall(bad_cl)
+                        self.assertIn(b'400 Bad Request', s.recv(512))
 
                 # /api/video/mjpg returns valid multipart JPEG stream
                 with urllib.request.urlopen(f'{base}/api/video/mjpg?device_id={qdev}', timeout=5) as r:
@@ -342,6 +354,9 @@ class EsbVideoDaemonTest(unittest.TestCase):
             web_dir = Path(td) / 'web'
             web_dir.mkdir()
             (web_dir / 'index.html').write_text('<html>CUSTOM_WEB_DIR</html>')
+            secret = Path(td) / 'outside_secret.txt'
+            secret.write_text('OUTSIDE_SECRET_DO_NOT_SERVE')
+            (web_dir / 'leak.txt').symlink_to(secret)
 
             proc = subprocess.Popen(
                 [str(BIN),
@@ -369,6 +384,51 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 code, _, body = http_req(base + '/')
                 self.assertEqual(code, 200)
                 self.assertIn(b'CUSTOM_WEB_DIR', body)
+                # Symlink escaping -web-dir must NOT leak outside file
+                code, _, body = http_req(base + '/leak.txt')
+                self.assertNotIn(b'OUTSIDE_SECRET_DO_NOT_SERVE', body)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+
+    def test_rejects_non_dlt_user0_pcap_and_invalid_cli_ints(self):
+        # Invalid CLI integer arguments must fail cleanly
+        for bad_args in (['-min-confidence', '150'], ['-min-payload', 'abc'], ['-min-packets', '0']):
+            r = subprocess.run([str(BIN)] + bad_args, capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(r.returncode, 0, bad_args)
+
+        # Non-DLT_USER0 (e.g. Ethernet linktype=1) PCAP must be rejected
+        port = free_port()
+        with tempfile.TemporaryDirectory(prefix='w1700k-esbv-dlt-') as td:
+            bad_pcap = Path(td) / 'eth.pcap'
+            # Valid PCAP global header with linktype=1 (DLT_EN10MB) instead of 147 (DLT_USER0)
+            hdr = struct.pack('<IHHiIII', 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+            rec = struct.pack('<IIII', 1, 0, 24, 24) + b'\x00' * 24
+            bad_pcap.write_bytes(hdr + rec)
+            proc = subprocess.Popen(
+                [str(BIN), '-pcap-file', str(bad_pcap), '-listen', f'127.0.0.1:{port}'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                base = f'http://127.0.0.1:{port}'
+                health = None
+                for _ in range(40):
+                    try:
+                        code, _, body = http_req(base + '/api/health')
+                        if code == 200:
+                            health = json.loads(body.decode())
+                            if health['source'].get('last_error'):
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                self.assertIsNotNone(health)
+                self.assertIn('linktype', health['source'].get('last_error', '').lower())
+                code, _, body = http_req(base + '/api/snapshot?all=true')
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body.decode())['devices'], [])
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait(timeout=5)

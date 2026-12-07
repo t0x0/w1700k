@@ -247,7 +247,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-elrsd [--device DEV] [--listen ADDRESS] [--port N] [--rate 40|80|160] [--lo HZ]\n"
 		"       [--filter MHZ] [--gain auto|agc|LNA,LPF] [--mode all|tlm|elrs|meshtastic|both]\n"
-		"       [--mesh-preset LONG_FAST|SHORT_FAST|SHORT_TURBO|LONG_MODERATE|MEDIUM_FAST] [--workers N]\n"
+		"       [--mesh-preset AUTO|LONG_FAST|SHORT_FAST|SHORT_TURBO|LONG_MODERATE|MEDIUM_FAST] [--workers N]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--shed-ms MS] [--drop-ms MS]\n"
 		"       [--li-table FILE] [--pump-cpu N] [--gps PORT] [--gps-baud 115200|230400|460800|921600]\n"
 		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
@@ -374,7 +374,7 @@ static int parse(int argc, char **argv, struct options *o)
 			enum mesh_preset_id mp;
 
 			if (mesh_preset_from_name(v, &mp) != 0) {
-				say("--mesh-preset: LONG_FAST, SHORT_FAST, SHORT_TURBO, LONG_MODERATE, or MEDIUM_FAST");
+				say("--mesh-preset: AUTO, LONG_FAST, SHORT_FAST, SHORT_TURBO, LONG_MODERATE, or MEDIUM_FAST");
 				return -1;
 			}
 			o->pipe.mesh_preset = (int)mp;
@@ -734,89 +734,97 @@ static int on_http_status(void *ctx, char *buf, size_t cap)
 	return build_status_json((struct app_ctx *)ctx, buf, cap);
 }
 
-/* Simple safe JSON field extractors for /api/control. */
-static const char *json_find_val(const char *body, const char *key)
+/* Strict top-level JSON object parser helpers for /api/control and /api/meshtastic/psk. */
+static const char *json_skip_ws(const char *p)
 {
-	char pat[64];
-	int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
-
-	if (plen <= 0 || (size_t)plen >= sizeof(pat))
-		return NULL;
-	for (const char *p = body; (p = strstr(p, pat)) != NULL; p += plen) {
-		if (p > body) {
-			const char *prev = p - 1;
-
-			while (prev > body && isspace((unsigned char)*prev))
-				prev--;
-			if (*prev != '{' && *prev != ',')
-				continue;
-		}
-		const char *after = p + plen;
-
-		while (*after && isspace((unsigned char)*after))
-			after++;
-		if (*after != ':')
-			continue;
-		after++;
-		while (*after && isspace((unsigned char)*after))
-			after++;
-		return after;
-	}
-	return NULL;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	return p;
 }
 
-static int json_get_str(const char *body, const char *key, char *out, size_t cap)
+static int json_parse_string(const char **pp, char *out, size_t cap)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p || *p != '"')
+	if (*p != '"')
 		return 0;
 	p++;
 	size_t i = 0;
 
-	while (*p && *p != '"' && i + 1 < cap)
+	while (*p && *p != '"') {
+		if (*p == '\\') {
+			p++;
+			if (!*p)
+				return 0;
+			char ch;
+
+			switch (*p) {
+			case '"': ch = '"'; break;
+			case '\\': ch = '\\'; break;
+			case '/': ch = '/'; break;
+			case 'b': ch = '\b'; break;
+			case 'f': ch = '\f'; break;
+			case 'n': ch = '\n'; break;
+			case 'r': ch = '\r'; break;
+			case 't': ch = '\t'; break;
+			default: return 0;
+			}
+			if (i + 1 >= cap)
+				return 0;
+			out[i++] = ch;
+			p++;
+			continue;
+		}
+		if ((unsigned char)*p < 0x20 || i + 1 >= cap)
+			return 0;
 		out[i++] = *p++;
+	}
+	if (*p != '"')
+		return 0;
 	out[i] = '\0';
-	return *p == '"';
+	*pp = p + 1;
+	return 1;
 }
 
-static int json_get_bool(const char *body, const char *key, int *out)
+static int json_parse_bool(const char **pp, int *out)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p)
-		return 0;
-	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4])) {
+	if (!strncmp(p, "true", 4) && !isalnum((unsigned char)p[4]) && p[4] != '_') {
 		*out = 1;
+		*pp = p + 4;
 		return 1;
 	}
-	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5])) {
+	if (!strncmp(p, "false", 5) && !isalnum((unsigned char)p[5]) && p[5] != '_') {
 		*out = 0;
+		*pp = p + 5;
 		return 1;
 	}
 	return 0;
 }
 
-static int json_get_int(const char *body, const char *key, long *out)
+static int json_parse_int(const char **pp, long *out)
 {
-	const char *p = json_find_val(body, key);
+	const char *p = *pp;
 
-	if (!p)
+	if (*p != '-' && !isdigit((unsigned char)*p))
 		return 0;
-	char *end;
+	errno = 0;
+	char *end = NULL;
 	long v = strtol(p, &end, 10);
 
-	if (end == p)
+	if (end == p || errno == ERANGE)
+		return 0;
+	if (*end == '.' || *end == 'e' || *end == 'E' || isalnum((unsigned char)*end) || *end == '_')
 		return 0;
 	*out = v;
+	*pp = end;
 	return 1;
 }
 
 static int on_http_control(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
 {
 	struct app_ctx *app = ctx;
-	char val[64];
-	long num = 0;
 
 	if (!strcmp(method, "GET")) {
 		pthread_mutex_lock(&app->lock);
@@ -839,40 +847,159 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	int mode_is_proto = 0;
 	int have_mode = 0, new_mode = 0, set_elrs_mode = 0, new_pm = 0;
 	int have_mp = 0;
-	enum mesh_preset_id new_mp = MESH_PRESET_LONG_FAST;
+	enum mesh_preset_id new_mp = MESH_PRESET_AUTO;
+	int have_gain = 0, new_gm = GAIN_AUTO, new_lna = 0, new_lpf = 0;
+	int have_filter = 0, new_filter = 0;
+	int have_prio_uid = 0;
+	unsigned int prio_uid45 = 0;
+	long prio_val = 1;
+	int clear_links = 0, clear_mesh = 0;
 
-	if (json_get_str(body, "mode", val, sizeof(val))) {
-		have_mode = 1;
-		if (!strcmp(val, "all")) {
-			set_elrs_mode = 1;
-			new_mode = ELRS_MODE_ALL;
-			new_pm = ELRS_PROTO_ELRS;
-		} else if (!strcmp(val, "tlm")) {
-			set_elrs_mode = 1;
-			new_mode = ELRS_MODE_TLM;
-			new_pm = ELRS_PROTO_ELRS;
-		} else if (!strcmp(val, "elrs")) {
-			new_pm = ELRS_PROTO_ELRS;
-			mode_is_proto = 1;
-		} else if (!strcmp(val, "meshtastic")) {
-			new_pm = ELRS_PROTO_MESHTASTIC;
-			mode_is_proto = 1;
-		} else if (!strcmp(val, "both")) {
-			new_pm = ELRS_PROTO_BOTH;
-			mode_is_proto = 1;
-		} else {
-			snprintf(resp, resp_cap,
-				 "{\"ok\":false,\"error\":\"mode must be all, tlm, elrs, meshtastic, or both\"}\n");
+	const char *p = json_skip_ws(body ? body : "");
+
+	if (*p != '{') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON object\"}\n");
+		return 400;
+	}
+	p = json_skip_ws(p + 1);
+	if (*p != '}') {
+		for (;;) {
+			char key[32];
+
+			if (!json_parse_string(&p, key, sizeof(key))) {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON key\"}\n");
+				return 400;
+			}
+			p = json_skip_ws(p);
+			if (*p != ':') {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected ':'\"}\n");
+				return 400;
+			}
+			p = json_skip_ws(p + 1);
+
+			if (!strcmp(key, "mode")) {
+				char val[32];
+
+				if (!json_parse_string(&p, val, sizeof(val))) {
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"mode must be a string\"}\n");
+					return 400;
+				}
+				have_mode = 1;
+				set_elrs_mode = 0;
+				mode_is_proto = 0;
+				if (!strcmp(val, "all")) {
+					set_elrs_mode = 1;
+					new_mode = ELRS_MODE_ALL;
+					new_pm = ELRS_PROTO_ELRS;
+				} else if (!strcmp(val, "tlm")) {
+					set_elrs_mode = 1;
+					new_mode = ELRS_MODE_TLM;
+					new_pm = ELRS_PROTO_ELRS;
+				} else if (!strcmp(val, "elrs")) {
+					new_pm = ELRS_PROTO_ELRS;
+					mode_is_proto = 1;
+				} else if (!strcmp(val, "meshtastic")) {
+					new_pm = ELRS_PROTO_MESHTASTIC;
+					mode_is_proto = 1;
+				} else if (!strcmp(val, "both")) {
+					new_pm = ELRS_PROTO_BOTH;
+					mode_is_proto = 1;
+				} else {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"mode must be all, tlm, elrs, meshtastic, or both\"}\n");
+					return 400;
+				}
+			} else if (!strcmp(key, "mesh_preset")) {
+				char val[32];
+
+				if (!json_parse_string(&p, val, sizeof(val)) ||
+				    mesh_preset_from_name(val, &new_mp) != 0) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"invalid mesh_preset\"}\n");
+					return 400;
+				}
+				have_mp = 1;
+			} else if (!strcmp(key, "gain")) {
+				char val[32];
+
+				if (!json_parse_string(&p, val, sizeof(val))) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+					return 400;
+				}
+				if (!strcmp(val, "auto")) {
+					new_gm = GAIN_AUTO;
+				} else if (!strcmp(val, "agc")) {
+					new_gm = GAIN_AGC;
+				} else if (parse_gain_pair(val, &new_lna, &new_lpf) == 0) {
+					new_gm = GAIN_FIXED;
+				} else {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+					return 400;
+				}
+				have_gain = 1;
+			} else if (!strcmp(key, "filter_mhz")) {
+				long num = 0;
+
+				if (!json_parse_int(&p, &num) || !valid_filter_mhz(num)) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
+					return 400;
+				}
+				have_filter = 1;
+				new_filter = (int)num;
+			} else if (!strcmp(key, "priority_uid")) {
+				char val[32];
+				unsigned int uid45 = 0;
+				int used = 0;
+
+				if (!json_parse_string(&p, val, sizeof(val)) ||
+				    sscanf(val, "%x%n", &uid45, &used) != 1 || val[used] != '\0') {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"priority_uid must be a hex string\"}\n");
+					return 400;
+				}
+				have_prio_uid = 1;
+				prio_uid45 = uid45;
+			} else if (!strcmp(key, "priority")) {
+				if (!json_parse_int(&p, &prio_val) || prio_val < -100 || prio_val > 100) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"priority must be an integer\"}\n");
+					return 400;
+				}
+			} else if (!strcmp(key, "clear_links")) {
+				if (!json_parse_bool(&p, &clear_links)) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"clear_links must be boolean\"}\n");
+					return 400;
+				}
+			} else if (!strcmp(key, "clear_meshtastic")) {
+				if (!json_parse_bool(&p, &clear_mesh)) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"clear_meshtastic must be boolean\"}\n");
+					return 400;
+				}
+			} else {
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown control key\"}\n");
+				return 400;
+			}
+
+			p = json_skip_ws(p);
+			if (*p == ',') {
+				p = json_skip_ws(p + 1);
+				continue;
+			}
+			if (*p == '}')
+				break;
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
 			return 400;
 		}
 	}
-	if (json_get_str(body, "mesh_preset", val, sizeof(val))) {
-		if (mesh_preset_from_name(val, &new_mp) != 0) {
-			snprintf(resp, resp_cap,
-				 "{\"ok\":false,\"error\":\"invalid mesh_preset\"}\n");
-			return 400;
-		}
-		have_mp = 1;
+	p = json_skip_ws(p + 1);
+	if (*p != '\0') {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"trailing data after JSON object\"}\n");
+		return 400;
 	}
 
 	pthread_mutex_lock(&app->lock);
@@ -891,64 +1018,35 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		if (app->pipe)
 			elrs_pipe_set_mesh_preset(app->pipe, (int)new_mp);
 	}
-	if (json_get_str(body, "gain", val, sizeof(val))) {
-		int lna = 0, lpf = 0;
-
-		if (!strcmp(val, "auto")) {
-			app->o->gain_mode = GAIN_AUTO;
-			app->req_gain_mode = GAIN_AUTO;
-			app->pending_gain_change = 1;
-		} else if (!strcmp(val, "agc")) {
-			app->o->gain_mode = GAIN_AGC;
-			app->req_gain_mode = GAIN_AGC;
-			app->pending_gain_change = 1;
-		} else if (parse_gain_pair(val, &lna, &lpf) == 0) {
-			app->o->gain_mode = GAIN_FIXED;
-			app->o->lna = lna;
-			app->o->lpf = lpf;
-			app->req_gain_mode = GAIN_FIXED;
-			app->req_lna = lna;
-			app->req_lpf = lpf;
-			app->pending_gain_change = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
-			return 400;
+	if (have_gain) {
+		app->o->gain_mode = new_gm;
+		if (new_gm == GAIN_FIXED) {
+			app->o->lna = new_lna;
+			app->o->lpf = new_lpf;
+			app->req_lna = new_lna;
+			app->req_lpf = new_lpf;
 		}
+		app->req_gain_mode = new_gm;
+		app->pending_gain_change = 1;
 	}
-	if (json_get_int(body, "filter_mhz", &num)) {
-		if (valid_filter_mhz(num)) {
-			app->o->filter_mhz = (int)num;
-			app->req_filter_mhz = (int)num;
-			app->pending_filter = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
-			return 400;
-		}
+	if (have_filter) {
+		app->o->filter_mhz = new_filter;
+		app->req_filter_mhz = new_filter;
+		app->pending_filter = 1;
 	}
-	if (json_get_str(body, "priority_uid", val, sizeof(val))) {
-		unsigned int uid45 = 0;
-		int used = 0;
-		long prio = 1;
-
-		json_get_int(body, "priority", &prio);
-		if (sscanf(val, "%x%n", &uid45, &used) == 1 && val[used] == '\0' && app->pipe)
-			elrs_pipe_set_priority(app->pipe, uid45, (int)prio);
-	}
-	int clear = 0;
-
-	if (json_get_bool(body, "clear_links", &clear) && clear) {
+	if (have_prio_uid && app->pipe)
+		elrs_pipe_set_priority(app->pipe, prio_uid45, (int)prio_val);
+	if (clear_links) {
 		if (app->pipe)
 			elrs_pipe_clear_links(app->pipe);
 		free(app->last_rc_links_json);
 		app->last_rc_links_json = NULL;
 	}
-	int clear_mesh = 0;
-
-	if (json_get_bool(body, "clear_meshtastic", &clear_mesh) && clear_mesh) {
+	if (clear_mesh) {
 		if (app->pipe)
 			elrs_pipe_clear_mesh(app->pipe);
+		free(app->last_mesh_json);
+		app->last_mesh_json = NULL;
 	}
 	int mode = app->o->pipe.mode;
 	int pm = app->o->pipe.proto_mode;
@@ -972,50 +1070,137 @@ static int on_http_route(void *ctx, const char *method, const char *path,
 	struct app_ctx *app = ctx;
 
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/links")) {
+		int n = 0;
+
 		pthread_mutex_lock(&app->lock);
 		if (app->pipe) {
-			elrs_pipe_rc_links_json(app->pipe, resp, resp_cap);
+			n = (int)elrs_pipe_rc_links_json(app->pipe, resp, resp_cap);
 		} else if (app->last_rc_links_json) {
-			snprintf(resp, resp_cap, "%s", app->last_rc_links_json);
+			n = snprintf(resp, resp_cap, "%s", app->last_rc_links_json);
 		} else {
-			elrs_pipe_rc_links_json(NULL, resp, resp_cap);
+			n = (int)elrs_pipe_rc_links_json(NULL, resp, resp_cap);
 		}
 		pthread_mutex_unlock(&app->lock);
+		if (n < 0 || (size_t)n >= resp_cap) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"response truncated\"}\n");
+			return 500;
+		}
 		return 200;
 	}
 
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/meshtastic")) {
+		int n = 0;
+
 		pthread_mutex_lock(&app->lock);
 		if (app->pipe) {
-			elrs_pipe_mesh_json(app->pipe, resp, resp_cap);
+			n = (int)elrs_pipe_mesh_json(app->pipe, resp, resp_cap);
 		} else if (app->last_mesh_json) {
-			snprintf(resp, resp_cap, "%s", app->last_mesh_json);
+			n = snprintf(resp, resp_cap, "%s", app->last_mesh_json);
 		} else {
-			const struct mesh_preset_spec *sp =
-				mesh_preset_get((enum mesh_preset_id)app->o->pipe.mesh_preset);
+			enum mesh_preset_id cur_mp = (enum mesh_preset_id)app->o->pipe.mesh_preset;
 
-			snprintf(resp, resp_cap,
-				 "{\"mode\":\"%s\",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,"
-				 "\"cr\":\"4/%d\",\"psk_custom\":%s,"
-				 "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
-				 "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
-				 "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
-				 "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
-				 proto_mode_str(app->o->pipe.proto_mode), sp->name, sp->sf,
-				 sp->bw_hz / 1e3, 4 + sp->cr,
-				 app->has_pending_psk ? "true" : "false");
+			if (cur_mp == MESH_PRESET_AUTO) {
+				n = snprintf(resp, resp_cap,
+					     "{\"mode\":\"%s\",\"preset\":\"AUTO\",\"sf\":0,\"bw_khz\":0.00,"
+					     "\"cr\":\"auto\",\"psk_custom\":%s,"
+					     "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
+					     "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
+					     "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
+					     "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
+					     proto_mode_str(app->o->pipe.proto_mode),
+					     app->has_pending_psk ? "true" : "false");
+			} else {
+				const struct mesh_preset_spec *sp = mesh_preset_get(cur_mp);
+
+				n = snprintf(resp, resp_cap,
+					     "{\"mode\":\"%s\",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,"
+					     "\"cr\":\"4/%d\",\"psk_custom\":%s,"
+					     "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
+					     "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
+					     "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
+					     "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
+					     proto_mode_str(app->o->pipe.proto_mode), sp->name, sp->sf,
+					     sp->bw_hz / 1e3, 4 + sp->cr,
+					     app->has_pending_psk ? "true" : "false");
+			}
 		}
 		pthread_mutex_unlock(&app->lock);
+		if (n < 0 || (size_t)n >= resp_cap) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"response truncated\"}\n");
+			return 500;
+		}
 		return 200;
 	}
 
 	if (!strcmp(method, "POST") && !strcmp(path, "/api/meshtastic/psk")) {
-		int do_clear = 0;
+		int have_clear = 0, do_clear = 0;
+		int have_psk = 0;
 		char psk_b64[68];
 		int key_bits = 128;
 
 		memset(psk_b64, 0, sizeof(psk_b64));
-		if (json_get_bool(body, "clear", &do_clear) && do_clear) {
+		const char *p = json_skip_ws(body ? body : "");
+
+		if (*p != '{') {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON object\"}\n");
+			return 400;
+		}
+		p = json_skip_ws(p + 1);
+		if (*p != '}') {
+			for (;;) {
+				char key[32];
+
+				if (!json_parse_string(&p, key, sizeof(key))) {
+					zero_buf(psk_b64, sizeof(psk_b64));
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"invalid JSON key\"}\n");
+					return 400;
+				}
+				p = json_skip_ws(p);
+				if (*p != ':') {
+					zero_buf(psk_b64, sizeof(psk_b64));
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected ':'\"}\n");
+					return 400;
+				}
+				p = json_skip_ws(p + 1);
+				if (!strcmp(key, "clear")) {
+					if (!json_parse_bool(&p, &do_clear)) {
+						zero_buf(psk_b64, sizeof(psk_b64));
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"clear must be boolean\"}\n");
+						return 400;
+					}
+					have_clear = 1;
+				} else if (!strcmp(key, "psk")) {
+					if (!json_parse_string(&p, psk_b64, sizeof(psk_b64))) {
+						zero_buf(psk_b64, sizeof(psk_b64));
+						snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"psk must be a string\"}\n");
+						return 400;
+					}
+					have_psk = 1;
+				} else {
+					zero_buf(psk_b64, sizeof(psk_b64));
+					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown psk key\"}\n");
+					return 400;
+				}
+				p = json_skip_ws(p);
+				if (*p == ',') {
+					p = json_skip_ws(p + 1);
+					continue;
+				}
+				if (*p == '}')
+					break;
+				zero_buf(psk_b64, sizeof(psk_b64));
+				snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+				return 400;
+			}
+		}
+		p = json_skip_ws(p + 1);
+		if (*p != '\0') {
+			zero_buf(psk_b64, sizeof(psk_b64));
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"trailing data after JSON object\"}\n");
+			return 400;
+		}
+		if (have_clear && do_clear) {
+			zero_buf(psk_b64, sizeof(psk_b64));
 			pthread_mutex_lock(&app->lock);
 			zero_buf(app->pending_psk_b64, sizeof(app->pending_psk_b64));
 			app->has_pending_psk = 0;
@@ -1025,7 +1210,8 @@ static int on_http_route(void *ctx, const char *method, const char *path,
 			snprintf(resp, resp_cap, "{\"ok\":true,\"psk_custom\":false,\"key_bits\":128}\n");
 			return 200;
 		}
-		if (!json_get_str(body, "psk", psk_b64, sizeof(psk_b64))) {
+		if (!have_psk) {
+			zero_buf(psk_b64, sizeof(psk_b64));
 			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"missing psk string\"}\n");
 			return 400;
 		}
@@ -1517,8 +1703,138 @@ static void write_status(struct app_ctx *app)
 	free(buf);
 }
 
-static void publish_state(const struct options *o, int up)
+static int state_owned_by_other(const char *path, const char *self_session, char *owner, size_t owner_cap)
 {
+	if (owner && owner_cap > 0)
+		owner[0] = '\0';
+	if (!path || !*path)
+		return 0;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	if (n == 0)
+		return 0;
+
+	char sess[32] = "", fboot[64] = "";
+	long pid = 0;
+	int have_sess = 0, have_boot = 0, have_pid = 0;
+	const char *p = json_skip_ws(buf);
+
+	if (*p != '{')
+		return 0;
+	p++;
+	int depth = 1;
+	int expect_key = 1;
+
+	while (*p && depth > 0) {
+		p = json_skip_ws(p);
+		if (*p == '{' || *p == '[') {
+			depth++;
+			p++;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			depth--;
+			p++;
+			continue;
+		}
+		if (depth == 1 && *p == ',') {
+			expect_key = 1;
+			p++;
+			continue;
+		}
+		if (depth == 1 && *p == ':') {
+			expect_key = 0;
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			char key[32];
+			const char *ks = p;
+
+			if (depth == 1 && expect_key && json_parse_string(&p, key, sizeof(key))) {
+				const char *q = json_skip_ws(p);
+
+				expect_key = 0;
+				if (*q == ':') {
+					q = json_skip_ws(q + 1);
+					if (!strcmp(key, "session") && json_parse_string(&q, sess, sizeof(sess))) {
+						have_sess = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "boot_id") && json_parse_string(&q, fboot, sizeof(fboot))) {
+						have_boot = 1;
+						p = q;
+						continue;
+					}
+					if (!strcmp(key, "pid") && json_parse_int(&q, &pid)) {
+						have_pid = 1;
+						p = q;
+						continue;
+					}
+				}
+			} else {
+				p = ks + 1;
+				while (*p && *p != '"') {
+					if (*p == '\\' && p[1])
+						p += 2;
+					else
+						p++;
+				}
+				if (*p == '"')
+					p++;
+			}
+			continue;
+		}
+		p++;
+	}
+	if (!have_sess || !sess[0])
+		return 0;
+	if (!strcmp(sess, self_session) && (!have_pid || pid <= 0))
+		return 0;
+	if (have_boot && fboot[0]) {
+		char cur_boot[64] = "";
+		FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+		if (bf) {
+			if (fscanf(bf, "%63s", cur_boot) != 1)
+				cur_boot[0] = '\0';
+			fclose(bf);
+		}
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+	if (have_pid && pid > 0) {
+		if (pid == (long)getpid())
+			return 0;
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism", "sdr",
+	};
+
+	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+		if (!strcmp(sess, busy_sessions[i])) {
+			if (owner && owner_cap > 0)
+				snprintf(owner, owner_cap, "%s", sess);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void publish_state(struct app_ctx *app, int up)
+{
+	const struct options *o = app->o;
 	char text[1536], boot[64] = "";
 	struct timespec t;
 	FILE *f;
@@ -1529,6 +1845,12 @@ static void publish_state(const struct options *o, int up)
 		unlink(o->state);
 		return;
 	}
+	pthread_mutex_lock(&app->lock);
+	double lo_hz = o->pipe.lo_hz;
+	double fs = o->pipe.fs;
+	int gain_mode = o->gain_mode;
+	int filter_mhz = o->filter_mhz;
+	pthread_mutex_unlock(&app->lock);
 	f = fopen("/proc/sys/kernel/random/boot_id", "r");
 	if (f) {
 		if (fscanf(f, "%63s", boot) != 1)
@@ -1546,12 +1868,12 @@ static void publish_state(const struct options *o, int up)
 		 "\"0\": {\"lo_hz\": %.0f, \"agc\": %s, \"lna\": null, \"lpf\": null, \"filter_mhz\": %d}, "
 		 "\"1\": {\"lo_hz\": 5250000000, \"agc\": true, \"lna\": null, \"lpf\": null, \"filter_mhz\": 320}, "
 		 "\"2\": {\"lo_hz\": 6105000000, \"agc\": true, \"lna\": null, \"lpf\": null, \"filter_mhz\": 320}}, "
-		 "\"synth_locked\": [true, true, true], \"session\": \"elrs\", "
+		 "\"synth_locked\": [true, true, true], \"session\": \"elrs\", \"pid\": %ld, "
 		 "\"busy\": \"sniffing ELRS on the unit (w1700k-elrs stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->pipe.lo_hz, o->pipe.fs, o->pipe.fs, o->pipe.lo_hz,
-		 o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
-		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
+		 boot, lo_hz, fs, fs, lo_hz,
+		 gain_mode == GAIN_AGC ? "true" : "false", filter_mhz,
+		 (long)getpid(), (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
@@ -1592,13 +1914,21 @@ static int session(struct app_ctx *app)
 	struct elrs_pipe *p = NULL;
 	static uint8_t eeprom[RADIO_EEPROM_BYTES];
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1;
+	int rung = 0, quiet = 0, streaming = 0, again = 1, state_owned = 0;
+	char foreign_owner[32] = "";
 
+	if (state_owned_by_other(o->state, "elrs", foreign_owner, sizeof(foreign_owner))) {
+		set_error(app, "radio busy: owned by %s", foreign_owner);
+		return 1;
+	}
+
+	pthread_mutex_lock(&app->lock);
 	cfg = o->pipe;
+	int active_gm = o->gain_mode, active_lna = o->lna, active_lpf = o->lpf;
+	int active_filter_mhz = o->filter_mhz;
 
 	plan.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? ladder[0][0] : o->lna;
 	plan.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf;
-	pthread_mutex_lock(&app->lock);
 	snprintf(app->state, sizeof(app->state), "loading");
 	app->error[0] = '\0';
 	app->rung = rung;
@@ -1635,6 +1965,7 @@ static int session(struct app_ctx *app)
 	p = elrs_pipe_new(&cfg, &d->view, emit_event, app->sink);
 	if (!p) {
 		set_error(app, "no memory for pipeline");
+		dev_unmap(d);
 		return 1;
 	}
 	pthread_mutex_lock(&app->lock);
@@ -1677,7 +2008,8 @@ static int session(struct app_ctx *app)
 			}
 		}
 		locator_stream(p);
-		publish_state(o, 1);
+		publish_state(app, 1);
+		state_owned = 1;
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state, sizeof(app->state), "sniffing");
 		app->error[0] = '\0';
@@ -1699,33 +2031,62 @@ static int session(struct app_ctx *app)
 			pthread_mutex_unlock(&app->lock);
 
 			if (do_filter) {
-				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0)
+				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0) {
 					say("filter %d MHz failed: %s", rf_mhz, err.text);
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_filter)
+						app->o->filter_mhz = active_filter_mhz;
+					pthread_mutex_unlock(&app->lock);
+				} else {
+					active_filter_mhz = rf_mhz;
+				}
 			}
 			if (do_gain) {
+				int gain_ok = 0;
+
 				if (gm == GAIN_AGC) {
-					if (!radio_gain(&io, -1, 0, &err))
+					if (!radio_gain(&io, -1, 0, &err)) {
 						elrs_pipe_gain(p, elrs_pipe_newest(p), ELRS_GAIN_UNKNOWN);
-					else
+						gain_ok = 1;
+					} else {
 						say("gain agc failed: %s", err.text);
+					}
 				} else if (gm == GAIN_FIXED) {
 					float less = ELRS_GAIN_UNKNOWN;
 
 					for (int ri = 0; ri < RUNGS; ri++)
 						if (ladder[ri][0] == rlna && ladder[ri][1] == rlpf)
 							less = ladder_less_db[ri];
-					if (!radio_gain(&io, rlna, rlpf, &err))
+					if (!radio_gain(&io, rlna, rlpf, &err)) {
 						elrs_pipe_gain(p, elrs_pipe_newest(p), less);
-					else
+						gain_ok = 1;
+					} else {
 						say("gain %d,%d failed: %s", rlna, rlpf, err.text);
+					}
 				} else {
 					if (!radio_gain(&io, ladder[0][0], ladder[0][1], &err)) {
 						rung = 0;
 						quiet = 0;
 						elrs_pipe_gain(p, elrs_pipe_newest(p), ladder_less_db[0]);
+						gain_ok = 1;
 					} else {
 						say("gain auto failed: %s", err.text);
 					}
+				}
+				if (gain_ok) {
+					active_gm = gm;
+					if (gm == GAIN_FIXED) {
+						active_lna = rlna;
+						active_lpf = rlpf;
+					}
+				} else {
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_gain_change) {
+						app->o->gain_mode = active_gm;
+						app->o->lna = active_lna;
+						app->o->lpf = active_lpf;
+					}
+					pthread_mutex_unlock(&app->lock);
 				}
 			} else if (cur_gm == GAIN_AUTO) {
 				int to = rung;
@@ -1750,7 +2111,7 @@ static int session(struct app_ctx *app)
 			pthread_mutex_unlock(&app->lock);
 			write_status(app);
 			if (do_filter || do_gain)
-				publish_state(o, 1);
+				publish_state(app, 1);
 		}
 		locator_stream(NULL);
 		elrs_pipe_stop(p);
@@ -1779,7 +2140,8 @@ static int session(struct app_ctx *app)
 	app->io = NULL;
 	pthread_mutex_unlock(&app->lock);
 	elrs_pipe_free(p);
-	publish_state(o, 0);
+	if (state_owned)
+		publish_state(app, 0);
 	dev_unmap(d);
 	return again;
 }
@@ -1799,6 +2161,7 @@ int main(int argc, char **argv)
 			.lo_hz = ELRS_DEFAULT_LO_HZ,
 			.workers = 3,
 			.mode = ELRS_MODE_TLM,
+			.mesh_preset = MESH_PRESET_AUTO,
 			.have_noise = 1,
 			.noise_dbm = -95.0f,
 			.open_db = 5.5f,
@@ -1886,6 +2249,19 @@ int main(int argc, char **argv)
 	elrs_http_set_route_cb(sink.http, on_http_route);
 	if (!sink.http || elrs_http_start(sink.http)) {
 		say("cannot serve HTTP on %s:%d", o.listen, o.port);
+		elrs_http_stop(sink.http, 0);
+		file_close(&sink);
+		return 1;
+	}
+	char foreign_owner[32] = "";
+
+	if (state_owned_by_other(o.state, "elrs", foreign_owner, sizeof(foreign_owner))) {
+		say("radio busy: owned by %s", foreign_owner);
+		pthread_mutex_lock(&app.lock);
+		snprintf(app.state, sizeof(app.state), "error");
+		snprintf(app.error, sizeof(app.error), "radio busy: owned by %s", foreign_owner);
+		pthread_mutex_unlock(&app.lock);
+		write_status(&app);
 		elrs_http_stop(sink.http, 0);
 		file_close(&sink);
 		return 1;

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 /*
- * Deterministic same-role RF spectrum / sub-band partition planner (T3-02).
+ * Deterministic same-role RF spectrum / sub-band partition planner (T3-02 + Batch 8).
  *
  * When 2+ online paired mesh units share a partitionable role/service
- * ("esb", "spectrum", "sniffer", "sigwatch", "droneid"), computes non-blind,
- * overlap-guarded sub-band assignments deterministically sorted by node_id.
+ * ("esb", "spectrum", "sniffer", "sigwatch", "droneid", "fpv", "elrs",
+ * "auracast", "ism", "radar"), computes non-blind, overlap-guarded sub-band
+ * assignments deterministically sorted by node_id.
  * Single-node deployments always preserve exact legacy full-band defaults.
  */
 #ifndef W1700K_MESH_PARTITION_H
@@ -19,6 +20,17 @@
 #define MESH_BAND_5G  (1 << 1)
 #define MESH_BAND_6G  (1 << 2)
 
+enum mesh_radar_part_mode {
+	MESH_RADAR_MODE_DUAL_BAND = 0,
+	MESH_RADAR_MODE_MULTISTATIC = 1
+};
+
+struct mesh_radar_part_cfg {
+	enum mesh_radar_part_mode mode;
+	int band;		/* 0=2.4G, 1=5G, 2=6G (target band in multistatic mode) */
+	int channel;		/* Wi-Fi channel in target band (default 36 on 5G, 6 on 2.4G, 37 on 6G) */
+};
+
 struct mesh_band_partition {
 	char node_id[MESH_NODE_ID_MAX];
 	char role[MESH_ROLE_MAX];
@@ -31,21 +43,22 @@ struct mesh_band_partition {
 	int freq_start_mhz;
 	int freq_end_mhz;
 	int lo_mhz;
-	int filter_mhz;		/* 40/80/160/320 for ESB, 0 if N/A */
-	int chan_start;		/* 0..125 for ESB, -1 if N/A */
-	int chan_end;		/* 0..125 for ESB, -1 if N/A */
+	int filter_mhz;		/* 20/40/80/160/320, 0 if N/A */
+	int chan_start;		/* channel range start, -1 if N/A */
+	int chan_end;		/* channel range end, -1 if N/A */
 	int overlap_mhz;
 };
 
 struct mesh_partition_plan {
 	int enabled;
 	char role_filter[MESH_ROLE_MAX];
+	enum mesh_radar_part_mode radar_mode;
 	int count;
 	struct mesh_band_partition items[MESH_PARTITION_MAX];
 };
 
 /* Map active_svc / assigned_role to a canonical partitionable role name
- * ("esb", "spectrum", "sniffer", "sigwatch", "droneid") or return 0 if not partitionable. */
+ * or return 0 if not partitionable. */
 int mesh_partition_canonical_role(const char *active_svc, const char *assigned_role,
 				  char *out, size_t cap);
 
@@ -53,6 +66,12 @@ int mesh_partition_canonical_role(const char *active_svc, const char *assigned_r
 int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
 			   const char *role_filter,
 			   struct mesh_partition_plan *out);
+
+/* Extended partition computation supporting radar dual_band / multistatic mode config. */
+int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
+			      const char *role_filter,
+			      const struct mesh_radar_part_cfg *radar_cfg,
+			      struct mesh_partition_plan *out);
 
 /* Look up a specific node's partition entry inside a computed plan (or NULL). */
 const struct mesh_band_partition *mesh_partition_find_node(const struct mesh_partition_plan *plan,

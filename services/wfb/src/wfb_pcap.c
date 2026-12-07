@@ -45,7 +45,7 @@ static size_t parse_radiotap(const uint8_t *pkt, size_t len, struct wfb_rx_frame
 
 	while (ext & (1u << 31)) {
 		if (off + 4u > hdr_len)
-			return hdr_len;
+			return 0;
 		ext = rd_le32(pkt + off);
 		off += 4u;
 	}
@@ -211,10 +211,11 @@ int wfb_parse_80211_packet(const uint8_t *pkt, size_t len, uint32_t linktype,
 
 	if ((fc1 & 0x03u) == 0x03u) /* 4-address WDS */
 		mac_hdr += 6u;
-	if (subtype & 0x08u)        /* QoS Data */
+	if (subtype & 0x08u) {      /* QoS Data */
 		mac_hdr += 2u;
-	if (fc1 & 0x80u)            /* +HTC/Order */
-		mac_hdr += 4u;
+		if (fc1 & 0x80u)    /* +HTC/Order (only on QoS Data frames) */
+			mac_hdr += 4u;
+	}
 	if (mac_hdr >= flen)
 		return 0;
 
@@ -274,12 +275,17 @@ void wfb_pcap_feed(struct wfb_pcap_parser *p, const uint8_t *data, size_t len,
 {
 	if (!p || !p->buf || !data || len == 0)
 		return;
+	if (len > WFB_PCAP_BUF_MAX || p->len > WFB_PCAP_BUF_MAX - len) {
+		p->malformed_packets++;
+		wfb_pcap_reset(p);
+		return;
+	}
 	if (p->len + len > p->cap) {
-		size_t ncap = p->cap ? p->cap * 2u : PCAP_BUF_INIT;
+		size_t ncap = p->cap ? p->cap : PCAP_BUF_INIT;
 
-		while (ncap < p->len + len)
-			ncap *= 2u;
-		if (ncap > WFB_PCAP_BUF_MAX) {
+		while (ncap < p->len + len && ncap < WFB_PCAP_BUF_MAX)
+			ncap = (ncap <= WFB_PCAP_BUF_MAX / 2u) ? (ncap * 2u) : WFB_PCAP_BUF_MAX;
+		if (ncap < p->len + len) {
 			p->malformed_packets++;
 			wfb_pcap_reset(p);
 			return;

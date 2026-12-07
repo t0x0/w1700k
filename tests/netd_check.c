@@ -863,6 +863,143 @@ static void test_t2_17_port_roles_bridge_and_mdns_silence(void)
 	printf("  [PASS] T2-17 port roles, bridge fallback & strict off/tap_passive mDNS silence\n");
 }
 
+static void test_batch5_regressions(void)
+{
+	struct netd_config cfg;
+	struct netd_iface ic;
+	uint8_t mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x22 };
+	uint8_t other_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x99 };
+
+	/* 1. Strict numeric parsing & /28 fallback pool clamping */
+	CHECK(netd_config_load_str(&cfg,
+		"EXPORT_MTU=1500abc\n"
+		"EXPORT_METRIC=-5\n"
+		"DHCP_CLIENT_TIMEOUT=5foo\n"
+		"EXPORT_ADDRESS=10.77.2.1/28\n") == 0);
+	CHECK(cfg.ifaces[0].fallback_mtu == 9216);  /* rejected 1500abc */
+	CHECK(cfg.ifaces[0].metric == 100);         /* rejected -5 */
+	CHECK(cfg.dhcp_timeout_ms == NETD_DHCP_DISCOVER_BASE_MS); /* rejected 5foo */
+	CHECK(cfg.ifaces[0].static_prefix == 28);
+	CHECK(cfg.ifaces[0].pool_start == ip4(10, 77, 2, 2));
+	CHECK(cfg.ifaces[0].pool_end == ip4(10, 77, 2, 14));
+
+	/* 2. Spoofed DHCPNAK in NET_DHCP_LEASED ignored; non-unicast yiaddr rejected */
+	netd_config_defaults(&cfg);
+	netd_iface_init(&ic, &cfg.ifaces[0], mac, 1);
+	struct netd_event ev = { .type = EV_CARRIER_UP, .now_ms = 100 };
+
+	(void)netd_fsm_step(&ic, &cfg, &ev);
+	ev = (struct netd_event){ .type = EV_TICK, .now_ms = 700 };
+	(void)netd_fsm_step(&ic, &cfg, &ev);
+	CHECK(ic.state == NET_PROBING_DHCP);
+
+	/* Bad yiaddr (loopback 127.0.0.1, multicast 224.0.0.5, broadcast 192.168.1.255) rejected */
+	struct netd_dhcp_msg bad = {
+		.msg_type = DHCP_MSG_OFFER, .xid = ic.xid,
+		.yiaddr = ip4(127, 0, 0, 1), .subnet_mask = 0xffffff00u,
+		.has_chaddr = 1,
+	};
+	memcpy(bad.chaddr, mac, 6);
+	ev = (struct netd_event){ .type = EV_DHCP_OFFER, .now_ms = 800, .dhcp = &bad };
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+	CHECK(ic.have_offer == 0);
+
+	bad.yiaddr = ip4(224, 0, 0, 5);
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+	bad.yiaddr = ip4(192, 168, 1, 255);
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+
+	/* Foreign chaddr offer rejected */
+	struct netd_dhcp_msg good = {
+		.msg_type = DHCP_MSG_OFFER, .xid = ic.xid,
+		.yiaddr = ip4(192, 168, 50, 42), .subnet_mask = 0xffffff00u,
+		.server_id = ip4(192, 168, 50, 1), .lease_s = 600,
+		.has_chaddr = 1,
+	};
+	memcpy(good.chaddr, other_mac, 6);
+	ev = (struct netd_event){ .type = EV_DHCP_OFFER, .now_ms = 810, .dhcp = &good };
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+
+	/* Matching offer + ack enters NET_DHCP_LEASED */
+	memcpy(good.chaddr, mac, 6);
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) & ACT_SEND_REQUEST);
+	good.msg_type = DHCP_MSG_ACK;
+	ev = (struct netd_event){ .type = EV_DHCP_ACK, .now_ms = 850, .dhcp = &good };
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) & ACT_APPLY_IP);
+	CHECK(ic.state == NET_DHCP_LEASED);
+
+	/* Spoofed DHCPNAK while NOT renewing/rebinding MUST be ignored */
+	struct netd_dhcp_msg nak = { .msg_type = DHCP_MSG_NAK, .xid = ic.xid, .has_chaddr = 1 };
+
+	memcpy(nak.chaddr, mac, 6);
+	ev = (struct netd_event){ .type = EV_DHCP_NAK, .now_ms = 900, .dhcp = &nak };
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+	CHECK(ic.state == NET_DHCP_LEASED && ic.ip == ip4(192, 168, 50, 42));
+
+	/* Enter T1 renewal -> wrong xid / wrong chaddr NAK still ignored, valid NAK accepted */
+	ev = (struct netd_event){ .type = EV_TICK, .now_ms = ic.t1_ms + 10 };
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) & ACT_SEND_REQUEST);
+	CHECK(ic.renewing == 1);
+	nak.xid = ic.xid ^ 1u;
+	ev = (struct netd_event){ .type = EV_DHCP_NAK, .now_ms = ic.t1_ms + 20, .dhcp = &nak };
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+	nak.xid = ic.xid;
+	memcpy(nak.chaddr, other_mac, 6);
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) == ACT_NONE);
+	memcpy(nak.chaddr, mac, 6);
+	CHECK(netd_fsm_step(&ic, &cfg, &ev) & ACT_FLUSH_IP);
+	CHECK(ic.state == NET_PROBING_DHCP);
+
+	/* 3. IPv4 fragment rejected by netd_dhcp_parse_eth_frame */
+	uint8_t frame[400];
+	size_t flen = netd_dhcp_build_packet(frame, sizeof(frame), DHCP_MSG_DISCOVER,
+					     0x12345678u, mac, 0, 0, 0, "w1700k", 1);
+
+	CHECK(flen > 300);
+	frame[14 + 20 + 8 + 0] = 2; /* BOOTREPLY */
+	frame[14 + 20 + 0] = 0; frame[14 + 20 + 1] = 67; /* sport=67 */
+	frame[14 + 20 + 2] = 0; frame[14 + 20 + 3] = 68; /* dport=68 */
+	struct netd_dhcp_msg parsed;
+
+	CHECK(netd_dhcp_parse_eth_frame(frame, flen, &parsed) == 0);
+	CHECK(parsed.has_chaddr == 1 && memcmp(parsed.chaddr, mac, 6) == 0);
+	frame[14 + 6] = 0x20; /* IPv4 MF flag set */
+	CHECK(netd_dhcp_parse_eth_frame(frame, flen, &parsed) == -1);
+
+	/* 4. Multi-homed local IP excluded from mDNS conflict + single bump per packet */
+	struct netd_mdns_ctx mctx;
+	uint8_t ann[512], resp[512];
+
+	netd_mdns_init(&mctx, "w1700k", mac, 1);
+	struct netd_iface eth1_ic, lan3_ic;
+
+	netd_iface_init(&eth1_ic, &cfg.ifaces[0], mac, 1);
+	netd_iface_init(&lan3_ic, &cfg.ifaces[2], mac, 1);
+	eth1_ic.exists = 1; eth1_ic.carrier = 1; eth1_ic.ifindex = 1;
+	eth1_ic.state = NET_FALLBACK_SERVER; eth1_ic.ip = ip4(10, 77, 0, 1);
+	lan3_ic.exists = 1; lan3_ic.carrier = 1; lan3_ic.ifindex = 3;
+	lan3_ic.state = NET_FALLBACK_SERVER; lan3_ic.ip = ip4(192, 168, 1, 1);
+
+	size_t alen = netd_mdns_build_announce(&mctx, eth1_ic.ip, 1, 0, ann, sizeof(ann));
+
+	CHECK(alen > 12);
+	uint32_t locals[2] = { eth1_ic.ip, lan3_ic.ip };
+	int changed = 0;
+
+	/* Receiving our own eth1 IP (10.77.0.1 < 192.168.1.1) on lan3 must NOT self-conflict */
+	CHECK(netd_mdns_handle_iface_query_ex(&mctx, &lan3_ic, locals, 2, ann, alen, 0,
+					      resp, sizeof(resp), &changed) == 0);
+	CHECK(mctx.leader.conflict_suffix == 0 && changed == 0);
+
+	/* Real external lower IP DOES conflict and bumps suffix once */
+	alen = netd_mdns_build_announce(&mctx, ip4(10, 0, 0, 5), 1, 0, ann, sizeof(ann));
+	CHECK(netd_mdns_handle_iface_query_ex(&mctx, &lan3_ic, locals, 2, ann, alen, 0,
+					      resp, sizeof(resp), &changed) == 0);
+	CHECK(mctx.leader.conflict_suffix == 2 && changed == 1);
+
+	printf("  [PASS] Batch 5 netd regressions (DHCPNAK/yiaddr/chaddr/frag/mDNS/conf)\n");
+}
+
 int main(void)
 {
 	test_config_parsing();
@@ -872,6 +1009,7 @@ int main(void)
 	test_dhcp_and_arp_wire();
 	test_mdns_llmnr_netbios();
 	test_t2_17_port_roles_bridge_and_mdns_silence();
+	test_batch5_regressions();
 	printf("ALL netd_check C tests passed!\n");
 	return 0;
 }

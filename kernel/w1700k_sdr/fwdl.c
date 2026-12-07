@@ -525,3 +525,8 @@ void sdr_fwdl_stream_end(struct sdr_fwdl *loader)
 {
 	mutex_unlock(&loader->lock);
 }
+
+bool sdr_fwdl_tx_ready(const struct sdr_fwdl *loader)
+{
+	return loader && (loader->started & BIT(SDR_FWDL_RAM_WM)) && !loader->spent;
+}

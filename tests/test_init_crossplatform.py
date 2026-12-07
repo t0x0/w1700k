@@ -365,6 +365,35 @@ class ProvisionCrossPlatformTest(unittest.TestCase):
             self.assertEqual(provision._container_user_args('podman'), ['--userns=keep-id', '--user', '1001:1001'])
             self.assertEqual(provision._container_user_args('docker'), ['--user', '1001:1001'])
 
+    def test_unit_configs_cover_all_overlay_service_configs(self):
+        overlay_confs = {
+            p.name for p in (ROOT / 'platform/rootfs/overlay/etc/w1700k').glob('*.conf')
+            if p.name != 'storage.conf'
+        }
+        self.assertEqual(set(provision.UNIT_CONFIGS), overlay_confs)
+
+    def test_truncated_or_malformed_keys_raise_provision_error(self):
+        with self.assertRaises(provision.ProvisionError):
+            provision.host_public_key(b'')
+        with self.assertRaises(provision.ProvisionError):
+            provision.host_public_key(b'\x00\x00\x00\x20short')
+        with self.assertRaises(provision.ProvisionError):
+            provision.dropbear_from_openssh(
+                '-----BEGIN OPENSSH PRIVATE KEY-----\n'
+                '!!!not-base64!!!\n'
+                '-----END OPENSSH PRIVATE KEY-----\n'
+            )
+        import base64
+        truncated = base64.b64encode(b'openssh-key-v1\0\x00\x00\x00\x04no').decode()
+        with self.assertRaises(provision.ProvisionError):
+            provision.dropbear_from_openssh(
+                f'-----BEGIN OPENSSH PRIVATE KEY-----\n{truncated}\n-----END OPENSSH PRIVATE KEY-----\n'
+            )
+        with self.assertRaises(provision.ProvisionError):
+            provision.fingerprint('ssh-ed25519')
+        with self.assertRaises(provision.ProvisionError):
+            provision.fingerprint('ssh-ed25519 !!!invalid!!!')
+
 
 class InstallPyCliTest(unittest.TestCase):
     def test_install_py_has_pep723_and_list_ports(self):

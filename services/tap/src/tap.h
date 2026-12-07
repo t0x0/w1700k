@@ -28,7 +28,7 @@
 #define TAP_MAX_DNS              128u
 #define TAP_MAX_JA4              128u
 
-#define TAP_MAX_CAP_FILES        64u
+#define TAP_MAX_CAP_FILES        260u
 #define TAP_FILENAME_MAX         64u
 
 #define TAP_HTTP_MAX_CLIENTS     16u

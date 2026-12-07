@@ -32,6 +32,12 @@ canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);bor
 @media(max-width:700px){.fpv-top{grid-template-columns:1fr}}
 .aoa-box{display:flex;flex-direction:column;align-items:center;justify-content:center;background:#090c10;border:1px solid var(--bd);border-radius:4px;padding:6px;height:130px}
 .spark{width:108px;height:24px;display:inline-block;vertical-align:middle;background:#090c10;border:1px solid var(--bd);border-radius:3px}
+.mesh-bar{display:none;margin:8px 12px 0;padding:8px 12px;background:#101723;border:1px solid #1e3a5f;border-radius:6px;font-size:12px}
+.mesh-bar.show{display:block}
+.mesh-bar-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.mesh-chip{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-family:monospace;background:#172554;color:#93c5fd;margin-right:6px}
+.mesh-merged{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px}
+.mesh-item{padding:3px 7px;border-radius:4px;background:#0b111a;border:1px solid #1f2937;font-size:11px;font-family:monospace;color:#cbd5e1}
 </style>
 </head>
 <body>
@@ -45,6 +51,13 @@ canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);bor
   <span id="st-cnt" class="dim">drones: 0 · pkts: 0</span>
   <span id="st-gps" class="dim">GPS: off</span>
 </header>
+<section id="meshClusterBar" class="mesh-bar" aria-label="Mesh Cluster">
+  <div class="mesh-bar-hd">
+    <div id="meshClusterSlices"></div>
+    <div id="meshClusterStats" class="dim" style="font-family:monospace;font-size:11px"></div>
+  </div>
+  <div id="meshClusterMerged" class="mesh-merged"></div>
+</section>
 <main>
   <section class="card">
     <h2>Controls &amp; Passive RF Link Classification</h2>
@@ -540,6 +553,71 @@ es.onmessage = ev => {
     while(tb.rows.length > 200) tb.deleteRow(tb.rows.length - 1);
   }catch(_){}
 };
+(function(){
+  const bar = document.getElementById('meshClusterBar');
+  const slicesEl = document.getElementById('meshClusterSlices');
+  const statsEl = document.getElementById('meshClusterStats');
+  const mergedEl = document.getElementById('meshClusterMerged');
+  const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+  const HUB_BASE = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? '../../../../' : (location.pathname.indexOf('/svc/') >= 0 ? '../../' : './');
+  async function pollMesh(){
+    try {
+      const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
+      if (!sr.ok) { bar.classList.remove('show'); return; }
+      const st = await sr.json();
+      if (Number(st?.cluster_size || 1) < 2) { bar.classList.remove('show'); return; }
+      bar.classList.add('show');
+      slicesEl.textContent = '';
+      const lbl = document.createElement('span');
+      lbl.style.fontWeight = '700'; lbl.style.color = '#38bdf8'; lbl.style.marginRight = '8px';
+      lbl.textContent = 'MESH DRONEID';
+      slicesEl.appendChild(lbl);
+      const parts = (st.partitions || []).filter(p => p.role === 'droneid');
+      for (const p of parts) {
+        const ch = document.createElement('span');
+        ch.className = 'mesh-chip';
+        ch.textContent = `${p.node_id}: ${p.label || p.band_mode}`;
+        slicesEl.appendChild(ch);
+      }
+      const byId = new Map();
+      const upsert = (key, nodeId, label, freq, rssi) => {
+        if (!key) return;
+        const prev = byId.get(key);
+        if (!prev || Number(rssi) > prev.rssi) byId.set(key, {key, nodeId, label, freq, rssi: Number(rssi)});
+      };
+      const selfId = st.self?.node_id || 'local';
+      try {
+        const lr = await fetch('./api/status', {cache:'no-store'});
+        if (lr.ok) {
+          const ld = await lr.json();
+          for (const d of (ld.drones || [])) upsert(d.serial || d.uas_id || d.id, selfId, d.product || d.model || 'DJI', d.freq_mhz || '', d.rssi_dbm ?? d.rssi_dbfs ?? -100);
+        }
+      } catch(_){}
+      const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
+      await Promise.all(peers.map(async p => {
+        try {
+          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/droneid/api/status', {cache:'no-store'});
+          if (!r.ok) return;
+          const pd = await r.json();
+          for (const d of (pd.drones || [])) upsert(d.serial || d.uas_id || d.id, p.node_id, d.product || d.model || 'DJI', d.freq_mhz || '', d.rssi_dbm ?? d.rssi_dbfs ?? -100);
+        } catch(_){}
+      }));
+      statsEl.textContent = `${byId.size} merged drone(s) across ${st.cluster_size} units`;
+      mergedEl.textContent = '';
+      for (const item of Array.from(byId.values()).slice(0, 12)) {
+        const el = document.createElement('span');
+        el.className = 'mesh-item';
+        const b = document.createElement('span');
+        b.className = 'mesh-chip'; b.textContent = item.nodeId;
+        el.appendChild(b);
+        el.appendChild(document.createTextNode(`${item.key} ${item.label} ${item.freq ? item.freq + ' MHz ' : ''}${item.rssi} dBm`));
+        mergedEl.appendChild(el);
+      }
+    } catch(_){ bar.classList.remove('show'); }
+  }
+  pollMesh();
+  setInterval(pollMesh, 2500);
+})();
 </script>
 </body>
 </html>

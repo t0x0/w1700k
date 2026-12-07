@@ -18,8 +18,10 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -239,6 +241,47 @@ static void drain_hw_ring(struct sw_engine *e, int fd, uint32_t *rd_idx, uint32_
 	}
 }
 
+/*
+ * Check /tmp/w1700k-state.json (or $W1700K_STATE / explicit path) for the active radio session.
+ * Real w1700k-sniffd / w1700k-sdrd / host controller state files are ~850-1200 B with "session"
+ * near the end, so read up to 4096 B and fail closed (-1) on truncation.
+ * Returns:
+ *   1 if "session":"sniffer" (safe to share Band-0 WF4 RDD ring alongside w1700k-sniffd)
+ *   0 if no state file or no active session
+ *  -1 if another radio service owns /dev/w1700k-sdr or state file was truncated/unparseable
+ */
+int sw_dfs_radio_session_state(const char *state_path)
+{
+	const char *path = state_path;
+
+	if (!path || !path[0])
+		path = getenv("W1700K_STATE");
+	if (!path || !path[0])
+		path = "/tmp/w1700k-state.json";
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	int hit_eof = feof(f);
+
+	fclose(f);
+	if (!hit_eof)
+		return -1; /* Truncated read: fail closed so we never open SDR or clobber RDD regs */
+	buf[n] = '\0';
+	char sess[32] = "";
+
+	if (!sw_json_get_str(buf, "session", sess, sizeof(sess)) || !sess[0])
+		return 0;
+	return strcmp(sess, "sniffer") == 0 ? 1 : -1;
+}
+
+static int radio_session_state(void)
+{
+	return sw_dfs_radio_session_state(NULL);
+}
+
 static void *dfs_thread_main(void *arg)
 {
 	struct sw_dfs_thread *dt = arg;
@@ -250,6 +293,23 @@ static void *dfs_thread_main(void *arg)
 	atomic_store(&e->dfs_rssi_dbm, -128);
 
 	while (!atomic_load(dt->stopping)) {
+		struct stat st;
+
+		if (stat(dt->dev, &st) != 0) {
+			atomic_store(&e->dfs_connected, 0);
+			sleep_ms_cancel(DFS_RETRY_MS, dt->stopping);
+			continue;
+		}
+		int is_hw_dev = S_ISCHR(st.st_mode) && (strcmp(dt->dev, "/dev/w1700k-sdr") == 0 ||
+							strstr(dt->dev, "w1700k-sdr") != NULL);
+
+		if (is_hw_dev && radio_session_state() != 1) {
+			/* Never hold /dev/w1700k-sdr open when w1700k-sniffer is not the active owner. */
+			atomic_store(&e->dfs_connected, 0);
+			sleep_ms_cancel(250u, dt->stopping);
+			continue;
+		}
+
 		int fd = open(dt->dev, O_RDWR | O_CLOEXEC | O_NONBLOCK);
 
 		if (fd < 0) {
@@ -276,11 +336,24 @@ static void *dfs_thread_main(void *arg)
 			sleep_ms_cancel(DFS_RETRY_MS, dt->stopping);
 			continue;
 		}
+		/* Re-verify sniffer ownership for any SDR ioctl-capable device before arming WF4 RDD. */
+		if (radio_session_state() != 1) {
+			atomic_store(&e->dfs_connected, 0);
+			close(fd);
+			sleep_ms_cancel(250u, dt->stopping);
+			continue;
+		}
 
 		int armed = 0;
 		uint32_t rd_idx = 0;
+		int sess = 1;
 
 		while (!atomic_load(dt->stopping)) {
+			sess = radio_session_state();
+			if (sess != 1) {
+				atomic_store(&e->dfs_connected, 0);
+				break;
+			}
 			rc = sdr_ctl_rw(fd, NULL, NULL, 0, MT7996_PROBE_RDD_BASE, hdr, MT7996_PROBE_RDD_HDR_WORDS);
 			if (rc != 0) {
 				atomic_store(&e->dfs_connected, 0);
@@ -351,8 +424,8 @@ static void *dfs_thread_main(void *arg)
 			sleep_ms_cancel(DFS_POLL_MS, dt->stopping);
 		}
 
-		/* Cleanly disarm WF4 on daemon shutdown so Die 0 k=4 powers down. */
-		if (armed && atomic_load(dt->stopping)) {
+		/* Cleanly disarm WF4 when stopping or sniffer exited cleanly (never touch RDD regs if another daemon took over). */
+		if (armed && sess >= 0) {
 			uint32_t wa[1] = { MT7996_PROBE_RDD_ENABLE };
 			uint32_t wv[1] = { 0u };
 
@@ -360,7 +433,7 @@ static void *dfs_thread_main(void *arg)
 		}
 		close(fd);
 		if (!atomic_load(dt->stopping))
-			sleep_ms_cancel(DFS_RETRY_MS, dt->stopping);
+			sleep_ms_cancel(sess != 1 ? 250u : DFS_RETRY_MS, dt->stopping);
 	}
 
 	atomic_store(&e->dfs_connected, 0);

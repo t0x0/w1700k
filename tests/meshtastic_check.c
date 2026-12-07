@@ -541,6 +541,22 @@ static void test_all_presets_end_to_end(void)
 		assert(strstr(jbuf, "\"ALFA\"") != NULL);
 		assert(strstr(jbuf, "Hello 2.4G Meshtastic!") != NULL);
 		assert(strstr(jbuf, "Private AES256 channel!") != NULL);
+		assert(strstr(jbuf, "\"preset\":\"LONG_MODERATE\"") != NULL);
+
+		/* Verify AUTO preset parsing, naming, state JSON, and safe guard on mesh_rx_demod */
+		enum mesh_preset_id parsed = MESH_PRESET_LONG_FAST;
+
+		assert(mesh_preset_from_name("AUTO", &parsed) == 0);
+		assert(parsed == MESH_PRESET_AUTO);
+		assert(!strcmp(mesh_preset_name(MESH_PRESET_AUTO), "AUTO"));
+		assert(mesh_rx_demod(rx, MESH_PRESET_AUTO, iq, n, &pkt, 1) == 0);
+		mesh_state_set_preset(st, MESH_PRESET_AUTO);
+		assert(mesh_state_get_preset(st) == MESH_PRESET_AUTO);
+		mesh_state_json(st, "meshtastic", jbuf, sizeof(jbuf));
+		assert(strstr(jbuf, "\"preset\":\"AUTO\"") != NULL);
+		/* Concrete preset tags on nodes/messages must remain concrete (not "AUTO"). */
+		assert(strstr(jbuf, "\"preset\":\"LONG_MODERATE\"") != NULL);
+		assert(strstr(jbuf, "\"preset\":\"SHORT_FAST\"") != NULL);
 
 		/* Small buffer rollback test -> valid closed JSON with truncated:true */
 		char tiny[360];

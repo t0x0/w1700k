@@ -137,6 +137,9 @@ static void give(struct gps *g)
 	if ((g->have_rmc && !g->rmc_valid) || (g->have_gga && (g->quality < 1 || g->quality > 5)) ||
 	    (g->gsa_for > 0 && g->gsa_dims < 2)) {
 		g->stats.searching = 1;
+		g->gst_tod_ms = -1;
+		g->eph_m = -1;
+		g->epv_m = -1;
 		return;
 	}
 	g->stats.searching = 0;
@@ -260,18 +263,35 @@ static void sentence(struct gps *g, const char *line)
 	}
 	case MINMEA_SENTENCE_GST: {
 		struct minmea_sentence_gst gst;
+		float lat_e, lon_e, alt_e;
 		int tod;
 
 		if (!minmea_parse_gst(&gst, line) || (tod = time_of_day(&gst.time)) < 0)
 			break;
 		if (!gst.latitude_error_deviation.scale || !gst.longitude_error_deviation.scale) {
 			g->gst_tod_ms = -1;
+			g->eph_m = -1;
+			g->epv_m = -1;
+			break;
+		}
+		lat_e = minmea_tofloat(&gst.latitude_error_deviation);
+		lon_e = minmea_tofloat(&gst.longitude_error_deviation);
+		/* AG3352Q emits 99999.0 sentinels when unlocked; reject sentinels/negatives/non-finite. */
+		if (!isfinite(lat_e) || !isfinite(lon_e) ||
+		    lat_e < 0.0f || lon_e < 0.0f || lat_e >= 9999.0f || lon_e >= 9999.0f) {
+			g->gst_tod_ms = -1;
+			g->eph_m = -1;
+			g->epv_m = -1;
 			break;
 		}
 		g->gst_tod_ms = tod;
-		g->eph_m = hypotf(minmea_tofloat(&gst.latitude_error_deviation),
-				  minmea_tofloat(&gst.longitude_error_deviation));
-		g->epv_m = gst.altitude_error_deviation.scale ? minmea_tofloat(&gst.altitude_error_deviation) : -1;
+		g->eph_m = hypotf(lat_e, lon_e);
+		if (gst.altitude_error_deviation.scale) {
+			alt_e = minmea_tofloat(&gst.altitude_error_deviation);
+			g->epv_m = (isfinite(alt_e) && alt_e >= 0.0f && alt_e < 9999.0f) ? alt_e : -1.0f;
+		} else {
+			g->epv_m = -1.0f;
+		}
 		break;
 	}
 	case MINMEA_SENTENCE_GSV: {
@@ -451,7 +471,9 @@ int gps_open(const char *path, long baud)
 		goto fail;
 	}
 	if (flock(fd, LOCK_EX | LOCK_NB)) {
-		if (errno == EWOULDBLOCK && strcmp(path, "/dev/ttyS2") == 0) {
+		int flock_err = errno;
+
+		if (flock_err == EWOULDBLOCK && strcmp(path, "/dev/ttyS2") == 0) {
 			int mirror = gps_open_local_mirror();
 
 			if (mirror >= 0) {
@@ -459,7 +481,7 @@ int gps_open(const char *path, long baud)
 				return mirror;
 			}
 		}
-		err = errno == EWOULDBLOCK ? EBUSY : errno;
+		err = flock_err == EWOULDBLOCK ? EBUSY : flock_err;
 		goto fail;
 	}
 	if (!isatty(fd))

@@ -392,11 +392,24 @@ static size_t dns_put_rr_txt(uint8_t *buf, size_t pos, size_t cap,
 	return pos + 10 + rlen;
 }
 
+static int ip_in_list(uint32_t ip, const uint32_t *list, size_t n)
+{
+	if (!list)
+		return 0;
+	for (size_t i = 0; i < n; i++) {
+		if (list[i] == ip)
+			return 1;
+	}
+	return 0;
+}
+
 /*
  * Check incoming mDNS response (QR=1) for floating hostname conflict when standalone.
  */
 static void check_mdns_conflict(struct netd_mdns_ctx *ctx, const uint8_t *pkt,
-				size_t len, uint32_t iface_ip)
+				size_t len, uint32_t iface_ip,
+				const uint32_t *local_ips, size_t n_local_ips,
+				int *conflict_changed)
 {
 	if (ctx->leader.mesh_active || !ctx->leader.is_leader || iface_ip == 0)
 		return;
@@ -433,11 +446,22 @@ static void check_mdns_conflict(struct netd_mdns_ctx *ctx, const uint8_t *pkt,
 		if (rtype == DNS_TYPE_A && rdlen == 4 && ttl > 0 && ci_eq(qname, ffqdn)) {
 			uint32_t other_ip = get_be32(pkt + off);
 
-			if (other_ip != 0 && other_ip != iface_ip) {
-				/* Unpaired conflict: RFC 6762 tie-break -> rename to w1700k-2.local */
+			if (other_ip != 0 && other_ip != iface_ip &&
+			    !ip_in_list(other_ip, local_ips, n_local_ips)) {
+				/* Unpaired conflict: RFC 6762 tie-break -> rename to w1700k-2.local
+				 * Bump at most once per packet and cap at 999. */
 				if (other_ip < iface_ip) {
-					ctx->leader.conflict_suffix =
-						ctx->leader.conflict_suffix < 2 ? 2 : ctx->leader.conflict_suffix + 1;
+					int next_s = ctx->leader.conflict_suffix < 2
+						     ? 2 : ctx->leader.conflict_suffix + 1;
+
+					if (next_s > 999)
+						next_s = 999;
+					if (next_s != ctx->leader.conflict_suffix) {
+						ctx->leader.conflict_suffix = next_s;
+						if (conflict_changed)
+							*conflict_changed = 1;
+					}
+					return;
 				}
 			}
 		}
@@ -445,11 +469,16 @@ static void check_mdns_conflict(struct netd_mdns_ctx *ctx, const uint8_t *pkt,
 	}
 }
 
-size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
-			      const uint8_t *pkt, size_t len,
-			      uint32_t iface_ip, int is_llmnr,
-			      uint8_t *resp, size_t resp_cap)
+static size_t mdns_handle_query_impl(struct netd_mdns_ctx *ctx,
+				     const uint8_t *pkt, size_t len,
+				     uint32_t iface_ip,
+				     const uint32_t *local_ips, size_t n_local_ips,
+				     int is_llmnr,
+				     uint8_t *resp, size_t resp_cap,
+				     int *conflict_changed)
 {
+	if (conflict_changed)
+		*conflict_changed = 0;
 	if (!ctx || !pkt || !resp || len < 12 || resp_cap < 64 || iface_ip == 0)
 		return 0;
 
@@ -460,7 +489,8 @@ size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
 	/* QR bit = 1 means response */
 	if (flags & 0x8000u) {
 		if (!is_llmnr)
-			check_mdns_conflict(ctx, pkt, len, iface_ip);
+			check_mdns_conflict(ctx, pkt, len, iface_ip,
+					    local_ips, n_local_ips, conflict_changed);
 		return 0;
 	}
 	/* Opcode must be standard query (0) */
@@ -510,8 +540,9 @@ size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
 		}
 
 		size_t qsec_len = (next + 4) - 12;
+		size_t need = 12u + qsec_len + strlen(ans_name) + 18u;
 
-		if (12 + qsec_len + 32 > resp_cap)
+		if (need > resp_cap)
 			return 0;
 		memset(resp, 0, 12);
 		put_be16(resp + 0, id);
@@ -522,7 +553,7 @@ size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
 		size_t pos = dns_put_rr_a(resp, 12 + qsec_len, resp_cap,
 					  ans_name, DNS_CLASS_IN, ttl, iface_ip);
 
-		return pos;
+		return pos > 12 + qsec_len ? pos : 0;
 	}
 
 	/* RFC 6762 mDNS: build response with all matching answers */
@@ -710,6 +741,15 @@ size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
 	return pos;
 }
 
+size_t netd_mdns_handle_query(struct netd_mdns_ctx *ctx,
+			      const uint8_t *pkt, size_t len,
+			      uint32_t iface_ip, int is_llmnr,
+			      uint8_t *resp, size_t resp_cap)
+{
+	return mdns_handle_query_impl(ctx, pkt, len, iface_ip, NULL, 0,
+				      is_llmnr, resp, resp_cap, NULL);
+}
+
 /*
  * Build unsolicited gratuitous Cache-Flush announcement (goodbye=0) or Goodbye TTL=0 (goodbye=1).
  */
@@ -893,9 +933,24 @@ size_t netd_mdns_handle_iface_query(struct netd_mdns_ctx *ctx,
 				    int is_llmnr,
 				    uint8_t *resp, size_t resp_cap)
 {
+	return netd_mdns_handle_iface_query_ex(ctx, ic, NULL, 0, pkt, len,
+					       is_llmnr, resp, resp_cap, NULL);
+}
+
+size_t netd_mdns_handle_iface_query_ex(struct netd_mdns_ctx *ctx,
+				       const struct netd_iface *ic,
+				       const uint32_t *local_ips, size_t n_local_ips,
+				       const uint8_t *pkt, size_t len,
+				       int is_llmnr,
+				       uint8_t *resp, size_t resp_cap,
+				       int *conflict_changed)
+{
+	if (conflict_changed)
+		*conflict_changed = 0;
 	if (!netd_mdns_iface_allowed(ic))
 		return 0;
-	return netd_mdns_handle_query(ctx, pkt, len, ic->ip, is_llmnr, resp, resp_cap);
+	return mdns_handle_query_impl(ctx, pkt, len, ic->ip, local_ips, n_local_ips,
+				      is_llmnr, resp, resp_cap, conflict_changed);
 }
 
 size_t netd_mdns_build_iface_announce(const struct netd_mdns_ctx *ctx,

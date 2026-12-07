@@ -155,6 +155,10 @@ def _aes128_decrypt_block(block: bytes, round_keys: tuple[tuple[int, ...], ...])
 
 def _cbc_pure_python(data: bytes, encrypt: bool, key: bytes = _ZERO_BYTES, iv: bytes = _ZERO_BYTES) -> bytes:
     """Pure-Python FIPS-197 AES-128-CBC without padding."""
+    if len(key) != 16:
+        raise ValueError(f'AES-128 key must be 16 bytes, got {len(key)}')
+    if len(iv) != 16:
+        raise ValueError(f'AES-128 IV must be 16 bytes, got {len(iv)}')
     if len(data) % 16:
         raise ValueError(f'{len(data)} bytes is not a whole number of AES blocks')
     if not data:

@@ -358,6 +358,42 @@ class SigWatchTest(unittest.TestCase):
             'kind': 'oui', 'value': 'de:ad:00',
         }))
         self.assertEqual(code, 200, resp)
+        # Rule whose name contains "allow" and embedded "action":"del_rule" must NOT hijack action or allowlist
+        code, resp = self._http(http_port, 'POST', '/api/rules', json.dumps({
+            'name': 'allow "action":"del_rule"', 'category': 'WATCHLIST', 'tier': 'HIGH', 'weight': 4,
+            'kind': 'ssid_sub', 'value': 'allow-probe',
+        }))
+        self.assertEqual(code, 200, resp)
+        code, resp = self._http(http_port, 'POST', '/api/rules', json.dumps({
+            'name': 'Second Auto ID', 'kind': 'ssid_sub', 'value': 'auto-id-2',
+        }))
+        self.assertEqual(code, 200, resp)
+        code, rraw = self._http(http_port, 'GET', '/api/rules')
+        auto_ids = [r['id'] for r in json.loads(rraw)['rules'] if r['custom'] and r['id'].startswith('usr-') and r['id'] != 'usr-test']
+        self.assertEqual(len(auto_ids), 2)
+        self.assertEqual(len(set(auto_ids)), 2)
+        # Delete second auto-ID rule and add another: must allocate a fresh unique ID (never duplicate!)
+        code, _ = self._http(http_port, 'POST', '/api/rules', json.dumps({'action': 'del_rule', 'id': auto_ids[1]}))
+        self.assertEqual(code, 200)
+        code, _ = self._http(http_port, 'POST', '/api/rules', json.dumps({
+            'name': 'Third Auto ID', 'kind': 'ssid_sub', 'value': 'auto-id-3',
+        }))
+        self.assertEqual(code, 200)
+        code, rraw2 = self._http(http_port, 'GET', '/api/rules')
+        auto_ids2 = [r['id'] for r in json.loads(rraw2)['rules'] if r['custom'] and r['id'].startswith('usr-') and r['id'] != 'usr-test']
+        self.assertEqual(len(auto_ids2), 2)
+        self.assertEqual(len(set(auto_ids2)), 2, f'duplicate custom rule IDs generated: {auto_ids2}')
+
+        # Unknown action & invalid hex trailing garbage rejected with 400; prefix route rejected with 404; OPTIONS 204
+        code, _ = self._http(http_port, 'POST', '/api/rules', json.dumps({'action': 'bogus', 'kind': 'ssid_sub', 'value': 'x'}))
+        self.assertEqual(code, 400)
+        code, _ = self._http(http_port, 'POST', '/api/rules', json.dumps({'kind': 'ble_uuid16', 'value': '1234xyz'}))
+        self.assertEqual(code, 400)
+        code, _ = self._http(http_port, 'GET', '/api/sightings_bogus')
+        self.assertEqual(code, 404)
+        code, _ = self._http(http_port, 'OPTIONS', '/api/status')
+        self.assertEqual(code, 204)
+
         code, resp = self._http(http_port, 'POST', '/api/rules', json.dumps({
             'action': 'add_allow', 'value': 'b4:1e:52:01:02:03', 'note': 'Known test',
         }))
@@ -372,6 +408,44 @@ class SigWatchTest(unittest.TestCase):
         self.assertEqual(code, 200)
         code, st_after = self._http(http_port, 'GET', '/api/status')
         self.assertEqual(json.loads(st_after)['threat_score'], 0)
+
+        # Reload rules_file in a fresh sigwatchd instance: rule containing "allow" must stay a rule, not allowlist!
+        http_port2 = self._free_port()
+        proc2 = subprocess.Popen(
+            [
+                str(SIGWATCH_BIN),
+                '--listen', '127.0.0.1', '--port', str(http_port2),
+                '--no-wifi', '--no-ble', '--no-dfs',
+                '--rules', str(rules_file),
+                '--status', str(Path(td.name) / 'status2.json'),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            r2 = None
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                try:
+                    c2, raw2 = self._http(http_port2, 'GET', '/api/rules')
+                    if c2 == 200:
+                        r2 = json.loads(raw2)
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            self.assertIsNotNone(r2)
+            rule_vals = {r['value'] for r in r2['rules'] if r['custom']}
+            allow_vals = {a['value'] for a in r2['allowlist']}
+            self.assertIn('de:ad:00', rule_vals)
+            self.assertIn('allow-probe', rule_vals)
+            self.assertIn('auto-id-3', rule_vals)
+            self.assertIn('b4:1e:52:01:02:03', allow_vals)
+            self.assertNotIn('allow-probe', allow_vals)
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=3)
+            proc2.stdout.close()
+            proc2.stderr.close()
 
     def test_ble_normal_apple_devices_do_not_false_trigger_spam(self):
         http_port = self._free_port()
@@ -569,6 +643,56 @@ class SigWatchTest(unittest.TestCase):
         self.assertEqual(clr['pulses'], 0)
         self.assertEqual(clr['radar_events'], 0)
         self.assertEqual(clr['events'], [])
+
+    def test_dfs_radio_session_state_handles_full_length_state_json(self):
+        """Real ~900-1200 B w1700k-state.json files place 'session' past byte 750;
+        verify sw_dfs_radio_session_state() reads full files and fails closed on >4095 B truncation."""
+        import shutil
+        if not shutil.which('gcc'):
+            self.skipTest('gcc not available')
+        sig_src = ROOT / 'services' / 'sigwatch' / 'src'
+        harness = r"""
+#include <assert.h>
+#include <stdio.h>
+#include "sigwatch.h"
+int main(int argc, char **argv) {
+    assert(argc == 5);
+    assert(sw_dfs_radio_session_state(argv[1]) == 1);   /* ~950 B sniffer */
+    assert(sw_dfs_radio_session_state(argv[2]) == -1);  /* ~950 B sdr */
+    assert(sw_dfs_radio_session_state(argv[3]) == -1);  /* >4096 B truncated -> fail closed */
+    assert(sw_dfs_radio_session_state(argv[4]) == 0);   /* missing file -> idle */
+    printf("DFS_SESSION_STATE_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            pad_bands = {str(b): {'freq_hz': 2442000000 + b * 1000, 'rate_msps': 160,
+                                  'notes': 'x' * 180} for b in range(3)}
+            f_snif = td / 'sniffer.json'
+            f_sdr = td / 'sdr.json'
+            f_big = td / 'big.json'
+            f_miss = td / 'missing.json'
+            s_snif = json.dumps({'bands': pad_bands, 'rf': {'locked': [True, True, True]}, 'session': 'sniffer'})
+            s_sdr = json.dumps({'bands': pad_bands, 'rf': {'locked': [True, True, True]}, 'session': 'sdr'})
+            self.assertGreater(len(s_snif), 750)
+            f_snif.write_text(s_snif + '\n', encoding='utf-8')
+            f_sdr.write_text(s_sdr + '\n', encoding='utf-8')
+            f_big.write_text('{"pad":"' + ('a' * 5000) + '","session":"sniffer"}\n', encoding='utf-8')
+            src = td / 'chk.c'
+            exe = td / 'chk'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run([
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ROOT / "include"}', f'-I{ROOT / "include/uapi"}', f'-I{sig_src}',
+                str(src), str(sig_src / 'dfs_ingest.c'), str(sig_src / 'engine.c'),
+                str(sig_src / 'audit.c'), str(sig_src / 'airspace.c'), str(sig_src / 'ble_sensors.c'),
+                '-lpthread', '-lm', '-o', str(exe),
+            ], check=True)
+            res = subprocess.run([str(exe), str(f_snif), str(f_sdr), str(f_big), str(f_miss)],
+                                 capture_output=True, text=True, check=True, timeout=15)
+            self.assertIn('DFS_SESSION_STATE_OK', res.stdout)
 
 
 if __name__ == '__main__':

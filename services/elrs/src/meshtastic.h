@@ -28,7 +28,8 @@ enum mesh_preset_id {
 	MESH_PRESET_SHORT_TURBO = 2,
 	MESH_PRESET_LONG_MODERATE = 3,
 	MESH_PRESET_MEDIUM_FAST = 4,
-	MESH_PRESET_COUNT = 5,
+	MESH_PRESET_COUNT = 5,		/* concrete PHY presets in mesh_presets[] */
+	MESH_PRESET_AUTO = 5,		/* multi-preset automatic demodulation (default) */
 };
 
 struct mesh_preset_spec {

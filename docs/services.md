@@ -43,7 +43,7 @@ To eliminate cross-service coupling, every shared C module and vendored library 
 
 ### Radio Ownership & Mutual Exclusion
 
-Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
+Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `ddc`, `fpv`, `auracast`, `ism`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
 
 - **`w1700k-hubd`**, **`w1700k-netd`**, and **`w1700k-meshd`** never open `/dev/w1700k-sdr` and stay running permanently. All service wrappers default blank `*_LISTEN` settings to `0.0.0.0` (wildcard bind, still honoring explicit operator overrides) so every SPA and stream stays reachable on both DHCP LAN leases and direct-attached fallback IPs (`10.77.0.1`, `192.168.1.1`). Local companions (`w1700k-sigwatch`, `w1700k-esb-video` TCP fallback) connect via `127.0.0.1`, while `w1700k-sdr` resolves the live IPv4 of `EXPORT_IF` from `/run/w1700k-net/<iface>.env`.
 - Starting any radio service via the Control Hub or `w1700k-<svc> start` stops the other radio services before taking `/dev/w1700k-sdr` and writes its ownership record to `/tmp/w1700k-state.json`.
@@ -187,7 +187,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 ## 4. Counter-Surveillance — SigWatch (`services/sigwatch/`)
 
-`w1700k-sigwatchd` is a lightweight companion service (`SIGWATCH_ENABLE=0` at boot, toggled from the Control Hub or `w1700k-sigwatch start`) that fuses live tri-band 802.11 management frames from `w1700k-sniffd` (`TCP :57012`, including embedded PPI/Kismet GPS coordinates), strictly passive BLE advertisement scanning on the onboard **EFR32MG21** (`/dev/ttyS1`, Silicon Labs BGAPI at 115200 baud, zero `SCAN_REQ` / zero RF transmit), and **Band-0 WF4 background DFS / RDD radar pulse monitoring** (Die 0 MT7976GN `k=4` independent TTG PLL -> `CONN_AFE0` 5th ADC -> Band-0 `BGRX`/`RDD1` -> PHY AHB bridge -> SYSRAM `0x0041F400` -> lock-free WM patch-SRAM ring at `0x0090EC00`, polled via `W1700K_SDR_CTL` without disturbing Band 0 ICAP0 streaming or Band 1/2 MAC monitoring). It serves a live counter-surveillance SPA on `http://10.77.0.1:57018/`.
+`w1700k-sigwatchd` is a lightweight companion service (`SIGWATCH_ENABLE=0` at boot, toggled from the Control Hub or `w1700k-sigwatch start`) that fuses live tri-band 802.11 management frames from `w1700k-sniffd` (`TCP :57012`, including embedded PPI/Kismet GPS coordinates), strictly passive BLE advertisement scanning on the onboard **EFR32MG21** (`/dev/ttyS1`, Silicon Labs BGAPI at 115200 baud, zero `SCAN_REQ` / zero RF transmit), and **Band-0 WF4 background DFS / RDD radar pulse monitoring** (Die 0 MT7976GN `k=4` independent TTG PLL -> `CONN_AFE0` 5th ADC -> Band-0 `BGRX`/`RDD1` -> PHY AHB bridge -> SYSRAM `0x0041F400` -> lock-free WM patch-SRAM ring at `0x0090b580`, gated strictly on `"session":"sniffer"` in `/tmp/w1700k-state.json` and polled via `W1700K_SDR_CTL` without disturbing Band 0 ICAP0 streaming or Band 1/2 MAC monitoring). It serves a live counter-surveillance SPA on `http://10.77.0.1:57018/`.
 
 ### Detection Categories & Scoring
 
@@ -239,8 +239,8 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/gpsview.conf`)
 
 - `GET /` — Embedded GNSS Viewer, RTK & RF Jamming SPA.
-- `GET /api/status`, `GET /events` (SSE), `GET /api/rtcm/download[?seconds=N]`, `POST /api/control` (`mode`, `rate_ms`, `aic`, `jam_scan`, `reset_survey`, `refresh_info`).
-- Config keys (`gpsview.conf`): `GPSVIEW_ENABLE=0`, `GPSVIEW_LISTEN=""`, `GPSVIEW_PORT=57019`, `GPSVIEW_RAW_PORT=57020`, `GPSVIEW_NMEA_PORT=57021`, `GPSVIEW_DEV=/dev/ttyS2`, `GPSVIEW_BAUD=921600`, `GPSVIEW_MODE=waas`, `GPSVIEW_RATE_MS=1000`, `GPSVIEW_EXTRA=""`.
+- `GET /api/status`, `GET /api/waterfall[?band=0..2&limit=N]`, `GET /events` (SSE), `GET /api/rtcm/download[?seconds=N]`, `POST /api/control` (`mode`, `rate_ms`, `aic`, `jam_scan`, `jam_continuous`, `jam_bands`, `jam_dwell_ms`, `jam_waterfall_clear`, `rtk_set_ref`, `rtk_reset`, `reset_survey`, `refresh_info`).
+- Config keys (`gpsview.conf`): `GPSVIEW_ENABLE=0`, `GPSVIEW_LISTEN=""` (defaults to `0.0.0.0`), `GPSVIEW_PORT=57019`, `GPSVIEW_RAW_PORT=57020`, `GPSVIEW_NMEA_PORT=57021`, `GPSVIEW_DEV=/dev/ttyS2`, `GPSVIEW_BAUD=921600`, `GPSVIEW_MODE=waas`, `GPSVIEW_RATE_MS=1000`, `GPSVIEW_EXTRA=""`.
 
 ---
 
@@ -256,7 +256,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
   - **Gemini Dual-Band Offset:** Aware of `(ch + 40) % 80` simultaneous diversity channels.
 - **Blind Link Discovery & FHSS Locking (`proto.c`):** Recovers CRC-14 initial state via affine GF(2) inversion and runs a 32k/128k FHSS LCG seed search across observed hop deltas to lock active transmitters automatically, then reassembles StubbornReceiver **CRSF** and **MAVLink** telemetry frames.
 - **2.4 GHz Meshtastic LoRa Decoder (`meshtastic.{h,c}`, `T2-09`):**
-  - **Presets (`--mesh-preset`):** `LONG_FAST` (SF11 / 812.5 kHz), `SHORT_FAST` (SF7 / 812.5 kHz), `SHORT_TURBO` (SF7 / 1625 kHz), `MEDIUM_FAST` (SF9 / 812.5 kHz), and `LONG_MODERATE` (SF11 / 406.25 kHz), with automatic passband centering for off-grid `LORA_24` channels (e.g. `2406.90625 MHz`), sync word `0x2B` verification, explicit header checksum, diagonal deinterleaving, standard LoRa whitening, and LoRa CRC-16.
+  - **Presets (`--mesh-preset`):** Defaults to `AUTO` (automatic multi-preset demodulation: single wideband DDC extraction + 7-tap half-band 2:1 decimation `3.25 -> 1.625 -> 0.8125 Msps`, duration-gated trial across all 5 presets short-circuiting on first `0x2B` sync + CRC match, tagging every decoded packet/event/node with its concrete preset name). Also supports manual pinning to `LONG_FAST` (SF11 / 812.5 kHz), `SHORT_FAST` (SF7 / 812.5 kHz), `SHORT_TURBO` (SF7 / 1625 kHz), `MEDIUM_FAST` (SF9 / 812.5 kHz), or `LONG_MODERATE` (SF11 / 406.25 kHz), with automatic passband centering for off-grid `LORA_24` channels (e.g. `2406.90625 MHz`), sync word `0x2B` verification, explicit header checksum, diagonal deinterleaving, standard LoRa whitening, and LoRa CRC-16.
   - **Zero-Dep AES-128/256-CTR & Protobuf:** Expands the default public channel key `AQ==` (`d4f1bb3a20290759f0bcffabcf4e6901`) and accepts optional RAM-only base64 custom channel PSKs via `POST /api/meshtastic/psk` (never echoed in JSON or logged). Decodes `TEXT_MESSAGE_APP` (1, strict UTF-8 sanitized), `POSITION_APP` (3), `NODEINFO_APP` (4), and `TELEMETRY_APP` (67: device & environment metrics) into bounded 128-node / 128-message rings.
   - **Backpressure-Gated Modes (`--mode all|tlm|elrs|meshtastic|both`):** Defaults to `ELRS_MODE=tlm` (ELRS-only, zero Meshtastic overhead); `both` coexists ELRS + Meshtastic without shedding locked ELRS links.
 - **Modern SX1280 RC Hop-Cadence Classifier (`rc_classifier.{h,c}`, `T2-16`):** Passively analyzes non-ELRS/non-Meshtastic 2.4 GHz SX1280-band bursts (`0.42–1.85 MHz` BW across 80 ch) by hop-rate cadence (`100–500 Hz`), burst duration (`0.38–2.65 ms`), occupied bandwidth (`detect.c` interpolated `-6 dB` width), modulation hint (`FLRC`/`GFSK` vs `LoRa`), and UL/DL slot symmetry to classify **TBS Tracer 2.4G** (`250 Hz` FLRC ~`1.3 MHz`), **ImmersionRC Ghost 2.4G** (`250/500 Hz` ~`812 kHz`), **FrSky ACCESS / Twin** (`100–200 Hz` ~`500–800 kHz`), and **FlySky AFHDS 3** (`200–400 Hz` ~`800–1200 kHz` duplex). Enforces a strict fixed-grid crystal-locked OLS/PLL confirmation gate (`>= 16` hops, `>= 20` under dense ambient clutter, `>= 6` distinct channels with `>= 5` non-BLE-adv, `>= 400 ms` sustained span, per-track RSSI/duration/BW consistency, BLE Ch 37/38/39 guards, adaptive Poisson background-rate fill gating, plus simultaneous broadband-splash & adjacent-skirt filtering) for zero false positives on live ambient 2.4 GHz Wi-Fi/BLE/BT clutter, and reuses `services/common/src/aoa.c` when dual-RX phase/IQ is available.
@@ -312,7 +312,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 | Endpoint | Description |
 | --- | --- |
-| `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, live **RC Sticks & Telemetry** dual-gimbal HUD with 16-channel PWM bargraph, protocol badges (`FRSKY_D8` / `FRSKY_D16` / `FLYSKY_AFHDS2A` / `Bayang` / `SymaX` / `Hubsan` / `CX-10` / `H8`) & VBat/RSSI/LQ/Alt/GPS telemetry pills, live 2-ch AoA Polar Bearing Rose with 0° boresight calibration, confirmed device table (with bearing & coherence), live toggles (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `RC GFSK`, `Gain`, `Filter`), pipeline counters |
+| `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, live **RC Sticks & Telemetry** dual-gimbal HUD with 16-channel PWM bargraph, protocol badges (`FRSKY_D8` / `FRSKY_D16` / `FLYSKY_AFHDS2A` / `DSM2` / `DSMX` / `HOTT` / `SFHSS` / `TFHSS` / `JETI_EX` / `Bayang` / `SymaX` / `Hubsan` / `CX-10` / `H8`) & VBat/RSSI/LQ/Alt/GPS telemetry pills, live 2-ch AoA Polar Bearing Rose with 0° boresight calibration, confirmed device table (with bearing & coherence), live toggles (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `RC GFSK`, `RC DSSS`, `Gain`, `Filter`), pipeline counters |
 | `TCP@10.77.0.1:57014` & `unix:///tmp/esb.sock` | Classic PCAP stream (`DLT_USER0 = 147`) with 18-byte ESB pseudo-header (`version`, `channel`, `addr_len`, `flags`, `pid`, `rssi`, `noise`, `rate_code`, `crc`, `payload_len`, `addr[5]`, `ext9`) + payload |
 | `GET /api/status`, `GET /api/devices`, `GET /api/rc`, `POST /api/control`, `GET\|POST /api/aoa/calibrate`, `GET /events` | JSON status (including `aoa` calibration/estimate block, `rc_devices`/`rc` active micro-drone controllers, and passive `hid_audit` summary), device list, dedicated RC controller endpoint (`/api/rc`), SSE packet stream (annotated with `rc` stick/flag/VBat frames, AoA bearings, and passive `hid_unencrypted` / `mousejack_exposure` / `hid_vendor` flags), runtime toggles, and 0° boresight / antenna spacing (`d_mm`) calibration |
 
@@ -343,8 +343,8 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-source` | `10.77.0.1:57014` | Upstream PCAP ESB source (`host:port` TCP or `unix:///path`; `esb-video.conf` sets `unix:///tmp/esb.sock`) |
-| `-listen` | `:8080` | HTTP listen address (`esb-video.conf` sets `10.77.0.1:57017`) |
+| `-source` | `10.77.0.1:57014` | Upstream PCAP ESB source (`host:port` TCP or `unix:///path`; `w1700k-esb-video` defaults blank `ESB_VIDEO_SOURCE` to `/tmp/esb-mesh.sock` in mesh mode, else `unix:///tmp/esb.sock`) |
+| `-listen` | `:8080` | HTTP listen address (`w1700k-esb-video` defaults blank `ESB_VIDEO_LISTEN` to `0.0.0.0:57017`) |
 | `-status-file` | `""` | Periodic atomic JSON status file for `w1700k-hubd` |
 | `-pcap-file` | `""` | Replay a local `.pcap` capture file offline |
 | `-web-dir` | `""` | Serve SPA files from disk instead of the embedded `web/index.html` |
@@ -433,7 +433,7 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 - `GET /` — Embedded Micro-Doppler spectrogram, scrolling waterfall, motion timeline, compact 2-ch AoA bearing indicator with 0° boresight calibration, CSI / Spatial Map toggle, and detected illuminator table (with per-source bearing).
 - `GET /api/status`, `GET /events` (10 Hz SSE `event: frame`, including `aoa_valid`, `bearing_deg`, `mirror_deg`, `mirror_ambiguous`, and per-source AoA fields), `POST /api/control` (live `band` `0|1|2`, `channel`, `sense_mode` `0` Detail / `1` Range, `csi_mode` `0|1|2`, `doppler_span_hz` `5..100`, `sensitivity` `0.25..4.0`, `target_source_id`, `gain_auto`/`lna`/`lpf`, `reset`), `GET|POST /api/aoa/calibrate` (per-band 0° boresight calibration, `d_mm` spacing, and atomic `/run/w1700k-aoa/cal.json` persistence).
-- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN` (blank = `10.77.0.1`), `RADAR_PORT=57023`, `RADAR_BAND=5g` (`2g4`, `5g`, `6g`), `RADAR_CHANNEL=36`, `RADAR_MODE=detail` (`detail` or `range`), `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA`.
+- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN` (blank = `0.0.0.0`), `RADAR_PORT=57023`, `RADAR_BAND=5g` (`2g4`, `5g`, `6g`), `RADAR_CHANNEL=36`, `RADAR_MODE=detail` (`detail` or `range`), `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA`.
 
 ---
 
@@ -486,15 +486,23 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
 - **Deterministic Leader Election & Floating `w1700k.local` Failover:**
   - Elects deterministically by `(effective_priority, lowest_MAC)` across live paired peers (single-unit standalone mode elects self cleanly as epoch 1 leader with zero regressions).
   - Atomically writes `/run/w1700k-mesh/leader.state` (`role=leader|follower`, `lease_valid=1|0`, `epoch=<N>`, `alias=w1700k`) watched by `w1700k-netd` so the elected leader automatically claims `w1700k.local` / `w1700k` with 3× RFC 6762 `Cache-Flush` takeover bursts and emits 2× `TTL=0` Goodbye packets on graceful step-down (`POST /api/mesh/stepdown`).
-- **RF Role Partitioning & Automatic Same-Role Band Partitioning (`partition.{h,c}`, `T3-02`):**
+- **RF Role Partitioning & End-to-End Same-Role Band Partitioning (`partition.{h,c}`, `/usr/sbin/w1700k-mesh-slice`, `T3-02`):**
   - Leader dispatches signed `ROLE_ASSIGN` control messages (`POST /api/mesh/role` or 1-click presets `counter-uas`, `dual-watch`, `survey`, `idle` via `POST /api/mesh/partition`) so each unit runs a distinct RF service while strictly respecting single `/dev/w1700k-sdr` ownership per unit.
-  - When 2+ online paired units share a partitionable role (`esb`, `spectrum`, `sniffer`/`sigwatch`, `droneid`), the leader deterministically partitions spectrum coverage sorted by `node_id` (preserving exact legacy 1-node defaults when standalone or when auto-partition is disabled via `POST /api/mesh/partition {"enabled":false}`):
-    - **`esb`:** 1 node -> legacy `wide` (`lo=2460 MHz, filter=320 MHz`); 2 nodes -> `ism 2400–2475 MHz` (`lo=2438, filter=80`) + `oob 2465–2525 MHz` (`lo=2495, filter=80`) with 10 MHz overlap guard; 3+ nodes -> equal non-blind sub-bands with 6 MHz overlap guards and tightest `40/80/160 MHz` filter.
+  - When 2+ online paired units share a partitionable RX role (`esb`/`esb-video`, `droneid`, `fpv`, `sniffer`/`sigwatch`, `spectrum`, `elrs`, `auracast`, `ism`, `radar`), the leader deterministically partitions spectrum coverage sorted by `node_id` (preserving exact legacy 1-node defaults when standalone or when auto-partition is disabled via `POST /api/mesh/partition {"enabled":false}`):
+    - **`esb` / `esb-video`:** 1 node -> legacy `wide` (`lo=2460 MHz, filter=320 MHz`); 2 nodes -> `ism 2400–2475 MHz` (`lo=2438, filter=80, ch 0..75`) + `oob 2465–2525 MHz` (`lo=2495, filter=80, ch 65..125`) with 10 MHz overlap guard; 3+ nodes -> equal non-blind sub-bands with 6 MHz overlap guards and tightest `40/80/160 MHz` filter.
+    - **`droneid`:** 2+ nodes -> dedicated `2.4 GHz` (`band=0`) vs `5.8 GHz` (`band=1`), eliminating 4 s band-hopping blind time.
+    - **`fpv`:** 2 nodes -> `5.8 GHz low` (`5333–5695 MHz`, `lo=5510`) vs `5.8 GHz high` (`5658–5945 MHz`, `lo=5806`) with 37 MHz overlap; 3+ nodes -> equal overlapping 5.8 GHz sub-ranges.
     - **`spectrum` / `sniffer` / `sigwatch`:** 2 nodes -> continuous `2.4 GHz` (`100%`) + `5+6 GHz`; 3+ nodes -> dedicated `2.4 GHz`, `5 GHz`, `6 GHz` (or equal 5/6 GHz sub-ranges).
-    - **`droneid`:** 2+ nodes -> dedicated `2.4 GHz` (`band=0`) vs `5.8 GHz` (`band=1`).
-  - Exposed live in `GET /api/mesh/state` (`partitions[]`) and `GET /api/mesh/plan`.
-- **Leader Stream Merge/Dedup, Stitched Spectrum, RSSI Trilateration, Cue-and-Track & Thermal Failover (`federate.{h,c}`, `trilat.{h,c}`, `coord.{h,c}`):**
-  - **ESB Merge & Dedup (`GET`/`POST /api/mesh/esb`):** Deduplicates overlapping sub-band ESB packets across sibling nodes by `(addr, channel, pid, crc)` within `120 ms` keeping the strongest RSSI copy; when `esb` is partitioned across 2+ nodes, leader opens `/tmp/esb-mesh.sock` (DLT_USER0 `147` PCAP relay, auto-selected by `w1700k-esb-video`) so hopping ESB video cameras stitch seamlessly in one mosaic.
+    - **`elrs`:** 2 nodes -> `2400–2442 MHz` (`lo=2421, filter=80`) vs `2438–2483.5 MHz` (`lo=2461, filter=80`) with 4 MHz overlap.
+    - **`auracast`:** 2+ nodes -> complementary valid BLE Primary Advertising channels: Slot 0 = `ch 38` (`2426 MHz`), Slot 1 = `ch 39` (`2480 MHz`), Slot 2 = `ch 37` (`2402 MHz`) so `--freq` and `--channel` stay strictly aligned with `ble_freq_to_channel()`.
+    - **`ism`:** 2 nodes -> `2400–2444 MHz` (`lo=2422, filter=80`) vs `2438–2483.5 MHz` (`lo=2461, filter=80`) with 6 MHz overlap.
+    - **`radar`:** Supports both `dual_band` (default: Slot 0 = `5 GHz ch 36`, Slot 1 = `2.4 GHz ch 6`, Slot 2 = `6 GHz ch 37`) and `multistatic` (all units locked to the same target band/channel for dual-vantage bistatic/multistatic observation, configurable via `POST /api/mesh/radar/mode` or `POST /api/mesh/partition` with `radar_mode`).
+  - Zero-dependency POSIX helper `/usr/sbin/w1700k-mesh-slice <service>` extracts this node's own slice from `/run/w1700k-mesh/state.json` when `auto_partition=true` and `cluster_size >= 2`, wired into all 9 RX wrappers (`w1700k-{esb,droneid,fpv,sniffer,spectrum,elrs,radar,auracast,ism}`) while preserving 100% legacy standalone defaults and explicit `.conf` overrides (`*_MESH_PARTITION=0` or custom `.conf` values).
+  - Exposed live in `GET /api/mesh/state` (`partitions[]`) and `GET /api/mesh/plan[?role=<svc>]`.
+- **Leader Stream Merge/Dedup, Real-Time ESB Relay, Stitched Spectrum, Multi-Device SPA Views & Mesh Micro-Doppler Radar (`federate.{h,c}`, `trilat.{h,c}`, `coord.{h,c}`, `geoloc.{h,c}`):**
+  - **ESB Real-Time Local+Peer Relay & Dedup (`GET`/`POST /api/mesh/esb`):** When `esb` is partitioned across 2+ paired nodes, `w1700k-meshd` connects non-blocking inside `poll()` to local `/tmp/esb.sock` (`--esb-in-sock`), forwards follower frames to the elected leader over compact 100-byte authenticated `W17E` UDP datagrams (enforcing mesh trust/HMAC-SHA256 policy), ingests local + peer packets through `federate.c`'s `(addr, channel, pid, crc, payload_hash)` 120 ms overlap dedup & strongest-RSSI filter, and exposes `/tmp/esb-mesh.sock` (`0600`, DLT_USER0 `147`, ONLY while actively relaying — never an empty dead socket) so `w1700k-esb-video` receives one seamless stitched feed. Exposes live `local_rx`, `peer_rx`, `dedup_dropped`, `relayed_out`, and `per_node_counts` on `/api/mesh/esb`.
+  - **Leader SPA Multi-Device Merged Views:** When `cluster_size >= 2`, RX SPAs (`esb`, `esb-video`, `droneid`, `fpv`, `elrs`, `spectrum`, `sigwatch`) render a clean XSS-safe **Mesh Cluster** bar showing per-unit band slices and merge peer detections via Hub's `/peer/<node_id>/svc/<svc>/...` proxy (deduped by strongest RSSI with source `node_id` badges); hidden completely in standalone single-unit mode.
+  - **Multi-Device Mesh Micro-Doppler Radar (`GET`/`POST /api/mesh/radar`, `POST /api/mesh/radar/mode`):** `w1700k-meshd` reads local `/run/w1700k-radar/status.json` (`--radar-status`, gated on `active_svc == "radar"` and fresh mtime) and exchanges 104-byte authenticated/anti-replay `W17R` micro-Doppler telemetry across paired nodes (`node_id`, `band`, `channel`, `state`, `doppler_hz`, `vel_mps`, `score`, `range_m`, `bearing_deg`, `aoa_conf`, `seq`), plus 64-byte `W17M` leader->follower mode sync. Computes cross-node motion correlation within `2.5 s` (`correlated_motion`, `corroborating_nodes`, `peak_score`, `peak_vel_mps`, `bands_active`) and 2+ node multistatic AoA triangulation (`target: {lat, lon, err_m, nodes_used}` via `geoloc.c`), rendered in the **Mesh Radar** panel of `services/radar/web/index.html` with a live `Dual-Band` / `Multistatic` toggle.
   - **Federated Tracks & 2D RSSI Trilateration (`GET`/`POST /api/mesh/tracks`, SSE `GET /api/mesh/events`):** Coalesces peer `SigWatch`/`DroneID`/`ESB`/`Sniffer` detections within `500 ms` across nodes with per-node RSSI/SNR bars and strongest receiver; computes damped Gauss-Newton 2D RSSI trilateration `(lat, lon, err_m, nodes_used)` when `>= 3` positioned nodes report non-collinear geometry.
   - **Stitched Tri-Band Spectrum (`GET`/`POST /api/mesh/spectrum`):** Merges per-node `2.4 / 5 / 6 GHz` spectrum slices into one unified leader canvas in the Control Hub.
   - **Cue-and-Track (`POST /api/mesh/cue`) & Thermal/Disconnect Failover (`GET`/`POST /api/mesh/policy`):** Dispatches healthy standby follower nodes on target cues (`fpv|droneid|elrs|esb|sniffer|spectrum`, tracked in `cues[]`), and monitors peer temperature (`> 85 °C` sustained, carried in wire beacons) and disconnects to emit deterministic `failover_events[]` (`recommended` by default; opt-in `auto_failover` migration).
@@ -502,20 +510,45 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
   - **Coherent 2-Ch AoA Cross-Bearing Triangulation (`POST /api/mesh/aoa`, `GET /api/mesh/geoloc`):** Evaluates all `2^N` front/back 180° ULA mirror hypotheses across `>= 2` observing nodes in local ENU meters (rejecting near-parallel `< 8°` rays and behind-range outliers) to eliminate 2-antenna mirror ambiguity and fuse into unified `GET /api/mesh/tracks`.
   - **Stock-HW Ambient Common-Beacon `GCC-PHAT` IQ TDOA (`POST /api/mesh/tdoa`):** Pure-C11 radix-2 FFT `GCC-PHAT` with parabolic sub-sample interpolation (carrier-phase invariant, zero 1PPS/PTP hardware mod required) calibrates unknown inter-node RF ADC clock offsets from a shared stationary reference beacon IQ cutout (pre-computed lags or bounded base64 `cs16`/`cf32` up to `4096` samples in the C API; HTTP `POST /api/mesh/tdoa` enforces a `128 KiB` body cap for compact bursts or pre-computed lags), enforces correlation peak-SNR and hyperbolic RMS quality gates, and solves 2D hyperbolic TDOA across `>= 3` nodes via multi-start damped Gauss-Newton.
   - **Multi-Node RTK Base→Rover Coordination (`GET`/`POST /api/mesh/rtk`):** Designates a GPS-equipped unit as `rtk_base` (`<base_ip>:57020` RTCM3) and publishes live baseline distances (`m`) for follower `rtk_msm7` rovers.
-  - **Zero-Downtime Sequential Rolling Fleet OTA (`GET /api/mesh/ota`, `tools/fleet_ota.py`):** Orders upgrades strictly followers-first, leader-last (`leader_last: true`), staging via `tools/sandbox_deploy.py push --ip <ip> --scratch <dir> --no-reboot`, waiting for kernel `boot_id` change after reboot, verifying read-only `/dev/ubi0_3` SHA-256 + fail-closed `/usr/sbin/verify-storage` (`W1700K_STORAGE_READY`, `erase_completed=0`, `program_completed=0`) before `system-update confirm`, and aborting immediately on any failure.
+  - **Zero-Downtime Sequential Rolling Fleet OTA (`GET /api/mesh/ota`, `tools/fleet_ota.py`):** Orders upgrades strictly followers-first, leader-last (`leader_last: true`), supports per-node provisioned scratch/image paths (`--node-scratch IP_OR_ID=DIR`, `{ip}`/`{node_id}` templates, or per-node `<scratch>/<ip|node_id>` subdirectories), and enforces a **hard fail-closed pre-stage credential safety gate** across all nodes before staging node 1 (comparing each target unit's live `/.lower/root/.ssh/authorized_keys` / `/root/.ssh/authorized_keys` and `/etc/w1700k/network.conf` SHA-256 against the SquashFS image's baked-in files, aborting on any mismatch or symlink). Stages via `tools/sandbox_deploy.py push --ip <ip> --scratch <dir> --no-reboot`, waits for kernel `boot_id` change after reboot and leader cluster rejoin (`>= 1` online peer in multi-node clusters), verifies read-only `/dev/ubi0_3` SHA-256 + fail-closed `/usr/sbin/verify-storage` (`W1700K_STORAGE_READY`, `erase_completed=0`, `program_completed=0`) before `system-update confirm`, and aborts immediately on any failure.
 - **Federated Control Hub & Single-Origin Reverse Proxy (`services/hub/`):**
   - `w1700k-hubd` includes a non-blocking `poll()` reverse proxy (supporting HTTP + streaming SSE) for `/svc/<id>/*` (local SPAs on `127.0.0.1:<spa_port>`), `/api/mesh/*` (allowlisted local `w1700k-meshd` API endpoints on `127.0.0.1:57024`), and `/peer/<node_id>/*` / `/node/<node_id>/svc/<svc_id>/*` (strictly allowlisted against `paired && online` peers in `/run/w1700k-mesh/state.json`, blocking unpaired/offline targets, path traversal, and nested peer recursion for zero SSRF).
   - Follower units serve `GET /cluster` as `302 Found` to the live leader IP and render a Fleet Leader link banner; the Hub UI caches peer IPs in `sessionStorage` to guide seamless reconnection across leader failover.
 
 ---
 
-## 15. Building & Offline Replay on Host
+## 15. Declarative Package Management & Selective Service Packaging
+
+As the service suite grows, operators can choose exact subsets of optional services to stay comfortably under the **7,618,560 B** NAND rootfs UBI cap and the **5,500,000 B (~5.25 MiB)** W25N04LV automatic OTA rollback threshold without breaking existing default builds.
+
+- **Catalog (`services/manifest.json`):** Declares every implemented package (`base`, `hub`, `netd`, `mesh`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddcd`, `fpvd`, `wfb`, `auracast`, `tap`, `ism`, opt-in `tx`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
+- **Built-in Profiles:** `minimal` (`base`, `hub`, `netd`, `sdr`), `default` (standard RX suite including `mesh`, `ddcd`, `fpvd`), `counter-uas`, `ism-esb`, `rf-survey`, `fpv`, `audio`, `netops`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
+- **Package Manager (`tools/pkg_manager.py`):** Resolves transitive dependencies (e.g., selecting `sigwatch` auto-adds `sniffer`; selecting `esb-video` auto-adds `esb`), protects required packages (`base`, `hub`, `netd`), measures dynamic compressed sizes from built binaries when present, and prunes unselected optional binaries/scripts/configs/`inittab` lines while stamping `/etc/w1700k/packages.json` and refusing to remove core OS, Dropbear SSH, `authorized_keys`, `network.conf`, `w1700k-netd`, or `system-update` files.
+
+```sh
+# Inspect catalog, profiles, and projected SquashFS budget (including dynamic binary sizes):
+uv run build.py --list-packages
+uv run tools/sandbox_deploy.py packages list --include-planned
+uv run tools/sandbox_deploy.py packages budget --profile counter-uas
+
+# Selective Buildroot / build.py build (all existing flags unchanged):
+uv run build.py --profile counter-uas sdr rootfs images
+uv run build.py --packages sniffer,sigwatch,gps --exclude-packages radar sdr rootfs images
+
+# Selective sandbox build & SquashFS repack (all 4 pre-flash safety gates remain enforced):
+uv run tools/sandbox_deploy.py build --profile ism-esb
+uv run tools/sandbox_deploy.py pack --profile ism-esb --prune-unselected
+```
+
+---
+
+## 16. Building & Offline Replay on Host
 
 Every service builds natively on the host for offline IQ/PCAP replay and testing:
 
 ```sh
 # Build host binaries for RX services (add `tx` or `--with-tx` for w1700k-txd):
-uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd mesh
+uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd mesh ddc fpv wfb auracast tap ism
 uv run build.py tx
 
 # Replay raw MT7996 14-bit (default), --ci16 (sdr-recv), or --cf32 captures:
@@ -532,29 +565,4 @@ To build static ARM64 unit binaries and pack them into `rootfs.squashfs`:
 ```sh
 uv run build.py sdr rootfs images             # RX-only image (default, no TX)
 uv run build.py sdr rootfs images --with-tx   # full-duplex image including w1700k-txd / w1700k-tx
-```
-
----
-
-## 14. Declarative Package Management & Selective Service Packaging
-
-As the service suite grows, operators can choose exact subsets of optional services to stay comfortably under the **7,618,560 B** NAND rootfs UBI cap and the **5,500,000 B (~5.25 MiB)** W25N04LV automatic OTA rollback threshold without breaking existing default builds.
-
-- **Catalog (`services/manifest.json`):** Declares every existing package (`base`, `hub`, `netd`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, opt-in `tx`) plus planned roadmap slots (`mesh`, `fpvd`, `ddcd`, `auracastd`, `tapd`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
-- **Built-in Profiles:** `minimal` (`base`, `hub`, `netd`, `sdr`), `default` (all RX services), `counter-uas`, `ism-esb`, `rf-survey`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
-- **Package Manager (`tools/pkg_manager.py`):** Resolves transitive dependencies (e.g., selecting `sigwatch` auto-adds `sniffer`; selecting `esb-video` auto-adds `esb`), protects required packages (`base`, `hub`, `netd`), measures dynamic compressed sizes from built binaries when present, and prunes unselected optional binaries/scripts/configs/`inittab` lines while stamping `/etc/w1700k/packages.json` and refusing to remove core OS, Dropbear SSH, `authorized_keys`, `network.conf`, `w1700k-netd`, or `system-update` files.
-
-```sh
-# Inspect catalog, profiles, and projected SquashFS budget (including dynamic binary sizes):
-uv run build.py --list-packages
-uv run tools/sandbox_deploy.py packages list --include-planned
-uv run tools/sandbox_deploy.py packages budget --profile counter-uas
-
-# Selective Buildroot / build.py build (all existing flags unchanged):
-uv run build.py --profile counter-uas sdr rootfs images
-uv run build.py --packages sniffer,sigwatch,gps --exclude-packages radar sdr rootfs images
-
-# Selective sandbox build & SquashFS repack (all 4 pre-flash safety gates remain enforced):
-uv run tools/sandbox_deploy.py build --profile ism-esb
-uv run tools/sandbox_deploy.py pack --profile ism-esb --prune-unselected
 ```

@@ -18,6 +18,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -799,6 +800,19 @@ static const char *content_type_for_path(const char *path)
 	return "application/octet-stream";
 }
 
+static int path_within_dir(const char *base_real, const char *candidate)
+{
+	char target_real[PATH_MAX];
+
+	if (!realpath(candidate, target_real))
+		return 0;
+	size_t blen = strlen(base_real);
+
+	if (strncmp(target_real, base_real, blen) != 0)
+		return 0;
+	return target_real[blen] == '/' || target_real[blen] == '\0';
+}
+
 static int serve_disk_file(struct http_client *c, const char *web_dir, const char *req_path)
 {
 	const char *rel = req_path;
@@ -807,19 +821,25 @@ static int serve_disk_file(struct http_client *c, const char *web_dir, const cha
 		rel++;
 	if (!*rel)
 		rel = "index.html";
-	if (strstr(rel, ".."))
+	if (strstr(rel, "..") || strchr(rel, '\\'))
 		return 0;
 
-	char full[512];
-	int n = snprintf(full, sizeof(full), "%s/%s", web_dir, rel);
+	char base_real[PATH_MAX];
+
+	if (!realpath(web_dir, base_real))
+		return 0;
+
+	char full[PATH_MAX];
+	int n = snprintf(full, sizeof(full), "%s/%s", base_real, rel);
 
 	if (n <= 0 || (size_t)n >= sizeof(full))
 		return 0;
 	struct stat st;
 
-	if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
-		n = snprintf(full, sizeof(full), "%s/index.html", web_dir);
+	if (!path_within_dir(base_real, full) || stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+		n = snprintf(full, sizeof(full), "%s/index.html", base_real);
 		if (n <= 0 || (size_t)n >= sizeof(full) ||
+		    !path_within_dir(base_real, full) ||
 		    stat(full, &st) != 0 || !S_ISREG(st.st_mode))
 			return 0;
 		rel = "index.html";
@@ -1062,6 +1082,11 @@ static void handle_request(struct esbv_server *s, int idx)
 				       "missing device_id\n", 18);
 			return;
 		}
+		if (!esbv_video_mgr_has_stream(s->video_mgr, dev_id)) {
+			reply_or_close(s, idx, 404, "Not Found", "text/plain",
+				       "no video stream for device\n", 27);
+			return;
+		}
 		static const char mjpg_hdr[] =
 			"HTTP/1.1 200 OK\r\n"
 			"Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
@@ -1145,18 +1170,45 @@ static void handle_request(struct esbv_server *s, int idx)
 		       "{\"error\":\"not found\"}\n", 22);
 }
 
-static size_t parse_content_length(const char *req, const char *hdr_end)
+/* Parse Content-Length anchored to header line boundaries. Returns 0 if absent/valid, -1 if malformed/duplicate. */
+static int parse_content_length(const char *req, const char *hdr_end, size_t *out)
 {
-	const char *p = req;
+	*out = 0;
+	int seen = 0;
+	const char *line = strstr(req, "\r\n");
 
-	while (p < hdr_end) {
-		const char *eol = strstr(p, "\r\n");
+	while (line && line < hdr_end) {
+		line += 2;
+		if (line >= hdr_end)
+			break;
+		const char *eol = strstr(line, "\r\n");
 
 		if (!eol || eol > hdr_end)
-			break;
-		if (strncasecmp(p, "Content-Length:", 15) == 0)
-			return (size_t)strtoul(p + 15, NULL, 10);
-		p = eol + 2;
+			eol = hdr_end;
+		if ((size_t)(eol - line) >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+			if (seen)
+				return -1;
+			const char *v = line + 15;
+
+			while (v < eol && (*v == ' ' || *v == '\t'))
+				v++;
+			if (v >= eol || !isdigit((unsigned char)*v))
+				return -1;
+			size_t val = 0;
+
+			while (v < eol && isdigit((unsigned char)*v)) {
+				if (val <= HTTP_REQ_MAX)
+					val = val * 10u + (size_t)(*v - '0');
+				v++;
+			}
+			while (v < eol && (*v == ' ' || *v == '\t'))
+				v++;
+			if (v != eol)
+				return -1;
+			*out = val;
+			seen = 1;
+		}
+		line = eol;
 	}
 	return 0;
 }
@@ -1230,8 +1282,10 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 			close_client(s, i);
 			continue;
 		}
-		if (c->kind == CLI_MJPEG && c->out_sent < c->out_len &&
-		    now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) {
+		if (c->kind == CLI_MJPEG &&
+		    ((c->out_sent < c->out_len && now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) ||
+		     (!esbv_video_mgr_has_stream(s->video_mgr, c->mjpg_dev_id) &&
+		      now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS))) {
 			close_client(s, i);
 			continue;
 		}
@@ -1331,10 +1385,13 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 				const char *hdr_end = strstr(c->req, "\r\n\r\n");
 
 				if (hdr_end) {
-					size_t clen = parse_content_length(c->req, hdr_end);
+					size_t clen = 0;
 					size_t hlen = (size_t)((hdr_end + 4) - c->req);
 
-					if (clen > sizeof(c->req) - 1 - hlen) {
+					if (parse_content_length(c->req, hdr_end, &clen) < 0) {
+						reply_or_close(s, idx, 400, "Bad Request",
+							       "text/plain", "bad content-length\n", 19);
+					} else if (clen > sizeof(c->req) - 1 - hlen) {
 						reply_or_close(s, idx, 413, "Payload Too Large",
 							       "text/plain", "too large\n", 10);
 					} else if (c->req_len >= hlen + clen) {

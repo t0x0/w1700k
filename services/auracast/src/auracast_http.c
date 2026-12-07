@@ -7,7 +7,7 @@
  *   - Never echoes or logs Broadcast_Code; wipes control request buffers via auracast_secure_zero()
  *   - Bounded per-client output buffers & closing deadlines; slow PCM/SSE clients never stall DSP
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "auracast_http.h"
 
@@ -15,9 +15,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,11 +27,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define HTTP_REQ_BUF_SZ   4096u
-#define HTTP_OUT_BUF_SZ   32768u
-#define HTTP_IDLE_MS      5000u
-#define HTTP_CLOSE_MS     5000u
-#define SSE_INTERVAL_MS   500u
+#define HTTP_REQ_BUF_SZ    4096u
+#define HTTP_OUT_BUF_SZ    32768u
+#define HTTP_IDLE_MS       5000u
+#define HTTP_CLOSE_MS      5000u
+#define STREAM_STALL_MS    15000u
+#define SSE_INTERVAL_MS    500u
 
 enum client_kind {
 	CLI_HTTP = 0,
@@ -42,6 +45,7 @@ struct http_client {
 	enum client_kind kind;
 	int              closing;
 	uint64_t         last_activity_ms;
+	uint64_t         last_tx_ms;
 	uint64_t         close_deadline_ms;
 	uint64_t         pcm_read_pos;
 	uint32_t         pcm_filter_bid;
@@ -53,15 +57,6 @@ struct http_client {
 	size_t           out_len;
 	size_t           out_off;
 };
-
-static int set_nonblock(int fd)
-{
-	int fl = fcntl(fd, F_GETFL, 0);
-
-	if (fl < 0)
-		return -1;
-	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-}
 
 int auracast_app_init(struct auracast_app *app)
 {
@@ -75,14 +70,12 @@ int auracast_app_init(struct auracast_app *app)
 		pthread_mutex_destroy(&app->mu);
 		return -1;
 	}
-	if (pipe(app->wake_pipe) != 0) {
+	if (pipe2(app->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
 		free(app->pcm_ring);
 		app->pcm_ring = NULL;
 		pthread_mutex_destroy(&app->mu);
 		return -1;
 	}
-	set_nonblock(app->wake_pipe[0]);
-	set_nonblock(app->wake_pipe[1]);
 
 	auracast_ble_init(&app->ble, auracast_app_push_pcm, app);
 	app->pcm_sample_rate = 48000u;
@@ -161,17 +154,13 @@ void auracast_app_push_pcm(void *ctx, uint32_t broadcast_id,
 
 int auracast_http_listen(const char *bind_addr, uint16_t port)
 {
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
 	if (fd < 0)
 		return -1;
 	int one = 1;
 
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	if (set_nonblock(fd) < 0) {
-		close(fd);
-		return -1;
-	}
 	struct sockaddr_in sa;
 
 	memset(&sa, 0, sizeof(sa));
@@ -217,64 +206,96 @@ static size_t json_escape_str(const char *src, char *dst, size_t max_len)
 	return j;
 }
 
-static size_t append_streams_json(const struct auracast_app *app, uint64_t now_ms,
-				  char *buf, size_t max_len)
+struct asb {
+	char  *buf;
+	size_t cap;
+	size_t len;
+	int    trunc;
+};
+
+static void asb_init(struct asb *s, char *buf, size_t cap)
 {
-	size_t off = 0;
+	s->buf = buf;
+	s->cap = cap;
+	s->len = 0;
+	s->trunc = 0;
+	if (cap > 0)
+		buf[0] = '\0';
+}
+
+static void asb_printf(struct asb *s, const char *fmt, ...)
+{
+	if (s->trunc || s->len + 1u >= s->cap) {
+		s->trunc = 1;
+		return;
+	}
+	va_list ap;
+
+	va_start(ap, fmt);
+	int n = vsnprintf(s->buf + s->len, s->cap - s->len, fmt, ap);
+
+	va_end(ap);
+	if (n < 0 || (size_t)n >= s->cap - s->len) {
+		s->trunc = 1;
+		if (s->cap > 0)
+			s->buf[s->cap - 1u] = '\0';
+		return;
+	}
+	s->len += (size_t)n;
+}
+
+static void append_streams_json(const struct auracast_app *app, uint64_t now_ms, struct asb *s)
+{
 	int first = 1;
 
-	off += (size_t)snprintf(buf + off, max_len - off, "[");
-	for (int i = 0; i < AURACAST_MAX_STREAMS && off + 256u < max_len; i++) {
-		const struct auracast_stream *s = &app->ble.streams[i];
+	asb_printf(s, "[");
+	for (int i = 0; i < AURACAST_MAX_STREAMS && !s->trunc; i++) {
+		const struct auracast_stream *st = &app->ble.streams[i];
 
-		if (!s->in_use)
+		if (!st->in_use)
 			continue;
 		char ename[AURACAST_MAX_NAME * 2];
 
-		json_escape_str(s->name, ename, sizeof(ename));
+		json_escape_str(st->name, ename, sizeof(ename));
 		uint32_t bitrate_kbps = 0;
 
-		if (s->frame_us > 0)
-			bitrate_kbps = (uint32_t)(((uint64_t)s->octets_per_frame * 8u *
-						   (uint64_t)s->channels * 1000u) /
-						  (uint64_t)s->frame_us);
+		if (st->frame_us > 0)
+			bitrate_kbps = (uint32_t)(((uint64_t)st->octets_per_frame * 8u *
+						   (uint64_t)st->channels * 1000u) /
+						  (uint64_t)st->frame_us);
 		int is_sel = (app->ble.selected_broadcast_id != 0)
-				     ? (s->broadcast_id == app->ble.selected_broadcast_id)
-				     : (s->broadcast_id == app->pcm_broadcast_id);
-		uint64_t age_ms = (now_ms >= s->last_seen_ms) ? (now_ms - s->last_seen_ms) : 0u;
+				     ? (st->broadcast_id == app->ble.selected_broadcast_id)
+				     : (st->broadcast_id == app->pcm_broadcast_id);
+		uint64_t age_ms = (now_ms >= st->last_seen_ms) ? (now_ms - st->last_seen_ms) : 0u;
+		double rssi = isfinite(st->rssi_dbm) ? (double)st->rssi_dbm : -120.0;
 
-		int n = snprintf(buf + off, max_len - off,
-				 "%s{\"broadcast_id\":%u,\"broadcast_id_hex\":\"0x%06X\","
-				 "\"name\":\"%s\",\"sample_rate\":%u,\"frame_us\":%u,"
-				 "\"channels\":%u,\"octets_per_frame\":%u,\"bitrate_kbps\":%u,"
-				 "\"phy\":\"%uM\",\"encrypted\":%s,\"unlocked\":%s,"
-				 "\"selected\":%s,\"rssi_dbm\":%.1f,"
-				 "\"adv_packets\":%llu,\"bis_packets\":%llu,"
-				 "\"bis_lost\":%llu,\"plc_frames\":%llu,"
-				 "\"decrypt_errors\":%llu,\"age_ms\":%llu}",
-				 first ? "" : ",",
-				 (unsigned)s->broadcast_id, (unsigned)s->broadcast_id,
-				 ename, (unsigned)s->sample_rate, (unsigned)s->frame_us,
-				 (unsigned)s->channels, (unsigned)s->octets_per_frame,
-				 (unsigned)bitrate_kbps, (unsigned)s->phy,
-				 s->encrypted ? "true" : "false",
-				 s->unlocked ? "true" : "false",
-				 is_sel ? "true" : "false",
-				 (double)s->rssi_dbm,
-				 (unsigned long long)s->adv_packets,
-				 (unsigned long long)s->bis_packets,
-				 (unsigned long long)s->bis_lost,
-				 (unsigned long long)s->plc_frames,
-				 (unsigned long long)s->decrypt_errors,
-				 (unsigned long long)age_ms);
-		if (n > 0 && (size_t)n < max_len - off) {
-			off += (size_t)n;
-			first = 0;
-		}
+		asb_printf(s,
+			   "%s{\"broadcast_id\":%u,\"broadcast_id_hex\":\"0x%06X\","
+			   "\"name\":\"%s\",\"sample_rate\":%u,\"frame_us\":%u,"
+			   "\"channels\":%u,\"octets_per_frame\":%u,\"bitrate_kbps\":%u,"
+			   "\"phy\":\"%uM\",\"encrypted\":%s,\"unlocked\":%s,"
+			   "\"selected\":%s,\"rssi_dbm\":%.1f,"
+			   "\"adv_packets\":%llu,\"bis_packets\":%llu,"
+			   "\"bis_lost\":%llu,\"plc_frames\":%llu,"
+			   "\"decrypt_errors\":%llu,\"age_ms\":%llu}",
+			   first ? "" : ",",
+			   (unsigned)st->broadcast_id, (unsigned)st->broadcast_id,
+			   ename, (unsigned)st->sample_rate, (unsigned)st->frame_us,
+			   (unsigned)st->channels, (unsigned)st->octets_per_frame,
+			   (unsigned)bitrate_kbps, (unsigned)st->phy,
+			   st->encrypted ? "true" : "false",
+			   st->unlocked ? "true" : "false",
+			   is_sel ? "true" : "false",
+			   rssi,
+			   (unsigned long long)st->adv_packets,
+			   (unsigned long long)st->bis_packets,
+			   (unsigned long long)st->bis_lost,
+			   (unsigned long long)st->plc_frames,
+			   (unsigned long long)st->decrypt_errors,
+			   (unsigned long long)age_ms);
+		first = 0;
 	}
-	if (off + 2u < max_len)
-		off += (size_t)snprintf(buf + off, max_len - off, "]");
-	return off;
+	asb_printf(s, "]");
 }
 
 static size_t build_status_json(struct auracast_app *app,
@@ -283,7 +304,9 @@ static size_t build_status_json(struct auracast_app *app,
 				char *buf, size_t max_len)
 {
 	uint64_t now_ms = auracast_now_ms();
+	struct asb s;
 
+	asb_init(&s, buf, max_len);
 	pthread_mutex_lock(&app->mu);
 	int streams_count = 0;
 
@@ -302,69 +325,69 @@ static size_t build_status_json(struct auracast_app *app,
 	char rstate[64];
 
 	json_escape_str(app->radio_state, rstate, sizeof(rstate));
+	double audio_rms = isfinite(app->audio_rms) ? (double)app->audio_rms : 0.0;
+	double last_rssi = isfinite(app->ble.last_rssi_dbm) ? (double)app->ble.last_rssi_dbm : -120.0;
 
-	size_t off = (size_t)snprintf(
-		buf, max_len,
-		"{\"service\":\"w1700k-auracastd\",\"mode\":\"%s\","
-		"\"demo\":%s,\"radio_state\":\"%s\","
-		"\"center_freq_mhz\":%u,\"sample_rate_hz\":%u,"
-		"\"selected_broadcast_id\":%u,\"active_broadcast_id\":%u,"
-		"\"code_configured\":%s,"
-		"\"audio_sample_rate\":%u,\"audio_channels\":%u,"
-		"\"audio_rms\":%.4f,\"rssi_dbm\":%.1f,"
-		"\"streams_count\":%d,\"active_sse_clients\":%d,\"active_pcm_clients\":%d,"
-		"\"uptime_ms\":%llu,"
-		"\"stats\":{\"iq_slices\":%llu,\"ble_pkts_ok\":%llu,\"ble_crc_err\":%llu,"
-		"\"ext_adv_ok\":%llu,\"biginfo_ok\":%llu,\"bis_ok\":%llu,\"bis_lost\":%llu,"
-		"\"lc3_frames\":%llu,\"plc_frames\":%llu,\"decrypt_ok\":%llu,\"decrypt_err\":%llu}",
-		mode_str,
-		app->demo_enabled ? "true" : "false",
-		rstate,
-		(unsigned)app->center_freq_mhz,
-		(unsigned)app->radio_sample_rate_hz,
-		(unsigned)app->ble.selected_broadcast_id,
-		(unsigned)app->pcm_broadcast_id,
-		app->ble.has_broadcast_code ? "true" : "false",
-		(unsigned)app->pcm_sample_rate,
-		(unsigned)app->pcm_channels,
-		(double)app->audio_rms,
-		(double)app->ble.last_rssi_dbm,
-		streams_count, sse_clients, pcm_clients,
-		(unsigned long long)uptime_ms,
-		(unsigned long long)app->ble.stats.iq_slices,
-		(unsigned long long)app->ble.stats.ble_pkts_ok,
-		(unsigned long long)app->ble.stats.ble_crc_err,
-		(unsigned long long)app->ble.stats.ext_adv_ok,
-		(unsigned long long)app->ble.stats.biginfo_ok,
-		(unsigned long long)app->ble.stats.bis_ok,
-		(unsigned long long)app->ble.stats.bis_lost,
-		(unsigned long long)app->ble.stats.lc3_frames,
-		(unsigned long long)app->ble.stats.plc_frames,
-		(unsigned long long)app->ble.stats.decrypt_ok,
-		(unsigned long long)app->ble.stats.decrypt_err);
+	asb_printf(&s,
+		   "{\"service\":\"w1700k-auracastd\",\"mode\":\"%s\","
+		   "\"demo\":%s,\"radio_state\":\"%s\","
+		   "\"center_freq_mhz\":%u,\"sample_rate_hz\":%u,"
+		   "\"selected_broadcast_id\":%u,\"active_broadcast_id\":%u,"
+		   "\"code_configured\":%s,"
+		   "\"audio_sample_rate\":%u,\"audio_channels\":%u,"
+		   "\"audio_rms\":%.4f,\"rssi_dbm\":%.1f,"
+		   "\"streams_count\":%d,\"active_sse_clients\":%d,\"active_pcm_clients\":%d,"
+		   "\"uptime_ms\":%llu,"
+		   "\"stats\":{\"iq_slices\":%llu,\"ble_pkts_ok\":%llu,\"ble_crc_err\":%llu,"
+		   "\"ext_adv_ok\":%llu,\"biginfo_ok\":%llu,\"bis_ok\":%llu,\"bis_lost\":%llu,"
+		   "\"lc3_frames\":%llu,\"plc_frames\":%llu,\"decrypt_ok\":%llu,\"decrypt_err\":%llu}",
+		   mode_str,
+		   app->demo_enabled ? "true" : "false",
+		   rstate,
+		   (unsigned)app->center_freq_mhz,
+		   (unsigned)app->radio_sample_rate_hz,
+		   (unsigned)app->ble.selected_broadcast_id,
+		   (unsigned)app->pcm_broadcast_id,
+		   app->ble.has_broadcast_code ? "true" : "false",
+		   (unsigned)app->pcm_sample_rate,
+		   (unsigned)app->pcm_channels,
+		   audio_rms,
+		   last_rssi,
+		   streams_count, sse_clients, pcm_clients,
+		   (unsigned long long)uptime_ms,
+		   (unsigned long long)app->ble.stats.iq_slices,
+		   (unsigned long long)app->ble.stats.ble_pkts_ok,
+		   (unsigned long long)app->ble.stats.ble_crc_err,
+		   (unsigned long long)app->ble.stats.ext_adv_ok,
+		   (unsigned long long)app->ble.stats.biginfo_ok,
+		   (unsigned long long)app->ble.stats.bis_ok,
+		   (unsigned long long)app->ble.stats.bis_lost,
+		   (unsigned long long)app->ble.stats.lc3_frames,
+		   (unsigned long long)app->ble.stats.plc_frames,
+		   (unsigned long long)app->ble.stats.decrypt_ok,
+		   (unsigned long long)app->ble.stats.decrypt_err);
 
-	if (include_streams && off + 32u < max_len) {
-		off += (size_t)snprintf(buf + off, max_len - off, ",\"streams\":");
-		off += append_streams_json(app, now_ms, buf + off, max_len - off);
+	if (include_streams) {
+		asb_printf(&s, ",\"streams\":");
+		append_streams_json(app, now_ms, &s);
 	}
-	if (off + 2u < max_len)
-		off += (size_t)snprintf(buf + off, max_len - off, "}");
+	asb_printf(&s, "}");
 	pthread_mutex_unlock(&app->mu);
-	return off;
+	return s.trunc ? 0u : s.len;
 }
 
 static size_t build_streams_only_json(struct auracast_app *app, char *buf, size_t max_len)
 {
 	uint64_t now_ms = auracast_now_ms();
-	size_t off = 0;
+	struct asb s;
 
+	asb_init(&s, buf, max_len);
 	pthread_mutex_lock(&app->mu);
-	off += (size_t)snprintf(buf + off, max_len - off, "{\"streams\":");
-	off += append_streams_json(app, now_ms, buf + off, max_len - off);
-	if (off + 2u < max_len)
-		off += (size_t)snprintf(buf + off, max_len - off, "}");
+	asb_printf(&s, "{\"streams\":");
+	append_streams_json(app, now_ms, &s);
+	asb_printf(&s, "}");
 	pthread_mutex_unlock(&app->mu);
-	return off;
+	return s.trunc ? 0u : s.len;
 }
 
 /* ---- Strict Single-Pass Top-Level JSON Parser for POST /api/control ------------------------ */
@@ -590,10 +613,14 @@ static int json_scan_u32(const char **pp, uint32_t *out)
 
 		if (json_scan_string(&p, tmp, sizeof(tmp), &slen) != 0 || slen == 0 || slen >= sizeof(tmp))
 			return -1;
+		if (!isdigit((unsigned char)tmp[0]))
+			return -1;
 		char *end = NULL;
+
+		errno = 0;
 		unsigned long v = strtoul(tmp, &end, 0);
 
-		if (!end || *end != '\0')
+		if (errno == ERANGE || !end || *end != '\0' || v > UINT32_MAX)
 			return -1;
 		*out = (uint32_t)v;
 		*pp = p;
@@ -602,9 +629,11 @@ static int json_scan_u32(const char **pp, uint32_t *out)
 	if (!isdigit((unsigned char)*p))
 		return -1;
 	char *end = NULL;
+
+	errno = 0;
 	unsigned long v = strtoul(p, &end, 10);
 
-	if (!end || end == p)
+	if (errno == ERANGE || !end || end == p || v > UINT32_MAX)
 		return -1;
 	*out = (uint32_t)v;
 	*pp = end;
@@ -699,6 +728,8 @@ static void client_close(struct http_client *c)
 
 static int client_queue(struct http_client *c, const void *data, size_t len)
 {
+	int was_empty = (c->out_off == c->out_len);
+
 	if (c->out_off > 0 && c->out_off == c->out_len) {
 		c->out_off = 0;
 		c->out_len = 0;
@@ -714,6 +745,8 @@ static int client_queue(struct http_client *c, const void *data, size_t len)
 	}
 	memcpy(c->out + c->out_len, data, len);
 	c->out_len += len;
+	if (was_empty && len > 0)
+		c->last_tx_ms = auracast_now_ms();
 	return 0;
 }
 
@@ -731,25 +764,18 @@ static void client_send_response(struct http_client *c, int code, const char *st
 			    "Connection: close\r\n\r\n",
 			    code, status, ctype, body_len);
 
-	if (hlen > 0)
-		client_queue(c, hdr, (size_t)hlen);
-	if (body && body_len > 0)
-		client_queue(c, body, body_len);
+	if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) ||
+	    (size_t)hlen + body_len > sizeof(c->out)) {
+		client_close(c);
+		return;
+	}
+	if (client_queue(c, hdr, (size_t)hlen) != 0 ||
+	    (body && body_len > 0 && client_queue(c, body, body_len) != 0)) {
+		client_close(c);
+		return;
+	}
 	c->closing = 1;
 	c->close_deadline_ms = now_ms + HTTP_CLOSE_MS;
-}
-
-static int contains_ci(const char *hay, size_t hay_len, const char *needle)
-{
-	size_t nlen = strlen(needle);
-
-	if (nlen == 0 || hay_len < nlen)
-		return 0;
-	for (size_t i = 0; i + nlen <= hay_len; i++) {
-		if (strncasecmp(hay + i, needle, nlen) == 0)
-			return 1;
-	}
-	return 0;
 }
 
 static int parse_content_length_and_te(const char *hdr, size_t hdr_len,
@@ -795,8 +821,8 @@ static int parse_content_length_and_te(const char *hdr, size_t hdr_len,
 				return -1;
 			*cl_out = val;
 		} else if (llen >= 18u && strncasecmp(p, "Transfer-Encoding:", 18u) == 0) {
-			if (contains_ci(p + 18u, llen - 18u, "chunked"))
-				*is_chunked_out = 1;
+			/* Reject any Transfer-Encoding (prevents TE+CL smuggling) */
+			*is_chunked_out = 1;
 		}
 		p = nl ? (nl + 1) : end;
 	}
@@ -882,12 +908,26 @@ static void handle_http_request(struct auracast_app *app, struct http_client *c,
 		size_t jlen = build_status_json(app, sse_clients, pcm_clients, 1,
 						json, sizeof(json));
 
-		client_send_response(c, 200, "OK", "application/json", json, jlen, now_ms);
+		if (jlen == 0) {
+			const char *err = "{\"error\":\"status buffer overflow\"}";
+
+			client_send_response(c, 500, "Internal Server Error",
+					     "application/json", err, strlen(err), now_ms);
+		} else {
+			client_send_response(c, 200, "OK", "application/json", json, jlen, now_ms);
+		}
 	} else if (strcmp(method, "GET") == 0 && strcmp(raw_target, "/api/streams") == 0) {
 		char json[8192];
 		size_t jlen = build_streams_only_json(app, json, sizeof(json));
 
-		client_send_response(c, 200, "OK", "application/json", json, jlen, now_ms);
+		if (jlen == 0) {
+			const char *err = "{\"error\":\"streams buffer overflow\"}";
+
+			client_send_response(c, 500, "Internal Server Error",
+					     "application/json", err, strlen(err), now_ms);
+		} else {
+			client_send_response(c, 200, "OK", "application/json", json, jlen, now_ms);
+		}
 	} else if (strcmp(method, "GET") == 0 && strcmp(raw_target, "/events") == 0) {
 		const char *hdr =
 			"HTTP/1.1 200 OK\r\n"
@@ -897,15 +937,18 @@ static void handle_http_request(struct auracast_app *app, struct http_client *c,
 			"X-Accel-Buffering: no\r\n\r\n";
 
 		c->kind = CLI_SSE;
+		c->last_tx_ms = now_ms;
 		client_queue(c, hdr, strlen(hdr));
 		char json[8192];
 		size_t jlen = build_status_json(app, sse_clients + 1, pcm_clients, 1,
 						json, sizeof(json));
-		char prefix[] = "event: status\ndata: ";
+		if (jlen > 0) {
+			char prefix[] = "event: status\ndata: ";
 
-		client_queue(c, prefix, sizeof(prefix) - 1u);
-		client_queue(c, json, jlen);
-		client_queue(c, "\n\n", 2u);
+			client_queue(c, prefix, sizeof(prefix) - 1u);
+			client_queue(c, json, jlen);
+			client_queue(c, "\n\n", 2u);
+		}
 	} else if (strcmp(method, "GET") == 0 && strcmp(raw_target, "/api/audio/pcm") == 0) {
 		uint32_t req_bid = 0;
 
@@ -948,6 +991,7 @@ static void handle_http_request(struct auracast_app *app, struct http_client *c,
 				    (unsigned)sr, (unsigned)ch, (unsigned)sr, (unsigned)ch);
 
 		c->kind = CLI_PCM;
+		c->last_tx_ms = now_ms;
 		if (hlen > 0)
 			client_queue(c, hdr, (size_t)hlen);
 	} else if (strcmp(method, "POST") == 0 && strcmp(raw_target, "/api/control") == 0) {
@@ -1130,11 +1174,10 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 		/* Accept new connections */
 		if (pfds[0].revents & POLLIN) {
 			for (;;) {
-				int cfd = accept(listen_fd, NULL, NULL);
+				int cfd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 
 				if (cfd < 0)
 					break;
-				set_nonblock(cfd);
 				int slot = -1;
 
 				for (int i = 0; i < AURACAST_HTTP_MAX_CLIENTS; i++) {
@@ -1150,6 +1193,7 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 					clients[slot].fd = cfd;
 					clients[slot].kind = CLI_HTTP;
 					clients[slot].last_activity_ms = now_ms;
+					clients[slot].last_tx_ms = now_ms;
 				}
 			}
 		}
@@ -1213,6 +1257,7 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 					}
 				} else if (w > 0) {
 					c->last_activity_ms = now_ms;
+					c->last_tx_ms = now_ms;
 					c->out_off += (size_t)w;
 					if (c->out_off == c->out_len) {
 						c->out_off = 0;
@@ -1224,9 +1269,18 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 					}
 				}
 			}
-			/* Close idle/stalled HTTP request connections (Slowloris protection). */
+			/* Close idle/stalled HTTP request connections (Slowloris protection)
+			 * AND write-stalled SSE/PCM clients so 24 stalled readers cannot exhaust slots. */
 			if (c->kind == CLI_HTTP && !c->closing &&
+			    now_ms >= c->last_activity_ms &&
 			    now_ms - c->last_activity_ms >= HTTP_IDLE_MS) {
+				client_close(c);
+				continue;
+			}
+			if ((c->kind == CLI_SSE || c->kind == CLI_PCM) &&
+			    c->out_off < c->out_len &&
+			    now_ms >= c->last_tx_ms &&
+			    now_ms - c->last_tx_ms >= STREAM_STALL_MS) {
 				client_close(c);
 				continue;
 			}
@@ -1248,15 +1302,17 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 							json, sizeof(json));
 			const char prefix[] = "event: status\ndata: ";
 
-			for (int i = 0; i < AURACAST_HTTP_MAX_CLIENTS; i++) {
-				if (clients[i].fd < 0 || clients[i].kind != CLI_SSE)
-					continue;
-				if (sizeof(clients[i].out) - (clients[i].out_len - clients[i].out_off) <
-				    jlen + sizeof(prefix) + 4u)
-					continue; /* slow SSE client: skip tick */
-				client_queue(&clients[i], prefix, sizeof(prefix) - 1u);
-				client_queue(&clients[i], json, jlen);
-				client_queue(&clients[i], "\n\n", 2u);
+			if (jlen > 0) {
+				for (int i = 0; i < AURACAST_HTTP_MAX_CLIENTS; i++) {
+					if (clients[i].fd < 0 || clients[i].kind != CLI_SSE)
+						continue;
+					if (sizeof(clients[i].out) - (clients[i].out_len - clients[i].out_off) <
+					    jlen + sizeof(prefix) + 4u)
+						continue; /* slow SSE client: skip tick */
+					client_queue(&clients[i], prefix, sizeof(prefix) - 1u);
+					client_queue(&clients[i], json, jlen);
+					client_queue(&clients[i], "\n\n", 2u);
+				}
 			}
 		}
 	}

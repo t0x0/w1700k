@@ -66,7 +66,8 @@ BUSY_WAIT = 120.0
 # On-unit sniffer daemons hold the radio indefinitely (writing state.json on start/change, not
 # every second). `load()` takes over immediately because Radio.replace_module() stops them; other
 # operations refuse immediately rather than stalling for BUSY_WAIT and colliding.
-SNIFFER_SESSIONS = frozenset({'sniffer', 'elrs', 'esb', 'droneid', 'spectrum', 'tx'})
+SNIFFER_SESSIONS = frozenset({'sniffer', 'elrs', 'esb', 'droneid', 'spectrum', 'radar', 'sdr', 'tx',
+                              'ddc', 'fpv', 'auracast', 'ism'})
 BANDS = (0, 1, 2)
 DEFAULT_BAND = 1
 PACKINGS = config.PACKINGS
@@ -151,6 +152,7 @@ class Controller:
         self.radio = Radio(self.unit, warn=lambda text: self._log('warn', text))
         self.stream = Stream(self.unit)
         self._ctl = None
+        self._tcp_ctl = None
         self.boot_id = None
         self.session = secrets.token_hex(4)   # this controller, among those that share the unit
         self._seen = None                 # the state file as this controller last wrote or read it
@@ -618,7 +620,7 @@ class Controller:
         synthesizer locks again, which is counted."""
         self.relocks[b] += 1
         try:
-            actual = rf.tune(self._session(), b, hz)
+            actual = rf.tune(self._rf_session(), b, hz)
         except rf.SynthUnlocked:
             self.synth_locked[b] = False
             self._save()
@@ -644,7 +646,7 @@ class Controller:
             lna = lpf = None
         elif lna is None or lpf is None:
             raise ValueError('gain: agc, or both lna and lpf')
-        rf.set_gain(self._session(), self.band, lna, lpf)
+        rf.set_gain(self._rf_session(), self.band, lna, lpf)
         self.rf[self.band].update(agc=bool(agc), lna=lna, lpf=lpf)
         self._save()
 
@@ -652,7 +654,7 @@ class Controller:
         self._require_loaded()
         if mhz not in rf.FILTER_CODE:
             raise ValueError(f'filter: one of {", ".join(map(str, rf.FILTER_CODE))} MHz')
-        rf.set_filter(self._session(), self.band, mhz)
+        rf.set_filter(self._rf_session(), self.band, mhz)
         self.rf[self.band]['filter_mhz'] = mhz
         self.filter_follows_rate = False
         self._save()
@@ -668,7 +670,7 @@ class Controller:
         """Band b's filter at its sample rate, if filters follow."""
         want = filter_for(self.bands[b])
         if self.filter_follows_rate and self.rf[b]['filter_mhz'] != want:
-            rf.set_filter(self._session(), b, want)
+            rf.set_filter(self._rf_session(), b, want)
             self.rf[b]['filter_mhz'] = want
 
     def _occupancy(self, seconds, per_second, threshold_db, keep):
@@ -984,6 +986,14 @@ class Controller:
         self._save()
         return result
 
+    def _rf_session(self):
+        """RF control session for ctld-supported ops (tune/gain/filter): TCP when configured, else SSH."""
+        if getattr(self.config.unit, 'transport', 'ssh') == 'tcp':
+            if self._tcp_ctl is None:
+                self._tcp_ctl = rf.TcpCtlSession(self.unit, own_wm=True)
+            return self._tcp_ctl
+        return self._session()
+
     def _session(self):
         if self._ctl is None or self._ctl.process.poll() is not None:
             self._close_ctl()
@@ -994,6 +1004,9 @@ class Controller:
         if self._ctl is not None:
             self._ctl.close()
             self._ctl = None
+        if self._tcp_ctl is not None:
+            self._tcp_ctl.close()
+            self._tcp_ctl = None
 
 
 # --- w1700k serve ---
@@ -1088,7 +1101,8 @@ def serve(controller, stdin=None, stdout=None, poll_seconds=2.0):
             continue
         try:
             request = json.loads(line)
-            if not isinstance(request, dict) or not isinstance(request.get('id'), int):
+            req_id = request.get('id') if isinstance(request, dict) else None
+            if not isinstance(request, dict) or not isinstance(req_id, int) or isinstance(req_id, bool):
                 raise ValueError('a request is an object with an integer id')
         except ValueError as exc:
             send({'event': 'log', 'level': 'error', 'text': f'bad request: {exc}'})

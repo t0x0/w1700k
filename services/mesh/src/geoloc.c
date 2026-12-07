@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #define GEO_EARTH_R 6371000.0
 #define GEO_PI      3.14159265358979323846
@@ -186,6 +187,10 @@ void mesh_geoloc_init(struct mesh_geoloc_mgr *g)
 		return;
 	memset(g, 0, sizeof(*g));
 	g->rtk_port = MESH_RTK_PORT_DEFAULT;
+	g->radar_mode = MESH_RADAR_MODE_DUAL_BAND;
+	g->radar_target_band = 1;
+	g->radar_target_channel = 36;
+	g->radar_motion_thresh = MESH_RADAR_MOTION_THRESH;
 }
 
 /* ---- Coherent 2-Ch AoA Cross-Bearing Triangulation (2^N Mirror Resolution) ------------------- */
@@ -439,7 +444,8 @@ static int cat_valid(const char *cat)
 	       strcmp(cat, "esb") == 0 ||
 	       strcmp(cat, "sniffer") == 0 ||
 	       strcmp(cat, "elrs") == 0 ||
-	       strcmp(cat, "fpv") == 0;
+	       strcmp(cat, "fpv") == 0 ||
+	       strcmp(cat, "radar") == 0;
 }
 
 static int find_or_alloc_track(struct mesh_geoloc_mgr *g, const char *category,
@@ -649,7 +655,44 @@ int mesh_geoloc_set_rtk(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
 		snprintf(g->rtk_base_node_id, sizeof(g->rtk_base_node_id), "%s", base_node_id);
 	}
 	g->rtk_enabled = enabled ? 1 : 0;
+	g->rtk_explicit = 1;
 	return 0;
+}
+
+int mesh_geoloc_find_auto_rtk_base(const struct mesh_cluster *c,
+				   char *base_id_out, size_t cap, uint32_t *ip_out)
+{
+	if (base_id_out && cap > 0)
+		base_id_out[0] = '\0';
+	if (ip_out)
+		*ip_out = 0;
+	if (!c)
+		return 0;
+
+	const char *best_id = NULL;
+	uint32_t best_ip = 0;
+
+	if (c->rtk_base_active && c->node_id[0]) {
+		best_id = c->node_id;
+		best_ip = c->own_ip;
+	}
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		const struct mesh_peer *p = &c->peers[i];
+
+		if (!p->in_use || !p->paired || !p->online || !p->rtk_base_active)
+			continue;
+		if (!best_id || strcmp(p->node_id, best_id) < 0) {
+			best_id = p->node_id;
+			best_ip = p->ip;
+		}
+	}
+	if (!best_id)
+		return 0;
+	if (base_id_out && cap > 0)
+		snprintf(base_id_out, cap, "%s", best_id);
+	if (ip_out)
+		*ip_out = best_ip;
+	return 1;
 }
 
 /* ---- JSON Serializers ------------------------------------------------------------------------ */
@@ -756,7 +799,14 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 	if (!g || !c || !buf || cap < 128)
 		return -1;
 
-	/* Resolve effective base node: explicit base_node_id, else first GPS online node, else leader */
+	/* Resolve auto-advertised RTK base (any online paired node or self with rtk_base_active) */
+	char auto_base_id[MESH_NODE_ID_MAX] = "";
+	int have_auto = mesh_geoloc_find_auto_rtk_base(c, auto_base_id, sizeof(auto_base_id), NULL);
+	int auto_detected = (!g->rtk_explicit && have_auto);
+	int eff_enabled = g->rtk_explicit ? g->rtk_enabled : (have_auto ? 1 : g->rtk_enabled);
+
+	/* Resolve effective base node: explicit base_node_id, else auto-advertised RTK base,
+	 * else first GPS online node, else leader */
 	char base_id[MESH_NODE_ID_MAX] = "";
 	uint32_t base_ip = 0;
 	int base_has_gps = 0;
@@ -764,6 +814,8 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 
 	if (g->rtk_base_node_id[0]) {
 		snprintf(base_id, sizeof(base_id), "%s", g->rtk_base_node_id);
+	} else if (have_auto) {
+		snprintf(base_id, sizeof(base_id), "%s", auto_base_id);
 	} else if (c->has_gps) {
 		snprintf(base_id, sizeof(base_id), "%s", c->node_id);
 	} else {
@@ -810,8 +862,11 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 	struct gsb s;
 
 	gsb_init(&s, buf, cap);
-	gsb_printf(&s, "{\"ok\":true,\"enabled\":%s,\"base_node_id\":",
-		   g->rtk_enabled ? "true" : "false");
+	gsb_printf(&s, "{\"ok\":true,\"enabled\":%s,\"auto_detected\":%s,\"auto_base_node_id\":",
+		   eff_enabled ? "true" : "false",
+		   auto_detected ? "true" : "false");
+	gsb_json_str(&s, auto_base_id);
+	gsb_puts(&s, ",\"base_node_id\":");
 	gsb_json_str(&s, base_id);
 	gsb_puts(&s, ",\"base_ip\":");
 	gsb_json_str(&s, ip_s);
@@ -835,8 +890,9 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 		gsb_json_str(&s, c->node_id);
 		gsb_puts(&s, ",\"ip\":");
 		gsb_json_str(&s, sip);
-		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"has_gps\":%s",
+		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"rtk_base_active\":%s,\"has_gps\":%s",
 			   is_base ? "rtk_base" : "rtk_msm7",
+			   c->rtk_base_active ? "true" : "false",
 			   c->has_gps ? "true" : "false");
 		if (!is_base && base_has_gps && c->has_gps &&
 		    geo_coord_valid(base_lat, base_lon) && geo_coord_valid(c->lat, c->lon)) {
@@ -867,8 +923,9 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 		gsb_json_str(&s, p->node_id);
 		gsb_puts(&s, ",\"ip\":");
 		gsb_json_str(&s, pip);
-		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"has_gps\":%s",
+		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"rtk_base_active\":%s,\"has_gps\":%s",
 			   is_base ? "rtk_base" : "rtk_msm7",
+			   p->rtk_base_active ? "true" : "false",
 			   p->has_gps ? "true" : "false");
 		if (!is_base && base_has_gps && p->has_gps &&
 		    geo_coord_valid(base_lat, base_lon) && geo_coord_valid(p->lat, p->lon)) {
@@ -973,6 +1030,346 @@ int mesh_geoloc_format_ota_json(const struct mesh_cluster *c, char *buf, size_t 
 		gsb_printf(&s, ",\"is_leader\":%s,\"role\":", list[i].is_leader ? "true" : "false");
 		gsb_json_str(&s, list[i].active_svc);
 		gsb_puts(&s, "}");
+	}
+	gsb_puts(&s, "]}\n");
+	if (s.trunc)
+		return -1;
+	return (int)s.len;
+}
+
+/* ---- Multi-Device Mesh Micro-Doppler Radar Fusion -------------------------------------------- */
+
+static uint64_t geo_abs_diff_u64(uint64_t a, uint64_t b)
+{
+	return (a >= b) ? (a - b) : (b - a);
+}
+
+static const char *radar_band_name(int band)
+{
+	if (band == 0)
+		return "2.4g";
+	if (band == 2)
+		return "6g";
+	return "5g";
+}
+
+static int radar_is_motion_state(const char *st, float score, float thresh)
+{
+	if (isfinite((double)score) && score >= thresh)
+		return 1;
+	if (!st || !st[0])
+		return 0;
+	if (strcasecmp(st, "still") == 0 || strcasecmp(st, "quiet") == 0 ||
+	    strcasecmp(st, "idle") == 0 || strcasecmp(st, "off") == 0 ||
+	    strcasecmp(st, "stopped") == 0 || strcasecmp(st, "not running") == 0 ||
+	    strcasecmp(st, "none") == 0 || strcasecmp(st, "loading") == 0)
+		return 0;
+	return 1;
+}
+
+static int radar_chan_valid_for_band(int band, int ch)
+{
+	if (band == 0)
+		return ch >= 1 && ch <= 14;
+	if (band == 1)
+		return ch >= 32 && ch <= 177;
+	if (band == 2)
+		return ch >= 1 && ch <= 233;
+	return 0;
+}
+
+static int radar_default_chan_for_band(int band)
+{
+	if (band == 0)
+		return 6;
+	if (band == 2)
+		return 37;
+	return 36;
+}
+
+int mesh_geoloc_set_radar_mode(struct mesh_geoloc_mgr *g, enum mesh_radar_part_mode mode,
+			       int band, int channel)
+{
+	if (!g)
+		return -1;
+	if (mode != MESH_RADAR_MODE_DUAL_BAND && mode != MESH_RADAR_MODE_MULTISTATIC)
+		return -1;
+	int eff_band = g->radar_target_band;
+
+	if (band >= 0) {
+		if (band > 2)
+			return -1;
+		eff_band = band;
+	}
+	int eff_ch = g->radar_target_channel;
+
+	if (channel > 0) {
+		if (!radar_chan_valid_for_band(eff_band, channel))
+			return -1;
+		eff_ch = channel;
+	} else if (!radar_chan_valid_for_band(eff_band, eff_ch)) {
+		eff_ch = radar_default_chan_for_band(eff_band);
+	}
+	g->radar_target_band = eff_band;
+	g->radar_target_channel = eff_ch;
+	g->radar_mode = mode;
+	return 0;
+}
+
+int mesh_geoloc_ingest_radar(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
+			     const struct mesh_radar_obs *obs)
+{
+	if (!g || !obs || !mesh_node_id_valid(obs->node_id))
+		return -1;
+	if (obs->band < 0 || obs->band > 2 || obs->channel < 0 || obs->channel > 233)
+		return -1;
+	if (!isfinite((double)obs->doppler_hz) || !isfinite((double)obs->vel_mps) ||
+	    !isfinite((double)obs->score) || !isfinite((double)obs->range_m) ||
+	    !isfinite((double)obs->bearing_deg) || !isfinite((double)obs->heading_deg) ||
+	    !isfinite((double)obs->aoa_conf))
+		return -1;
+	if (obs->aoa_conf < 0.0f || obs->aoa_conf > 1.0f)
+		return -1;
+
+	struct mesh_radar_obs copy = *obs;
+
+	copy.in_use = 1;
+	if (!copy.state[0])
+		snprintf(copy.state, sizeof(copy.state), "quiet");
+	if (copy.has_pos) {
+		if (!geo_coord_valid(copy.lat, copy.lon))
+			copy.has_pos = 0;
+	}
+	if (!copy.has_pos) {
+		double lat = 0.0, lon = 0.0;
+
+		if (lookup_node_gps(c, copy.node_id, &lat, &lon) && geo_coord_valid(lat, lon)) {
+			copy.has_pos = 1;
+			copy.lat = lat;
+			copy.lon = lon;
+		}
+	}
+
+	int slot = -1;
+	int free_idx = -1;
+	int oldest_idx = 0;
+	uint64_t oldest_ms = UINT64_MAX;
+
+	for (int i = 0; i < MESH_PARTITION_MAX; i++) {
+		if (g->radar_nodes[i].in_use) {
+			if (strcmp(g->radar_nodes[i].node_id, copy.node_id) == 0) {
+				slot = i;
+				break;
+			}
+			if (g->radar_nodes[i].ts_ms < oldest_ms) {
+				oldest_ms = g->radar_nodes[i].ts_ms;
+				oldest_idx = i;
+			}
+		} else if (free_idx < 0) {
+			free_idx = i;
+		}
+	}
+
+	if (slot < 0)
+		slot = (free_idx >= 0) ? free_idx : oldest_idx;
+	g->radar_nodes[slot] = copy;
+	return slot;
+}
+
+int mesh_geoloc_format_radar_json(const struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
+				  uint64_t now_ms, char *buf, size_t cap)
+{
+	if (!g || !buf || cap < 128)
+		return -1;
+
+	/* Collect active observations sorted by node_id using now_ms directly as reference
+	 * (prevents clock-domain poisoning by future timestamps) and skip offline/unpaired peers. */
+	const struct mesh_radar_obs *list[MESH_PARTITION_MAX];
+	int n = 0;
+
+	for (int i = 0; i < MESH_PARTITION_MAX; i++) {
+		const struct mesh_radar_obs *ro = &g->radar_nodes[i];
+
+		if (!ro->in_use)
+			continue;
+		if (now_ms > ro->ts_ms && (now_ms - ro->ts_ms) > MESH_RADAR_STALE_MS)
+			continue;
+		if (ro->ts_ms > now_ms && (ro->ts_ms - now_ms) > MESH_RADAR_STALE_MS)
+			continue;
+		if (c && strcmp(ro->node_id, c->node_id) != 0) {
+			int peer_offline = 0;
+
+			for (int p = 0; p < MESH_MAX_PEERS; p++) {
+				if (c->peers[p].in_use &&
+				    strcmp(c->peers[p].node_id, ro->node_id) == 0) {
+					if (!c->peers[p].paired || !c->peers[p].online)
+						peer_offline = 1;
+					break;
+				}
+			}
+			if (peer_offline)
+				continue;
+		}
+		list[n++] = ro;
+	}
+
+	for (int i = 0; i < n; i++) {
+		for (int j = i + 1; j < n; j++) {
+			if (strcmp(list[j]->node_id, list[i]->node_id) < 0) {
+				const struct mesh_radar_obs *tmp = list[i];
+
+				list[i] = list[j];
+				list[j] = tmp;
+			}
+		}
+	}
+
+	float thresh = g->radar_motion_thresh > 0.0f ? g->radar_motion_thresh : MESH_RADAR_MOTION_THRESH;
+	int is_mot[MESH_PARTITION_MAX];
+	int bands_mask = 0;
+	float peak_score = 0.0f;
+	float peak_vel = 0.0f;
+
+	for (int i = 0; i < n; i++) {
+		is_mot[i] = radar_is_motion_state(list[i]->state, list[i]->score, thresh);
+		if (list[i]->band >= 0 && list[i]->band <= 2)
+			bands_mask |= (1 << list[i]->band);
+		if (list[i]->score > peak_score)
+			peak_score = list[i]->score;
+		float av = (float)fabs((double)list[i]->vel_mps);
+
+		if (av > peak_vel)
+			peak_vel = av;
+	}
+
+	/* Cross-node motion correlation within 2.5 s window */
+	int best_corr = 0;
+	int best_anchor = -1;
+
+	for (int i = 0; i < n; i++) {
+		if (!is_mot[i])
+			continue;
+		int cnt = 0;
+
+		for (int j = 0; j < n; j++) {
+			if (!is_mot[j])
+				continue;
+			if (geo_abs_diff_u64(list[i]->ts_ms, list[j]->ts_ms) <= MESH_RADAR_CORR_WIN_MS)
+				cnt++;
+		}
+		if (cnt > best_corr) {
+			best_corr = cnt;
+			best_anchor = i;
+		}
+	}
+
+	int correlated = (best_corr >= 2) ? 1 : 0;
+
+	if (correlated && best_anchor >= 0) {
+		peak_score = 0.0f;
+		peak_vel = 0.0f;
+		for (int j = 0; j < n; j++) {
+			if (!is_mot[j])
+				continue;
+			if (geo_abs_diff_u64(list[best_anchor]->ts_ms, list[j]->ts_ms) <= MESH_RADAR_CORR_WIN_MS) {
+				if (list[j]->score > peak_score)
+					peak_score = list[j]->score;
+				float av = (float)fabs((double)list[j]->vel_mps);
+
+				if (av > peak_vel)
+					peak_vel = av;
+			}
+		}
+	}
+
+	/* Multistatic 2+ node AoA triangulation */
+	struct mesh_aoa_obs aobs[MESH_GEOLOC_MAX_NODES];
+	int n_aoa = 0;
+
+	for (int i = 0; i < n && n_aoa < MESH_GEOLOC_MAX_NODES; i++) {
+		const struct mesh_radar_obs *ro = list[i];
+
+		if (!ro->aoa_valid || ro->aoa_conf <= 0.0f)
+			continue;
+		double lat = ro->lat, lon = ro->lon;
+		int have_gps = ro->has_pos && geo_coord_valid(lat, lon);
+
+		if (!have_gps && lookup_node_gps(c, ro->node_id, &lat, &lon) && geo_coord_valid(lat, lon))
+			have_gps = 1;
+		if (!have_gps)
+			continue;
+		memset(&aobs[n_aoa], 0, sizeof(aobs[n_aoa]));
+		snprintf(aobs[n_aoa].node_id, sizeof(aobs[n_aoa].node_id), "%s", ro->node_id);
+		aobs[n_aoa].lat = lat;
+		aobs[n_aoa].lon = lon;
+		aobs[n_aoa].bearing_deg = (double)ro->bearing_deg;
+		aobs[n_aoa].heading_deg = (double)ro->heading_deg;
+		aobs[n_aoa].coherence = ro->aoa_conf;
+		aobs[n_aoa].mirror_ambiguous = ro->mirror_ambiguous ? 1 : 0;
+		aobs[n_aoa].ts_ms = ro->ts_ms;
+		n_aoa++;
+	}
+
+	struct mesh_geoloc_fix target_fix;
+
+	memset(&target_fix, 0, sizeof(target_fix));
+	if (n_aoa >= 2) {
+		if (mesh_geoloc_solve_aoa(aobs, n_aoa, &target_fix) != 0)
+			memset(&target_fix, 0, sizeof(target_fix));
+	}
+
+	struct gsb s;
+
+	gsb_init(&s, buf, cap);
+	gsb_printf(&s, "{\"ok\":true,\"mode\":\"%s\",\"target_band\":%d,\"target_channel\":%d,"
+		   "\"correlated_motion\":%s,\"corroborating_nodes\":%d,"
+		   "\"peak_score\":%.1f,\"peak_vel_mps\":%.3f,\"bands_active\":[",
+		   g->radar_mode == MESH_RADAR_MODE_MULTISTATIC ? "multistatic" : "dual_band",
+		   g->radar_target_band, g->radar_target_channel,
+		   correlated ? "true" : "false",
+		   correlated ? best_corr : 0,
+		   (double)peak_score, (double)peak_vel);
+
+	int b_emitted = 0;
+
+	if (bands_mask & (1 << 0)) {
+		gsb_puts(&s, "\"2.4g\"");
+		b_emitted++;
+	}
+	if (bands_mask & (1 << 1)) {
+		if (b_emitted++)
+			gsb_puts(&s, ",");
+		gsb_puts(&s, "\"5g\"");
+	}
+	if (bands_mask & (1 << 2)) {
+		if (b_emitted++)
+			gsb_puts(&s, ",");
+		gsb_puts(&s, "\"6g\"");
+	}
+
+	gsb_puts(&s, "],\"target\":");
+	fmt_fix(&s, target_fix.valid ? &target_fix : NULL);
+	gsb_puts(&s, ",\"nodes\":[");
+
+	for (int i = 0; i < n; i++) {
+		const struct mesh_radar_obs *ro = list[i];
+
+		if (i > 0)
+			gsb_puts(&s, ",");
+		gsb_puts(&s, "{\"node_id\":");
+		gsb_json_str(&s, ro->node_id);
+		gsb_printf(&s, ",\"band\":%d,\"band_name\":\"%s\",\"channel\":%d,\"state\":",
+			   ro->band, radar_band_name(ro->band), ro->channel);
+		gsb_json_str(&s, ro->state);
+		gsb_printf(&s, ",\"active_motion\":%s,\"doppler_hz\":%.2f,\"vel_mps\":%.3f,"
+			   "\"score\":%.1f,\"range_m\":%.2f,\"aoa_valid\":%s,"
+			   "\"bearing_deg\":%.1f,\"aoa_conf\":%.3f,\"ts_ms\":%llu}",
+			   is_mot[i] ? "true" : "false",
+			   (double)ro->doppler_hz, (double)ro->vel_mps,
+			   (double)ro->score, (double)ro->range_m,
+			   ro->aoa_valid ? "true" : "false",
+			   (double)ro->bearing_deg, (double)ro->aoa_conf,
+			   (unsigned long long)ro->ts_ms);
 	}
 	gsb_puts(&s, "]}\n");
 	if (s.trunc)

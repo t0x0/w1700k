@@ -336,6 +336,57 @@ class IsmDaemonDemoE2ETest(unittest.TestCase):
         conn.close()
         self.assertEqual(r.status, 400)
 
+        # 6. Batch 4 hardening: trailing CL garbage -> 400, TE -> 501, trailing JSON -> 400,
+        # atomic /api/control rejection, half-closed HTTP & PCAPng client survival
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as s:
+            s.sendall(b'POST /api/control HTTP/1.1\r\nHost: localhost\r\n'
+                      b'Content-Length: 2 garbage\r\n\r\n{}')
+            self.assertTrue(s.recv(4096).startswith(b'HTTP/1.1 400 '))
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as s:
+            s.sendall(b'POST /api/control HTTP/1.1\r\nHost: localhost\r\n'
+                      b'Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
+            self.assertTrue(s.recv(4096).startswith(b'HTTP/1.1 501 '))
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as s:
+            body = b'{"filter":"ble"} junk'
+            s.sendall(f'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+            self.assertTrue(s.recv(4096).startswith(b'HTTP/1.1 400 '))
+
+        # Atomic /api/control: invalid add_aa MUST NOT mutate filter
+        code, _ = _http_json(self.http_port, '/api/control', 'POST', {'filter': 'zigbee', 'add_aa': 'badhex'})
+        self.assertEqual(code, 400)
+        _, st_chk = _http_json(self.http_port, '/api/status')
+        self.assertEqual(st_chk['filter'], 'all')
+
+        # Half-closed HTTP request (SHUT_WR immediately) still returns full 200 OK
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as hs:
+            hs.sendall(b'GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+            hs.shutdown(socket.SHUT_WR)
+            hbuf = bytearray()
+            while True:
+                d = hs.recv(4096)
+                if not d:
+                    break
+                hbuf.extend(d)
+        self.assertTrue(hbuf.startswith(b'HTTP/1.1 200 OK\r\n'))
+
+        # Half-closed live PCAPng client (SHUT_WR immediately) still receives SHB + EPBs
+        pbuf = bytearray()
+        with socket.create_connection(('127.0.0.1', self.pcap_port), timeout=5) as ps:
+            ps.shutdown(socket.SHUT_WR)
+            ps.settimeout(2.5)
+            deadline = time.time() + 3.0
+            while time.time() < deadline and len(pbuf) < 256:
+                try:
+                    d = ps.recv(4096)
+                    if not d:
+                        break
+                    pbuf.extend(d)
+                except socket.timeout:
+                    break
+        blocks = _parse_pcapng_blocks(bytes(pbuf))
+        self.assertGreaterEqual(len(blocks), 3)
+        self.assertEqual(blocks[0][0], 0x0A0D0D0A)
+
 
 class IsmNoRadioSafetyTest(unittest.TestCase):
     def test_no_radio_stays_idle_without_fake_alerts(self):
@@ -399,6 +450,54 @@ class IsmNoRadioSafetyTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
                 ev_sock.close()
+
+    def test_radio_busy_state_owner_refusal(self):
+        http_port = _free_port()
+        pcap_port = _free_port()
+        with tempfile.TemporaryDirectory() as td:
+            st_file = Path(td) / 'state.json'
+            orig_state = json.dumps({'session': 'sniffer', 'pid': os.getpid()}) + '\n'
+            st_file.write_text(orig_state, encoding='utf-8')
+            proc = subprocess.Popen(
+                [
+                    str(ISM_BIN),
+                    '--device', str(Path(td) / 'missing-sdr'),
+                    '--load-cmd', '',
+                    '--state-file', str(st_file),
+                    '--bind', '127.0.0.1',
+                    '--port', str(http_port),
+                    '--pcap-port', str(pcap_port),
+                    '--captures-dir', str(Path(td) / 'cap'),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.time() + 5.0
+                st = None
+                while time.time() < deadline:
+                    try:
+                        code, st = _http_json(http_port, '/api/status')
+                        if code == 200 and st.get('state') == 'radio-busy':
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+                self.assertIsNotNone(st)
+                self.assertEqual(st['state'], 'radio-busy')
+                self.assertEqual(st_file.read_text(encoding='utf-8'), orig_state)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            self.assertTrue(st_file.exists())
+            self.assertEqual(st_file.read_text(encoding='utf-8'), orig_state)
 
 
 if __name__ == '__main__':

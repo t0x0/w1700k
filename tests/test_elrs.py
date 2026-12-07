@@ -1581,12 +1581,27 @@ class HttpSseTest(unittest.TestCase):
                 self.assertEqual(code, 400)
                 code, _, _ = self.http_request(port, 'POST', '/api/control', '{"gain":"3,9x"}')
                 self.assertEqual(code, 400)
+                # Atomic validate-then-apply: invalid gain must NOT mutate mode
+                code, _, _ = self.http_request(port, 'POST', '/api/control', '{"mode":"tlm","gain":"bad"}')
+                self.assertEqual(code, 400)
+                code, _, body = self.http_request(port, 'GET', '/api/control')
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body)['mode'], 'all')
+                for bad_ctl in ('{garbage', '{"unknown":1}', '{"filter_mhz":"160"}', '{"filter_mhz":160}x'):
+                    code, _, _ = self.http_request(port, 'POST', '/api/control', bad_ctl)
+                    self.assertEqual(code, 400, bad_ctl)
+                code, _, _ = self.http_request(port, 'POST', '/api/meshtastic/psk', '{"bogus":"x"}')
+                self.assertEqual(code, 400)
                 code, _, _ = self.http_request(port, 'POST', '/api/control', '{"filter_mhz":160}')
                 self.assertEqual(code, 200)
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as s:
                     s.sendall(b'POST /api/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999\r\n\r\n')
                     resp413 = s.recv(4096).decode(errors='replace')
                 self.assertTrue(resp413.startswith('HTTP/1.1 413 '), resp413)
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as s:
+                    s.sendall(b'POST /api/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
+                    resp400 = s.recv(4096).decode(errors='replace')
+                self.assertTrue(resp400.startswith('HTTP/1.1 400 '), resp400)
 
                 # 4. Connect SSE client to /events (this unblocks --serve-clients 1 and streams replay events!)
                 sse_data = []
@@ -1694,6 +1709,62 @@ class UnitCoexistenceTest(unittest.TestCase):
     def test_busybox_reads_elrs_script(self):
         res = subprocess.run(['busybox', 'sh', '-n', str(ELRS_SCRIPT)], capture_output=True, text=True)
         self.assertEqual((res.returncode, res.stderr), (0, ''))
+
+    def test_default_mesh_preset_auto_and_manual_override(self):
+        """w1700k-elrsd defaults to mesh_preset=AUTO and accepts AUTO or manual preset via CLI & HTTP."""
+        res = subprocess.run([sys.executable, str(ELRS / 'build.py'), 'host'], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        elrsd = str(ELRS / 'build/host/w1700k-elrsd')
+        empty_iq = self.tmp / 'tiny.iq'
+        empty_iq.write_bytes(b'\x00' * (16384 * 4))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        with subprocess.Popen(
+            [elrsd, '--replay', str(empty_iq), '--listen', '127.0.0.1', '--port', str(port),
+             '--serve-clients', '1', '--workers', '1'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                def http(method, path, body=''):
+                    with socket.create_connection(('127.0.0.1', port), timeout=5) as c:
+                        req = (f'{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n'
+                               f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}')
+                        c.sendall(req.encode())
+                        raw = b''
+                        while True:
+                            d = c.recv(4096)
+                            if not d:
+                                break
+                            raw += d
+                    hdr, _, pay = raw.partition(b'\r\n\r\n')
+                    return int(hdr.splitlines()[0].decode().split()[1]), pay.decode(errors='replace')
+
+                for _ in range(60):
+                    try:
+                        code, body = http('GET', '/api/status')
+                        if code == 200:
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    self.fail('w1700k-elrsd did not start')
+
+                self.assertEqual(json.loads(body)['mesh_preset'], 'AUTO')
+                code, mbody = http('GET', '/api/meshtastic')
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(mbody)['preset'], 'AUTO')
+
+                # Manual pin and switch back to AUTO
+                code, cbody = http('POST', '/api/control', '{"mesh_preset":"MEDIUM_FAST"}')
+                self.assertEqual(code, 200, cbody)
+                self.assertEqual(json.loads(cbody)['mesh_preset'], 'MEDIUM_FAST')
+                code, cbody = http('POST', '/api/control', '{"mesh_preset":"AUTO"}')
+                self.assertEqual(code, 200, cbody)
+                self.assertEqual(json.loads(cbody)['mesh_preset'], 'AUTO')
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
 
 
 if __name__ == '__main__':

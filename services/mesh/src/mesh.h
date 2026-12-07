@@ -58,6 +58,7 @@ enum mesh_msg_type {
 #define MESH_FLAG_AUTH       (1u << 0)
 #define MESH_FLAG_IS_LEADER  (1u << 1)
 #define MESH_FLAG_OPEN_TRUST (1u << 2)
+#define MESH_FLAG_RTK_BASE   (1u << 3)
 
 /* Capability bitmask */
 #define MESH_CAP_RX       (1u << 0)
@@ -125,12 +126,16 @@ struct mesh_peer {
 	int has_gps;
 	double lat;
 	double lon;
+	int rtk_base_active;	/* 1 if peer advertises active RTCM3 base output (:57020) */
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
 	char desired_role[MESH_ROLE_MAX];	/* set by leader when partitioning */
 	uint64_t desired_role_sent_ms;
 	uint64_t last_seen_ms;
 	struct mesh_replay_win replay;
+	struct mesh_replay_win esb_replay;
+	struct mesh_replay_win radar_replay;
+	struct mesh_replay_win rmode_replay;
 };
 
 struct mesh_local_subnet {
@@ -156,6 +161,7 @@ struct mesh_cluster {
 	int has_gps;
 	double lat;
 	double lon;
+	int rtk_base_active;	/* 1 if local w1700k-gpsd outputs RTCM3 base stream (:57020) */
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
 
@@ -201,6 +207,7 @@ struct mesh_cluster {
 };
 
 /* ---- crypto.c -------------------------------------------------------------------------------- */
+void mesh_secure_zero(void *ptr, size_t len);
 void mesh_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void mesh_hmac_sha256(const uint8_t *key, size_t key_len,
 		      const uint8_t *msg, size_t msg_len,

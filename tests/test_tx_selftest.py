@@ -480,6 +480,106 @@ class TxSelftestE2ETests(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_09_tx_safety_gates_synthetic_and_concurrent_ctl(self) -> None:
+        """Batch 5 regressions: --allow-antenna enforcement, invalid mode exit 2,
+        concurrent :7702 JSON RPC + HTTP, synthetic command guards, and wrapper radio busy check."""
+        # 1. serve -m antenna without --allow-antenna MUST be refused (no bypass!)
+        r_srv = subprocess.run(
+            [str(TXD_BIN), 'serve', '-m', 'antenna', '--synthetic', '--listen', '127.0.0.1',
+             '--port', str(_free_port()), '--ctl-port', str(_free_port())],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(r_srv.returncode, 0, 'serve -m antenna without --allow-antenna must fail')
+        self.assertIn('--allow-antenna', r_srv.stderr)
+
+        # 2. tx -m antenna without --allow-antenna MUST be refused
+        r_tx = subprocess.run(
+            [str(TXD_BIN), 'tx', '-m', 'antenna', '--tone', '100000'],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(r_tx.returncode, 0, 'tx -m antenna without --allow-antenna must fail')
+        self.assertIn('--allow-antenna', r_tx.stderr)
+
+        # 3. Invalid mode string MUST fail with exit 2 (not silently default to loopback)
+        r_bad = subprocess.run(
+            [str(TXD_BIN), 'selftest', '-m', 'bogus_mode', '--synthetic'],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r_bad.returncode, 2, r_bad.stderr)
+
+        # 4. Concurrent JSON RPC + HTTP on :7702 + synthetic guards + config validation
+        iq_port = _free_port()
+        ctl_port = _free_port()
+        proc = subprocess.Popen(
+            [str(TXD_BIN), 'serve', '--listen', '127.0.0.1',
+             '--port', str(iq_port), '--ctl-port', str(ctl_port),
+             '-b', '0', '-m', 'loopback', '--synthetic'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            _wait_tcp(ctl_port)
+            # Keep a persistent JSON-line RPC client open while making HTTP requests
+            with socket.create_connection(('127.0.0.1', ctl_port), timeout=5.0) as rpc:
+                rf = rpc.makefile('r')
+                rpc.sendall(b'{"cmd":"status"}\n')
+                s1 = json.loads(rf.readline())
+                self.assertTrue(s1['ok'])
+
+                # Concurrent HTTP GET /api/status must NOT disconnect the active RPC client
+                st, http_doc = _http_req(ctl_port, 'GET', '/api/status')
+                self.assertEqual(st, 200)
+                self.assertTrue(http_doc['ok'])
+
+                # Synthetic tone/gfsk/lora/rx_cap must succeed without touching hardware fd=-1
+                for cmd in (
+                    '{"cmd":"tone","offset_hz":100000,"n":128}',
+                    '{"cmd":"gfsk","hex":"01020304"}',
+                    '{"cmd":"lora","sf":7,"hex":"deadbeef"}',
+                    '{"cmd":"rx_cap","slices":2}',
+                ):
+                    rpc.sendall((cmd + '\n').encode('ascii'))
+                    resp = json.loads(rf.readline())
+                    self.assertTrue(resp['ok'], f'{cmd} failed: {resp}')
+
+                # Invalid config fields must be rejected cleanly
+                for bad_cfg in (
+                    '{"cmd":"config","mode":"bogus"}',
+                    '{"cmd":"config","format":"float64"}',
+                    '{"cmd":"config","rate_msps":99.0}',
+                    '{"cmd":"config","rate_msps":0.0}',
+                ):
+                    rpc.sendall((bad_cfg + '\n').encode('ascii'))
+                    resp = json.loads(rf.readline())
+                    self.assertFalse(resp['ok'], f'{bad_cfg} should have failed: {resp}')
+
+            # 8 idle silent sockets on :7702 must NOT starve HTTP /api/status (oldest idle evicted)
+            idle_socks = [socket.create_connection(('127.0.0.1', ctl_port), timeout=5.0) for _ in range(8)]
+            try:
+                st_ev, doc_ev = _http_req(ctl_port, 'GET', '/api/status')
+                self.assertEqual(st_ev, 200)
+                self.assertTrue(doc_ev['ok'])
+            finally:
+                for s in idle_socks:
+                    s.close()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+        # 5. w1700k-tx wrapper blocks direct bench when another radio owner holds STATE_FILE
+        with tempfile.TemporaryDirectory(prefix='w1700k-tx-busy-') as td:
+            st_file = Path(td) / 'state.json'
+            st_file.write_text(
+                json.dumps({'session': 'sniffer', 'pid': os.getpid(), 'busy': 'running sniffer'}),
+                encoding='utf-8',
+            )
+            env = dict(os.environ)
+            env['W1700K_STATE'] = str(st_file)
+            env['W1700K_TXD'] = str(TXD_BIN)
+            env['W1700K_TX_CONF'] = str(Path(td) / 'nonexistent.conf')
+            res = subprocess.run([str(TX_SCRIPT), 'bench'], env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('radio is held by another service', res.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

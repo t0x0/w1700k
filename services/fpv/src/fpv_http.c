@@ -35,6 +35,12 @@ extern const size_t fpv_web_index_html_len;
 #define HTTP_BODY_MAX      2048
 #define HTTP_TICK_MS       30
 #define HTTP_REQ_TIMEOUT   5000
+#define HTTP_TX_STALL_MS   15000
+
+static double finite_or(double v, double def)
+{
+	return isfinite(v) ? v : def;
+}
 
 struct sb {
 	char *buf;
@@ -158,13 +164,13 @@ int fpv_build_status_json(struct fpv_app *app, char *buf, size_t cap)
 		  app->jpeg_quality,
 		  app->hsync_locked ? "true" : "false",
 		  app->vsync_locked ? "true" : "false",
-		  (double)app->hsync_score,
-		  (double)app->rssi_dbm,
-		  (double)app->rssi_ch0_dbm,
-		  (double)app->rssi_ch1_dbm,
+		  finite_or((double)app->hsync_score, 0.0),
+		  finite_or((double)app->rssi_dbm, -110.0),
+		  finite_or((double)app->rssi_ch0_dbm, -110.0),
+		  finite_or((double)app->rssi_ch1_dbm, -110.0),
 		  app->active_rx_ch,
-		  (double)app->afc_khz,
-		  (double)app->fps,
+		  finite_or((double)app->afc_khz, 0.0),
+		  finite_or((double)app->fps, 0.0),
 		  (unsigned long long)app->frames_decoded,
 		  (unsigned long long)app->slices_total,
 		  (unsigned long long)app->slices_lost,
@@ -179,7 +185,7 @@ int fpv_build_status_json(struct fpv_app *app, char *buf, size_t cap)
 	sb_put_json_str(&sb, app->mosaic_plan.preset[0] ? app->mosaic_plan.preset : "R1-R4");
 	sb_printf(&sb, ",\"band\":%d,\"lo_mhz\":%.1f,\"rate_msps\":%d,\"audio_slot\":%d,\"slots\":[",
 		  app->mosaic_plan.band,
-		  app->mosaic_plan.lo_mhz,
+		  finite_or(app->mosaic_plan.lo_mhz, 5713.5),
 		  app->mosaic_plan.rate_msps > 0 ? app->mosaic_plan.rate_msps : 160,
 		  app->mosaic_audio_slot);
 	for (int i = 0; i < FPV_MOSAIC_SLOTS; i++) {
@@ -194,17 +200,17 @@ int fpv_build_status_json(struct fpv_app *app, char *buf, size_t cap)
 		sb_put_json_str(&sb, cid);
 		sb_printf(&sb, ",\"freq_mhz\":%d,\"offset_mhz\":%.1f,\"locked\":%s,"
 			  "\"hsync_locked\":%s,\"vsync_locked\":%s,\"std\":",
-			  fmhz, omhz,
+			  fmhz, finite_or(omhz, 0.0),
 			  st->locked ? "true" : "false",
 			  st->hsync_locked ? "true" : "false",
 			  st->vsync_locked ? "true" : "false");
 		sb_put_json_str(&sb, fpv_std_name(st->std));
 		sb_printf(&sb, ",\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"hsync_score\":%.3f,"
 			  "\"fps\":%.1f,\"frames\":%llu}",
-			  (double)st->rssi_dbm,
-			  (double)st->snr_db,
-			  (double)st->hsync_score,
-			  (double)st->fps,
+			  finite_or((double)st->rssi_dbm, -110.0),
+			  finite_or((double)st->snr_db, 0.0),
+			  finite_or((double)st->hsync_score, 0.0),
+			  finite_or((double)st->fps, 0.0),
 			  (unsigned long long)st->frames);
 	}
 	sb_puts(&sb, "]}}\n");
@@ -237,7 +243,8 @@ int fpv_build_scan_json(struct fpv_app *app, char *buf, size_t cap)
 		sb_printf(&sb, ",\"band\":%d,\"freq_mhz\":%d,\"rssi_dbm\":%.1f,"
 			  "\"hsync_score\":%.3f,\"video\":%s,\"standard\":",
 			  ch->band, ch->freq_mhz,
-			  (double)se->rssi_dbm, (double)se->hsync_score,
+			  finite_or((double)se->rssi_dbm, -110.0),
+			  finite_or((double)se->hsync_score, 0.0),
 			  se->video_detected ? "true" : "false");
 		sb_put_json_str(&sb, fpv_std_name(se->detected_std));
 		sb_puts(&sb, "}");
@@ -300,12 +307,79 @@ static const char *json_find_key(const char *body, const char *key)
 	return NULL;
 }
 
+static int json_valid_obj(const char *body)
+{
+	if (!body)
+		return 0;
+	const char *p = body;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	int depth = 0;
+	char stack[32];
+
+	while (*p) {
+		unsigned char c = (unsigned char)*p;
+
+		if (c == '"') {
+			p++;
+			while (*p && *p != '"') {
+				if (*p == '\\') {
+					if (!p[1])
+						return 0;
+					p += 2;
+				} else {
+					p++;
+				}
+			}
+			if (*p != '"')
+				return 0;
+			p++;
+			continue;
+		}
+		if (c == '{' || c == '[') {
+			if (depth >= (int)sizeof(stack))
+				return 0;
+			stack[depth++] = (char)c;
+			p++;
+			continue;
+		}
+		if (c == '}' || c == ']') {
+			if (depth <= 0)
+				return 0;
+			char open = stack[--depth];
+
+			if ((c == '}' && open != '{') || (c == ']' && open != '['))
+				return 0;
+			p++;
+			if (depth == 0)
+				break;
+			continue;
+		}
+		p++;
+	}
+	if (depth != 0)
+		return 0;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	return *p == '\0';
+}
+
+static int json_is_delim(char c)
+{
+	return c == '\0' || c == ',' || c == '}' || c == ']' || isspace((unsigned char)c);
+}
+
 static int json_get_str(const char *body, const char *key, char *out, size_t cap)
 {
 	const char *p = json_find_key(body, key);
 
-	if (!p || *p != '"' || cap == 0)
+	if (!p)
 		return 0;
+	if (*p != '"' || cap == 0)
+		return -1;
 	p++;
 	size_t i = 0;
 
@@ -315,7 +389,7 @@ static int json_get_str(const char *body, const char *key, char *out, size_t cap
 		out[i++] = *p++;
 	}
 	out[i] = '\0';
-	return (*p == '"') ? 1 : -1;
+	return (*p == '"' && json_is_delim(p[1])) ? 1 : -1;
 }
 
 static int json_get_bool(const char *body, const char *key, int *out)
@@ -324,11 +398,11 @@ static int json_get_bool(const char *body, const char *key, int *out)
 
 	if (!p)
 		return 0;
-	if (strncmp(p, "true", 4) == 0 && !isalnum((unsigned char)p[4])) {
+	if (strncmp(p, "true", 4) == 0 && json_is_delim(p[4])) {
 		*out = 1;
 		return 1;
 	}
-	if (strncmp(p, "false", 5) == 0 && !isalnum((unsigned char)p[5])) {
+	if (strncmp(p, "false", 5) == 0 && json_is_delim(p[5])) {
 		*out = 0;
 		return 1;
 	}
@@ -341,12 +415,14 @@ static int json_get_int(const char *body, const char *key, int *out)
 
 	if (!p)
 		return 0;
+	if (*p != '-' && !isdigit((unsigned char)*p))
+		return -1;
 	char *end = NULL;
 
 	errno = 0;
 	long v = strtol(p, &end, 10);
 
-	if (end == p || errno == ERANGE || (*end && *end != ',' && *end != '}' && !isspace((unsigned char)*end)))
+	if (end == p || errno == ERANGE || !json_is_delim(*end))
 		return -1;
 	if (v < -1000000 || v > 1000000)
 		return -1;
@@ -401,12 +477,8 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 		snprintf(err, err_cap, "empty body");
 		return -1;
 	}
-	const char *p = body;
-
-	while (*p && isspace((unsigned char)*p))
-		p++;
-	if (*p != '{') {
-		snprintf(err, err_cap, "expected JSON object");
+	if (!json_valid_obj(body)) {
+		snprintf(err, err_cap, "expected valid JSON object");
 		return -1;
 	}
 
@@ -501,25 +573,15 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 	}
 
 	pthread_mutex_lock(&app->cfg_lock);
-	if (have_new_plan) {
-		app->mosaic_plan = new_plan;
-		app->mosaic_pending = 1;
-		for (int i = 0; i < FPV_MOSAIC_SLOTS; i++) {
-			snprintf(app->mosaic_slots[i].channel, sizeof(app->mosaic_slots[i].channel),
-				 "%s", new_plan.ch_ids[i]);
-			app->mosaic_slots[i].freq_mhz = new_plan.freq_mhz[i];
-			app->mosaic_slots[i].offset_mhz = new_plan.offset_mhz[i];
-		}
-	}
-	if (has_aslot == 1)
-		app->mosaic_audio_slot = audio_slot;
+	const struct fpv_mosaic_plan *eff_plan = have_new_plan ? &new_plan : &app->mosaic_plan;
+	const struct fpv_channel *eff_ch = ch;
 
 	if (has_fslot == 1) {
 		/* 1-click Focus Fullscreen: drop cleanly to single-channel mode on slot's channel */
-		const struct fpv_channel *fch = fpv_channel_find(app->mosaic_plan.ch_ids[focus_slot]);
+		const struct fpv_channel *fch = fpv_channel_find(eff_plan->ch_ids[focus_slot]);
 
 		if (fch)
-			ch = fch;
+			eff_ch = fch;
 		req_mosaic = 0;
 	}
 
@@ -527,9 +589,9 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 	int target_freq = app->freq_mhz;
 	int changed_rf = 0;
 
-	if (ch) {
-		target_band = ch->band;
-		target_freq = ch->freq_mhz;
+	if (eff_ch) {
+		target_band = eff_ch->band;
+		target_freq = eff_ch->freq_mhz;
 		changed_rf = 1;
 	} else {
 		if (has_band == 1) {
@@ -565,14 +627,28 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 		}
 	}
 
+	/* All fields validated; commit atomically. */
+	if (have_new_plan) {
+		app->mosaic_plan = new_plan;
+		app->mosaic_pending = 1;
+		for (int i = 0; i < FPV_MOSAIC_SLOTS; i++) {
+			snprintf(app->mosaic_slots[i].channel, sizeof(app->mosaic_slots[i].channel),
+				 "%s", new_plan.ch_ids[i]);
+			app->mosaic_slots[i].freq_mhz = new_plan.freq_mhz[i];
+			app->mosaic_slots[i].offset_mhz = new_plan.offset_mhz[i];
+		}
+	}
+	if (has_aslot == 1)
+		app->mosaic_audio_slot = audio_slot;
+
 	if (changed_rf) {
 		if (target_band != app->band)
 			app->band_pending = 1;
 		app->band = target_band;
 		app->freq_mhz = target_freq;
 		app->tune_pending = 1;
-		if (ch) {
-			snprintf(app->channel_id, sizeof(app->channel_id), "%s", ch->id);
+		if (eff_ch) {
+			snprintf(app->channel_id, sizeof(app->channel_id), "%s", eff_ch->id);
 		} else {
 			int idx = fpv_channel_find_by_freq(target_band, target_freq);
 
@@ -628,6 +704,7 @@ struct http_client {
 	char req[HTTP_REQ_MAX];
 	size_t req_len;
 	uint64_t start_ms;
+	uint64_t last_tx_ms;
 
 	uint8_t *tx_heap;
 	const uint8_t *tx_ptr;
@@ -657,9 +734,9 @@ static void close_client(struct http_client *c)
 	c->fd = -1;
 }
 
-static void set_resp(struct http_client *c, int code, const char *reason,
-		     const char *ctype, const uint8_t *body, size_t blen,
-		     const char *extra_hdrs)
+static void set_resp_ex(struct http_client *c, int code, const char *reason,
+			const char *ctype, const uint8_t *body, size_t blen,
+			const char *extra_hdrs, int send_body)
 {
 	char hdr[512];
 	int hlen = snprintf(hdr, sizeof(hdr),
@@ -675,21 +752,30 @@ static void set_resp(struct http_client *c, int code, const char *reason,
 		close_client(c);
 		return;
 	}
-	uint8_t *buf = malloc((size_t)hlen + blen);
+	size_t wire_body = (send_body && body) ? blen : 0;
+	uint8_t *buf = malloc((size_t)hlen + wire_body);
 
 	if (!buf) {
 		close_client(c);
 		return;
 	}
 	memcpy(buf, hdr, (size_t)hlen);
-	if (blen > 0 && body)
-		memcpy(buf + hlen, body, blen);
+	if (wire_body > 0)
+		memcpy(buf + hlen, body, wire_body);
 	free(c->tx_heap);
 	c->tx_heap = buf;
 	c->tx_ptr = buf;
-	c->tx_len = (size_t)hlen + blen;
+	c->tx_len = (size_t)hlen + wire_body;
 	c->tx_sent = 0;
+	c->last_tx_ms = http_now_ms();
 	c->kind = CLI_RESP;
+}
+
+static void set_resp(struct http_client *c, int code, const char *reason,
+		     const char *ctype, const uint8_t *body, size_t blen,
+		     const char *extra_hdrs)
+{
+	set_resp_ex(c, code, reason, ctype, body, blen, extra_hdrs, 1);
 }
 
 /* Parse & validate headers (reject chunked, negative/duplicate Content-Length, oversized body). */
@@ -738,6 +824,8 @@ static int validate_headers(const char *hdr, size_t hlen, size_t *clen_out, int 
 				return -1;
 			}
 			seen_cl = 1;
+			while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t'))
+				vend--;
 			if (val >= vend || !isdigit((unsigned char)*val)) {
 				*err_code = 400;
 				return -1;
@@ -800,6 +888,7 @@ static void queue_mjpg_frame(struct fpv_app *app, struct http_client *c)
 	c->tx_ptr = buf;
 	c->tx_len = total;
 	c->tx_sent = 0;
+	c->last_tx_ms = http_now_ms();
 	c->mjpg_last_seq = seq;
 }
 
@@ -828,8 +917,9 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 
 	if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) &&
 	    (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
-		set_resp(c, 200, "OK", "text/html; charset=utf-8",
-			 fpv_web_index_html, strcmp(method, "HEAD") == 0 ? 0 : fpv_web_index_html_len, NULL);
+		set_resp_ex(c, 200, "OK", "text/html; charset=utf-8",
+			    fpv_web_index_html, fpv_web_index_html_len, NULL,
+			    strcmp(method, "HEAD") != 0);
 		return;
 	}
 
@@ -893,8 +983,11 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 		}
 		int n = fpv_build_status_json(app, jbuf, 8192);
 
-		set_resp(c, 200, "OK", "application/json",
-			 (const uint8_t *)jbuf, (size_t)(n > 0 ? n : 0), NULL);
+		if (n > 0)
+			set_resp(c, 200, "OK", "application/json", (const uint8_t *)jbuf, (size_t)n, NULL);
+		else
+			set_resp(c, 500, "Internal Server Error", "application/json",
+				 (const uint8_t *)"{\"error\":\"format\"}\n", 19, NULL);
 		free(jbuf);
 		return;
 	}
@@ -979,6 +1072,7 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 		c->tx_ptr = buf;
 		c->tx_len = hlen;
 		c->tx_sent = 0;
+		c->last_tx_ms = http_now_ms();
 		c->mjpg_last_seq = 0;
 		c->kind = CLI_MJPG;
 		return;
@@ -1063,6 +1157,11 @@ void *fpv_http_thread_main(void *arg)
 				close_client(c);
 				continue;
 			}
+			if ((c->kind == CLI_RESP || c->kind == CLI_MJPG) &&
+			    c->tx_sent < c->tx_len && now - c->last_tx_ms > HTTP_TX_STALL_MS) {
+				close_client(c);
+				continue;
+			}
 			if (c->kind == CLI_MJPG)
 				queue_mjpg_frame(app, c);
 
@@ -1121,8 +1220,12 @@ void *fpv_http_thread_main(void *arg)
 
 			if (c->fd < 0)
 				continue;
-			if ((pfds[k].revents & (POLLERR | POLLNVAL)) ||
-			    ((pfds[k].revents & POLLHUP) && !(pfds[k].revents & POLLIN))) {
+			if (pfds[k].revents & (POLLERR | POLLNVAL)) {
+				close_client(c);
+				continue;
+			}
+			if ((pfds[k].revents & POLLHUP) && !(pfds[k].revents & POLLIN) &&
+			    !((c->kind == CLI_RESP || c->kind == CLI_MJPG) && c->tx_sent < c->tx_len)) {
 				close_client(c);
 				continue;
 			}
@@ -1170,11 +1273,19 @@ void *fpv_http_thread_main(void *arg)
 				}
 				if (c->req_len < hlen + clen)
 					continue;
+				if (memchr(c->req, '\0', hlen + clen) != NULL) {
+					const char *e = "{\"error\":\"nul byte in request\"}\n";
+
+					set_resp(c, 400, "Bad Request", "application/json",
+						 (const uint8_t *)e, strlen(e), NULL);
+					continue;
+				}
 				c->req[hlen + clen] = '\0';
 
-				char method[16] = "", target[256] = "";
+				char method[16] = "", target[256] = "", proto[16] = "";
 
-				if (sscanf(c->req, "%15s %255s", method, target) != 2) {
+				if (sscanf(c->req, "%15s %255s %15s", method, target, proto) != 3 ||
+				    strncmp(proto, "HTTP/1.", 7) != 0) {
 					const char *e = "{\"error\":\"bad request line\"}\n";
 
 					set_resp(c, 400, "Bad Request", "application/json",
@@ -1193,7 +1304,7 @@ void *fpv_http_thread_main(void *arg)
 			}
 
 			if (c->fd >= 0 && (c->kind == CLI_RESP || c->kind == CLI_MJPG) &&
-			    c->tx_sent < c->tx_len && (pfds[k].revents & POLLOUT)) {
+			    c->tx_sent < c->tx_len && (pfds[k].revents & (POLLOUT | POLLHUP))) {
 				ssize_t w = send(c->fd, c->tx_ptr + c->tx_sent,
 						 c->tx_len - c->tx_sent, MSG_NOSIGNAL);
 
@@ -1202,7 +1313,12 @@ void *fpv_http_thread_main(void *arg)
 						close_client(c);
 					continue;
 				}
+				if (w == 0) {
+					close_client(c);
+					continue;
+				}
 				c->tx_sent += (size_t)w;
+				c->last_tx_ms = http_now_ms();
 				if (c->tx_sent >= c->tx_len && c->kind == CLI_RESP)
 					close_client(c);
 			}

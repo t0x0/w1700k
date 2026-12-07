@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -348,11 +349,15 @@ int ism_cap_start(struct ism_cap_recorder *rec, const char *label, char *err, si
 		return -1;
 	}
 
-	FILE *fp = fopen(path, "wb");
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	FILE *fp = (fd >= 0) ? fdopen(fd, "wb") : NULL;
 
 	if (!fp) {
+		int saved = errno;
+		if (fd >= 0)
+			close(fd);
 		if (err && err_cap)
-			snprintf(err, err_cap, "cannot open capture file: %s", strerror(errno));
+			snprintf(err, err_cap, "cannot open capture file: %s", strerror(saved));
 		return -1;
 	}
 
@@ -434,7 +439,7 @@ size_t ism_cap_list(const struct ism_cap_recorder *rec,
 			continue;
 		struct stat st;
 
-		if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+		if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode))
 			continue;
 		total += (uint64_t)st.st_size;
 		if (count < max_out) {

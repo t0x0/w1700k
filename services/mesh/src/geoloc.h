@@ -14,11 +14,36 @@
 
 #include "mesh.h"
 #include "federate.h"
+#include "partition.h"
 #include "tdoa.h"
 
 #define MESH_GEOLOC_MAX_NODES    8
 #define MESH_GEOLOC_TRACKS_MAX   32
 #define MESH_RTK_PORT_DEFAULT    57020u
+#define MESH_RADAR_CORR_WIN_MS   2500u
+#define MESH_RADAR_STALE_MS      15000u
+#define MESH_RADAR_MOTION_THRESH 25.0f
+
+struct mesh_radar_obs {
+	int in_use;
+	char node_id[MESH_NODE_ID_MAX];
+	int band;		/* 0=2.4G, 1=5G, 2=6G */
+	int channel;
+	char state[24];		/* "quiet", "motion", "moving", "present", "active", "breathing" */
+	float doppler_hz;
+	float vel_mps;
+	float score;
+	float range_m;
+	int aoa_valid;
+	int mirror_ambiguous;
+	float bearing_deg;
+	float heading_deg;
+	float aoa_conf;		/* 0..1 coherence/confidence */
+	int has_pos;
+	double lat;
+	double lon;
+	uint64_t ts_ms;
+};
 
 struct mesh_aoa_obs {
 	char node_id[MESH_NODE_ID_MAX];
@@ -60,8 +85,16 @@ struct mesh_geoloc_mgr {
 
 	/* RTK Base -> Rover coordination */
 	int rtk_enabled;
+	int rtk_explicit;	/* 1 if operator explicitly set POST /api/rtk override */
 	char rtk_base_node_id[MESH_NODE_ID_MAX];
 	uint16_t rtk_port;
+
+	/* Multi-device mesh micro-Doppler radar */
+	enum mesh_radar_part_mode radar_mode;
+	int radar_target_band;
+	int radar_target_channel;
+	float radar_motion_thresh;
+	struct mesh_radar_obs radar_nodes[MESH_PARTITION_MAX];
 };
 
 void mesh_geoloc_init(struct mesh_geoloc_mgr *g);
@@ -95,6 +128,19 @@ int mesh_geoloc_best_fix(const struct mesh_geoloc_mgr *g, const char *category,
 /* Configure RTK Base node. Returns 0 on success, -1 if node_id invalid/not in cluster. */
 int mesh_geoloc_set_rtk(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
 			const char *base_node_id, int enabled);
+
+/* Detect any active RTK base node in the cluster (self or online paired peer with rtk_base_active).
+ * Picks deterministically by lowest node_id. Returns 1 if found, 0 otherwise. */
+int mesh_geoloc_find_auto_rtk_base(const struct mesh_cluster *c,
+				   char *base_id_out, size_t cap, uint32_t *ip_out);
+
+/* Multi-device mesh micro-Doppler radar telemetry & fusion */
+int mesh_geoloc_set_radar_mode(struct mesh_geoloc_mgr *g, enum mesh_radar_part_mode mode,
+			       int band, int channel);
+int mesh_geoloc_ingest_radar(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
+			     const struct mesh_radar_obs *obs);
+int mesh_geoloc_format_radar_json(const struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
+				  uint64_t now_ms, char *buf, size_t cap);
 
 /* JSON serializers */
 int mesh_geoloc_format_json(const struct mesh_geoloc_mgr *g, const struct mesh_federate *fed,

@@ -40,6 +40,8 @@ static inline float clampf(float x, float lo, float hi)
 
 static inline int16_t float_to_s16(float x)
 {
+	if (!isfinite(x))
+		return 0;
 	float v = clampf(x * 32767.0f, -32768.0f, 32767.0f);
 
 	return (int16_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
@@ -139,6 +141,10 @@ static void tns_synthesis_filter(float *spec, size_t n_bins, const float rc[LC3_
 
 		for (size_t p = 0; p < LC3_TNS_ORDER; p++)
 			y -= rc[p] * mem[p];
+		if (!isfinite(y))
+			y = 0.0f;
+		else
+			y = clampf(y, -32.0f, 32.0f);
 		for (size_t p = LC3_TNS_ORDER - 1u; p > 0; p--)
 			mem[p] = mem[p - 1u];
 		mem[0] = y;

@@ -648,7 +648,7 @@ void tap_write_status_file(struct tap_app *app)
 		  app->cap.ring.active ? "true" : "false");
 	pthread_mutex_unlock(&app->mu);
 
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
 	if (fd < 0)
 		return;
@@ -657,15 +657,23 @@ void tap_write_status_file(struct tap_app *app)
 	while (off < sb.len) {
 		ssize_t w = write(fd, buf + off, sb.len - off);
 
-		if (w <= 0)
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (w == 0)
 			break;
 		off += (size_t)w;
 	}
-	close(fd);
-	if (off == sb.len)
-		(void)rename(tmp, app->status_path);
-	else
+	int cerr = close(fd);
+
+	if (off == sb.len && cerr == 0) {
+		if (rename(tmp, app->status_path) != 0)
+			(void)unlink(tmp);
+	} else {
 		(void)unlink(tmp);
+	}
 }
 
 /* --------------------------------------------------------------------------
@@ -722,6 +730,7 @@ static void cli_close(struct http_client *c)
 	c->out_len = 0;
 	c->out_off = 0;
 	c->req_len = 0;
+	c->req[0] = '\0';
 	c->closing = 0;
 	c->kind = CLI_HTTP;
 	c->dl_rem = 0;
@@ -729,10 +738,20 @@ static void cli_close(struct http_client *c)
 
 static int cli_reserve(struct http_client *c, size_t need)
 {
-	if (c->out_off > 0u && c->out_off == c->out_len) {
-		c->out_off = 0;
-		c->out_len = 0;
+	if (c->out_off > 0u) {
+		if (c->out_off >= c->out_len) {
+			c->out_off = 0;
+			c->out_len = 0;
+		} else {
+			size_t rem = c->out_len - c->out_off;
+
+			memmove(c->out, c->out + c->out_off, rem);
+			c->out_len = rem;
+			c->out_off = 0;
+		}
 	}
+	if (need > HTTP_OUT_MAX_SZ || c->out_len > HTTP_OUT_MAX_SZ - need)
+		return -1;
 	if (c->out_len + need <= c->out_cap)
 		return 0;
 	size_t new_cap = c->out_cap ? c->out_cap : HTTP_OUT_INIT_SZ;
@@ -864,7 +883,7 @@ static int parse_content_length(const char *hdrs, size_t hdr_len, size_t *out_cl
 
 		if (llen > 0u && p[llen - 1u] == '\r')
 			llen--;
-		if (llen > 15u && strncasecmp(p, "Content-Length:", 15u) == 0) {
+		if (llen >= 15u && strncasecmp(p, "Content-Length:", 15u) == 0) {
 			if (seen_cl)
 				return -1;
 			seen_cl = 1;
@@ -891,7 +910,7 @@ static int parse_content_length(const char *hdrs, size_t hdr_len, size_t *out_cl
 			if (v != ve)
 				return -1;
 			*out_cl = val;
-		} else if (llen > 18u && strncasecmp(p, "Transfer-Encoding:", 18u) == 0) {
+		} else if (llen >= 18u && strncasecmp(p, "Transfer-Encoding:", 18u) == 0) {
 			*chunked = 1;
 		}
 		if (!nl)
@@ -997,6 +1016,10 @@ static void handle_http_request(struct tap_app *app, struct http_client *c,
 	}
 	size_t total_need = hdr_len + 4u + cl;
 
+	if (total_need > sizeof(c->req) - 1u) {
+		cli_send_json_err(c, 413, "Payload Too Large", "request too large");
+		return;
+	}
 	if (c->req_len < total_need)
 		return; /* wait for body */
 
@@ -1058,9 +1081,13 @@ static void handle_http_request(struct tap_app *app, struct http_client *c,
 			pthread_mutex_unlock(&app->mu);
 			if (n > 0u && scratch[n - 1u] == '\n')
 				n--;
-			(void)cli_append(c, "event: status\ndata: ", 20u);
-			(void)cli_append(c, scratch, n);
-			(void)cli_append(c, "\n\n", 2u);
+			if (cli_reserve(c, 20u + n + 2u) != 0 ||
+			    cli_append(c, "event: status\ndata: ", 20u) != 0 ||
+			    cli_append(c, scratch, n) != 0 ||
+			    cli_append(c, "\n\n", 2u) != 0) {
+				cli_close(c);
+				return;
+			}
 			return;
 		}
 		if (strncmp(path, "/api/capture/", 13u) == 0) {
@@ -1206,6 +1233,11 @@ static void handle_http_request(struct tap_app *app, struct http_client *c,
 					return;
 				}
 				pthread_mutex_lock(&app->mu);
+				if (en && app->cap.replay_mode) {
+					pthread_mutex_unlock(&app->mu);
+					cli_send_json_err(c, 409, "Conflict", "cannot enable demo while replay mode is active");
+					return;
+				}
 				app->cap.demo_mode = en ? 1 : 0;
 				app->cap.last_demo_ms = 0;
 				app->cap.demo_tick = 0;
@@ -1244,16 +1276,22 @@ static void cli_pump_write(struct http_client *c, uint64_t now)
 	if (c->kind == CLI_FILE && c->dl_fd >= 0 && c->out_off == c->out_len && c->dl_rem > 0u) {
 		c->out_off = 0;
 		c->out_len = 0;
-		if (cli_reserve(c, 8192u) == 0) {
-			size_t chunk = (c->dl_rem < 8192u) ? (size_t)c->dl_rem : 8192u;
-			ssize_t r = read(c->dl_fd, c->out, chunk);
+		if (cli_reserve(c, 8192u) != 0) {
+			cli_close(c);
+			return;
+		}
+		size_t chunk = (c->dl_rem < 8192u) ? (size_t)c->dl_rem : 8192u;
+		ssize_t r;
 
-			if (r > 0) {
-				c->out_len = (size_t)r;
-				c->dl_rem -= (uint64_t)r;
-			} else {
-				c->dl_rem = 0u;
-			}
+		do {
+			r = read(c->dl_fd, c->out, chunk);
+		} while (r < 0 && errno == EINTR);
+
+		if (r > 0) {
+			c->out_len = (size_t)r;
+			c->dl_rem -= (uint64_t)r;
+		} else {
+			c->dl_rem = 0u;
 		}
 		if (c->dl_rem == 0u) {
 			close(c->dl_fd);
@@ -1276,6 +1314,8 @@ static void cli_pump_write(struct http_client *c, uint64_t now)
 		}
 		c->out_off += (size_t)w;
 		c->last_ms = now;
+		if (c->kind == CLI_FILE)
+			c->close_deadline_ms = now + 30000u;
 	}
 
 	if (c->out_off == c->out_len) {
@@ -1301,8 +1341,13 @@ int tap_http_serve(struct tap_app *app)
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16_t)app->port);
-	if (inet_pton(AF_INET, app->listen_addr, &sa.sin_addr) != 1)
+	if (app->listen_addr[0] == '\0') {
 		sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	} else if (inet_pton(AF_INET, app->listen_addr, &sa.sin_addr) != 1) {
+		fprintf(stderr, "w1700k-tapd: invalid --listen IPv4 address: %s\n", app->listen_addr);
+		close(srv);
+		return -1;
+	}
 
 	if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 16) != 0) {
 		close(srv);
@@ -1387,6 +1432,7 @@ int tap_http_serve(struct tap_app *app)
 						clients[slot].closing = 0;
 						clients[slot].last_ms = now;
 						clients[slot].req_len = 0;
+						clients[slot].req[0] = '\0';
 					}
 				}
 			}
@@ -1414,7 +1460,7 @@ int tap_http_serve(struct tap_app *app)
 								cli_close(c);
 						} else if (r == 0) {
 							/* Peer half-closed or closed before sending full request */
-							if (strstr(c->req, "\r\n\r\n") != NULL)
+							if (c->req_len > 0u && strstr(c->req, "\r\n\r\n") != NULL)
 								handle_http_request(app, c, scratch, scratch_cap);
 							if (!c->closing && c->out_off == c->out_len)
 								cli_close(c);
@@ -1477,9 +1523,13 @@ int tap_http_serve(struct tap_app *app)
 						cli_close(c);
 						continue;
 					}
-					(void)cli_append(c, "event: status\ndata: ", 20u);
-					(void)cli_append(c, scratch, n);
-					(void)cli_append(c, "\n\n", 2u);
+					if (cli_reserve(c, 20u + n + 2u) != 0 ||
+					    cli_append(c, "event: status\ndata: ", 20u) != 0 ||
+					    cli_append(c, scratch, n) != 0 ||
+					    cli_append(c, "\n\n", 2u) != 0) {
+						cli_close(c);
+						continue;
+					}
 					cli_pump_write(c, now);
 				}
 			}

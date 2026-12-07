@@ -241,12 +241,12 @@ int tap_pcapng_write_header(int fd)
 	wr_le32(hdr + 20u, 0xffffffffu); /* Section Length high (-1) */
 	wr_le32(hdr + 24u, 28u);         /* Trailing Block Total Length */
 
-	/* IDB (LinkType 1 = Ethernet, SnapLen 65535) */
+	/* IDB (LinkType 1 = Ethernet, SnapLen matches TAP_MAX_FRAME_LEN) */
 	wr_le32(hdr + 28u, 0x00000001u); /* Block Type */
 	wr_le32(hdr + 32u, 20u);         /* Block Total Length */
 	wr_le16(hdr + 36u, 1u);          /* LINKTYPE_ETHERNET */
 	wr_le16(hdr + 38u, 0u);          /* Reserved */
-	wr_le32(hdr + 40u, 65535u);      /* SnapLen */
+	wr_le32(hdr + 40u, TAP_MAX_FRAME_LEN); /* SnapLen */
 	wr_le32(hdr + 44u, 20u);         /* Trailing Block Total Length */
 
 	return write_all(fd, hdr, sizeof(hdr));
@@ -1384,10 +1384,10 @@ void tap_capture_step(struct tap_capture *cap, struct tap_inventory *inv, int ti
 						if (n < 0) {
 							if (errno == EAGAIN || errno == EWOULDBLOCK)
 								break;
-							if (errno == ENETDOWN || errno == ENXIO) {
+							if (errno == ENETDOWN || errno == ENXIO || errno == ENODEV) {
 								close(st->fd);
 								st->fd = -1;
-								st->state = TAP_IF_DOWN;
+								st->state = (errno == ENODEV) ? TAP_IF_MISSING : TAP_IF_DOWN;
 							}
 							break;
 						}

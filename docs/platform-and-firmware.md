@@ -19,7 +19,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 | `images` | `platform/images.py` | `w1700k-system.itb`, `w1700k-recovery.itb`, `rootfs.squashfs`, `durable-*.ubifs`, `w1700k-update.tar` |
 | `dumper` / `restorer` | `platform/{dumper,restorer}/build.py` | Write-free NAND dumper and stock restorer FIT images |
 | `host` | `host/build.py` | `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, `libw1700kSupport.so` |
-| `sniffer`, `elrs`, `esb`, `esb-video`, `droneid`, `hub`, `tx` | `services/*/build.py host` | Host binaries for offline replay, benchmarks, and testing (`tx` is built in `all` only with `--with-tx`) |
+| `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddc`, `fpv`, `wfb`, `auracast`, `tap`, `ism`, `hub`, `netd`, `mesh`, `tx` | `services/*/build.py host` | Host binaries for offline replay, benchmarks, and testing (`tx` is built in `all` only with `--with-tx`) |
 | `check` / `sweep` / `bench` | `tools/{check_hw_names,test_report,unit_sweep,host_bench}.py` | Full unit test suite (`tests/build/report.html`), live unit sweep, and host stream benchmark |
 
 **Two build paths (`--without-tx` vs `--with-tx`):**
@@ -75,7 +75,7 @@ logical --[BBT shift]--> physical --[BMT substitution]--> final
 
 Linux never writes `system` directly:
 
-- **Rootfs OTA (`init/flash.py --rootfs --ssh [--no-rollback]`):** `system-update stage` writes `rootfs.new`, `rootfs.old`, and atomic `request` (with SHA-256 digests) into `durable/update/`, requiring `2 × size + 1 MiB` free. On reboot, U-Boot verifies `rootfs.new` before erasing `system:rootfs`, writes and reads it back to confirm its SHA-256, and sets `update_tried` (one of only 5 variables permitted by `CONFIG_ENV_WRITEABLE_LIST`). Once Linux answers SSH and `verify-storage` passes, `system-update confirm` removes `request` and cleans up; any unconfirmed reboot automatically rolls back to `rootfs.old`. Passing `--no-rollback` (e.g. on **W25N04LV** 256 KiB-block NAND units where empty `durable` has ~11.6 MiB free) stages `rootfs.new` alone (`size + 1 MiB` free required) without keeping `rootfs.old`; U-Boot still performs the full pre-write and post-write SHA-256 checks, but recovery from a non-booting rootfs requires the serial console (`init/flash.py --rootfs`).
+- **Rootfs OTA (`init/flash.py --rootfs --ssh [--no-rollback]`):** `system-update stage` writes `rootfs.new`, `rootfs.old`, and atomic `request` (with SHA-256 digests) into `durable/update/`, requiring `size + old_size + 1 MiB` free (new image + running rootfs backup + 1 MiB headroom). On reboot, U-Boot verifies `rootfs.new` before erasing `system:rootfs`, writes and reads it back to confirm its SHA-256, and sets `update_tried` (one of only 5 variables permitted by `CONFIG_ENV_WRITEABLE_LIST`). Once Linux answers SSH and `verify-storage` passes, `system-update confirm` removes `request` and cleans up; any unconfirmed reboot automatically rolls back to `rootfs.old`. Passing `--no-rollback` (e.g. on **W25N04LV** 256 KiB-block NAND units where empty `durable` has ~11.6 MiB free) stages `rootfs.new` alone (`size + 1 MiB` free required) without keeping `rootfs.old`; U-Boot still performs the full pre-write and post-write SHA-256 checks, but recovery from a non-booting rootfs requires the serial console (`init/flash.py --rootfs`).
 - **Dual-Loader OTA (`init/flash.py --loader --ssh`):** `loader` (slot A, never modified over SSH) verifies and writes `w1700k-loader-b.itb` into `loader-b` and chain-boots it. Unconfirmed or corrupted `loader-b` images are automatically erased or bypassed on reboot, so the unit always retains a working loader.
 
 ---
@@ -132,7 +132,7 @@ GPL-2.0-only driver (`w1700k_sdr.ko`, ABI in `include/uapi/w1700k_sdr.h`) bindin
 | `RESET_MT` | Pulse WiFi subsystem reset (`0x70028600` bit 0), release rings, unpin module |
 | `READ_MEM` | Safe diagnostic reads restricted to host CSR (`0x000e0000`), ROM (`0x00800000`), and patch SRAM (`0x00900000`) |
 | `STREAM_RX` | Run polled DMA stream pump on calling thread; supports zero-copy UDP export (`W1700K_SDR_EXPORT_SHORT` for split streams) |
-| `STREAM_TX` | Send a userspace payload buffer (up to 64 KiB) to WM over `SDR_DMA_WM_TX` (WFDMA0 TX17) for high-speed DMA TX (`W1700K_SDR_CAP_STREAM_TX`) |
+| `STREAM_TX` | Send a userspace payload buffer (up to 1 MiB, chunks up to 4 KiB) to WM over `SDR_DMA_WM_TX` (WFDMA0 TX17) for high-speed DMA TX (`W1700K_SDR_CAP_STREAM_TX`) |
 | `CTL` | Atomic word writes/reads (up to 64 each) in mailbox `0x0090b000..0x0090fffc`, serviced between sweeps during streaming with cached `L2_REMAP`/`L1_REMAP` across words |
 | `LED` | Drive the 4 front-LED emitters (R, G, B, W, `0..255`) via hardware 250 Hz PWM generators |
 

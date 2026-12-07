@@ -680,6 +680,80 @@ static void test_bug_mesh_dhcp_01_regressions(void)
 	free(a);
 }
 
+static void test_batch4_security_and_wire_regressions(void)
+{
+	/* 1. node_id max 8 chars (matches wire field), plus ddc/auracast/ism valid roles */
+	assert(mesh_node_id_valid("12345678") == 1);
+	assert(mesh_node_id_valid("123456789") == 0);
+	assert(mesh_role_valid("ddc") == 1);
+	assert(mesh_role_valid("auracast") == 1);
+	assert(mesh_role_valid("ism") == 1);
+
+	/* 2. perm_host preserves .local suffix even with max-length base_host + node_id */
+	struct mesh_cluster *a = calloc(1, sizeof(*a));
+	struct mesh_cluster *b = calloc(1, sizeof(*b));
+	uint8_t mac_a[6] = { 0x02, 0xaa, 0x00, 0x00, 0x00, 0x01 };
+	uint8_t mac_b[6] = { 0x02, 0xaa, 0x00, 0x00, 0x00, 0x02 };
+	uint8_t wire[MESH_PACKET_SIZE];
+
+	assert(a && b);
+	mesh_cluster_init(a, "12345678", mac_a, "longhost1234");
+	mesh_cluster_init(b, "87654321", mac_b, "w1700k");
+	assert(strlen(a->perm_host) < MESH_HOST_MAX);
+	assert(strstr(a->perm_host, ".local") != NULL);
+
+	a->own_ip = 0xc0a83201u;
+	b->own_ip = 0xc0a83202u;
+	uint64_t t = 10000;
+
+	/* Converge A (leader, lower MAC) and B (follower) */
+	struct mesh_packet pkt;
+
+	mesh_cluster_build_beacon(a, t, &pkt);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t, NULL, NULL) == 1);
+	mesh_cluster_build_beacon(b, t + 10, &pkt);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), b->own_ip, 57030, t + 10, NULL, NULL) == 1);
+	mesh_cluster_elect(a, t + 20);
+	mesh_cluster_elect(b, t + 20);
+	assert(a->is_leader == 1 && b->is_leader == 0);
+
+	/* 3. Non-leader follower (B) forging MESH_FLAG_IS_LEADER on ROLE_ASSIGN MUST be rejected by A */
+	struct mesh_packet bogus_role;
+
+	memset(&bogus_role, 0, sizeof(bogus_role));
+	bogus_role.msg_type = MESH_MSG_ROLE_ASSIGN;
+	bogus_role.flags = MESH_FLAG_IS_LEADER | MESH_FLAG_OPEN_TRUST;
+	bogus_role.leader_prio = b->base_prio;
+	bogus_role.epoch = a->epoch;
+	bogus_role.seq = ++b->tx_seq;
+	snprintf(bogus_role.node_id, sizeof(bogus_role.node_id), "%s", b->node_id);
+	snprintf(bogus_role.target_node_id, sizeof(bogus_role.target_node_id), "%s", a->node_id);
+	memcpy(bogus_role.mac, mac_b, 6);
+	bogus_role.advertise_ip = b->own_ip;
+	bogus_role.http_port = 80;
+	snprintf(bogus_role.assigned_role, sizeof(bogus_role.assigned_role), "droneid");
+	assert(mesh_packet_encode(&bogus_role, NULL, 0, wire) == 0);
+	int want_ack = 0;
+	struct mesh_packet ack;
+
+	assert(mesh_cluster_on_packet(a, wire, sizeof(wire), b->own_ip, 57030, t + 30, &want_ack, &ack) == 1);
+	assert(want_ack == 0 && a->pending_role_apply == 0 && strcmp(a->assigned_role, "idle") == 0);
+
+	/* 4. UINT64_MAX epoch beacon MUST be rejected without wrapping epoch */
+	uint64_t saved_epoch = b->epoch;
+
+	mesh_cluster_build_beacon(a, t + 40, &pkt);
+	pkt.epoch = UINT64_MAX;
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 40, NULL, NULL) == -1);
+	assert(b->epoch == saved_epoch);
+
+	free(b);
+	free(a);
+}
+
 int main(void)
 {
 	test_sha256_and_hmac_vectors();
@@ -688,6 +762,7 @@ int main(void)
 	test_election_failover_stepdown_and_netd_interop();
 	test_open_mode_lan_subnets_and_live_trust_switch();
 	test_bug_mesh_dhcp_01_regressions();
+	test_batch4_security_and_wire_regressions();
 	puts("ALL mesh_check C tests passed!");
 	return 0;
 }

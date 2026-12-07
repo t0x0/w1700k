@@ -490,6 +490,94 @@ class HubServerTest(unittest.TestCase):
         code, _ = self.request('OPTIONS', '/api/action')
         self.assertEqual(code, 204)
 
+        # /svc/<id> redirect must preserve validated X-Forwarded-Prefix when peer-proxied
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        try:
+            c.request('GET', '/svc/spectrum', headers={'X-Forwarded-Prefix': '/peer/node-b'})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, 302)
+            self.assertEqual(r.getheader('Location'), '/peer/node-b/svc/spectrum/')
+        finally:
+            c.close()
+
+        # Non-held idle services report consistent state == "stopped" (never "not running")
+        (self.run_dirs['sigwatch'] / 'hold').unlink(missing_ok=True)
+        code, raw = self.request('GET', '/api/services')
+        self.assertEqual(code, 200)
+        svcs = {s['id']: s for s in json.loads(raw)['services']}
+        self.assertEqual(svcs['sigwatch']['state'], 'stopped')
+        self.assertFalse(svcs['sigwatch']['held'])
+
+    def test_stop_all_triggers_radio_reset_bin_only_when_radio_released(self):
+        reset_log = self.tmp / 'reset.log'
+        reset_bin = self.tmp / 'fake-reset'
+        reset_bin.write_text(f'#!/bin/sh\necho "$*" >> "{reset_log}"\n')
+        reset_bin.chmod(0o755)
+        pf = self.tmp / 'rst-hub.port'
+        st_file = self.tmp / 'rst-state.json'
+        sn_run = self.tmp / 'rst-sniffer'
+        sn_run.mkdir()
+        (sn_run / 'hold').write_text('')
+        sn_sc = self.tmp / 'rst-sniffer-ctl'
+        sn_sc.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            f'  start) rm -f "{sn_run}/hold"; : > "{sn_run}/wanted"; echo \'{{"state":"running"}}\' > "{sn_run}/status.json" ;;\n'
+            f'  stop) rm -f "{sn_run}/wanted" "{sn_run}/status.json"; : > "{sn_run}/hold" ;;\n'
+            'esac\n'
+        )
+        sn_sc.chmod(0o755)
+        p = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--port-file', str(pf), '--state', str(st_file),
+                '--status', str(self.tmp / 'rst-hub-status.json'),
+                '--sniffer-script', str(sn_sc), '--sniffer-run', str(sn_run),
+                '--ctl-dry-run', '--reset-bin', str(reset_bin),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = 0
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if pf.is_file() and pf.read_text().strip().isdigit():
+                    port = int(pf.read_text().strip())
+                    if port > 0:
+                        break
+                time.sleep(0.02)
+            self.assertGreater(port, 0)
+
+            def req(method, path, payload=None):
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    c.request(method, path, body=payload, headers={'Content-Type': 'application/json'} if payload else {})
+                    r = c.getresponse()
+                    return r.status, r.read()
+                finally:
+                    c.close()
+
+            # Stopping an already-idle service must NOT invoke reset_bin
+            code, raw = req('POST', '/api/action', json.dumps({'service': 'sniffer', 'action': 'stop'}).encode())
+            self.assertEqual(code, 200, raw)
+            self.assertFalse(reset_log.exists())
+
+            # Starting sniffer and writing stale state.json, then Stop All -> invokes reset_bin and unlinks state.json
+            code, raw = req('POST', '/api/action', json.dumps({'service': 'sniffer', 'action': 'start'}).encode())
+            self.assertEqual(code, 200, raw)
+            st_file.write_text('{"session":"sniffer","pid":99999}\n')
+            code, raw = req('POST', '/api/action', json.dumps({'service': 'all', 'action': 'stop'}).encode())
+            self.assertEqual(code, 200, raw)
+            self.assertTrue(reset_log.is_file(), 'Stop All must invoke --reset-bin')
+            self.assertIn('--reset', reset_log.read_text())
+            self.assertFalse(st_file.exists(), 'stale state.json must be unlinked after successful radio reset')
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+            p.stdout.close()
+            p.stderr.close()
+
     def test_dynamic_tx_tile_present_only_when_installed(self):
         # Default hub instance has no --tx-script (or non-existent /usr/sbin/w1700k-tx): tx is hidden
         code, body = self.request('GET', '/api/services')

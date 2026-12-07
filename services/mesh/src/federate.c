@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 struct fsb {
 	char *buf;
@@ -190,8 +191,36 @@ static void update_esb_track_node(struct mesh_esb_track *tr, const char *node_id
 	}
 }
 
-int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
-			struct mesh_esb_pkt *best_out)
+static uint32_t fnv1a_hash(const uint8_t *data, size_t len)
+{
+	uint32_t h = 2166136261u;
+
+	for (size_t i = 0; i < len; i++) {
+		h ^= (uint32_t)data[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static void inc_esb_node_counter(struct mesh_federate *f, const char *node_id)
+{
+	for (int i = 0; i < f->esb_node_counter_n; i++) {
+		if (strcmp(f->esb_node_counters[i].node_id, node_id) == 0) {
+			f->esb_node_counters[i].pkts++;
+			return;
+		}
+	}
+	if (f->esb_node_counter_n < MESH_FED_NODE_OBS_MAX) {
+		struct mesh_esb_node_counter *nc = &f->esb_node_counters[f->esb_node_counter_n++];
+
+		memset(nc, 0, sizeof(*nc));
+		snprintf(nc->node_id, sizeof(nc->node_id), "%s", node_id);
+		nc->pkts = 1;
+	}
+}
+
+int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
+			   int is_local, struct mesh_esb_pkt *best_out)
 {
 	if (!f || !pkt || pkt->channel > 125 || !mesh_node_id_valid(pkt->node_id))
 		return -1;
@@ -203,7 +232,14 @@ int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
 	if (normalize_hex_addr(pkt->addr_hex, norm_addr, sizeof(norm_addr)) != 0)
 		return -1;
 
+	uint32_t phash = pkt->payload_len > 0 ? fnv1a_hash(pkt->payload, pkt->payload_len) : 0u;
+
 	f->esb_total_rx++;
+	if (is_local)
+		f->esb_local_rx++;
+	else
+		f->esb_peer_rx++;
+	inc_esb_node_counter(f, pkt->node_id);
 
 	struct mesh_esb_track *tr = find_or_alloc_esb_track(f, norm_addr, pkt->ts_ms);
 
@@ -225,9 +261,13 @@ int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
 		int idx = (f->esb_ring_head - 1 - i + MESH_ESB_RING_MAX) % MESH_ESB_RING_MAX;
 		struct mesh_esb_pkt *e = &f->esb_ring[idx];
 
+		int pay_match = (e->payload_len == 0 || pkt->payload_len == 0 ||
+				 (e->payload_len == pkt->payload_len && e->payload_hash == phash));
+
 		if (e->channel == pkt->channel &&
 		    e->pid == pkt->pid &&
 		    e->crc == pkt->crc &&
+		    pay_match &&
 		    strcmp(e->addr_hex, norm_addr) == 0 &&
 		    abs_diff_u64(e->ts_ms, pkt->ts_ms) <= MESH_ESB_DEDUP_WINDOW_MS) {
 			f->esb_dedup_dropped++;
@@ -238,6 +278,7 @@ int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
 				snprintf(e->node_id, sizeof(e->node_id), "%s", pkt->node_id);
 				if (pkt->payload_len > 0) {
 					e->payload_len = pkt->payload_len;
+					e->payload_hash = phash;
 					memcpy(e->payload, pkt->payload, pkt->payload_len);
 				}
 			}
@@ -251,9 +292,8 @@ int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
 	struct mesh_esb_pkt *dst = &f->esb_ring[f->esb_ring_head];
 
 	*dst = *pkt;
+	dst->payload_hash = phash;
 	snprintf(dst->addr_hex, sizeof(dst->addr_hex), "%s", norm_addr);
-	if (dst->flags == 0)
-		dst->flags = 0x13u; /* CRC16 | ESB | HAVE_DBM */
 	if (dst->rate_code > 2)
 		dst->rate_code = 2; /* 2M */
 	f->esb_ring_head = (f->esb_ring_head + 1) % MESH_ESB_RING_MAX;
@@ -264,6 +304,12 @@ int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
 	if (best_out)
 		*best_out = *dst;
 	return 1;
+}
+
+int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
+			struct mesh_esb_pkt *best_out)
+{
+	return mesh_fed_ingest_esb_ex(f, pkt, 0, best_out);
 }
 
 void mesh_fed_esb_pcap_global_hdr(uint8_t out[24])
@@ -297,8 +343,17 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 	if (cap < total)
 		return -1;
 
-	uint32_t ts_sec = (uint32_t)(pkt->ts_ms / 1000ull);
-	uint32_t ts_usec = (uint32_t)((pkt->ts_ms % 1000ull) * 1000ull);
+	struct timespec rt;
+	uint32_t ts_sec = 0;
+	uint32_t ts_usec = 0;
+
+	if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && rt.tv_sec >= 0) {
+		ts_sec = (uint32_t)rt.tv_sec;
+		ts_usec = (uint32_t)(rt.tv_nsec / 1000L);
+	} else {
+		ts_sec = (uint32_t)(pkt->ts_ms / 1000ull);
+		ts_usec = (uint32_t)((pkt->ts_ms % 1000ull) * 1000ull);
+	}
 
 	/* 16-byte PCAP record header */
 	put_le32(out + 0, ts_sec);
@@ -317,7 +372,7 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 	if (alen > 5u)
 		alen = 5u;
 	h[2] = (uint8_t)alen;
-	h[3] = pkt->flags ? pkt->flags : 0x13u;
+	h[3] = pkt->flags;
 	h[4] = pkt->pid;
 	h[5] = (uint8_t)pkt->rssi_dbm;
 	h[6] = (uint8_t)(-95); /* nominal noise floor */
@@ -332,6 +387,7 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 			return -1;
 		h[12 + i] = (uint8_t)((hi << 4) | lo);
 	}
+	h[17] = (pkt->flags & 0x20u) ? 1u : 0u; /* ESB_EXT9 / VIDEO257 */
 	if (pkt->payload_len > 0)
 		memcpy(out + 16 + 18, pkt->payload, pkt->payload_len);
 	return (int)total;
@@ -589,12 +645,23 @@ int mesh_fed_format_esb_json(const struct mesh_federate *f, const char *relay_so
 	struct fsb s;
 
 	fsb_init(&s, buf, cap);
-	fsb_printf(&s, "{\"ok\":true,\"total_rx\":%llu,\"unique_packets\":%llu,"
-		   "\"dedup_dropped\":%llu,\"dedup_window_ms\":%u,\"relay_sock\":",
+	fsb_printf(&s, "{\"ok\":true,\"total_rx\":%llu,\"local_rx\":%llu,\"peer_rx\":%llu,"
+		   "\"unique_packets\":%llu,\"dedup_dropped\":%llu,\"relayed_out\":%llu,"
+		   "\"dedup_window_ms\":%u,\"per_node_counts\":{",
 		   (unsigned long long)f->esb_total_rx,
+		   (unsigned long long)f->esb_local_rx,
+		   (unsigned long long)f->esb_peer_rx,
 		   (unsigned long long)f->esb_unique_pkts,
 		   (unsigned long long)f->esb_dedup_dropped,
+		   (unsigned long long)f->esb_relayed_out,
 		   (unsigned)MESH_ESB_DEDUP_WINDOW_MS);
+	for (int i = 0; i < f->esb_node_counter_n; i++) {
+		if (i > 0)
+			fsb_puts(&s, ",");
+		fsb_json_str(&s, f->esb_node_counters[i].node_id);
+		fsb_printf(&s, ":%llu", (unsigned long long)f->esb_node_counters[i].pkts);
+	}
+	fsb_puts(&s, "},\"relay_sock\":");
 	fsb_json_str(&s, relay_sock ? relay_sock : "");
 	fsb_printf(&s, ",\"relay_clients\":%d,\"tracks\":[", relay_clients);
 
@@ -665,7 +732,7 @@ static void format_track_obj(struct fsb *s, const struct mesh_fed_track *t)
 	fsb_printf(s, ",\"freq_mhz\":%d,\"total_obs\":%u,\"dedup_coalesced\":%u,"
 		   "\"best_rssi_dbm\":%.1f,\"best_node_id\":",
 		   t->freq_mhz, (unsigned)t->total_obs, (unsigned)t->dedup_coalesced,
-		   (double)t->best_rssi_dbm);
+		   isfinite(t->best_rssi_dbm) ? (double)t->best_rssi_dbm : -120.0);
 	fsb_json_str(s, t->best_node_id);
 	fsb_printf(s, ",\"last_seen_ms\":%llu,\"nodes\":[",
 		   (unsigned long long)t->last_seen_ms);
@@ -677,11 +744,12 @@ static void format_track_obj(struct fsb *s, const struct mesh_fed_track *t)
 		fsb_puts(s, "{\"node_id\":");
 		fsb_json_str(s, no->node_id);
 		fsb_printf(s, ",\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"ts_ms\":%llu}",
-			   (double)no->rssi_dbm, (double)no->snr_db,
+			   isfinite(no->rssi_dbm) ? (double)no->rssi_dbm : -120.0,
+			   isfinite(no->snr_db) ? (double)no->snr_db : 0.0,
 			   (unsigned long long)no->ts_ms);
 	}
 	fsb_puts(s, "]");
-	if (t->fix.valid) {
+	if (t->fix.valid && isfinite(t->fix.lat) && isfinite(t->fix.lon) && isfinite(t->fix.err_m)) {
 		fsb_printf(s, ",\"trilat\":{\"valid\":true,\"lat\":%.6f,\"lon\":%.6f,"
 			   "\"err_m\":%.2f,\"nodes_used\":%d}",
 			   t->fix.lat, t->fix.lon, t->fix.err_m, t->fix.nodes_used);

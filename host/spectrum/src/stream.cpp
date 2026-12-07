@@ -123,10 +123,14 @@ void StreamClient::restart_run()
 
 void StreamClient::set_radio(double sample_rate, double capture_rate, double filter_hz)
 {
+    auto safe_u64 = [](double v) -> uint64_t {
+        if (!std::isfinite(v) || v <= 0.0 || v > 1e15) return 0;
+        return uint64_t(std::llround(v));
+    };
     std::lock_guard<std::mutex> lock(mutex_);
-    sample_rate_ = uint64_t(std::llround(sample_rate));
-    capture_rate_ = uint64_t(std::llround(capture_rate));
-    filter_hz_ = uint64_t(std::llround(filter_hz));
+    sample_rate_ = safe_u64(sample_rate);
+    capture_rate_ = safe_u64(capture_rate);
+    filter_hz_ = safe_u64(filter_hz);
     if (view_) write_control(view_->header());
 }
 

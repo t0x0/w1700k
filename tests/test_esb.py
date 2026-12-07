@@ -978,13 +978,30 @@ class LiveServerTest(unittest.TestCase):
             self.assertTrue(ctrl['xn297'] and ctrl['payloads'])
             c.close()
 
+            for bad_body in (
+                '{"gain":"invalid"}',
+                '{"xn297":false,"gain":"invalid"}',
+                '{"unknown":true}',
+                '{"payloads":"yes"}',
+                '{garbage',
+                '{"xn297":true}extra',
+            ):
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/control', body=bad_body,
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 400, bad_body)
+                c.close()
+
+            # Verify atomic rejection left xn297 untouched at True
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
-            c.request('POST', '/api/control', body='{"gain":"invalid"}',
-                      headers={'Content-Type': 'application/json'})
+            c.request('GET', '/api/control')
             r = c.getresponse()
-            r.read()
-            self.assertEqual(r.status, 400)
+            ctrl_after = json.loads(r.read())
             c.close()
+            self.assertEqual(r.status, 200)
+            self.assertTrue(ctrl_after['xn297'])
 
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
             c.request('POST', '/api/control', body='x' * 5000,
@@ -994,9 +1011,13 @@ class LiveServerTest(unittest.TestCase):
             self.assertEqual(r.status, 413)
             c.close()
 
-            with socket.create_connection(('127.0.0.1', http_port), timeout=2) as s:
-                s.sendall(b'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n')
-                self.assertIn(b'400 Bad Request', s.recv(512))
+            for raw_req in (
+                b'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n',
+                b'POST /api/control HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}',
+            ):
+                with socket.create_connection(('127.0.0.1', http_port), timeout=2) as s:
+                    s.sendall(raw_req)
+                    self.assertIn(b'400 Bad Request', s.recv(512))
 
             # Now attach TCP PCAP, AF_UNIX PCAP, and SSE clients (satisfying --serve-clients 3)
             pcap_chunks = []

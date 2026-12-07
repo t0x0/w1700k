@@ -114,11 +114,21 @@ static int slot_run(const char *verb, const char *input, char *out, size_t size)
 	pid_t pid;
 
 	out[0] = 0;
-	if (pipe(in) || pipe(back))
+	if (pipe(in))
 		return -1;
+	if (pipe(back)) {
+		close(in[0]);
+		close(in[1]);
+		return -1;
+	}
 	pid = fork();
-	if (pid < 0)
+	if (pid < 0) {
+		close(in[0]);
+		close(in[1]);
+		close(back[0]);
+		close(back[1]);
 		return -1;
+	}
 	if (!pid) {
 		dup2(in[0], 0);
 		dup2(back[1], 1);

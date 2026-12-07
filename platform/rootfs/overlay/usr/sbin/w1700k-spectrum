@@ -25,6 +25,7 @@ DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
 FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
+MESH_SLICE=${W1700K_MESH_SLICE:-/usr/sbin/w1700k-mesh-slice}
 HOLD=$RUN/hold
 DAEMON=w1700k-specd
 
@@ -40,8 +41,33 @@ settings() {
 
 arguments() {
 	settings
+	spec_bands=${SPECTRUM_BANDS:-2g4}
+	if [ "${SPECTRUM_MESH_PARTITION:-1}" != 0 ] && [ -x "$MESH_SLICE" ]; then
+		if [ "$spec_bands" = "2g4" ] || [ "$spec_bands" = "all" ]; then
+			ms_out=$("$MESH_SLICE" spectrum 2>/dev/null) || ms_out=""
+			if [ -n "$ms_out" ]; then
+				ms_bmask=""
+				while IFS='=' read -r k v; do
+					case "$k" in
+					MESH_SLICE_BAND_MASK) ms_bmask=$v ;;
+					esac
+				done <<EOF
+$ms_out
+EOF
+				case "$ms_bmask" in
+				1) spec_bands="2g4" ;;
+				2) spec_bands="5g" ;;
+				4) spec_bands="6g" ;;
+				3) spec_bands="2g4,5g" ;;
+				5) spec_bands="2g4,6g" ;;
+				6) spec_bands="5g,6g" ;;
+				7) spec_bands="all" ;;
+				esac
+			fi
+		fi
+	fi
 	printf '%s\n' --device "$DEV" --listen "$listen" --port "${SPECTRUM_PORT:-57022}" \
-		--bands "${SPECTRUM_BANDS:-2g4}" --perf "${SPECTRUM_PERF:-1}"
+		--bands "$spec_bands" --perf "${SPECTRUM_PERF:-1}"
 	if [ -n "${SPECTRUM_RATE:-}" ]; then
 		printf '%s\n' --rate "$SPECTRUM_RATE"
 	elif [ "${SPECTRUM_PERF:-1}" = 1 ]; then

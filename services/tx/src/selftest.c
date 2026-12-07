@@ -156,6 +156,7 @@ int selftest_guard_verify(const struct selftest_guard_state *st, char *err, size
 		uint32_t areg_chain = (die << 16) | (0u << 12) | ADIE_CHAIN_EN;
 		uint32_t areg_fem0 = (die << 16) | (ADIE_K_TOP << 12) | MT7976_TOP_FEM;
 		uint32_t areg_fem1 = (die << 16) | (ADIE_K_TOP << 12) | ADIE_TOP_FEM_490;
+		uint32_t areg_fem2 = (die << 16) | (ADIE_K_TOP << 12) | MT7977_TOP_EPA;
 
 		if (ctl_denied_mode(MT7996_PROBE_CTL_OP_AW, areg_chain, ADIE_CHAIN_EN_LOOP, 0, 1) != 0) {
 			set_err(err, err_len, "guard policy error: ADIE_CHAIN_EN_LOOP unexpectedly denied");
@@ -170,7 +171,9 @@ int selftest_guard_verify(const struct selftest_guard_state *st, char *err, size
 			return -1;
 		}
 		if (ctl_denied_mode(MT7996_PROBE_CTL_OP_AW, areg_fem0, 0x00088023u, 0, 1) == 0 ||
-		    ctl_denied_mode(MT7996_PROBE_CTL_OP_AW, areg_fem1, 0x00000001u, 0, 1) == 0) {
+		    ctl_denied_mode(MT7996_PROBE_CTL_OP_AW, areg_fem1, 0x00000001u, 0, 1) == 0 ||
+		    ctl_denied_mode(MT7996_PROBE_CTL_OP_AW, areg_fem2, 0x00000021u, 0, 1) == 0 ||
+		    ctl_denied_mode(MT7996_PROBE_CTL_OP_AW, areg_fem2, 0x00000021u, 0, 0) == 0) {
 			set_err(err, err_len, "guard policy error: external FEM/ePA register not denied under LPBK");
 			return -1;
 		}

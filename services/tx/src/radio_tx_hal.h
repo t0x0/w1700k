@@ -5,9 +5,13 @@
 #ifndef RADIO_TX_HAL_H
 #define RADIO_TX_HAL_H
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -94,6 +98,9 @@ static int dev_ctl(void *ctx, const uint32_t *a, const uint32_t *v, int n,
 		   uint32_t ra, uint32_t *rv, int rn)
 {
 	struct dev *d = ctx;
+	if (!d || d->fd < 0 || n < 0 || (unsigned)n > W1700K_SDR_CTL_MAX ||
+	    rn < 0 || (unsigned)rn > W1700K_SDR_CTL_MAX)
+		return -EINVAL;
 	struct w1700k_sdr_ctl c = {
 		.count = (uint32_t)n, .read_count = (uint32_t)rn,
 		.read_address = ra, .timeout_ms = 5000,
@@ -106,6 +113,218 @@ static int dev_ctl(void *ctx, const uint32_t *a, const uint32_t *v, int n,
 	if (c.result) return c.result;
 	for (int i = 0; i < rn; i++) rv[i] = c.read[i];
 	return 0;
+}
+
+/* ---- Single-radio-owner state file (/tmp/w1700k-state.json) ---- */
+static const char *tx_state_path(void)
+{
+	const char *env = getenv("W1700K_STATE");
+	return (env && env[0]) ? env : "/tmp/w1700k-state.json";
+}
+
+static void tx_read_boot_id(char *out, size_t cap)
+{
+	if (!out || cap == 0u) return;
+	out[0] = '\0';
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "rb");
+	if (!f) return;
+	if (fgets(out, (int)cap, f)) {
+		size_t n = strlen(out);
+		while (n > 0u && (out[n - 1u] == '\n' || out[n - 1u] == '\r'))
+			out[--n] = '\0';
+	}
+	fclose(f);
+}
+
+static int tx_state_json_str(const char *buf, const char *key, char *out, size_t cap)
+{
+	if (!buf || !key || !out || cap == 0u) return 0;
+	out[0] = '\0';
+	size_t klen = strlen(key);
+	int depth = 0;
+	const char *p = buf;
+	while (*p) {
+		if (*p == '{' || *p == '[') { depth++; p++; continue; }
+		if (*p == '}' || *p == ']') { if (depth > 0) depth--; p++; continue; }
+		if (*p == '"') {
+			const char *ks = p + 1;
+			const char *ke = ks;
+			while (*ke && *ke != '"') {
+				if (*ke == '\\' && ke[1]) ke += 2;
+				else ke++;
+			}
+			if (*ke != '"') return 0;
+			p = ke + 1;
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+			if (*p != ':') continue;
+			p++;
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+			if (depth == 1 && (size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+				if (*p != '"') return 0;
+				p++;
+				size_t o = 0;
+				while (*p && *p != '"') {
+					if (*p == '\\' && p[1]) p++;
+					if (o + 1u < cap) out[o++] = *p;
+					p++;
+				}
+				out[o] = '\0';
+				return (*p == '"') ? 1 : 0;
+			}
+			continue;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int tx_state_json_i64(const char *buf, const char *key, long long *out)
+{
+	if (!buf || !key || !out) return 0;
+	size_t klen = strlen(key);
+	int depth = 0;
+	const char *p = buf;
+	while (*p) {
+		if (*p == '{' || *p == '[') { depth++; p++; continue; }
+		if (*p == '}' || *p == ']') { if (depth > 0) depth--; p++; continue; }
+		if (*p == '"') {
+			const char *ks = p + 1;
+			const char *ke = ks;
+			while (*ke && *ke != '"') {
+				if (*ke == '\\' && ke[1]) ke += 2;
+				else ke++;
+			}
+			if (*ke != '"') return 0;
+			p = ke + 1;
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+			if (*p != ':') continue;
+			p++;
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+			if (depth == 1 && (size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+				if (*p != '-' && !isdigit((unsigned char)*p)) return 0;
+				char *end = NULL;
+				errno = 0;
+				long long v = strtoll(p, &end, 10);
+				if (end == p || errno == ERANGE) return 0;
+				*out = v;
+				return 1;
+			}
+			continue;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int tx_state_owned_by_other(const char *state_file, char *owner_out, size_t owner_cap)
+{
+	if (owner_out && owner_cap > 0u) owner_out[0] = '\0';
+	if (!state_file || !state_file[0]) return 0;
+	FILE *f = fopen(state_file, "rb");
+	if (!f) return 0;
+	char buf[2048];
+	size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+	fclose(f);
+	buf[n] = '\0';
+
+	char fboot[64] = "";
+	if (tx_state_json_str(buf, "boot_id", fboot, sizeof(fboot)) && fboot[0]) {
+		char cur_boot[64];
+		tx_read_boot_id(cur_boot, sizeof(cur_boot));
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+
+	long long fpid = 0;
+	int have_pid = tx_state_json_i64(buf, "pid", &fpid);
+	if (have_pid) {
+		if (fpid <= 1 || fpid > INT_MAX) return 0;
+		if ((pid_t)fpid == getpid()) return 0;
+		if (kill((pid_t)fpid, 0) < 0 && errno == ESRCH) return 0;
+	}
+
+	char sess[64] = "";
+	if (tx_state_json_str(buf, "session", sess, sizeof(sess)) && sess[0]) {
+		if (strcmp(sess, "tx") == 0) {
+			if (have_pid) {
+				if (owner_out && owner_cap > 0u) snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+			return 0;
+		}
+		if (owner_out && owner_cap > 0u) snprintf(owner_out, owner_cap, "%s", sess);
+		return 1;
+	}
+
+	char busy[64] = "";
+	if (tx_state_json_str(buf, "busy", busy, sizeof(busy)) && busy[0]) {
+		if (owner_out && owner_cap > 0u) snprintf(owner_out, owner_cap, "%s", busy);
+		return 1;
+	}
+	return 0;
+}
+
+static int tx_write_file_atomic(const char *path, const char *content)
+{
+	if (!path || !path[0] || !content) return -1;
+	char tmp[512];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	if (tn < 0 || (size_t)tn >= sizeof(tmp)) return -1;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) return -1;
+	size_t len = strlen(content);
+	size_t off = 0;
+	while (off < len) {
+		ssize_t w = write(fd, content + off, len - off);
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			close(fd);
+			unlink(tmp);
+			return -1;
+		}
+		off += (size_t)w;
+	}
+	if (close(fd) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static void tx_state_write(const char *state_file, uint32_t band, double freq_mhz, const char *mode_str)
+{
+	if (!state_file || !state_file[0]) return;
+	char boot_id[64];
+	char buf[384];
+	tx_read_boot_id(boot_id, sizeof(boot_id));
+	snprintf(buf, sizeof(buf),
+		 "{\"session\":\"tx\",\"busy\":\"w1700k-txd (%s)\",\"pid\":%ld,\"boot_id\":\"%s\","
+		 "\"loaded\":true,\"band\":%u,\"lo_hz\":%llu}\n",
+		 mode_str ? mode_str : "loopback", (long)getpid(), boot_id,
+		 band <= 2u ? band : 0u,
+		 (unsigned long long)(freq_mhz > 0.0 ? llround(freq_mhz * 1e6) : 0LL));
+	(void)tx_write_file_atomic(state_file, buf);
+}
+
+static void tx_state_clear_if_owned(const char *state_file)
+{
+	if (!state_file || !state_file[0]) return;
+	FILE *f = fopen(state_file, "rb");
+	if (!f) return;
+	char buf[2048];
+	size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+	fclose(f);
+	buf[n] = '\0';
+	char sess[64] = "";
+	long long fpid = 0;
+	if (tx_state_json_str(buf, "session", sess, sizeof(sess)) && strcmp(sess, "tx") == 0 &&
+	    tx_state_json_i64(buf, "pid", &fpid) && (pid_t)fpid == getpid()) {
+		unlink(state_file);
+	}
 }
 
 static void dev_nap(void *ctx, int ms) { (void)ctx; usleep((useconds_t)ms * 1000u); }
@@ -132,6 +351,15 @@ static int wm_unlock_guarded(const struct radio_io *io, int allow_antenna)
 	return io->ctl(io->ctx, &a, &v, 1, 0, NULL, 0);
 }
 
+/* Re-lock the live WM hardware guard (WM_UNLOCK = 0: strictly RX-only). */
+static int wm_lock(const struct radio_io *io)
+{
+	if (!io || !io->ctl) return -1;
+	uint32_t a = WM_STATUS + WM_UNLOCK;
+	uint32_t v = 0u;
+	return io->ctl(io->ctx, &a, &v, 1, 0, NULL, 0);
+}
+
 /* Enforce and verify the hardware 'LPBK' loopback-only WM guard (fail-closed). */
 static int wm_verify_lpbk_guard(const struct radio_io *io, uint32_t *out_word)
 {
@@ -151,8 +379,10 @@ static int wm_unlock(const struct radio_io *io)
 
 static int wm_call(const struct radio_io *io, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t *ret)
 {
-	uint32_t before = 0;
+	uint32_t before = 0, denied_before = 0;
 	int rc = io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS + WM_CALLS, &before, 1);
+	if (rc) return rc;
+	rc = io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS + WM_DENIED, &denied_before, 1);
 	if (rc) return rc;
 	uint32_t a[5] = {
 		WM_STATUS + WM_ARG(0), WM_STATUS + WM_ARG(1),
@@ -163,10 +393,12 @@ static int wm_call(const struct radio_io *io, uint32_t fn, uint32_t a0, uint32_t
 	rc = io->ctl(io->ctx, a, v, 5, 0, NULL, 0);
 	if (rc) return rc;
 	for (int w = 0; w < 50000; w++) {
-		uint32_t st[24] = { 0 };
-		rc = io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS, st, 24);
+		uint32_t st[WM_STATUS_WORDS] = { 0 };
+		rc = io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS, st, WM_STATUS_WORDS);
 		if (rc) return rc;
 		if (st[WM_CALLS / 4] != before) {
+			if (st[WM_DENIED / 4] != denied_before)
+				return -EPERM;
 			if (ret) *ret = st[WM_RET / 4];
 			return 0;
 		}
@@ -178,6 +410,7 @@ static int wm_call(const struct radio_io *io, uint32_t fn, uint32_t a0, uint32_t
 
 static int run_ops(const struct radio_io *io, const uint32_t ops[][4], unsigned n, uint32_t *outs)
 {
+	if (!io || !io->ctl || n == 0u || n > 15u) return -EINVAL;
 	uint32_t req_now = 0;
 	if (io->ctl(io->ctx, NULL, NULL, 0, MT7996_PROBE_CTL_REQ, &req_now, 1)) return -1;
 	uint32_t next_req = req_now + 1u;
@@ -206,6 +439,26 @@ static int run_ops(const struct radio_io *io, const uint32_t ops[][4], unsigned 
 	}
 	if (outs && io->ctl(io->ctx, NULL, NULL, 0, MT7996_PROBE_CTL_RES(0), outs, (int)n))
 		return -1;
+	return 0;
+}
+
+static int w32_bulk(const struct radio_io *io, uint32_t dst, const uint32_t *words, unsigned n)
+{
+	unsigned off = 0;
+	while (off < n) {
+		unsigned chunk = n - off;
+		if (chunk > 15u) chunk = 15u;
+		uint32_t ops[15][4];
+		for (unsigned i = 0; i < chunk; i++) {
+			ops[i][0] = MT7996_PROBE_CTL_OP_W32;
+			ops[i][1] = dst + 4u * (off + i);
+			ops[i][2] = words[off + i];
+			ops[i][3] = 0u;
+		}
+		if (run_ops(io, ops, chunk, NULL) != 0)
+			return -1;
+		off += chunk;
+	}
 	return 0;
 }
 
@@ -249,7 +502,12 @@ static int fast_write_words(const struct radio_io *io, uint32_t dst, const uint3
 		if (chunk > WM_HELPER_MAX_WORDS) chunk = WM_HELPER_MAX_WORDS;
 		if (sram_write(io, WM_HELPER_DATA_ADDR, words + off, chunk)) return -1;
 		uint32_t ret = 0;
-		if (wm_call(io, WM_HELPER_CODE_ADDR, 0u, dst + 4u * off, chunk, &ret)) return -1;
+		int rc = wm_call(io, WM_HELPER_CODE_ADDR, 0u, dst + 4u * off, chunk, &ret);
+		if (rc == -EPERM) {
+			/* Guarded 'LPBK' mode denies WM_CALL outside WM image: write via guarded CTL W32. */
+			return w32_bulk(io, dst + 4u * off, words + off, n - off);
+		}
+		if (rc) return -1;
 		off += chunk;
 	}
 	return 0;
@@ -259,11 +517,26 @@ static int fast_ring_push(const struct radio_io *io, uint32_t dtcm, const uint32
 {
 	if (n > WM_HELPER_MAX_WORDS) return -EINVAL;
 	if (sram_write(io, WM_HELPER_DATA_ADDR, words, n)) return -1;
-	return wm_call(io, WM_HELPER_CODE_ADDR, 1u, dtcm, n, new_head);
+	int rc = wm_call(io, WM_HELPER_CODE_ADDR, 1u, dtcm, n, new_head);
+	if (rc == -EPERM) {
+		uint32_t head = new_head ? *new_head : 0u;
+		if (!new_head && r32(io, dtcm + 0x20u, &head) != 0) return -1;
+		uint32_t pos = head & RING_MASK;
+		unsigned first = RING_WORDS - pos;
+		if (first > n) first = n;
+		if (w32_bulk(io, dtcm + DSP_TX_BUF_OFFSET + 4u * pos, words, first) != 0) return -1;
+		if (n > first && w32_bulk(io, dtcm + DSP_TX_BUF_OFFSET, words + first, n - first) != 0) return -1;
+		head += n;
+		if (w32(io, dtcm + 0x20u, head) != 0) return -1;
+		if (new_head) *new_head = head;
+		return 0;
+	}
+	return rc;
 }
 
 static int dsp_boot_tx(const struct radio_io *io, uint32_t b)
 {
+	if (b > 2u) return -EINVAL;
 	uint32_t bit = 1u << b;
 	uint32_t itcm = MT7996_DSP_MCU_ITCM(b);
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(b);
@@ -297,7 +570,7 @@ static int dsp_boot_tx(const struct radio_io *io, uint32_t b)
 		usleep(2000);
 		if (!r32(io, dtcm, &magic) && magic == DSP_TX_MAGIC) return 0;
 	}
-	fprintf(stderr, "DSP%u did not reach TXIR v2 magic (got %#x)\n", b, magic);
+	fprintf(stderr, "DSP%u did not reach TXIT v2 magic (got %#x)\n", b, magic);
 	return -1;
 }
 
@@ -365,43 +638,6 @@ static void tx_dfe_disarm(const struct radio_io *io, uint32_t b)
 	w32(io, 0x83081044u + B, 0);
 	for (uint32_t wf = 0; wf < 4; wf++)
 		w32(io, 0x83007254u + (wf << 16) + B, 0);
-}
-
-static void adie_loopback_enable(const struct radio_io *io, uint32_t b)
-{
-	if (b == 0) {
-		for (uint32_t k = 0; k < 4; k++) {
-			armw(io, 0, k, 0x001, 0x00030300u, 0x00020300u);
-			armw(io, 0, k, 0x605, 0x1u, 0x1u);
-		}
-		armw(io, 0, 0, 0x060, 0x78u, 0x10u);
-		aw(io, 0, 15, 0x070, 0x8888d005u);
-		aw(io, 0, 0, 0x600, 0x00010418u);
-		aw(io, 0, 0, 0x200, 0x00010010u);
-		aw(io, 0, 0, 0x010, 0x40fbfbcfu);
-		aw(io, 0, 1, 0x010, 0x000023c1u);
-		aw(io, 0, 2, 0x010, 0x000023c1u);
-		aw(io, 0, 3, 0x010, 0x000023c1u);
-		for (uint32_t k = 0; k < 4; k++) aw(io, 0, k, 0x011, 0x80000000u);
-	} else {
-		for (uint32_t k = 0; k < 4; k++) {
-			armw(io, b, k, 0x001, 0x00030300u, 0x00020300u);
-			armw(io, b, k, 0x4a0, 0x00000600u, 0x00000400u);
-			armw(io, b, k, 0x477, 0x80000000u, 0x00000000u);
-		}
-		armw(io, b, 0, 0x13b, 0x80000000u, 0x80000000u);
-		armw(io, b, 0, 0x12b, 0x00000001u, 0x00000001u);
-		armw(io, b, 15, 0x043, 0xf0000000u, 0xb0000000u);
-		aw(io, b, 0, 0x600, 0x00010110u);
-		armw(io, b, 0, 0x240, 0x40000000u, 0x40000000u);
-		armw(io, b, 0, 0x241, 0x0fe00000u, 0x02800000u);
-		aw(io, b, 0, 0x010, 0x40fbfbc5u);
-		aw(io, b, 1, 0x010, 0x000023c1u);
-		aw(io, b, 2, 0x010, 0x000023c1u);
-		aw(io, b, 3, 0x010, 0x000023c1u);
-		for (uint32_t k = 0; k < 4; k++) aw(io, b, k, 0x011, 0x80000000u);
-		aw(io, b, 0, 0x010, 0x40fbfbcfu);
-	}
 }
 
 /* Strictly 'LPBK'-guard-compliant loopback enable (exact ADIE_CHAIN_EN_LOOP only, ePA OFF). */
@@ -495,10 +731,11 @@ static inline const char *tx_mode_name(int mode)
 
 static inline int tx_mode_parse(const char *s)
 {
-	if (!s) return TX_MODE_LOOPBACK;
+	if (!s) return -1;
+	if (!strcmp(s, "loopback")) return TX_MODE_LOOPBACK;
 	if (!strcmp(s, "digital")) return TX_MODE_DIGITAL;
 	if (!strcmp(s, "antenna")) return TX_MODE_ANTENNA;
-	return TX_MODE_LOOPBACK;
+	return -1;
 }
 
 static void adie_tx_antenna_enable(const struct radio_io *io, uint32_t b)
@@ -548,12 +785,22 @@ static void adie_tx_antenna_disable(const struct radio_io *io, uint32_t b)
 	adie_loopback_disable(io, b);
 }
 
+static inline int32_t clamp_f32_to_i32(float v, double scale)
+{
+	if (!isfinite(v)) return 0;
+	double d = (double)v * scale;
+	if (d > 4096.0) d = 4096.0;
+	else if (d < -4096.0) d = -4096.0;
+	return (int32_t)llround(d);
+}
+
 static inline uint32_t pack_sample(int32_t i, int32_t q, int32_t it, int32_t qt)
 {
-	int32_t iv = i + it, qv = q - 1024 + qt;
-	if (iv < -2048) iv = -2048; else if (iv > 2047) iv = 2047;
-	if (qv < -2048) qv = -2048; else if (qv > 2047) qv = 2047;
-	return (((uint32_t)iv & 0xfffu) << 16) | ((uint32_t)qv & 0xfffu);
+	int64_t iv = (int64_t)i + (int64_t)it;
+	int64_t qv = (int64_t)q - 1024LL + (int64_t)qt;
+	if (iv < -2048LL) iv = -2048LL; else if (iv > 2047LL) iv = 2047LL;
+	if (qv < -2048LL) qv = -2048LL; else if (qv > 2047LL) qv = 2047LL;
+	return (((uint32_t)(int32_t)iv & 0xfffu) << 16) | ((uint32_t)(int32_t)qv & 0xfffu);
 }
 
 static inline int32_t unpack_s14(uint32_t u)
@@ -577,6 +824,8 @@ static void *pump_main(void *arg)
 static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_band,
 			  unsigned n_slices, uint32_t **out_words, const char *out_path)
 {
+	if (!d || d->fd < 0 || !io || rx_band > 2u || n_slices == 0u)
+		return -1;
 	struct radio_err err = { "" };
 	if (radio_cmd(io, "select", RADIO_OP_SELECT, rx_band, 0, 0, 0, 10000, &err)) {
 		fprintf(stderr, "select rx band %u: %s\n", rx_band, err.text);
@@ -584,7 +833,14 @@ static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_
 	}
 	struct w1700k_sdr_stream_rx g = { 0 };
 	if (ioctl(d->fd, W1700K_SDR_STREAM_RX, &g) < 0) { perror("STREAM_RX geom"); return -1; }
-	d->map_len = (size_t)g.header_bytes + (size_t)g.slices * g.slice_bytes;
+	if (g.slices == 0u || g.slice_bytes != SLICE_BYTES ||
+	    g.header_bytes < sizeof(struct w1700k_sdr_stream_ring) ||
+	    (size_t)g.slices > (SIZE_MAX - (size_t)g.header_bytes) / SLICE_BYTES) {
+		fprintf(stderr, "invalid STREAM_RX geometry: slices=%u slice_bytes=%u header_bytes=%u\n",
+			g.slices, g.slice_bytes, g.header_bytes);
+		return -1;
+	}
+	d->map_len = (size_t)g.header_bytes + (size_t)g.slices * (size_t)g.slice_bytes;
 	d->map = mmap(NULL, d->map_len, PROT_READ, MAP_SHARED, d->fd, 0);
 	if (d->map == MAP_FAILED) { perror("mmap"); d->map = NULL; return -1; }
 	d->ring = d->map;
@@ -596,6 +852,10 @@ static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_
 	uint32_t req = 0, res = 0, word = 0;
 	if (radio_post(io, RADIO_OP_STREAM, args, &req, &err)) {
 		munmap(d->map, d->map_len);
+		d->map = NULL;
+		d->ring = NULL;
+		d->slices = NULL;
+		d->n_slices = 0u;
 		return -1;
 	}
 	usleep(20000);
@@ -605,7 +865,18 @@ static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_
 		.stop_address = MT7996_PROBE_WM_GO, .stop_value = MT7996_PROBE_STOP_MAGIC,
 	};
 	atomic_store(&d->done, 0);
-	pthread_create(&d->pump, NULL, pump_main, d);
+	if (pthread_create(&d->pump, NULL, pump_main, d) != 0) {
+		uint32_t sa = MT7996_PROBE_WM_GO, sv = MT7996_PROBE_STOP_MAGIC;
+		(void)io->ctl(io->ctx, &sa, &sv, 1, 0, NULL, 0);
+		for (int w = 0; w < 3000 && radio_acked(io, req, &res, &err) == 0; w += 10)
+			usleep(10000);
+		munmap(d->map, d->map_len);
+		d->map = NULL;
+		d->ring = NULL;
+		d->slices = NULL;
+		d->n_slices = 0u;
+		return -1;
+	}
 
 	int started = 0;
 	for (int w = 0; w < 3000; w += 5) {
@@ -641,21 +912,40 @@ static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_
 		if (!buf) {
 			munmap(d->map, d->map_len);
 			d->map = NULL;
+			d->ring = NULL;
+			d->slices = NULL;
+			d->n_slices = 0u;
 			return -1;
 		}
 		for (uint64_t i = 0; i < wn; i++) {
-			const uint8_t *p = d->slices + ((from + 2 + i) % d->n_slices) * SLICE_BYTES;
+			uint64_t idx = (from + 2u + i) % d->n_slices;
+			uint32_t cword = __atomic_load_n(&d->ring->ctrl[idx], __ATOMIC_ACQUIRE);
+			if (((cword >> 16) & 0x3fffu) != SLICE_BYTES) {
+				memset((uint8_t *)buf + i * SLICE_BYTES, 0, SLICE_BYTES);
+				continue;
+			}
+			const uint8_t *p = d->slices + idx * SLICE_BYTES;
 			memcpy((uint8_t *)buf + i * SLICE_BYTES, p, SLICE_BYTES);
 		}
 		if (out_path) {
 			FILE *f = fopen(out_path, "wb");
-			if (f) { fwrite(buf, 1, nbytes, f); fclose(f); }
+			if (!f) {
+				fprintf(stderr, "warning: failed writing %s\n", out_path);
+			} else {
+				int werr = (fwrite(buf, 1, nbytes, f) != nbytes) || ferror(f);
+				int cerr = fclose(f);
+				if (werr || cerr != 0)
+					fprintf(stderr, "warning: failed writing %s\n", out_path);
+			}
 		}
 		if (out_words) *out_words = buf; else free(buf);
 		nsamp = (int)(nbytes / 4u);
 	}
 	munmap(d->map, d->map_len);
 	d->map = NULL;
+	d->ring = NULL;
+	d->slices = NULL;
+	d->n_slices = 0u;
 	return nsamp;
 }
 

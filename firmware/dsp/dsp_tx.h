@@ -26,14 +26,15 @@
 #define UTX_CMD_PLAY_RING	3u
 #define UTX_CMD_PLAY_RING_I8	4u
 #define UTX_CMD_LIVE_NCO	5u
-#define UTX_CMD_MOD_GFSK	6u
-#define UTX_CMD_MOD_LORA	7u
+#define UTX_CMD_MOD_GFSK	6u		/* reserved (unimplemented -> UTX_STATE_ERR) */
+#define UTX_CMD_MOD_LORA	7u		/* reserved (unimplemented -> UTX_STATE_ERR) */
 #define UTX_CMD_MOD_FMCW	8u
 #define UTX_CMD_BENCH		9u
 
 #define UTX_STATE_IDLE		0u
 #define UTX_STATE_RUNNING	1u
 #define UTX_STATE_DONE		2u
+#define UTX_STATE_ERR		3u
 
 struct dsp_utx_box {
 	volatile uint32_t state;	/* +0x00 */
@@ -105,9 +106,20 @@ static inline uint32_t utx_pack(int32_t iv, int32_t qv,
 	return (((uint32_t)io & 0xfffu) << 16) | ((uint32_t)qo & 0xfffu);
 }
 
+static inline int utx_reg_valid(uint32_t addr)
+{
+	return addr != 0u && (addr & 3u) == 0u;
+}
+
 static void utx_play_buf(int oneshot)
 {
-	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)UTX_BOX->reg_addr;
+	uint32_t reg_addr = UTX_BOX->reg_addr;
+	if (!utx_reg_valid(reg_addr)) {
+		UTX_BOX->cmd = UTX_CMD_IDLE;
+		UTX_BOX->state = UTX_STATE_ERR;
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)reg_addr;
 	const volatile uint32_t *src = UTX_BUF;
 	uint32_t len = UTX_BOX->buf_len;
 	uint32_t period = UTX_BOX->period_cyc;
@@ -157,9 +169,17 @@ out:
 
 static void utx_play_ring(int packed_i8)
 {
-	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)UTX_BOX->reg_addr;
+	uint32_t reg_addr = UTX_BOX->reg_addr;
+	if (!utx_reg_valid(reg_addr)) {
+		UTX_BOX->cmd = UTX_CMD_IDLE;
+		UTX_BOX->state = UTX_STATE_ERR;
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)reg_addr;
 	volatile uint32_t *ring = UTX_BUF;
-	uint32_t mask = UTX_BOX->ring_mask ? UTX_BOX->ring_mask : DSP_TX_UNIFIED_RING_M;
+	uint32_t mask = UTX_BOX->ring_mask;
+	if (!mask || mask > DSP_TX_UNIFIED_RING_M || (mask & (mask + 1u)) != 0u)
+		mask = DSP_TX_UNIFIED_RING_M;
 	uint32_t period = UTX_BOX->period_cyc ? UTX_BOX->period_cyc : 40u;
 	uint32_t idle = UTX_BOX->idle_word;
 	int32_t ib = UTX_BOX->i_bias, qb = UTX_BOX->q_bias;
@@ -219,7 +239,13 @@ static void utx_play_ring(int packed_i8)
 
 static void utx_live_nco(void)
 {
-	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)UTX_BOX->reg_addr;
+	uint32_t reg_addr = UTX_BOX->reg_addr;
+	if (!utx_reg_valid(reg_addr)) {
+		UTX_BOX->cmd = UTX_CMD_IDLE;
+		UTX_BOX->state = UTX_STATE_ERR;
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)reg_addr;
 	uint32_t period = UTX_BOX->period_cyc < 64u ? 64u : UTX_BOX->period_cyc;
 	uint32_t phase = 0, sent = 0, next = cycles();
 
@@ -248,7 +274,13 @@ static void utx_live_nco(void)
 
 static void utx_mod_fmcw(void)
 {
-	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)UTX_BOX->reg_addr;
+	uint32_t reg_addr = UTX_BOX->reg_addr;
+	if (!utx_reg_valid(reg_addr)) {
+		UTX_BOX->cmd = UTX_CMD_IDLE;
+		UTX_BOX->state = UTX_STATE_ERR;
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)reg_addr;
 	uint32_t period = UTX_BOX->period_cyc < 64u ? 64u : UTX_BOX->period_cyc;
 	uint32_t slen = UTX_BOX->mod_p0 < 64u ? 4096u : UTX_BOX->mod_p0;
 	uint32_t tri = UTX_BOX->mod_p1 & 1u;
@@ -298,7 +330,13 @@ out:
 
 static void utx_bench(void)
 {
-	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)UTX_BOX->reg_addr;
+	uint32_t reg_addr = UTX_BOX->reg_addr;
+	if (!utx_reg_valid(reg_addr)) {
+		UTX_BOX->cmd = UTX_CMD_IDLE;
+		UTX_BOX->state = UTX_STATE_ERR;
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)reg_addr;
 	const volatile uint32_t *src = UTX_BUF;
 	uint32_t w = UTX_BOX->idle_word;
 	uint32_t n = (UTX_BOX->bench_count == 0 || UTX_BOX->bench_count > 65536u) ? 8192u : UTX_BOX->bench_count;
@@ -372,7 +410,7 @@ static void dsp_tx_poll(void)
 		break;
 	default:
 		UTX_BOX->cmd = UTX_CMD_IDLE;
-		UTX_BOX->state = UTX_STATE_DONE;
+		UTX_BOX->state = UTX_STATE_ERR;
 		break;
 	}
 }

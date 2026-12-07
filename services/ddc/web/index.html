@@ -88,6 +88,9 @@ function render(d) {
   st.textContent = (d.state || 'idle') + ' (' + (d.mode || 'radio') + ')';
   st.className = 'pill ' + (d.state === 'streaming' ? 'ok' : d.state === 'error' ? 'bad' : 'warn');
   $('rf-pill').textContent = 'Band ' + (d.band ?? 0) + ' · ' + ((d.lo_hz || 0) / 1e6).toFixed(3) + ' MHz · ' + ((d.fs_in || 0) / 1e6).toFixed(0) + ' Msps';
+  if (Number.isFinite(d.lo_hz) && d.lo_hz > 0 && document.activeElement !== $('inp-lo')) {
+    $('inp-lo').value = (d.lo_hz / 1e6).toFixed(3);
+  }
   const host = window.location.hostname || '10.77.0.1';
   if (d.rtltcp) {
     const rt = d.rtltcp;
@@ -193,6 +196,10 @@ function render(d) {
 $('btn-lo').addEventListener('click', async () => {
   try {
     const mhz = parseFloat($('inp-lo').value);
+    if (!Number.isFinite(mhz) || mhz <= 0) {
+      toast('Invalid LO frequency', false);
+      return;
+    }
     await postJson('./api/radio', {lo_hz: Math.round(mhz * 1e6)});
     toast('Tuned LO to ' + mhz.toFixed(3) + ' MHz', true);
     poll();

@@ -27,6 +27,7 @@ extern "C" {
 #endif
 
 #define NPU_DDC_WORKER_CPU_FALLBACK 0xffffffffu
+#define NPU_DDC_DEFAULT_BATCH_TIMEOUT_MS 5000u
 #define NPU_DDC_DEFAULT_RING_PHYS   (AN7581_RSV_NPU_BIN_BASE + 0x00200000u)
 #define NPU_DDC_DEFAULT_DRAM_BASE   AN7581_RSV_NPU_BIN_BASE
 #define NPU_DDC_DEFAULT_DRAM_LIMIT  (AN7581_RSV_NPU_BIN_BASE + AN7581_RSV_NPU_BIN_SIZE)
@@ -45,6 +46,7 @@ typedef struct {
 	uint32_t dram_ring_phys;       /* 0 -> NPU_DDC_DEFAULT_RING_PHYS */
 	uint32_t dram_base;            /* 0 -> NPU_DDC_DEFAULT_DRAM_BASE */
 	uint32_t dram_limit;           /* 0 -> NPU_DDC_DEFAULT_DRAM_LIMIT */
+	uint32_t batch_timeout_ms;     /* 0 -> NPU_DDC_DEFAULT_BATCH_TIMEOUT_MS */
 	/* Optional test hooks (never set in production): */
 	volatile uint32_t *mock_regs;  /* length AN7581_NPU_REGS_SIZE / 4 (maps +0x300000..+0x312fff) */
 	struct npu_ddc_ring *mock_ring;
@@ -85,6 +87,7 @@ typedef struct {
 	uint32_t dram_base;
 	uint32_t dram_limit;
 	uint32_t next_seq;
+	uint32_t batch_timeout_ms;
 	int partitioned_mode;
 	struct npu_ddc_q15_scratch *cpu_scratch;
 	npu_ddc_job_result_t cpu_results[NPU_DDC_MAX_JOBS];
