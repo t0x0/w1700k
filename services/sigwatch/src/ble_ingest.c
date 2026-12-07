@@ -390,7 +390,7 @@ static int bgapi_ask(int fd, struct bgapi_rx *rx, uint8_t cls, uint8_t cmd, cons
 static void *ble_thread_fn(void *arg)
 {
 	struct sw_ble_thread *bt = arg;
-	uint8_t body[512];
+	uint8_t body[512] = {0};
 	struct bgapi_rx rx;
 
 	while (!atomic_load(bt->stopping)) {

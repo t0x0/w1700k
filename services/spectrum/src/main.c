@@ -166,8 +166,10 @@ static int dev_ctl(void *ctx, const uint32_t *addr, const uint32_t *val, int n, 
 		c.address[i] = addr[i];
 		c.value[i] = val[i];
 	}
-	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0)
-		return -errno;
+	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	for (int i = 0; i < n_read; i++)
 		read[i] = c.read[i];
 	return 0;
@@ -182,8 +184,10 @@ static int dev_mem_read(void *ctx, uint32_t addr, uint32_t *out, uint32_t n_word
 		.data = (uint64_t)(uintptr_t)out,
 	};
 
-	if (ioctl(d->fd, W1700K_SDR_READ_MEM, &req) < 0)
-		return -errno;
+	if (ioctl(d->fd, W1700K_SDR_READ_MEM, &req) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	return 0;
 }
 

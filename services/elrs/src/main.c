@@ -1330,8 +1330,10 @@ static int dev_ctl(void *ctx, const uint32_t *addr, const uint32_t *val, int n, 
 		c.address[i] = addr[i];
 		c.value[i] = val[i];
 	}
-	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0)
-		return -errno;
+	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	for (int i = 0; i < n_read; i++)
 		read[i] = c.read[i];
 	return 0;

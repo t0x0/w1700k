@@ -164,8 +164,10 @@ static int hw_ctl_cb(void *ctx, const uint32_t *addr, const uint32_t *val, int n
 	}
 	c.read_address = read_addr;
 	c.read_count = (uint32_t)n_read;
-	if (ioctl(hc->fd, W1700K_SDR_CTL, &c) < 0)
-		return -errno;
+	if (ioctl(hc->fd, W1700K_SDR_CTL, &c) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	if (c.result != 0)
 		return c.result < 0 ? c.result : -EIO;
 	for (int i = 0; i < n_read; i++)

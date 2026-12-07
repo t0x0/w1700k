@@ -1430,7 +1430,7 @@ int selftest_run_synthetic_band(uint32_t band, const struct selftest_guard_state
 		}
 
 		for (uint8_t k = 0; k < 2u; k++) {
-			uint8_t bits[SELFTEST_ESB_TOTAL_BITS + 16];
+			uint8_t bits[SELFTEST_ESB_TOTAL_BITS + 16] = {0};
 			uint8_t pid = (uint8_t)(1u + k);
 			size_t nb = selftest_esb_build_bits(SELFTEST_ESB_ADDR, SELFTEST_ESB_PAYLOAD,
 							    SELFTEST_ESB_PAYLOAD_LEN, pid, 1u,

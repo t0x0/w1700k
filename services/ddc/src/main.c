@@ -355,8 +355,10 @@ static int dev_ctl(void *ctx, const uint32_t *addr, const uint32_t *val, int n,
 	c.read_address = read_addr;
 	c.read_count = (uint32_t)n_read;
 	c.timeout_ms = 2000u;
-	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0)
-		return -errno;
+	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	for (int i = 0; i < n_read; i++)
 		read_val[i] = c.read[i];
 	return c.result ? c.result : 0;

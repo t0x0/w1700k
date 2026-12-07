@@ -102,8 +102,10 @@ static int sdr_ctl_rw(int fd, const uint32_t *w_addr, const uint32_t *w_val, uin
 	}
 	c.read_address = r_addr;
 	c.read_count = r_cnt;
-	if (ioctl(fd, W1700K_SDR_CTL, &c) < 0)
-		return -errno;
+	if (ioctl(fd, W1700K_SDR_CTL, &c) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	if (r_out && r_cnt)
 		memcpy(r_out, c.read, r_cnt * sizeof(uint32_t));
 	return 0;
@@ -210,7 +212,7 @@ static void drain_hw_ring(struct sw_engine *e, int fd, uint32_t *rd_idx, uint32_
 		/* 4 words per slot, 64 words max per CTL ioctl => up to 16 slots per read. */
 		if (contig > 16u)
 			contig = 16u;
-		uint32_t words[64];
+		uint32_t words[64] = {0};
 		uint32_t addr = MT7996_PROBE_RDD_RING_BASE + rd * MT7996_PROBE_RDD_REC_BYTES;
 
 		if (sdr_ctl_rw(fd, NULL, NULL, 0, addr, words, contig * 4u) != 0)
@@ -260,7 +262,7 @@ static void *dfs_thread_main(void *arg)
 			continue;
 		}
 
-		uint32_t hdr[MT7996_PROBE_RDD_HDR_WORDS];
+		uint32_t hdr[MT7996_PROBE_RDD_HDR_WORDS] = {0};
 		int rc = sdr_ctl_rw(fd, NULL, NULL, 0, MT7996_PROBE_RDD_BASE, hdr, MT7996_PROBE_RDD_HDR_WORDS);
 
 		if (rc == -ENOTTY || rc == -EINVAL) {

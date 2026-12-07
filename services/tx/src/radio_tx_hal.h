@@ -76,8 +76,10 @@ static inline int dev_stream_tx_send(struct dev *d, const void *buf, size_t byte
 	req.bytes = (uint32_t)bytes;
 	req.chunk_bytes = W1700K_SDR_STREAM_TX_CHUNK_MAX;
 	req.timeout_ms = timeout_ms ? timeout_ms : 2000u;
-	if (ioctl(d->fd, W1700K_SDR_STREAM_TX, &req) < 0)
-		return -errno;
+	if (ioctl(d->fd, W1700K_SDR_STREAM_TX, &req) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	return req.result;
 }
 
@@ -97,7 +99,10 @@ static int dev_ctl(void *ctx, const uint32_t *a, const uint32_t *v, int n,
 		.read_address = ra, .timeout_ms = 5000,
 	};
 	for (int i = 0; i < n; i++) { c.address[i] = a[i]; c.value[i] = v[i]; }
-	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0) return -errno;
+	if (ioctl(d->fd, W1700K_SDR_CTL, &c) < 0) {
+		int err = errno;
+		return err ? -err : -EIO;
+	}
 	if (c.result) return c.result;
 	for (int i = 0; i < rn; i++) rv[i] = c.read[i];
 	return 0;

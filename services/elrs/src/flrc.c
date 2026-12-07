@@ -783,7 +783,7 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 			int best_errs = 99;
 			int best_boff = 0;
 			uint8_t best_u4 = 0, best_u5 = 0;
-			uint8_t best_ota[8];
+			uint8_t best_ota[8] = {0};
 
 			for (int boff = -4; boff <= 6; boff++) {
 				double base = (double)best_pos + (double)boff * sps;

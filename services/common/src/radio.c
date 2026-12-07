@@ -250,7 +250,7 @@ int radio_cmd(const struct radio_io *io, const char *name, uint32_t op, uint32_t
 {
 	const uint32_t args[4] = { a0, a1, a2, a3 };
 	struct radio_err why = { "" };
-	uint32_t req, res = 0;
+	uint32_t req = 0, res = 0;
 	int got;
 
 	if (radio_post(io, op, args, &req, err))
@@ -275,7 +275,7 @@ int radio_bring_up(const struct radio_io *io, const struct radio_plan *plan, con
 	static const struct { uint32_t band; uint64_t lo; uint32_t bw, filter; } rest[2] = {
 		{ 1, 5250000000ull, 3, 320 }, { 2, 6105000000ull, 3, 320 },
 	};
-	uint32_t outs[MT7996_PROBE_CTL_RF_OUT_MAX];
+	uint32_t outs[MT7996_PROBE_CTL_RF_OUT_MAX] = {0};
 	int rc;
 
 	if (radio_wait_running(io, 5000, err) || radio_put_eeprom(io, eeprom, err) ||
