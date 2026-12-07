@@ -647,6 +647,42 @@ class WfbEndToEndTest(unittest.TestCase):
         )
         self.assertEqual(code_bad, 400)
 
+        # Direct wfb HTTP hardening: combined large headers + Content-Length >= req buf returns 413
+        big_hdr_req = (
+            'POST /api/control HTTP/1.1\r\n'
+            'Host: 127.0.0.1\r\n'
+            'X-Pad: ' + ('A' * 3000) + '\r\n'
+            'Content-Length: 1800\r\n\r\n'
+        ).encode('ascii')
+        s413 = socket.create_connection(('127.0.0.1', wfb_port), timeout=5.0)
+        try:
+            s413.sendall(big_hdr_req)
+            resp413 = s413.recv(4096)
+            self.assertIn(b'413 Payload Too Large', resp413)
+        finally:
+            s413.close()
+
+        # Oversized WS client frame (plen=127) closes immediately without spinning
+        ws_bad, _ = ws_connect('127.0.0.1', wfb_port, '/ws/video')
+        try:
+            ws_bad.sendall(bytes([0x82, 0x80 | 127, 0, 0, 0, 0, 0, 0, 0x10, 0x00, 1, 2, 3, 4]))
+            ws_bad.settimeout(2.0)
+            # Server must close socket promptly once protocol violation is parsed
+            closed = False
+            deadline_c = time.monotonic() + 2.0
+            while time.monotonic() < deadline_c:
+                try:
+                    chunk = ws_bad.recv(4096)
+                    if not chunk:
+                        closed = True
+                        break
+                except OSError:
+                    closed = True
+                    break
+            self.assertTrue(closed, 'Expected immediate WS close on plen==127 protocol violation')
+        finally:
+            ws_bad.close()
+
 
 if __name__ == '__main__':
     unittest.main()

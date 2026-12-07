@@ -1008,7 +1008,8 @@ static void dispatch_http_request(struct wfb_http_srv *srv, struct http_client *
 
 /* ---- Incoming WebSocket Frame Reader (Ping/Pong/Close) --------------------------------------- */
 
-static void ws_consume_input(struct http_client *c)
+/* Returns -1 on WebSocket protocol violation (caller must close immediately), 0 otherwise. */
+static int ws_consume_input(struct http_client *c, uint64_t now)
 {
 	while (c->ws_in_len >= 2u) {
 		uint8_t b0 = c->ws_in[0];
@@ -1020,22 +1021,19 @@ static void ws_consume_input(struct http_client *c)
 
 		if (plen == 126u) {
 			if (c->ws_in_len < 4u)
-				return;
+				return 0;
 			plen = ((uint64_t)c->ws_in[2] << 8) | c->ws_in[3];
 			hdr = 4u;
 		} else if (plen == 127u) {
-			/* Reject huge incoming client frames */
-			c->ws_closing = 1;
-			return;
+			/* Reject huge incoming client frames immediately */
+			return -1;
 		}
 		size_t mlen = masked ? 4u : 0u;
 
-		if (plen > 1024u) {
-			c->ws_closing = 1;
-			return;
-		}
+		if (plen > 1024u)
+			return -1;
 		if (c->ws_in_len < hdr + mlen + (size_t)plen)
-			return;
+			return 0;
 
 		uint8_t payload[128];
 		size_t copy_n = (plen < sizeof(payload)) ? (size_t)plen : sizeof(payload);
@@ -1053,7 +1051,10 @@ static void ws_consume_input(struct http_client *c)
 		if (opcode == 0x08u) {
 			/* Close */
 			ws_enqueue_ctrl(c, 0x08u, NULL, 0);
-			c->ws_closing = 1;
+			if (!c->ws_closing) {
+				c->ws_closing = 1;
+				c->mode_start_ms = now;
+			}
 		} else if (opcode == 0x09u) {
 			/* Ping -> Pong */
 			ws_enqueue_ctrl(c, 0x0au, payload, copy_n <= 125u ? copy_n : 125u);
@@ -1065,6 +1066,7 @@ static void ws_consume_input(struct http_client *c)
 			memmove(c->ws_in, c->ws_in + frame_sz, c->ws_in_len - frame_sz);
 		c->ws_in_len -= frame_sz;
 	}
+	return 0;
 }
 
 /* ---- Public Server API ----------------------------------------------------------------------- */
@@ -1248,6 +1250,13 @@ static void service_client(struct wfb_http_srv *srv, struct http_client *c,
 					     (const uint8_t *)err, strlen(err), 1);
 				return;
 			}
+			if (hdr_len + 4u + want_body >= sizeof(c->req)) {
+				const char *err = "{\"error\":\"payload too large\"}\n";
+
+				set_response(c, 413, "Payload Too Large", "application/json",
+					     (const uint8_t *)err, strlen(err), 1);
+				return;
+			}
 			size_t have_body = c->req_len - (hdr_len + 4u);
 
 			if (have_body < want_body)
@@ -1281,9 +1290,14 @@ static void service_client(struct wfb_http_srv *srv, struct http_client *c,
 	}
 
 	if (c->mode == CLI_WS || c->mode == CLI_SSE) {
+		if (c->mode == CLI_WS && c->ws_closing &&
+		    now >= c->mode_start_ms && now - c->mode_start_ms >= 2000u) {
+			close_client(c);
+			return;
+		}
 		if (revents & (POLLIN | POLLHUP)) {
 			if (c->mode == CLI_WS) {
-				if (c->ws_in_len < sizeof(c->ws_in)) {
+				if (!c->ws_closing && c->ws_in_len < sizeof(c->ws_in)) {
 					ssize_t n = recv(c->fd, c->ws_in + c->ws_in_len,
 							 sizeof(c->ws_in) - c->ws_in_len, 0);
 
@@ -1297,7 +1311,10 @@ static void service_client(struct wfb_http_srv *srv, struct http_client *c,
 					}
 					if (n > 0) {
 						c->ws_in_len += (size_t)n;
-						ws_consume_input(c);
+						if (ws_consume_input(c, now) != 0) {
+							close_client(c);
+							return;
+						}
 					}
 				}
 			} else {
@@ -1373,6 +1390,11 @@ void wfb_http_step(struct wfb_http_srv *srv, int extra_fd, short extra_ev,
 			ev = POLLIN;
 		} else if (c->mode == CLI_RESP) {
 			ev = POLLOUT;
+		} else if (c->mode == CLI_WS) {
+			if (!c->ws_closing && c->ws_in_len < sizeof(c->ws_in))
+				ev |= POLLIN;
+			if (c->out_sent < c->out_len)
+				ev |= POLLOUT;
 		} else {
 			ev = POLLIN;
 			if (c->out_sent < c->out_len)
@@ -1398,11 +1420,13 @@ void wfb_http_step(struct wfb_http_srv *srv, int extra_fd, short extra_ev,
 				service_client(srv, &srv->clients[pmap[k]], pfds[k].revents, now);
 		}
 	} else {
-		/* Enforce client request/response timeouts even when idle */
+		/* Enforce client request/response/ws-closing timeouts even when idle */
 		for (int i = 0; i < WFB_HTTP_CLIENTS_MAX; i++) {
 			struct http_client *c = &srv->clients[i];
 
-			if (c->fd >= 0 && (c->mode == CLI_REQ || c->mode == CLI_RESP))
+			if (c->fd >= 0 &&
+			    (c->mode == CLI_REQ || c->mode == CLI_RESP ||
+			     (c->mode == CLI_WS && c->ws_closing)))
 				service_client(srv, c, 0, now);
 		}
 	}

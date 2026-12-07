@@ -505,12 +505,70 @@ static void test_fuzz_malformed(void)
 	free(e);
 }
 
+/* 5b. Radiotap BADFCS (0x40) & PPI BAD_FCS (0x0004) rejection + valid FCS stripping */
+static void test_bad_fcs_rejection(void)
+{
+	/* Build minimal 802.11 Data frame with WFB MAC 57:42:76:69:64:00 + 10B payload + 4B FCS */
+	uint8_t dot11[38];
+
+	memset(dot11, 0, sizeof(dot11));
+	dot11[0] = 0x08u; /* type=Data, subtype=0 */
+	memset(dot11 + 4, 0xff, 6);
+	dot11[10] = 0x57u; dot11[11] = 0x42u;
+	dot11[12] = 0x76u; dot11[13] = 0x69u; dot11[14] = 0x64u; dot11[15] = 0x00u;
+	memcpy(dot11 + 16, dot11 + 10, 6);
+	dot11[24] = WFB_PACKET_DATA;
+
+	/* Radiotap header (9 bytes): version=0, len=9, present=Flags(bit1), flags byte at [8] */
+	uint8_t rt_pkt[9 + sizeof(dot11)];
+
+	memset(rt_pkt, 0, sizeof(rt_pkt));
+	rt_pkt[2] = 9u;
+	rt_pkt[4] = (1u << 1); /* Flags present */
+	rt_pkt[8] = 0x10u;     /* RADIOTAP_F_FCS present, BADFCS clear */
+	memcpy(rt_pkt + 9, dot11, sizeof(dot11));
+
+	struct wfb_rx_frame rf;
+
+	assert(wfb_parse_80211_packet(rt_pkt, sizeof(rt_pkt), 127u, 1000, &rf) == 1);
+	assert(rf.channel_id == 0x76696400u);
+	assert(rf.payload_len == 10u); /* 4-byte FCS stripped */
+
+	/* Setting RADIOTAP_F_BADFCS (0x40) MUST reject frame */
+	rt_pkt[8] = 0x10u | 0x40u;
+	assert(wfb_parse_80211_packet(rt_pkt, sizeof(rt_pkt), 127u, 1001, &rf) == 0);
+
+	/* PPI header (32 bytes): 8-byte PPI hdr + 4-byte field hdr (type=2, len=20) + 20-byte Common */
+	uint8_t ppi_pkt[32 + sizeof(dot11)];
+
+	memset(ppi_pkt, 0, sizeof(ppi_pkt));
+	ppi_pkt[2] = 32u;       /* pph_len = 32 */
+	ppi_pkt[8] = 2u;        /* ftype = 802.11-Common */
+	ppi_pkt[10] = 20u;      /* flen = 20 */
+	ppi_pkt[12 + 8] = 0x01u; /* PPI_COMMON_FCS_PRESENT, BAD_FCS clear */
+	ppi_pkt[12 + 12] = (uint8_t)(5745u & 0xffu);
+	ppi_pkt[12 + 13] = (uint8_t)(5745u >> 8);
+	ppi_pkt[12 + 18] = (uint8_t)(int8_t)-50;
+	ppi_pkt[12 + 19] = (uint8_t)(int8_t)-95;
+	memcpy(ppi_pkt + 32, dot11, sizeof(dot11));
+
+	assert(wfb_parse_80211_packet(ppi_pkt, sizeof(ppi_pkt), 192u, 1002, &rf) == 1);
+	assert(rf.channel_id == 0x76696400u);
+	assert(rf.freq_mhz == 5745u && rf.rssi_dbm == -50);
+	assert(rf.payload_len == 10u); /* 4-byte FCS stripped */
+
+	/* Setting PPI_COMMON_BAD_FCS (0x0004) MUST reject frame */
+	ppi_pkt[12 + 8] = 0x01u | 0x04u;
+	assert(wfb_parse_80211_packet(ppi_pkt, sizeof(ppi_pkt), 192u, 1003, &rf) == 0);
+}
+
 int main(void)
 {
 	test_rfc7539_aead();
 	test_rs_fec();
 	test_wfb_encrypted_and_h264_fua();
 	test_h265_fu();
+	test_bad_fcs_rejection();
 	test_fuzz_malformed();
 	puts("wfb_check: ALL PASSED");
 	return 0;

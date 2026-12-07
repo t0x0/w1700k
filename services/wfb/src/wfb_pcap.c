@@ -28,8 +28,9 @@ static uint32_t rd_be32(const uint8_t *p)
 	       ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
-/* Parse Radiotap header (DLT 127): extracts freq_mhz, rssi_dbm, noise_dbm, rate, fcs flag */
-static size_t parse_radiotap(const uint8_t *pkt, size_t len, struct wfb_rx_frame *out, int *has_fcs)
+/* Parse Radiotap header (DLT 127): extracts freq_mhz, rssi_dbm, noise_dbm, rate, fcs/bad_fcs flags */
+static size_t parse_radiotap(const uint8_t *pkt, size_t len, struct wfb_rx_frame *out,
+			     int *has_fcs, int *bad_fcs)
 {
 	if (len < 8u || pkt[0] != 0)
 		return 0;
@@ -60,6 +61,10 @@ static size_t parse_radiotap(const uint8_t *pkt, size_t len, struct wfb_rx_frame
 	if (present & (1u << 1)) {
 		if (off + 1u > hdr_len)
 			return hdr_len;
+		if (pkt[off] & 0x40u) { /* RADIOTAP_F_BADFCS */
+			*bad_fcs = 1;
+			return 0;
+		}
 		if (pkt[off] & 0x10u) /* RADIOTAP_F_FCS */
 			*has_fcs = 1;
 		off += 1u;
@@ -105,8 +110,9 @@ static size_t parse_radiotap(const uint8_t *pkt, size_t len, struct wfb_rx_frame
 	return hdr_len;
 }
 
-/* Parse PPI header (DLT 192): extracts freq_mhz, rssi_dbm, noise_dbm, rate, fcs flag */
-static size_t parse_ppi(const uint8_t *pkt, size_t len, struct wfb_rx_frame *out, int *has_fcs)
+/* Parse PPI header (DLT 192): extracts freq_mhz, rssi_dbm, noise_dbm, rate, fcs/bad_fcs flags */
+static size_t parse_ppi(const uint8_t *pkt, size_t len, struct wfb_rx_frame *out,
+			int *has_fcs, int *bad_fcs)
 {
 	if (len < 8u)
 		return 0;
@@ -128,6 +134,10 @@ static size_t parse_ppi(const uint8_t *pkt, size_t len, struct wfb_rx_frame *out
 			/* PPI 802.11-Common: [8..9]=flags, [10..11]=rate, [12..13]=freq, [18]=sig, [19]=noise */
 			uint16_t flags = rd_le16(pkt + pos + 8);
 
+			if (flags & 0x0004u) { /* PPI_COMMON_BAD_FCS */
+				*bad_fcs = 1;
+				return 0;
+			}
 			if (flags & 0x0001u)
 				*has_fcs = 1;
 			out->rate_500kbps = rd_le16(pkt + pos + 10);
@@ -158,15 +168,16 @@ int wfb_parse_80211_packet(const uint8_t *pkt, size_t len, uint32_t linktype,
 	out->ts_ms = now_ms;
 
 	int has_fcs = 0;
+	int bad_fcs = 0;
 	size_t off = 0;
 
 	if (linktype == 127u) {
-		off = parse_radiotap(pkt, len, out, &has_fcs);
-		if (off == 0)
+		off = parse_radiotap(pkt, len, out, &has_fcs, &bad_fcs);
+		if (off == 0 || bad_fcs)
 			return 0;
 	} else if (linktype == 192u) {
-		off = parse_ppi(pkt, len, out, &has_fcs);
-		if (off == 0)
+		off = parse_ppi(pkt, len, out, &has_fcs, &bad_fcs);
+		if (off == 0 || bad_fcs)
 			return 0;
 	} else if (linktype == 105u) {
 		off = 0;

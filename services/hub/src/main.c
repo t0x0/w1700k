@@ -3321,7 +3321,7 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			close_client(h, cidx);
 			return 0;
 		}
-		short cev = (!c->up_is_ws || c->ws_up_sent == c->ws_up_len) ? POLLIN : 0;
+		short cev = (!c->up_is_ws || (c->up_tx_sent >= c->up_tx_len && c->ws_up_sent == c->ws_up_len)) ? POLLIN : 0;
 		short uev = 0;
 
 		if (c->dn_sent < c->dn_len)
