@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include "fpv.h"
+#include "fpv_mosaic.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -150,7 +151,7 @@ int fpv_build_status_json(struct fpv_app *app, char *buf, size_t cap)
 		  "\"rssi_dbm\":%.1f,\"rssi_ch0_dbm\":%.1f,\"rssi_ch1_dbm\":%.1f,"
 		  "\"active_rx_ch\":%d,\"afc_khz\":%.1f,\"fps\":%.1f,"
 		  "\"frames_decoded\":%llu,\"slices\":%llu,\"slices_lost\":%llu,"
-		  "\"width\":%d,\"height\":%d,\"clients\":%d,\"port\":%d}\n",
+		  "\"width\":%d,\"height\":%d,\"clients\":%d,\"port\":%d",
 		  app->color_mode ? "true" : "false",
 		  app->diversity ? "true" : "false",
 		  app->scan_active ? "true" : "false",
@@ -167,9 +168,46 @@ int fpv_build_status_json(struct fpv_app *app, char *buf, size_t cap)
 		  (unsigned long long)app->frames_decoded,
 		  (unsigned long long)app->slices_total,
 		  (unsigned long long)app->slices_lost,
-		  FPV_FRAME_W, FPV_FRAME_H,
+		  app->mosaic_enabled ? FPV_MOSAIC_W : FPV_FRAME_W,
+		  app->mosaic_enabled ? FPV_MOSAIC_H : FPV_FRAME_H,
 		  app->http_clients,
 		  app->bound_http_port);
+
+	/* T3-04: 4-Channel Simultaneous 160 Msps Mosaic telemetry */
+	sb_printf(&sb, ",\"mosaic\":{\"enabled\":%s,\"preset\":",
+		  app->mosaic_enabled ? "true" : "false");
+	sb_put_json_str(&sb, app->mosaic_plan.preset[0] ? app->mosaic_plan.preset : "R1-R4");
+	sb_printf(&sb, ",\"band\":%d,\"lo_mhz\":%.1f,\"rate_msps\":%d,\"audio_slot\":%d,\"slots\":[",
+		  app->mosaic_plan.band,
+		  app->mosaic_plan.lo_mhz,
+		  app->mosaic_plan.rate_msps > 0 ? app->mosaic_plan.rate_msps : 160,
+		  app->mosaic_audio_slot);
+	for (int i = 0; i < FPV_MOSAIC_SLOTS; i++) {
+		const struct fpv_mosaic_slot_stat *st = &app->mosaic_slots[i];
+		const char *cid = st->channel[0] ? st->channel : app->mosaic_plan.ch_ids[i];
+		int fmhz = st->freq_mhz > 0 ? st->freq_mhz : app->mosaic_plan.freq_mhz[i];
+		double omhz = st->freq_mhz > 0 ? st->offset_mhz : app->mosaic_plan.offset_mhz[i];
+
+		if (i > 0)
+			sb_puts(&sb, ",");
+		sb_printf(&sb, "{\"slot\":%d,\"channel\":", i);
+		sb_put_json_str(&sb, cid);
+		sb_printf(&sb, ",\"freq_mhz\":%d,\"offset_mhz\":%.1f,\"locked\":%s,"
+			  "\"hsync_locked\":%s,\"vsync_locked\":%s,\"std\":",
+			  fmhz, omhz,
+			  st->locked ? "true" : "false",
+			  st->hsync_locked ? "true" : "false",
+			  st->vsync_locked ? "true" : "false");
+		sb_put_json_str(&sb, fpv_std_name(st->std));
+		sb_printf(&sb, ",\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"hsync_score\":%.3f,"
+			  "\"fps\":%.1f,\"frames\":%llu}",
+			  (double)st->rssi_dbm,
+			  (double)st->snr_db,
+			  (double)st->hsync_score,
+			  (double)st->fps,
+			  (unsigned long long)st->frames);
+	}
+	sb_puts(&sb, "]}}\n");
 	pthread_mutex_unlock(&app->cfg_lock);
 	return sb.truncated ? -1 : (int)sb.len;
 }
@@ -316,6 +354,47 @@ static int json_get_int(const char *body, const char *key, int *out)
 	return 1;
 }
 
+static int json_get_str_array4(const char *body, const char *key, char out[FPV_MOSAIC_SLOTS][16])
+{
+	const char *p = json_find_key(body, key);
+
+	if (!p)
+		return 0;
+	if (*p != '[')
+		return -1;
+	p++;
+	for (int idx = 0; idx < FPV_MOSAIC_SLOTS; idx++) {
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (*p != '"')
+			return -1;
+		p++;
+		size_t n = 0;
+
+		while (*p && *p != '"') {
+			if (*p == '\\' || n + 1 >= 16)
+				return -1;
+			out[idx][n++] = *p++;
+		}
+		if (*p != '"' || n == 0)
+			return -1;
+		out[idx][n] = '\0';
+		p++;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (idx < FPV_MOSAIC_SLOTS - 1) {
+			if (*p != ',')
+				return -1;
+			p++;
+		}
+	}
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != ']')
+		return -1;
+	return 1;
+}
+
 int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err, size_t err_cap)
 {
 	if (!app || !body) {
@@ -332,20 +411,72 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 	}
 
 	char ch_str[16] = "", std_str[16] = "";
+	char mode_str[16] = "", preset_str[16] = "";
+	char custom_chs[FPV_MOSAIC_SLOTS][16];
 	int has_ch = json_get_str(body, "channel", ch_str, sizeof(ch_str));
 	int has_std = json_get_str(body, "standard", std_str, sizeof(std_str));
+	int has_mode = json_get_str(body, "mode", mode_str, sizeof(mode_str));
+	int has_preset = json_get_str(body, "preset", preset_str, sizeof(preset_str));
+	int has_chs = json_get_str_array4(body, "channels", custom_chs);
 	int band = -1, freq = -1, color = -1, div = -1, scan = -1, qual = -1;
+	int mosaic_bool = -1, audio_slot = -1, focus_slot = -1;
 	int has_band = json_get_int(body, "band", &band);
 	int has_freq = json_get_int(body, "freq_mhz", &freq);
 	int has_color = json_get_bool(body, "color", &color);
 	int has_div = json_get_bool(body, "diversity", &div);
 	int has_scan = json_get_bool(body, "scan", &scan);
 	int has_qual = json_get_int(body, "quality", &qual);
+	int has_mbool = json_get_bool(body, "mosaic", &mosaic_bool);
+	int has_aslot = json_get_int(body, "audio_slot", &audio_slot);
+	int has_fslot = json_get_int(body, "focus_slot", &focus_slot);
 
 	if (has_ch < 0 || has_std < 0 || has_band < 0 || has_freq < 0 ||
-	    has_color < 0 || has_div < 0 || has_scan < 0 || has_qual < 0) {
+	    has_color < 0 || has_div < 0 || has_scan < 0 || has_qual < 0 ||
+	    has_mode < 0 || has_preset < 0 || has_chs < 0 || has_mbool < 0 ||
+	    has_aslot < 0 || has_fslot < 0) {
 		snprintf(err, err_cap, "malformed control field");
 		return -1;
+	}
+
+	int req_mosaic = -1;
+
+	if (has_mode == 1) {
+		if (strcasecmp(mode_str, "single") == 0)
+			req_mosaic = 0;
+		else if (strcasecmp(mode_str, "mosaic") == 0)
+			req_mosaic = 1;
+		else {
+			snprintf(err, err_cap, "invalid mode (expected single or mosaic)");
+			return -1;
+		}
+	} else if (has_mbool == 1) {
+		req_mosaic = mosaic_bool;
+	}
+
+	if (has_aslot == 1 && (audio_slot < 0 || audio_slot >= FPV_MOSAIC_SLOTS)) {
+		snprintf(err, err_cap, "audio_slot must be in [0, 3]");
+		return -1;
+	}
+	if (has_fslot == 1 && (focus_slot < 0 || focus_slot >= FPV_MOSAIC_SLOTS)) {
+		snprintf(err, err_cap, "focus_slot must be in [0, 3]");
+		return -1;
+	}
+
+	struct fpv_mosaic_plan new_plan;
+	int have_new_plan = 0;
+
+	if (has_preset == 1 || has_chs == 1) {
+		const char *ptrs[FPV_MOSAIC_SLOTS] = {
+			custom_chs[0], custom_chs[1], custom_chs[2], custom_chs[3]
+		};
+		const char *use_preset = has_preset == 1 ? preset_str : "custom";
+
+		if (fpv_mosaic_make_plan(use_preset, has_chs == 1 ? ptrs : NULL,
+					 &new_plan, err, err_cap) != 0)
+			return -1;
+		have_new_plan = 1;
+		if (req_mosaic < 0 && has_fslot == 0)
+			req_mosaic = 1;
 	}
 
 	int new_std = -1;
@@ -370,6 +501,28 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 	}
 
 	pthread_mutex_lock(&app->cfg_lock);
+	if (have_new_plan) {
+		app->mosaic_plan = new_plan;
+		app->mosaic_pending = 1;
+		for (int i = 0; i < FPV_MOSAIC_SLOTS; i++) {
+			snprintf(app->mosaic_slots[i].channel, sizeof(app->mosaic_slots[i].channel),
+				 "%s", new_plan.ch_ids[i]);
+			app->mosaic_slots[i].freq_mhz = new_plan.freq_mhz[i];
+			app->mosaic_slots[i].offset_mhz = new_plan.offset_mhz[i];
+		}
+	}
+	if (has_aslot == 1)
+		app->mosaic_audio_slot = audio_slot;
+
+	if (has_fslot == 1) {
+		/* 1-click Focus Fullscreen: drop cleanly to single-channel mode on slot's channel */
+		const struct fpv_channel *fch = fpv_channel_find(app->mosaic_plan.ch_ids[focus_slot]);
+
+		if (fch)
+			ch = fch;
+		req_mosaic = 0;
+	}
+
 	int target_band = app->band;
 	int target_freq = app->freq_mhz;
 	int changed_rf = 0;
@@ -430,6 +583,17 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 		}
 		if (has_scan == 0)
 			app->scan_active = 0;
+		if (req_mosaic < 0 && app->mosaic_enabled) {
+			/* Explicit single-channel tune returns to single mode */
+			app->mosaic_enabled = 0;
+			app->mosaic_pending = 1;
+		}
+	}
+	if (req_mosaic >= 0 && req_mosaic != app->mosaic_enabled) {
+		app->mosaic_enabled = req_mosaic;
+		app->mosaic_pending = 1;
+		if (req_mosaic)
+			app->scan_active = 0;
 	}
 	if (has_std == 1)
 		app->req_std = new_std;
@@ -437,8 +601,13 @@ int fpv_http_apply_control_json(struct fpv_app *app, const char *body, char *err
 		app->color_mode = color;
 	if (has_div == 1)
 		app->diversity = div;
-	if (has_scan == 1)
+	if (has_scan == 1) {
 		app->scan_active = scan;
+		if (scan && app->mosaic_enabled) {
+			app->mosaic_enabled = 0;
+			app->mosaic_pending = 1;
+		}
+	}
 	if (has_qual == 1)
 		app->jpeg_quality = qual;
 	pthread_mutex_unlock(&app->cfg_lock);
@@ -665,13 +834,13 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 	}
 
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-		char *jbuf = malloc(4096);
+		char *jbuf = malloc(8192);
 
 		if (!jbuf) {
 			close_client(c);
 			return;
 		}
-		int n = fpv_build_status_json(app, jbuf, 4096);
+		int n = fpv_build_status_json(app, jbuf, 8192);
 
 		if (n > 0)
 			set_resp(c, 200, "OK", "application/json", (const uint8_t *)jbuf, (size_t)n, NULL);
@@ -700,7 +869,8 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 		return;
 	}
 
-	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/control") == 0) {
+	if (strcmp(method, "POST") == 0 &&
+	    (strcmp(path, "/api/control") == 0 || strcmp(path, "/api/mosaic") == 0)) {
 		char err[160] = "";
 
 		if (fpv_http_apply_control_json(app, body, err, sizeof(err)) != 0) {
@@ -715,17 +885,53 @@ static void handle_request(struct fpv_app *app, struct http_client *c,
 				 (const uint8_t *)esb.buf, esb.len, NULL);
 			return;
 		}
-		char *jbuf = malloc(4096);
+		char *jbuf = malloc(8192);
 
 		if (!jbuf) {
 			close_client(c);
 			return;
 		}
-		int n = fpv_build_status_json(app, jbuf, 4096);
+		int n = fpv_build_status_json(app, jbuf, 8192);
 
 		set_resp(c, 200, "OK", "application/json",
 			 (const uint8_t *)jbuf, (size_t)(n > 0 ? n : 0), NULL);
 		free(jbuf);
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 && strncmp(path, "/api/slot/", 10) == 0 &&
+	    plen > 20 && strcmp(path + plen - 10, "/frame.jpg") == 0) {
+		size_t slen = plen - 20;
+		int sidx = -1;
+
+		if (slen == 1 && path[10] >= '0' && path[10] <= '9')
+			sidx = path[10] - '0';
+		if (sidx < 0 || sidx >= FPV_MOSAIC_SLOTS) {
+			const char *e = "{\"error\":\"invalid slot index (expected 0..3)\"}\n";
+
+			set_resp(c, 400, "Bad Request", "application/json",
+				 (const uint8_t *)e, strlen(e), NULL);
+			return;
+		}
+		pthread_mutex_lock(&app->frame_lock);
+		size_t jlen = app->slot_jpeg_len[sidx];
+		uint8_t *copy = NULL;
+
+		if (app->slot_jpeg[sidx] && jlen > 0) {
+			copy = malloc(jlen);
+			if (copy)
+				memcpy(copy, app->slot_jpeg[sidx], jlen);
+		}
+		pthread_mutex_unlock(&app->frame_lock);
+		if (!copy) {
+			const char *e = "{\"error\":\"no mosaic slot frame decoded yet\"}\n";
+
+			set_resp(c, 503, "Service Unavailable", "application/json",
+				 (const uint8_t *)e, strlen(e), NULL);
+			return;
+		}
+		set_resp(c, 200, "OK", "image/jpeg", copy, jlen, NULL);
+		free(copy);
 		return;
 	}
 

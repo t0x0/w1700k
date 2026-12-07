@@ -14,16 +14,34 @@ header h1{margin:0;font-size:16px;letter-spacing:.3px}
 .pill{padding:3px 9px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:#162030;color:var(--muted)}
 .pill.ok{border-color:#1e5633;color:#86efac;background:#10291a}
 .pill.warn{border-color:#6b4e16;color:#fde68a;background:#2a1f0a}
-main{display:grid;grid-template-columns:minmax(320px,1.4fr) minmax(300px,1fr);gap:14px;padding:14px;max-width:1420px;margin:0 auto}
+.pill.acc{border-color:#0e4f73;color:#7dd3fc;background:#0b2538}
+main{display:grid;grid-template-columns:minmax(320px,1.45fr) minmax(300px,1fr);gap:14px;padding:14px;max-width:1440px;margin:0 auto}
 @media(max-width:960px){main{grid-template-columns:1fr}}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
-.card h2{margin:0 0 10px;font-size:14px;color:#cbd5e1;display:flex;justify-content:space-between;align-items:center}
+.card h2{margin:0 0 10px;font-size:14px;color:#cbd5e1;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .viewer{position:relative;background:#05080d;border:1px solid var(--line);border-radius:8px;overflow:hidden;aspect-ratio:4/3;display:flex;align-items:center;justify-content:center}
 .viewer img{width:100%;height:100%;object-fit:contain;image-rendering:pixelated;display:block}
+.quad-ov{position:absolute;inset:0;display:none;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr}
+.quad-ov.on{display:grid}
+.q-tile{position:relative;border:1px solid rgba(56,189,248,.18);cursor:pointer;display:flex;flex-direction:column;justify-content:space-between;padding:6px}
+.q-tile.audio{border:2px solid var(--accent);box-shadow:inset 0 0 0 1px rgba(56,189,248,.45)}
+.q-top,.q-bot{display:flex;justify-content:space-between;align-items:center;gap:4px}
+.q-tag{background:rgba(11,16,23,.82);padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;border:1px solid var(--line)}
+.q-tag.lk{border-color:#1e5633;color:#86efac}
+.q-focus{background:rgba(14,58,92,.9);color:#e0f2fe;border:1px solid var(--accent);border-radius:4px;padding:2px 7px;font-size:11px;cursor:pointer}
+.q-focus:hover{background:#0284c7}
+.mosaic-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center}
+.mosaic-slots{display:none;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px}
+.mosaic-slots.on{display:grid}
+.ms-card{background:#0f1723;border:1px solid var(--line);border-radius:7px;padding:7px 9px;font-size:12px;cursor:pointer}
+.ms-card.audio{border-color:var(--accent);background:#102234}
+.ms-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+.ms-meta{display:flex;flex-wrap:wrap;gap:8px;color:var(--muted);font-size:11px}
 .hud-bar{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;font-size:12px;color:var(--muted)}
 .hud-bar b{color:var(--text)}
-.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
-button,select,input[type=number]{background:#182334;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font-size:13px;cursor:pointer}
+.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+button,select,input[type=number],input[type=text]{background:#182334;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font-size:13px}
+button,select{cursor:pointer}
 button:hover{border-color:var(--accent)}
 button.active{background:#0e3a5c;border-color:var(--accent);color:#e0f2fe}
 button.scan-on{background:#422006;border-color:var(--warn);color:#fef3c7}
@@ -38,10 +56,11 @@ table{width:100%;border-collapse:collapse;font-size:12px}
 th,td{padding:6px 8px;border-bottom:1px solid #1c2838;text-align:left}
 th{background:#0f1723;position:sticky;top:0;color:var(--muted)}
 tr:hover td{background:#182436;cursor:pointer}
-.bar{height:8px;border-radius:4px;background:#1e293b;overflow:hidden;width:90px}
+.bar{height:8px;border-radius:4px;background:#1e293b;overflow:hidden;width:84px;display:inline-block;vertical-align:middle}
 .bar>i{display:block;height:100%;background:var(--accent)}
 .bar>i.vid{background:var(--ok)}
 .badge{padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:#14532d;color:#bbf7d0}
+.err-msg{color:var(--bad);font-size:12px;margin-top:6px;min-height:16px}
 </style>
 </head>
 <body>
@@ -49,6 +68,7 @@ tr:hover td{background:#182436;cursor:pointer}
   <h1>w1700k Analog 5.8 / 2.4 GHz FPV Receiver</h1>
   <div class="pills">
     <span id="p-state" class="pill">connecting</span>
+    <span id="p-mode" class="pill acc">SINGLE 40M</span>
     <span id="p-ch" class="pill">R4 · 5769 MHz</span>
     <span id="p-lock" class="pill">UNLOCKED</span>
     <span id="p-std" class="pill">AUTO</span>
@@ -59,12 +79,27 @@ tr:hover td{background:#182436;cursor:pointer}
 <main>
   <section class="card">
     <h2>
-      <span>Live Analog Video Feed</span>
+      <span id="v-title">Live Analog Video Feed</span>
       <span style="font-size:12px;color:var(--muted)" id="v-meta">320×240</span>
     </h2>
+
+    <div class="mosaic-bar">
+      <button id="btn-single" type="button" class="active">Single (40M)</button>
+      <button id="btn-r1r4" type="button">4-Ch R1–R4</button>
+      <button id="btn-r5r8" type="button">4-Ch R5–R8</button>
+      <input id="inp-quad" type="text" value="R1,R2,R3,R4" maxlength="32" style="width:136px" title="4 channels (span <= 128 MHz)">
+      <button id="btn-custom-quad" type="button">Custom Quad</button>
+      <button id="btn-back-mosaic" type="button" style="display:none">Back to Mosaic</button>
+    </div>
+
     <div class="viewer">
       <img id="live-img" alt="Live FPV Analog Video" src="./api/mjpg">
+      <div id="quad-ov" class="quad-ov"></div>
     </div>
+
+    <div id="mosaic-slots" class="mosaic-slots"></div>
+    <div id="err-msg" class="err-msg"></div>
+
     <div class="hud-bar">
       <span>RSSI: <b id="m-rssi">--</b> dBm</span>
       <span>Ch0: <b id="m-ch0">--</b> dBm</span>
@@ -73,6 +108,7 @@ tr:hover td{background:#182436;cursor:pointer}
       <span>AFC: <b id="m-afc">0.0</b> kHz</span>
       <span>Frames: <b id="m-frames">0</b></span>
     </div>
+
     <div class="controls">
       <button id="btn-scan" type="button">Auto-Scan</button>
       <select id="sel-std" title="Video Standard">
@@ -113,87 +149,218 @@ const GROUPS = ['R', 'F', 'A', 'B', 'E', 'L', '2G', '2C'];
 let activeGroup = 'R';
 let lastStatus = null;
 let scanChannels = [];
+let focusedFromMosaic = false;
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
-async function postControl(patch) {
-  const r = await fetch('./api/control', {
+async function postJson(url, patch) {
+  $('err-msg').textContent = '';
+  const r = await fetch(url, {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   });
-  if (r.ok) {
-    lastStatus = await r.json();
+  const data = await r.json().catch(() => null);
+  if (r.ok && data) {
+    lastStatus = data;
     renderStatus(lastStatus);
+  } else if (data && data.error) {
+    $('err-msg').textContent = data.error;
   }
+}
+
+function postControl(patch) {
+  return postJson('./api/control', patch);
 }
 
 function renderTabs() {
   const el = $('band-tabs');
-  el.innerHTML = GROUPS.map((g) => {
-    const label = g.startsWith('2') ? g + ' (2.4G)' : g + ' (5.8G)';
-    return `<button type="button" data-group="${g}" class="${g === activeGroup ? 'active' : ''}">${label}</button>`;
-  }).join('');
-  el.querySelectorAll('button').forEach((b) => {
+  const btns = GROUPS.map((g) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = g.startsWith('2') ? g + ' (2.4G)' : g + ' (5.8G)';
+    if (g === activeGroup) b.className = 'active';
     b.addEventListener('click', () => {
-      activeGroup = b.dataset.group;
+      activeGroup = g;
       renderTabs();
       renderChannelGrid();
     });
+    return b;
   });
+  el.replaceChildren(...btns);
 }
 
 function renderChannelGrid() {
   const el = $('ch-grid');
   const curId = lastStatus ? lastStatus.channel : '';
   const list = scanChannels.filter((c) => c.group === activeGroup);
-  el.innerHTML = list.map((c) => {
+  const nodes = list.map((c) => {
+    const b = document.createElement('button');
+    b.type = 'button';
     const cls = ['ch-btn'];
-    if (c.id === curId) cls.push('active');
+    if (c.id === curId && !(lastStatus && lastStatus.mosaic && lastStatus.mosaic.enabled)) cls.push('active');
     if (c.video) cls.push('has-vid');
-    return `<button type="button" class="${cls.join(' ')}" data-ch="${esc(c.id)}">` +
-      `<span class="cid">${esc(c.id)}</span>` +
-      `<span class="cfq">${c.freq_mhz} MHz · ${c.rssi_dbm.toFixed(0)} dBm</span>` +
-      `</button>`;
-  }).join('');
-  el.querySelectorAll('button').forEach((b) => {
-    b.addEventListener('click', () => postControl({channel: b.dataset.ch, scan: false}));
+    b.className = cls.join(' ');
+    const s1 = document.createElement('span');
+    s1.className = 'cid';
+    s1.textContent = c.id;
+    const s2 = document.createElement('span');
+    s2.className = 'cfq';
+    s2.textContent = c.freq_mhz + ' MHz · ' + Number(c.rssi_dbm).toFixed(0) + ' dBm';
+    b.appendChild(s1);
+    b.appendChild(s2);
+    b.addEventListener('click', () => {
+      focusedFromMosaic = false;
+      postControl({ mode: 'single', channel: c.id, scan: false });
+    });
+    return b;
   });
+  el.replaceChildren(...nodes);
 }
 
 function renderScanTable() {
   const tb = $('scan-body');
   const sorted = [...scanChannels].sort((a, b) => (b.video - a.video) || (b.hsync_score - a.hsync_score) || (b.rssi_dbm - a.rssi_dbm));
   const vidCount = scanChannels.filter((c) => c.video).length;
-  $('s-detected').textContent = `${vidCount} active video`;
-  tb.innerHTML = sorted.slice(0, 24).map((c) => {
-    const pct = Math.max(0, Math.min(100, Math.round((c.rssi_dbm + 110) * 1.4)));
-    const badge = c.video ? `<span class="badge">${esc(c.standard.toUpperCase())}</span>` : '<span style="color:var(--muted)">—</span>';
-    return `<tr data-ch="${esc(c.id)}">` +
-      `<td><b>${esc(c.id)}</b></td>` +
-      `<td>${c.freq_mhz} MHz</td>` +
-      `<td><div class="bar"><i class="${c.video ? 'vid' : ''}" style="width:${pct}%"></i></div> ${c.rssi_dbm.toFixed(1)}</td>` +
-      `<td>${c.hsync_score.toFixed(2)}</td>` +
-      `<td>${badge}</td></tr>`;
-  }).join('');
-  tb.querySelectorAll('tr').forEach((tr) => {
-    tr.addEventListener('click', () => postControl({channel: tr.dataset.ch, scan: false}));
+  $('s-detected').textContent = vidCount + ' active video';
+  const rows = sorted.slice(0, 24).map((c) => {
+    const tr = document.createElement('tr');
+    const tdId = document.createElement('td');
+    const bId = document.createElement('b');
+    bId.textContent = c.id;
+    tdId.appendChild(bId);
+    const tdFq = document.createElement('td');
+    tdFq.textContent = c.freq_mhz + ' MHz';
+    const tdRs = document.createElement('td');
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const fill = document.createElement('i');
+    if (c.video) fill.className = 'vid';
+    fill.style.width = Math.max(0, Math.min(100, Math.round((c.rssi_dbm + 110) * 1.4))) + '%';
+    bar.appendChild(fill);
+    tdRs.appendChild(bar);
+    tdRs.appendChild(document.createTextNode(' ' + Number(c.rssi_dbm).toFixed(1)));
+    const tdHs = document.createElement('td');
+    tdHs.textContent = Number(c.hsync_score).toFixed(2);
+    const tdVid = document.createElement('td');
+    const sp = document.createElement('span');
+    if (c.video) {
+      sp.className = 'badge';
+      sp.textContent = String(c.standard || '').toUpperCase();
+    } else {
+      sp.style.color = 'var(--muted)';
+      sp.textContent = '—';
+    }
+    tdVid.appendChild(sp);
+    tr.append(tdId, tdFq, tdRs, tdHs, tdVid);
+    tr.addEventListener('click', () => {
+      focusedFromMosaic = false;
+      postControl({ mode: 'single', channel: c.id, scan: false });
+    });
+    return tr;
   });
+  tb.replaceChildren(...rows);
+}
+
+function renderMosaic(m) {
+  const ov = $('quad-ov');
+  const grid = $('mosaic-slots');
+  const on = Boolean(m && m.enabled);
+  ov.classList.toggle('on', on);
+  grid.classList.toggle('on', on);
+  $('btn-back-mosaic').style.display = (!on && focusedFromMosaic) ? '' : 'none';
+  if (!on || !Array.isArray(m.slots)) return;
+
+  const ovTiles = [];
+  const cards = [];
+  for (let i = 0; i < m.slots.length; i++) {
+    const sl = m.slots[i];
+    const isAudio = (m.audio_slot === sl.slot);
+
+    const tile = document.createElement('div');
+    tile.className = 'q-tile' + (isAudio ? ' audio' : '');
+    const top = document.createElement('div');
+    top.className = 'q-top';
+    const lbl = document.createElement('span');
+    lbl.className = 'q-tag' + (sl.locked ? ' lk' : '');
+    lbl.textContent = sl.channel + ' · ' + sl.freq_mhz + 'M' + (isAudio ? ' [AUDIO]' : '');
+    const fbtn = document.createElement('button');
+    fbtn.type = 'button';
+    fbtn.className = 'q-focus';
+    fbtn.textContent = 'Focus';
+    fbtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      focusedFromMosaic = true;
+      postControl({ focus_slot: sl.slot });
+    });
+    top.append(lbl, fbtn);
+
+    const bot = document.createElement('div');
+    bot.className = 'q-bot';
+    const b1 = document.createElement('span');
+    b1.className = 'q-tag';
+    b1.textContent = (sl.locked ? String(sl.std || '').toUpperCase() : 'SEARCH') + ' · ' + Number(sl.fps || 0).toFixed(1) + ' fps';
+    const b2 = document.createElement('span');
+    b2.className = 'q-tag';
+    b2.textContent = Number(sl.rssi_dbm || -110).toFixed(0) + ' dBm · SNR ' + Number(sl.snr_db || 0).toFixed(0) + ' dB';
+    bot.append(b1, b2);
+    tile.append(top, bot);
+    tile.addEventListener('click', () => postControl({ audio_slot: sl.slot }));
+    tile.addEventListener('dblclick', () => {
+      focusedFromMosaic = true;
+      postControl({ focus_slot: sl.slot });
+    });
+    ovTiles.push(tile);
+
+    const card = document.createElement('div');
+    card.className = 'ms-card' + (isAudio ? ' audio' : '');
+    const hd = document.createElement('div');
+    hd.className = 'ms-head';
+    const title = document.createElement('b');
+    title.textContent = 'Slot ' + sl.slot + ': ' + sl.channel + ' (' + sl.freq_mhz + ' MHz, ' + (sl.offset_mhz >= 0 ? '+' : '') + Number(sl.offset_mhz).toFixed(1) + 'M)';
+    const stBadge = document.createElement('span');
+    stBadge.className = 'pill ' + (sl.locked ? 'ok' : 'warn');
+    stBadge.textContent = sl.locked ? 'LOCK' : 'WAIT';
+    hd.append(title, stBadge);
+    const meta = document.createElement('div');
+    meta.className = 'ms-meta';
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const fill = document.createElement('i');
+    if (sl.locked) fill.className = 'vid';
+    fill.style.width = Math.max(0, Math.min(100, Math.round((sl.rssi_dbm + 110) * 1.4))) + '%';
+    bar.appendChild(fill);
+    const txt = document.createElement('span');
+    txt.textContent = Number(sl.rssi_dbm).toFixed(1) + ' dBm · SNR ' + Number(sl.snr_db).toFixed(1) + ' dB · ' + Number(sl.fps).toFixed(1) + ' fps · ' + (sl.frames || 0) + ' fr';
+    meta.append(bar, txt);
+    card.append(hd, meta);
+    card.addEventListener('click', () => postControl({ audio_slot: sl.slot }));
+    cards.push(card);
+  }
+  ov.replaceChildren(...ovTiles);
+  grid.replaceChildren(...cards);
 }
 
 function renderStatus(st) {
   if (!st) return;
-  $('p-state').textContent = st.mode === 'demo' ? 'DEMO' : st.state.toUpperCase();
+  const m = st.mosaic || {};
+  const mOn = Boolean(m.enabled);
+  $('p-state').textContent = st.mode === 'demo' ? 'DEMO' : String(st.state || '').toUpperCase();
   $('p-state').className = 'pill ' + (st.state === 'streaming' || st.state === 'demo' ? 'ok' : 'warn');
-  $('p-ch').textContent = `${st.channel} · ${st.freq_mhz} MHz`;
+  $('p-mode').textContent = mOn ? ('MOSAIC 160M · ' + (m.preset || 'R1-R4')) : 'SINGLE 40M';
+  $('p-ch').textContent = mOn
+    ? ('LO ' + Number(m.lo_mhz || 5713.5).toFixed(1) + ' MHz')
+    : (st.channel + ' · ' + st.freq_mhz + ' MHz');
   const locked = st.hsync_locked && st.vsync_locked;
   $('p-lock').textContent = locked ? 'H+V LOCK' : (st.hsync_locked ? 'H-LOCK' : 'SEARCHING');
   $('p-lock').className = 'pill ' + (locked ? 'ok' : 'warn');
-  $('p-std').textContent = `${st.standard.toUpperCase()} (${st.detected_standard.toUpperCase()})`;
-  $('p-fps').textContent = `${Number(st.fps || 0).toFixed(1)} fps`;
-  $('v-meta').textContent = `${st.width}×${st.height} · ${st.color ? 'Color' : 'Mono OSD'}`;
+  $('p-std').textContent = String(st.standard || 'auto').toUpperCase() + ' (' + String(st.detected_standard || 'auto').toUpperCase() + ')';
+  $('p-fps').textContent = Number(st.fps || 0).toFixed(1) + ' fps';
+  $('v-title').textContent = mOn ? 'Live 4-Channel Analog FPV Mosaic (160 Msps)' : 'Live Analog Video Feed';
+  $('v-meta').textContent = st.width + '×' + st.height + ' · ' + (st.color ? 'Color' : 'Mono OSD');
+
+  $('btn-single').className = mOn ? '' : 'active';
+  $('btn-r1r4').className = (mOn && m.preset === 'R1-R4') ? 'active' : '';
+  $('btn-r5r8').className = (mOn && m.preset === 'R5-R8') ? 'active' : '';
+  $('btn-custom-quad').className = (mOn && m.preset === 'custom') ? 'active' : '';
 
   $('m-rssi').textContent = Number(st.rssi_dbm).toFixed(1);
   $('m-ch0').textContent = Number(st.rssi_ch0_dbm).toFixed(1);
@@ -210,6 +377,8 @@ function renderStatus(st) {
   $('btn-scan').textContent = st.scan_active ? 'Stop Scan' : 'Auto-Scan';
   $('btn-scan').className = st.scan_active ? 'scan-on' : '';
   if (document.activeElement !== $('inp-freq')) $('inp-freq').value = String(st.freq_mhz || 5769);
+
+  renderMosaic(m);
 }
 
 async function poll() {
@@ -228,13 +397,42 @@ async function poll() {
   } catch (_e) {}
 }
 
-$('btn-scan').addEventListener('click', () => postControl({scan: !(lastStatus && lastStatus.scan_active)}));
-$('btn-color').addEventListener('click', () => postControl({color: !(lastStatus && lastStatus.color)}));
-$('btn-div').addEventListener('click', () => postControl({diversity: !(lastStatus && lastStatus.diversity)}));
-$('sel-std').addEventListener('change', (e) => postControl({standard: e.target.value}));
+$('btn-single').addEventListener('click', () => {
+  focusedFromMosaic = false;
+  postControl({ mode: 'single' });
+});
+$('btn-r1r4').addEventListener('click', () => {
+  focusedFromMosaic = false;
+  postJson('./api/mosaic', { mode: 'mosaic', preset: 'R1-R4' });
+});
+$('btn-r5r8').addEventListener('click', () => {
+  focusedFromMosaic = false;
+  postJson('./api/mosaic', { mode: 'mosaic', preset: 'R5-R8' });
+});
+$('btn-custom-quad').addEventListener('click', () => {
+  const parts = $('inp-quad').value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length !== 4) {
+    $('err-msg').textContent = 'Enter exactly 4 channel IDs (e.g. R1,R2,R3,R4)';
+    return;
+  }
+  focusedFromMosaic = false;
+  postJson('./api/mosaic', { mode: 'mosaic', preset: 'custom', channels: parts });
+});
+$('btn-back-mosaic').addEventListener('click', () => {
+  focusedFromMosaic = false;
+  postJson('./api/mosaic', { mode: 'mosaic' });
+});
+
+$('btn-scan').addEventListener('click', () => postControl({ scan: !(lastStatus && lastStatus.scan_active) }));
+$('btn-color').addEventListener('click', () => postControl({ color: !(lastStatus && lastStatus.color) }));
+$('btn-div').addEventListener('click', () => postControl({ diversity: !(lastStatus && lastStatus.diversity) }));
+$('sel-std').addEventListener('change', (e) => postControl({ standard: e.target.value }));
 $('btn-tune').addEventListener('click', () => {
   const f = parseInt($('inp-freq').value, 10);
-  if (Number.isFinite(f)) postControl({freq_mhz: f, scan: false});
+  if (Number.isFinite(f)) {
+    focusedFromMosaic = false;
+    postControl({ mode: 'single', freq_mhz: f, scan: false });
+  }
 });
 
 renderTabs();

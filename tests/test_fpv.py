@@ -99,6 +99,7 @@ class FpvCoreCTest(unittest.TestCase):
                 str(ROOT / 'tests/fpv_check.c'),
                 str(FPV_SRC / 'fpv_channels.c'),
                 str(FPV_SRC / 'fpv_dsp.c'),
+                str(FPV_SRC / 'fpv_mosaic.c'),
                 str(FPV_SRC / 'fpv_jpeg.c'),
                 str(FPV_SRC / 'fpv_http.c'),
                 str(ROOT / 'services/fpv/build/host/web_assets.c'),

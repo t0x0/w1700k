@@ -13,7 +13,9 @@
 #define FPV_FRAME_H             240
 #define FPV_YUV_Y_BYTES         (FPV_FRAME_W * FPV_FRAME_H)
 #define FPV_YUV_UV_BYTES        ((FPV_FRAME_W / 2) * (FPV_FRAME_H / 2))
-#define FPV_MAX_JPEG_BYTES      131072
+#define FPV_MAX_JPEG_BYTES      262144
+#define FPV_MOSAIC_SLOTS        4
+#define FPV_MOSAIC_MAX_SPAN_MHZ 128
 #define FPV_MAX_CHANNELS        64
 #define FPV_HTTP_CLIENTS_MAX    16
 #define FPV_SLICE_SAMPLES       2048
@@ -143,12 +145,38 @@ struct fpv_demod {
 struct fpv_synth_state {
 	int std;                /* FPV_STD_NTSC or FPV_STD_PAL */
 	int color;
+	int pattern_id;         /* 0=SMPTE bars (default), 1=reversed, 2=center-bright, 3=bands */
 	int frame_idx;
 	int line_idx;
 	int sample_in_line;
 	double fm_phase;
 	char ch_label[16];
 	int freq_mhz;
+};
+
+struct fpv_mosaic_plan {
+	char   preset[16];                      /* "R1-R4", "R5-R8", or "custom" */
+	int    band;                            /* 0 (2.4G) or 1 (5.8G) */
+	double lo_mhz;                          /* (f_min + f_max) / 2.0 */
+	int    rate_msps;                       /* 160 */
+	char   ch_ids[FPV_MOSAIC_SLOTS][16];
+	int    freq_mhz[FPV_MOSAIC_SLOTS];
+	double offset_mhz[FPV_MOSAIC_SLOTS];    /* freq_mhz[i] - lo_mhz */
+};
+
+struct fpv_mosaic_slot_stat {
+	char     channel[16];
+	int      freq_mhz;
+	double   offset_mhz;
+	int      locked;
+	int      hsync_locked;
+	int      vsync_locked;
+	int      std;
+	float    rssi_dbm;
+	float    snr_db;
+	float    hsync_score;
+	float    fps;
+	uint64_t frames;
 };
 
 struct fpv_app {
@@ -182,6 +210,13 @@ struct fpv_app {
 	int tune_pending;
 	int band_pending;
 
+	/* T3-04: 4-Channel Simultaneous 160 Msps Mosaic state (mosaic_enabled=0 default) */
+	int mosaic_enabled;
+	int mosaic_pending;
+	int mosaic_audio_slot;  /* 0..3 */
+	struct fpv_mosaic_plan mosaic_plan;
+	struct fpv_mosaic_slot_stat mosaic_slots[FPV_MOSAIC_SLOTS];
+
 	char state_str[32];
 	char error_str[192];
 
@@ -210,6 +245,8 @@ struct fpv_app {
 	uint64_t jpeg_seq;
 	int jpeg_w;
 	int jpeg_h;
+	uint8_t *slot_jpeg[FPV_MOSAIC_SLOTS];
+	size_t slot_jpeg_len[FPV_MOSAIC_SLOTS];
 
 	atomic_int stopping;
 	pthread_t http_thread;

@@ -793,6 +793,29 @@ void fpv_synth_generate_iq20(struct fpv_synth_state *s, int16_t *iq_out, int n_p
 			float u = bar_u[bar];
 			float v = bar_v[bar];
 
+			if (s->pattern_id == 1) {
+				/* Ascending luminance bars (dark left -> bright right) */
+				int rb = 7 - bar;
+
+				lum = bar_y[rb];
+				u = -bar_u[rb];
+				v = bar_v[rb];
+			} else if (s->pattern_id == 2) {
+				/* Bright center vertical band with dark flanks */
+				int in_mid = (x >= 80 && x < 240);
+
+				lum = in_mid ? 0.88f : 0.14f;
+				u = in_mid ? -0.22f : 0.18f;
+				v = in_mid ? 0.22f : -0.14f;
+			} else if (s->pattern_id == 3) {
+				/* Horizontal top-dark / bottom-bright split */
+				int bot = (y >= 120);
+
+				lum = bot ? 0.86f : 0.16f;
+				u = bot ? 0.20f : -0.20f;
+				v = bot ? -0.18f : 0.24f;
+			}
+
 			/* Horizontal dark telemetry band at top and bottom + animated reticle */
 			if (y >= 12 && y <= 34) {
 				lum = 0.10f;

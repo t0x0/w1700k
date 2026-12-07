@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-fpvd'
-SOURCES = ('fpv_channels.c', 'fpv_dsp.c', 'fpv_jpeg.c', 'fpv_http.c', 'main.c')
+SOURCES = ('fpv_channels.c', 'fpv_dsp.c', 'fpv_mosaic.c', 'fpv_jpeg.c', 'fpv_http.c', 'main.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
           '-fno-strict-aliasing', '-fno-math-errno', '-fno-trapping-math',
           '-ffunction-sections', '-fdata-sections')

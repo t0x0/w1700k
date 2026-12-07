@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include "fpv.h"
+#include "fpv_mosaic.h"
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
@@ -99,11 +100,11 @@ static void write_status_file(struct fpv_app *app)
 {
 	if (!app->status_file[0])
 		return;
-	char *buf = malloc(4096);
+	char *buf = malloc(8192);
 
 	if (!buf)
 		return;
-	if (fpv_build_status_json(app, buf, 4096) > 0)
+	if (fpv_build_status_json(app, buf, 8192) > 0)
 		write_file_atomic(app->status_file, buf);
 	free(buf);
 }
@@ -115,15 +116,101 @@ static void write_radio_state(struct fpv_app *app)
 	char buf[256];
 
 	pthread_mutex_lock(&app->cfg_lock);
-	int band = app->band;
-	int freq_mhz = app->freq_mhz;
+	int mosaic = app->mosaic_enabled;
+	int band = mosaic ? app->mosaic_plan.band : app->band;
+	uint64_t lo_hz = mosaic ? (uint64_t)llround(app->mosaic_plan.lo_mhz * 1.0e6)
+				: ((uint64_t)app->freq_mhz * 1000000ull);
+	unsigned sr = mosaic ? 160000000u : 40000000u;
 	pthread_mutex_unlock(&app->cfg_lock);
 
 	snprintf(buf, sizeof(buf),
-		 "{\"session\":\"fpv\",\"busy\":\"w1700k-fpvd (Analog FPV)\","
-		 "\"loaded\":true,\"band\":%d,\"lo_hz\":%llu,\"sample_rate\":40000000}\n",
-		 band, (unsigned long long)freq_mhz * 1000000ull);
+		 "{\"session\":\"fpv\",\"busy\":\"w1700k-fpvd (Analog FPV%s)\","
+		 "\"loaded\":true,\"band\":%d,\"lo_hz\":%llu,\"sample_rate\":%u}\n",
+		 mosaic ? " 4-Ch Mosaic" : "",
+		 band, (unsigned long long)lo_hz, sr);
 	write_file_atomic(app->state_file, buf);
+}
+
+static void publish_mosaic_frame(struct fpv_app *app, struct fpv_mosaic *m,
+				 unsigned updated_mask, uint8_t *jtmp,
+				 uint64_t *fps_t0, uint64_t *fps_cnt)
+{
+	pthread_mutex_lock(&app->cfg_lock);
+	int quality = app->jpeg_quality;
+	int color = app->color_mode;
+	int audio_slot = app->mosaic_audio_slot;
+	pthread_mutex_unlock(&app->cfg_lock);
+
+	if (audio_slot < 0 || audio_slot >= FPV_MOSAIC_SLOTS)
+		audio_slot = 0;
+
+	/* Encode individual updated 320x240 slot tiles for /api/slot/<0..3>/frame.jpg */
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
+		if (!(updated_mask & (1u << (unsigned)s)))
+			continue;
+		const struct fpv_frame *sfr = &m->slots[s].frame;
+		size_t slen = fpv_jpeg_encode(sfr->y, sfr->u, sfr->v,
+					      FPV_FRAME_W, FPV_FRAME_H,
+					      color, quality, jtmp, 131072);
+
+		if (slen > 0) {
+			pthread_mutex_lock(&app->frame_lock);
+			if (app->slot_jpeg[s] && slen <= 131072) {
+				memcpy(app->slot_jpeg[s], jtmp, slen);
+				app->slot_jpeg_len[s] = slen;
+			}
+			pthread_mutex_unlock(&app->frame_lock);
+		}
+	}
+
+	/* Composite 640x480 2x2 quad frame and encode Baseline JPEG */
+	fpv_mosaic_compose(m, audio_slot);
+	size_t jlen = fpv_jpeg_encode(m->comp_y, m->comp_u, m->comp_v,
+				      FPV_MOSAIC_W, FPV_MOSAIC_H,
+				      color, quality, jtmp, FPV_MAX_JPEG_BYTES);
+	if (jlen > 0) {
+		pthread_mutex_lock(&app->frame_lock);
+		if (app->jpeg_buf && jlen <= FPV_MAX_JPEG_BYTES) {
+			memcpy(app->jpeg_buf, jtmp, jlen);
+			app->jpeg_len = jlen;
+			app->jpeg_seq++;
+			app->jpeg_w = FPV_MOSAIC_W;
+			app->jpeg_h = FPV_MOSAIC_H;
+		}
+		pthread_mutex_unlock(&app->frame_lock);
+	}
+
+	uint64_t now = now_ms();
+
+	(*fps_cnt)++;
+	float fps_est = -1.0f;
+
+	if (*fps_t0 == 0) {
+		*fps_t0 = now;
+	} else if (now - *fps_t0 >= 1000u) {
+		fps_est = (float)(*fps_cnt) * 1000.0f / (float)(now - *fps_t0);
+		*fps_t0 = now;
+		*fps_cnt = 0;
+	}
+
+	struct fpv_mosaic_slot_stat stats[FPV_MOSAIC_SLOTS];
+
+	fpv_mosaic_get_stats(m, stats);
+
+	pthread_mutex_lock(&app->cfg_lock);
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++)
+		app->mosaic_slots[s] = stats[s];
+	app->hsync_locked = stats[audio_slot].hsync_locked;
+	app->vsync_locked = stats[audio_slot].vsync_locked;
+	app->detected_std = stats[audio_slot].std;
+	app->hsync_score = stats[audio_slot].hsync_score;
+	app->rssi_dbm = stats[audio_slot].rssi_dbm;
+	app->rssi_ch0_dbm = stats[audio_slot].rssi_dbm;
+	app->rssi_ch1_dbm = -110.0f;
+	app->frames_decoded++;
+	if (fps_est >= 0.0f)
+		app->fps = fps_est;
+	pthread_mutex_unlock(&app->cfg_lock);
 }
 
 static void publish_frame(struct fpv_app *app, struct fpv_demod *d, struct fpv_frame *fr,
@@ -349,17 +436,23 @@ static int run_demo_mode(struct fpv_app *app, struct fpv_demod *d,
 			 struct fpv_frame *fr, uint8_t *jtmp)
 {
 	int16_t *iq = malloc(16384 * 2 * sizeof(int16_t));
+	struct fpv_mosaic *mosaic = calloc(1, sizeof(*mosaic));
 
-	if (!iq)
+	if (!iq || !mosaic) {
+		free(iq);
+		free(mosaic);
 		return 1;
+	}
 
 	struct fpv_synth_state synth;
+	struct fpv_synth_state msynth[FPV_MOSAIC_SLOTS];
 
 	pthread_mutex_lock(&app->cfg_lock);
 	snprintf(app->state_str, sizeof(app->state_str), "demo");
 	int init_std = (app->req_std == FPV_STD_PAL) ? FPV_STD_PAL : FPV_STD_NTSC;
 	int init_color = app->color_mode;
 	char ch_lbl[16];
+	struct fpv_mosaic_plan cur_plan = app->mosaic_plan;
 
 	snprintf(ch_lbl, sizeof(ch_lbl), "%s", app->channel_id);
 	int init_freq = app->freq_mhz;
@@ -391,7 +484,20 @@ static int run_demo_mode(struct fpv_app *app, struct fpv_demod *d,
 	pthread_mutex_unlock(&app->cfg_lock);
 	write_status_file(app);
 
+	if (fpv_mosaic_init(mosaic, &cur_plan, init_std, init_color, 0) != 0) {
+		free(iq);
+		free(mosaic);
+		return 1;
+	}
 	fpv_synth_init(&synth, init_std, init_color, ch_lbl, init_freq);
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
+		int s_std = (init_std == FPV_STD_PAL) ? FPV_STD_PAL :
+			    ((s & 1) ? FPV_STD_PAL : FPV_STD_NTSC);
+
+		fpv_synth_init(&msynth[s], s_std, init_color, cur_plan.ch_ids[s], cur_plan.freq_mhz[s]);
+		msynth[s].pattern_id = s;
+		msynth[s].frame_idx = s * 17;
+	}
 
 	uint64_t fps_t0 = 0, fps_cnt = 0;
 	uint64_t last_st = now_ms();
@@ -404,39 +510,83 @@ static int run_demo_mode(struct fpv_app *app, struct fpv_demod *d,
 		int div = app->diversity;
 		int scan = app->scan_active;
 		int tune = app->tune_pending;
+		int mosaic_on = app->mosaic_enabled;
+		int mosaic_pend = app->mosaic_pending;
 
+		if (mosaic_pend)
+			cur_plan = app->mosaic_plan;
 		app->tune_pending = 0;
 		app->band_pending = 0;
+		app->mosaic_pending = 0;
 		snprintf(ch_lbl, sizeof(ch_lbl), "%s", app->channel_id);
 		int freq_mhz = app->freq_mhz;
 		pthread_mutex_unlock(&app->cfg_lock);
 
-		int target_std = (req_std == FPV_STD_PAL) ? FPV_STD_PAL :
-				 ((req_std == FPV_STD_NTSC) ? FPV_STD_NTSC :
-				  (strcmp(ch_lbl, "F2") == 0 ? FPV_STD_PAL : FPV_STD_NTSC));
+		if (mosaic_on) {
+			if (mosaic_pend) {
+				fpv_mosaic_reconfigure(mosaic, &cur_plan, req_std, color);
+				for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
+					int s_std = (req_std == FPV_STD_AUTO) ?
+						    ((s & 1) ? FPV_STD_PAL : FPV_STD_NTSC) : req_std;
 
-		if (tune || synth.std != target_std || synth.color != color ||
-		    strcmp(synth.ch_label, ch_lbl) != 0) {
+					fpv_synth_init(&msynth[s], s_std, color,
+						       cur_plan.ch_ids[s], cur_plan.freq_mhz[s]);
+					msynth[s].pattern_id = s;
+					msynth[s].frame_idx = s * 17;
+				}
+			}
+			for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
+				int s_std = (req_std == FPV_STD_AUTO) ?
+					    ((s & 1) ? FPV_STD_PAL : FPV_STD_NTSC) : req_std;
+
+				if (msynth[s].std != s_std || msynth[s].color != color) {
+					fpv_synth_init(&msynth[s], s_std, color,
+						       cur_plan.ch_ids[s], cur_plan.freq_mhz[s]);
+					msynth[s].pattern_id = s;
+				}
+				mosaic->slots[s].demod.req_std = req_std;
+				mosaic->slots[s].demod.color_mode = color;
+				fpv_synth_generate_iq20(&msynth[s], iq, 16384);
+				fpv_demod_feed_iq20(&mosaic->slots[s].demod, iq, NULL, 16384, 0);
+				/* Distinct per-slot synthetic carrier power for realistic RSSI bars */
+				mosaic->slots[s].pwr_ema = 0.25f / (float)(1u << (unsigned)s);
+			}
+			unsigned umask = fpv_mosaic_collect_frames(mosaic, now_ms());
+
+			if (umask) {
+				publish_mosaic_frame(app, mosaic, umask, jtmp, &fps_t0, &fps_cnt);
+				usleep(45000);
+			}
+		} else {
+			if (mosaic_pend)
+				fpv_demod_reset(d);
+			int target_std = (req_std == FPV_STD_PAL) ? FPV_STD_PAL :
+					 ((req_std == FPV_STD_NTSC) ? FPV_STD_NTSC :
+					  (strcmp(ch_lbl, "F2") == 0 ? FPV_STD_PAL : FPV_STD_NTSC));
+
+			if (tune || synth.std != target_std || synth.color != color ||
+			    strcmp(synth.ch_label, ch_lbl) != 0) {
+				d->req_std = req_std;
+				d->color_mode = color;
+				fpv_synth_init(&synth, target_std, color, ch_lbl, freq_mhz);
+			}
 			d->req_std = req_std;
 			d->color_mode = color;
-			fpv_synth_init(&synth, target_std, color, ch_lbl, freq_mhz);
-		}
-		d->req_std = req_std;
-		d->color_mode = color;
 
-		/* Generate 16384 complex IQ samples @ 20 Msps and feed through the real FM+CVBS demod */
-		fpv_synth_generate_iq20(&synth, iq, 16384);
-		fpv_demod_feed_iq20(d, iq, div ? iq : NULL, 16384, div);
+			/* Generate 16384 complex IQ samples @ 20 Msps and feed through the real FM+CVBS demod */
+			fpv_synth_generate_iq20(&synth, iq, 16384);
+			fpv_demod_feed_iq20(d, iq, div ? iq : NULL, 16384, div);
 
-		if (fpv_demod_take_frame(d, fr)) {
-			publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
-			/* Pace demo output to ~20 fps so CPU stays tiny on hosts/CI */
-			usleep(45000);
+			if (fpv_demod_take_frame(d, fr)) {
+				publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
+				/* Pace demo output to ~20 fps so CPU stays tiny on hosts/CI */
+				usleep(45000);
+			}
 		}
 
 		uint64_t now = now_ms();
 
-		if (scan && now - last_scan_step >= 120u) {
+		if (!mosaic_on && scan && now - last_scan_step >= 120u) {
 			pthread_mutex_lock(&app->cfg_lock);
 			app->scan_cursor = (app->scan_cursor + 1) % fpv_channel_count();
 			const struct fpv_channel *sc = fpv_channel_at(app->scan_cursor);
@@ -454,6 +604,8 @@ static int run_demo_mode(struct fpv_app *app, struct fpv_demod *d,
 			last_st = now;
 		}
 	}
+	fpv_mosaic_destroy(mosaic);
+	free(mosaic);
 	free(iq);
 	return 0;
 }
@@ -472,10 +624,23 @@ static int run_file_mode(struct fpv_app *app, struct fpv_demod *d,
 		return 1;
 	}
 	int16_t *iq = malloc(16384 * 2 * sizeof(int16_t));
+	struct fpv_mosaic *mosaic = NULL;
 
 	if (!iq) {
 		fclose(f);
 		return 1;
+	}
+	if (file_rate_msps >= 150) {
+		mosaic = calloc(1, sizeof(*mosaic));
+		if (!mosaic || fpv_mosaic_init(mosaic, &app->mosaic_plan, app->req_std, app->color_mode, 1) != 0) {
+			free(mosaic);
+			free(iq);
+			fclose(f);
+			return 1;
+		}
+		pthread_mutex_lock(&app->cfg_lock);
+		app->mosaic_enabled = 1;
+		pthread_mutex_unlock(&app->cfg_lock);
 	}
 	pthread_mutex_lock(&app->cfg_lock);
 	snprintf(app->state_str, sizeof(app->state_str), "streaming");
@@ -493,19 +658,37 @@ static int run_file_mode(struct fpv_app *app, struct fpv_demod *d,
 			continue;
 		}
 		pthread_mutex_lock(&app->cfg_lock);
-		d->req_std = app->req_std;
-		d->color_mode = app->color_mode;
+		int req_std = app->req_std;
+		int color = app->color_mode;
 		int div = app->diversity;
+		int m_pend = app->mosaic_pending;
+		struct fpv_mosaic_plan mplan = app->mosaic_plan;
+
+		app->mosaic_pending = 0;
 		pthread_mutex_unlock(&app->cfg_lock);
 
-		if (file_rate_msps >= 35)
-			fpv_demod_feed_iq40(d, iq, NULL, (int)got, div);
-		else
-			fpv_demod_feed_iq20(d, iq, NULL, (int)got, div);
+		if (mosaic && file_rate_msps >= 150) {
+			if (m_pend)
+				fpv_mosaic_reconfigure(mosaic, &mplan, req_std, color);
+			fpv_mosaic_feed_iq160(mosaic, iq, (int)got, req_std, color);
+			unsigned umask = fpv_mosaic_collect_frames(mosaic, now_ms());
 
-		if (fpv_demod_take_frame(d, fr)) {
-			publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
-			usleep(20000);
+			if (umask) {
+				publish_mosaic_frame(app, mosaic, umask, jtmp, &fps_t0, &fps_cnt);
+				usleep(10000);
+			}
+		} else {
+			d->req_std = req_std;
+			d->color_mode = color;
+			if (file_rate_msps >= 35)
+				fpv_demod_feed_iq40(d, iq, NULL, (int)got, div);
+			else
+				fpv_demod_feed_iq20(d, iq, NULL, (int)got, div);
+
+			if (fpv_demod_take_frame(d, fr)) {
+				publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
+				usleep(20000);
+			}
 		}
 		uint64_t now = now_ms();
 
@@ -513,6 +696,10 @@ static int run_file_mode(struct fpv_app *app, struct fpv_demod *d,
 			write_status_file(app);
 			last_st = now;
 		}
+	}
+	if (mosaic) {
+		fpv_mosaic_destroy(mosaic);
+		free(mosaic);
 	}
 	free(iq);
 	fclose(f);
@@ -580,9 +767,8 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	struct radio_err rerr;
 
 	memset(&rerr, 0, sizeof(rerr));
-	/* 40 Msps (BW20 class = 0) with 20 MHz analog channel filter; dual-RX when diversity enabled */
+	/* Initial bring-up at 40 Msps (BW20 class = 0); session loop switches to 160 Msps for mosaic */
 	uint32_t bw = 0;
-	int dual_rx = app->diversity ? 1 : 0;
 	uint64_t b0_lo = (app->band == 0) ? ((uint64_t)app->freq_mhz * 1000000ull) : 2450000000ull;
 	struct radio_plan plan = {
 		.lo_hz = b0_lo,
@@ -650,192 +836,273 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	dev.n_slices = g.slices;
 	dev.slots = g.slots;
 
-	const uint32_t sargs[4] = {
-		RADIO_PACKING_RAW,
-		dual_rx ? RADIO_STREAM_PATHS_TWO : RADIO_STREAM_PATHS_ONE,
-		0, 0,
-	};
-	uint32_t req = 0, word = 0, ack_res = 0;
-
-	if (radio_post(&io, RADIO_OP_STREAM, sargs, &req, &rerr) != 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "RADIO_OP_STREAM failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
-		munmap(dev.map, dev.map_len);
-		close(dev.fd);
-		return 1;
-	}
-	/* Verify WM did not immediately reject or trap on RADIO_OP_STREAM */
-	usleep(50000);
-	if (radio_acked(&io, req, &ack_res, &rerr) != 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "%.159s",
-			 rerr.text[0] ? rerr.text : "RADIO_OP_STREAM refused by WM");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
-		munmap(dev.map, dev.map_len);
-		close(dev.fd);
-		return 1;
-	}
-	dev.rx = (struct w1700k_sdr_stream_rx){
-		.timeout_ms = W1700K_SDR_STREAM_TIMEOUT_MAX, .idle_ms = 300,
-		.go_address = MT7996_PROBE_WM_GO, .go_value = MT7996_PROBE_GO_MAGIC,
-		.stop_address = MT7996_PROBE_WM_GO, .stop_value = MT7996_PROBE_STOP_MAGIC,
-	};
-	atomic_store(&dev.done, 0);
-	if (pthread_create(&dev.pump, NULL, pump_main, &dev) != 0) {
-		munmap(dev.map, dev.map_len);
-		close(dev.fd);
-		return 1;
-	}
-	int stream_started = 0;
-
-	for (int w = 0; w < 80 && !atomic_load(&app->stopping) && !atomic_load(&dev.done); w++) {
-		usleep(50000);
-		if (!dev_ctl(&dev, NULL, NULL, 0, MT7996_PROBE_WM_GO, &word, 1) && word == 0) {
-			stream_started = 1;
-			break;
-		}
-	}
-	if (!stream_started || atomic_load(&dev.done)) {
-		snprintf(app->error_str, sizeof(app->error_str), "stream start timed out or pump exited");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
-		stop_pump(&dev);
-		for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
-			usleep(100000);
-		munmap(dev.map, dev.map_len);
-		close(dev.fd);
-		return 1;
-	}
-
 	int16_t *ch0 = malloc(FPV_SLICE_SAMPLES * 2 * sizeof(int16_t));
 	int16_t *ch1 = malloc(FPV_SLICE_SAMPLES * 2 * sizeof(int16_t));
+	struct fpv_mosaic *mosaic = calloc(1, sizeof(*mosaic));
 
-	if (!ch0 || !ch1) {
+	if (!ch0 || !ch1 || !mosaic ||
+	    fpv_mosaic_init(mosaic, &app->mosaic_plan, app->req_std, app->color_mode, 1) != 0) {
 		free(ch0);
 		free(ch1);
-		stop_pump(&dev);
-		for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
-			usleep(100000);
+		free(mosaic);
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
 		return 1;
 	}
 
-	pthread_mutex_lock(&app->cfg_lock);
-	snprintf(app->state_str, sizeof(app->state_str), "streaming");
-	pthread_mutex_unlock(&app->cfg_lock);
-	write_radio_state(app);
-	write_status_file(app);
+	int session_err = 0;
 
-	uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
-	uint64_t fps_t0 = 0, fps_cnt = 0;
-	uint64_t last_st = now_ms();
-	uint64_t last_scan_ms = last_st;
-
-	while (!atomic_load(&app->stopping) && !atomic_load(&dev.done)) {
-		/* Handle pending retune / band switch / auto-scan steps */
-		int do_tune = 0, do_band = 0, target_band = 1, target_freq = 5769, scan_on = 0;
-
+	while (!atomic_load(&app->stopping)) {
 		pthread_mutex_lock(&app->cfg_lock);
-		d->req_std = app->req_std;
-		d->color_mode = app->color_mode;
-		scan_on = app->scan_active;
-		if (app->tune_pending) {
-			do_tune = 1;
-			do_band = app->band_pending;
-			target_band = app->band;
-			target_freq = app->freq_mhz;
-			app->tune_pending = 0;
-			app->band_pending = 0;
-		}
+		int cur_mosaic = app->mosaic_enabled;
+		struct fpv_mosaic_plan cur_plan = app->mosaic_plan;
+		int cur_band = cur_mosaic ? cur_plan.band : app->band;
+		uint64_t cur_lo = cur_mosaic ? (uint64_t)llround(cur_plan.lo_mhz * 1.0e6)
+					     : ((uint64_t)app->freq_mhz * 1000000ull);
+		int cur_div = (!cur_mosaic && app->diversity) ? 1 : 0;
+		int cur_req_std = app->req_std;
+		int cur_color = app->color_mode;
+
+		app->mosaic_pending = 0;
+		app->tune_pending = 0;
+		app->band_pending = 0;
 		pthread_mutex_unlock(&app->cfg_lock);
 
-		uint64_t now = now_ms();
+		uint32_t sbw = cur_mosaic ? 2u : 0u;
+		uint32_t sfilt = cur_mosaic ? 160u : 20u;
 
-		if (scan_on && !do_tune && now - last_scan_ms >= 90u) {
+		memset(lock_outs, 0, sizeof(lock_outs));
+		if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, (uint32_t)cur_band, sfilt, 0, NULL, &rerr) < 0 ||
+		    radio_cmd(&io, "setup-mode", RADIO_OP_SETUP, (uint32_t)cur_band,
+			      (uint32_t)cur_lo, (uint32_t)(cur_lo >> 32), sbw, 60000, &rerr) ||
+		    radio_cmd(&io, "capture-mode", RADIO_OP_CAPTURE, (uint32_t)cur_band, sbw, 0, 0, 60000, &rerr) ||
+		    (app->gain_auto
+			? radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cur_band, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, &rerr)
+			: radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cur_band, (uint32_t)app->lna, (uint32_t)app->lpf, NULL, &rerr)) < 0 ||
+		    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, (uint32_t)cur_band, 0, 0, lock_outs, &rerr) < 0 ||
+		    (lock_outs[cur_band] & 3u) != 0 ||
+		    radio_cmd(&io, "select-mode", RADIO_OP_SELECT, (uint32_t)cur_band, 0, 0, 0, 60000, &rerr)) {
+			snprintf(app->error_str, sizeof(app->error_str), "%.159s",
+				 rerr.text[0] ? rerr.text : "mode setup/lock failed");
+			snprintf(app->state_str, sizeof(app->state_str), "error");
+			write_status_file(app);
+			session_err = 1;
+			break;
+		}
+
+		if (cur_mosaic)
+			fpv_mosaic_reconfigure(mosaic, &cur_plan, cur_req_std, cur_color);
+		else
+			fpv_demod_reset(d);
+
+		const uint32_t sargs[4] = {
+			RADIO_PACKING_RAW,
+			cur_div ? RADIO_STREAM_PATHS_TWO : RADIO_STREAM_PATHS_ONE,
+			0, 0,
+		};
+		uint32_t req = 0, word = 0, ack_res = 0;
+
+		if (radio_post(&io, RADIO_OP_STREAM, sargs, &req, &rerr) != 0) {
+			snprintf(app->error_str, sizeof(app->error_str), "RADIO_OP_STREAM failed");
+			snprintf(app->state_str, sizeof(app->state_str), "error");
+			write_status_file(app);
+			session_err = 1;
+			break;
+		}
+		usleep(50000);
+		if (radio_acked(&io, req, &ack_res, &rerr) != 0) {
+			snprintf(app->error_str, sizeof(app->error_str), "%.159s",
+				 rerr.text[0] ? rerr.text : "RADIO_OP_STREAM refused by WM");
+			snprintf(app->state_str, sizeof(app->state_str), "error");
+			write_status_file(app);
+			session_err = 1;
+			break;
+		}
+		dev.rx = (struct w1700k_sdr_stream_rx){
+			.timeout_ms = W1700K_SDR_STREAM_TIMEOUT_MAX, .idle_ms = 300,
+			.go_address = MT7996_PROBE_WM_GO, .go_value = MT7996_PROBE_GO_MAGIC,
+			.stop_address = MT7996_PROBE_WM_GO, .stop_value = MT7996_PROBE_STOP_MAGIC,
+		};
+		atomic_store(&dev.done, 0);
+		if (pthread_create(&dev.pump, NULL, pump_main, &dev) != 0) {
+			session_err = 1;
+			break;
+		}
+		int stream_started = 0;
+
+		for (int w = 0; w < 80 && !atomic_load(&app->stopping) && !atomic_load(&dev.done); w++) {
+			usleep(50000);
+			if (!dev_ctl(&dev, NULL, NULL, 0, MT7996_PROBE_WM_GO, &word, 1) && word == 0) {
+				stream_started = 1;
+				break;
+			}
+		}
+		if (!stream_started || atomic_load(&dev.done)) {
+			snprintf(app->error_str, sizeof(app->error_str), "stream start timed out or pump exited");
+			snprintf(app->state_str, sizeof(app->state_str), "error");
+			write_status_file(app);
+			stop_pump(&dev);
+			for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
+				usleep(100000);
+			session_err = 1;
+			break;
+		}
+
+		pthread_mutex_lock(&app->cfg_lock);
+		snprintf(app->state_str, sizeof(app->state_str), "streaming");
+		pthread_mutex_unlock(&app->cfg_lock);
+		write_radio_state(app);
+		write_status_file(app);
+
+		uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
+		uint64_t fps_t0 = 0, fps_cnt = 0;
+		uint64_t last_st = now_ms();
+		uint64_t last_scan_ms = last_st;
+		int restart_stream = 0;
+
+		while (!atomic_load(&app->stopping) && !atomic_load(&dev.done)) {
+			int do_tune = 0, do_band = 0, target_band = cur_band, target_freq = 5769, scan_on = 0;
+			int do_mosaic_reconf = 0, req_std = FPV_STD_AUTO, color_mode = 1;
+
 			pthread_mutex_lock(&app->cfg_lock);
-			app->scan_cursor = (app->scan_cursor + 1) % fpv_channel_count();
-			const struct fpv_channel *sc = fpv_channel_at(app->scan_cursor);
-
-			if (sc) {
-				do_band = (sc->band != app->band);
-				app->band = sc->band;
-				app->freq_mhz = sc->freq_mhz;
-				snprintf(app->channel_id, sizeof(app->channel_id), "%s", sc->id);
-				target_band = sc->band;
-				target_freq = sc->freq_mhz;
+			req_std = app->req_std;
+			color_mode = app->color_mode;
+			d->req_std = req_std;
+			d->color_mode = color_mode;
+			scan_on = app->scan_active;
+			if (app->mosaic_pending) {
+				if (app->mosaic_enabled != cur_mosaic ||
+				    (cur_mosaic && app->mosaic_plan.band != cur_band)) {
+					restart_stream = 1;
+				} else if (cur_mosaic) {
+					cur_plan = app->mosaic_plan;
+					app->mosaic_pending = 0;
+					do_mosaic_reconf = 1;
+				} else {
+					app->mosaic_pending = 0;
+				}
+			}
+			if (!cur_mosaic && !restart_stream && app->tune_pending) {
 				do_tune = 1;
+				do_band = app->band_pending;
+				target_band = app->band;
+				target_freq = app->freq_mhz;
+				app->tune_pending = 0;
+				app->band_pending = 0;
 			}
 			pthread_mutex_unlock(&app->cfg_lock);
-			last_scan_ms = now;
-		}
 
-		if (do_tune) {
-			uint64_t hz = (uint64_t)target_freq * 1000000ull;
+			if (restart_stream)
+				break;
 
-			if (do_band)
-				(void)radio_rf(&io, MT7996_PROBE_CTL_RF_BAND, (uint32_t)target_band, 0, 0, NULL, &rerr);
-			(void)radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)target_band,
-				       (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &rerr);
-			fpv_demod_reset(d);
-			write_radio_state(app);
-		}
+			uint64_t now = now_ms();
 
-		uint64_t comp = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
+			if (do_mosaic_reconf) {
+				uint64_t hz = (uint64_t)llround(cur_plan.lo_mhz * 1.0e6);
 
-		if (comp <= seq) {
+				(void)radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)cur_band,
+					       (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &rerr);
+				fpv_mosaic_reconfigure(mosaic, &cur_plan, req_std, color_mode);
+				write_radio_state(app);
+			}
+
+			if (!cur_mosaic && scan_on && !do_tune && now - last_scan_ms >= 90u) {
+				pthread_mutex_lock(&app->cfg_lock);
+				app->scan_cursor = (app->scan_cursor + 1) % fpv_channel_count();
+				const struct fpv_channel *sc = fpv_channel_at(app->scan_cursor);
+
+				if (sc) {
+					do_band = (sc->band != app->band);
+					app->band = sc->band;
+					app->freq_mhz = sc->freq_mhz;
+					snprintf(app->channel_id, sizeof(app->channel_id), "%s", sc->id);
+					target_band = sc->band;
+					target_freq = sc->freq_mhz;
+					do_tune = 1;
+				}
+				pthread_mutex_unlock(&app->cfg_lock);
+				last_scan_ms = now;
+			}
+
+			if (!cur_mosaic && do_tune) {
+				uint64_t hz = (uint64_t)target_freq * 1000000ull;
+
+				if (do_band)
+					(void)radio_rf(&io, MT7996_PROBE_CTL_RF_BAND, (uint32_t)target_band, 0, 0, NULL, &rerr);
+				(void)radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)target_band,
+					       (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &rerr);
+				fpv_demod_reset(d);
+				write_radio_state(app);
+			}
+
+			uint64_t comp = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
+
+			if (comp <= seq) {
+				if (now - last_st >= 1000u) {
+					write_status_file(app);
+					last_st = now;
+				}
+				usleep(500);
+				continue;
+			}
+			uint64_t lag = comp - seq;
+			uint64_t lim = (dev.n_slices > dev.slots + 16u) ? (uint64_t)(dev.n_slices - dev.slots - 16u) : 64u;
+
+			if (lag > 64u && lag > lim) {
+				uint64_t skip = lag - 64u;
+
+				seq += skip;
+				pthread_mutex_lock(&app->cfg_lock);
+				app->slices_lost += skip;
+				pthread_mutex_unlock(&app->cfg_lock);
+			}
+
+			uint32_t idx = (uint32_t)(seq % dev.n_slices);
+			int n_pairs = 0;
+
+			fpv_unpack_mt7996_slice(dev.slices + (size_t)idx * FPV_SLICE_BYTES,
+						ch0, cur_div ? ch1 : NULL, cur_div, &n_pairs);
+			seq++;
+
+			pthread_mutex_lock(&app->cfg_lock);
+			app->slices_total++;
+			int use_div = (cur_div && app->diversity) ? 1 : 0;
+			pthread_mutex_unlock(&app->cfg_lock);
+
+			if (cur_mosaic) {
+				fpv_mosaic_feed_iq160(mosaic, ch0, n_pairs, req_std, color_mode);
+				unsigned umask = fpv_mosaic_collect_frames(mosaic, now);
+
+				if (umask)
+					publish_mosaic_frame(app, mosaic, umask, jtmp, &fps_t0, &fps_cnt);
+			} else {
+				fpv_demod_feed_iq40(d, ch0, use_div ? ch1 : NULL, n_pairs, use_div);
+				if (fpv_demod_take_frame(d, fr))
+					publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
+			}
+
 			if (now - last_st >= 1000u) {
 				write_status_file(app);
 				last_st = now;
 			}
-			usleep(500);
-			continue;
-		}
-		uint64_t lag = comp - seq;
-		uint64_t lim = (dev.n_slices > dev.slots + 16u) ? (uint64_t)(dev.n_slices - dev.slots - 16u) : 64u;
-
-		if (lag > 64u && lag > lim) {
-			uint64_t skip = lag - 64u;
-
-			seq += skip;
-			pthread_mutex_lock(&app->cfg_lock);
-			app->slices_lost += skip;
-			pthread_mutex_unlock(&app->cfg_lock);
 		}
 
-		uint32_t idx = (uint32_t)(seq % dev.n_slices);
-		int n_pairs = 0;
-
-		fpv_unpack_mt7996_slice(dev.slices + (size_t)idx * FPV_SLICE_BYTES,
-					ch0, dual_rx ? ch1 : NULL, dual_rx, &n_pairs);
-		seq++;
-
-		pthread_mutex_lock(&app->cfg_lock);
-		app->slices_total++;
-		int use_div = (dual_rx && app->diversity) ? 1 : 0;
-		pthread_mutex_unlock(&app->cfg_lock);
-
-		fpv_demod_feed_iq40(d, ch0, use_div ? ch1 : NULL, n_pairs, use_div);
-		if (fpv_demod_take_frame(d, fr))
-			publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
-
-		if (now - last_st >= 1000u) {
-			write_status_file(app);
-			last_st = now;
-		}
+		stop_pump(&dev);
+		for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
+			usleep(100000);
+		if (!restart_stream)
+			break;
 	}
 
-	stop_pump(&dev);
-	for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
-		usleep(100000);
+	fpv_mosaic_destroy(mosaic);
+	free(mosaic);
 	free(ch0);
 	free(ch1);
 	munmap(dev.map, dev.map_len);
 	close(dev.fd);
 	if (app->state_file[0])
 		unlink(app->state_file);
-	return 0;
+	return session_err;
 }
 
 static int usage(void)
@@ -844,8 +1111,9 @@ static int usage(void)
 		"usage: w1700k-fpvd [options]\n"
 		"  --device PATH         radio char device (default /dev/w1700k-sdr)\n"
 		"  --input-file PATH     offline ci16 IQ replay file\n"
-		"  --input-rate MSPS     input-file sample rate: 20 or 40 (default 20)\n"
+		"  --input-rate MSPS     input-file sample rate: 20, 40, or 160 (default 20)\n"
 		"  --demo                synthetic NTSC/PAL FM modulator demo mode\n"
+		"  --mosaic              start in 4-channel 160 Msps Raceband mosaic mode (R1-R4)\n"
 		"  --listen IP           HTTP bind address (default 0.0.0.0)\n"
 		"  --port N              HTTP SPA/API port (default 57030)\n"
 		"  --channel ID          initial FPV channel (e.g. R4, F2, 2G3; default R4)\n"
@@ -879,7 +1147,17 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	app->jpeg_buf = malloc(FPV_MAX_JPEG_BYTES);
-	if (!app->jpeg_buf) {
+	int slot_ok = 1;
+
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
+		app->slot_jpeg[s] = malloc(131072);
+		if (!app->slot_jpeg[s])
+			slot_ok = 0;
+	}
+	if (!app->jpeg_buf || !slot_ok) {
+		for (int s = 0; s < FPV_MOSAIC_SLOTS; s++)
+			free(app->slot_jpeg[s]);
+		free(app->jpeg_buf);
 		free(app);
 		free(demod);
 		free(frame);
@@ -905,6 +1183,16 @@ int main(int argc, char **argv)
 	app->gain_auto = 1;
 	app->lna = -1;
 	app->lpf = -1;
+	app->mosaic_enabled = 0;
+	app->mosaic_audio_slot = 0;
+	(void)fpv_mosaic_make_plan("R1-R4", NULL, &app->mosaic_plan, NULL, 0);
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
+		snprintf(app->mosaic_slots[s].channel, sizeof(app->mosaic_slots[s].channel),
+			 "%s", app->mosaic_plan.ch_ids[s]);
+		app->mosaic_slots[s].freq_mhz = app->mosaic_plan.freq_mhz[s];
+		app->mosaic_slots[s].offset_mhz = app->mosaic_plan.offset_mhz[s];
+		app->mosaic_slots[s].rssi_dbm = -110.0f;
+	}
 	snprintf(app->state_str, sizeof(app->state_str), "starting");
 	for (int i = 0; i < FPV_MAX_CHANNELS; i++)
 		app->scan_table[i].rssi_dbm = -110.0f;
@@ -916,6 +1204,8 @@ int main(int argc, char **argv)
 		const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
 
 		if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+			for (int s = 0; s < FPV_MOSAIC_SLOTS; s++)
+				free(app->slot_jpeg[s]);
 			free(app->jpeg_buf);
 			free(app);
 			free(demod);
@@ -924,6 +1214,8 @@ int main(int argc, char **argv)
 			return usage();
 		} else if (strcmp(a, "--demo") == 0) {
 			app->src_mode = FPV_SRC_DEMO;
+		} else if (strcmp(a, "--mosaic") == 0) {
+			app->mosaic_enabled = 1;
 		} else if (strcmp(a, "--color") == 0) {
 			app->color_mode = 1;
 		} else if (strcmp(a, "--mono") == 0) {
@@ -1053,6 +1345,8 @@ int main(int argc, char **argv)
 	fpv_demod_free(demod);
 	pthread_mutex_destroy(&app->cfg_lock);
 	pthread_mutex_destroy(&app->frame_lock);
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++)
+		free(app->slot_jpeg[s]);
 	free(app->jpeg_buf);
 	free(app);
 	free(demod);
@@ -1063,6 +1357,8 @@ int main(int argc, char **argv)
 fail_usage:
 	pthread_mutex_destroy(&app->cfg_lock);
 	pthread_mutex_destroy(&app->frame_lock);
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++)
+		free(app->slot_jpeg[s]);
 	free(app->jpeg_buf);
 	free(app);
 	free(demod);
@@ -1073,6 +1369,8 @@ fail_usage:
 fail_err:
 	pthread_mutex_destroy(&app->cfg_lock);
 	pthread_mutex_destroy(&app->frame_lock);
+	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++)
+		free(app->slot_jpeg[s]);
 	free(app->jpeg_buf);
 	free(app);
 	free(demod);
