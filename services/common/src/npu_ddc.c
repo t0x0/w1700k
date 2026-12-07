@@ -365,7 +365,9 @@ int npu_ddc_submit(npu_ddc_ctx_t *ctx, const npu_ddc_job_req_t *req, uint32_t *o
 	uint32_t slot = seq & NPU_DDC_JOB_MASK;
 
 	if (ctx->backend == NPU_DDC_BACKEND_CPU_Q15) {
-		npu_ddc_job_result_t res;
+		if (!ctx->cpu_scratch)
+			return -ENODEV;
+		npu_ddc_job_result_t res = {0};
 		(void)npu_ddc_exec_cpu_with_scratch(req, ctx->cpu_scratch, seq, &res);
 		ctx->cpu_results[slot] = res;
 		ctx->next_seq = seq + 1u;
