@@ -4,6 +4,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "textual>=0.80.0",
+#     "pyserial>=3.5",
 # ]
 # ///
 """Textual TUI Manager for W1700K SDR builds, package selection, OTA deploys, and serial flashing.

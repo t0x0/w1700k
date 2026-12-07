@@ -2,6 +2,8 @@
 """One tool run: host checks, the console, two TFTP servers and the run log."""
 import argparse
 import contextlib
+import os
+import re
 import shutil
 import socket
 import subprocess
@@ -62,22 +64,124 @@ def local_interface(address):
     return address
 
 
+_USB_SERIAL_TOKENS = (
+    'usb', 'ftdi', 'cp210', 'ch34', 'ch910', 'pl2303', 'prolific',
+    'slab', 'silab', 'acm', 'vcp', 'wch',
+)
+_COM_PORT_RE = re.compile(r'^(?:\\\\\.\\)?com(\d+)$', re.IGNORECASE)
+_TRAILING_NUM_RE = re.compile(r'^(.*?)(\d+)$')
+
+
+def _normalize_port_device(device):
+    """Canonicalize Windows COM port casing (`com10` -> `COM10`, `\\\\.\\com10` -> `\\\\.\\COM10`)."""
+    text = str(device).strip()
+    m = _COM_PORT_RE.match(text)
+    if m:
+        prefix = '\\\\.\\' if text.startswith('\\\\.\\') else ''
+        return f'{prefix}COM{m.group(1)}'
+    return text
+
+
+def _port_dedup_key(device):
+    """Case-insensitive dedup key for Windows COM ports (treats `COM10` and `\\\\.\\COM10` as same)."""
+    text = str(device).strip()
+    m = _COM_PORT_RE.match(text)
+    if m:
+        return f'com{int(m.group(1))}'
+    return text
+
+
+def _port_sort_key(device):
+    """Natural sort key: COM3 before COM10, /dev/ttyUSB2 before /dev/ttyUSB10."""
+    text = str(device).strip()
+    m = _COM_PORT_RE.match(text)
+    if m:
+        return (0, 'COM', int(m.group(1)), text.lower())
+    m_num = _TRAILING_NUM_RE.match(text)
+    if m_num:
+        return (1, m_num.group(1).lower(), int(m_num.group(2)), text.lower())
+    return (2, text.lower(), 0, text.lower())
+
+
+def _is_usb_serial(device, desc='', hwid='', vid=None):
+    if vid is not None:
+        return True
+    blob = f'{device} {desc} {hwid}'.lower()
+    return any(tok in blob for tok in _USB_SERIAL_TOKENS)
+
+
+def _winreg_ports():
+    """Fallback Windows serial enumeration via stdlib `winreg` (`HARDWARE\\DEVICEMAP\\SERIALCOMM`)."""
+    if sys.platform != 'win32' and os.name != 'nt':
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    found = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DEVICEMAP\SERIALCOMM') as key:
+            idx = 0
+            while True:
+                try:
+                    kernel_name, com_val, _ = winreg.EnumValue(key, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not com_val:
+                    continue
+                device = _normalize_port_device(com_val)
+                klow = str(kernel_name or '').lower()
+                if 'silab' in klow or 'cp210' in klow:
+                    desc = 'Silicon Labs USB-UART'
+                elif 'ch34' in klow or 'ch910' in klow or 'wch' in klow:
+                    desc = 'WCH CH34x USB-UART'
+                elif 'prolific' in klow or 'pl2303' in klow:
+                    desc = 'Prolific USB-UART'
+                elif 'vcp' in klow or 'ftdi' in klow:
+                    desc = 'FTDI / VCP USB-UART'
+                elif 'usb' in klow:
+                    desc = 'USB Serial Device'
+                else:
+                    desc = str(kernel_name).rsplit('\\', 1)[-1] or 'Serial Port'
+                is_usb = _is_usb_serial(device, f'{desc} {kernel_name}')
+                found.append((device, desc, is_usb))
+    except OSError:
+        return []
+    return found
+
+
 def available_ports():
-    """Detected serial ports as [(device, description, is_usb)], sorted by device name."""
+    """Detected serial ports as [(device, description, is_usb)], naturally sorted."""
+    seen = {}
+
     try:
         from serial.tools import list_ports
     except ImportError:
-        return []
-    found = []
-    for info in sorted(list_ports.comports(), key=lambda p: p.device):
-        device = info.device
-        desc = info.description or ''
-        hwid = info.hwid or ''
-        is_usb = (getattr(info, 'vid', None) is not None
-                  or any(tok in f'{device} {desc} {hwid}'.lower()
-                         for tok in ('usb', 'ftdi', 'cp210', 'ch340', 'pl2303', 'slab', 'acm')))
-        found.append((device, desc, is_usb))
-    return found
+        list_ports = None
+
+    if list_ports is not None:
+        try:
+            for info in list_ports.comports():
+                device = _normalize_port_device(info.device)
+                desc = info.description or ''
+                hwid = info.hwid or ''
+                is_usb = _is_usb_serial(device, desc, hwid, getattr(info, 'vid', None))
+                seen[_port_dedup_key(device)] = (device, desc, is_usb)
+        except Exception:
+            pass
+
+    if sys.platform == 'win32' or os.name == 'nt':
+        for device, desc, is_usb in _winreg_ports():
+            key = _port_dedup_key(device)
+            if key not in seen:
+                seen[key] = (device, desc, is_usb)
+            elif is_usb and not seen[key][2]:
+                prev_dev, prev_desc, _ = seen[key]
+                seen[key] = (prev_dev, prev_desc or desc, True)
+
+    return sorted(seen.values(), key=lambda item: (not item[2], _port_sort_key(item[0])))
 
 
 def format_ports(ports=None):
@@ -92,7 +196,7 @@ def format_ports(ports=None):
 def resolve_uart(device, ports=None):
     """Resolve `device` ('auto' picks a single USB serial adapter); returns (device, error)."""
     if device != 'auto':
-        return device, None
+        return _normalize_port_device(device), None
     ports = available_ports() if ports is None else ports
     usb = [p for p in ports if p[2]]
     candidates = usb or ports

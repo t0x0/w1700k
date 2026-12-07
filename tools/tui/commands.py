@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Iterable
@@ -23,6 +25,13 @@ from .catalog import ROLLBACK_SAFE_THRESHOLD, ROOT, ROOTFS_HARD_CAP, format_byte
 HOST_RE = re.compile(r'^[A-Za-z0-9._:-]+$')
 SERIAL_RE = re.compile(r'^[A-Za-z0-9._:/\\-]+$')
 UNIT_SERIAL_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_COM_PORT_RE = re.compile(r'^(?:\\\\\.\\)?com(\d+)$', re.IGNORECASE)
+_TRAILING_NUM_RE = re.compile(r'^(.*?)(\d+)$')
+_WIN_PNP_COM_RE = re.compile(r'\((COM\d+)\)', re.IGNORECASE)
+_USB_SERIAL_TOKENS = (
+    'usb', 'ftdi', 'cp210', 'ch34', 'ch910', 'pl2303', 'prolific',
+    'slab', 'silab', 'acm', 'vcp', 'wch',
+)
 
 DEFAULT_OTA_HOST = '10.77.0.1'
 DEFAULT_HOST_IP = '192.168.1.10'
@@ -100,13 +109,57 @@ def validate_host(host: str, field_name: str = 'Host') -> str:
     return value
 
 
+def normalize_serial_port_name(port: str) -> str:
+    """Normalize Windows COM port casing (`com12` -> `COM12`, `\\\\.\\com12` -> `\\\\.\\COM12`)."""
+    value = port.strip()
+    m = _COM_PORT_RE.match(value)
+    if m:
+        prefix = '\\\\.\\' if value.startswith('\\\\.\\') else ''
+        return f'{prefix}COM{m.group(1)}'
+    return value
+
+
+def _serial_port_dedup_key(device: str) -> str:
+    value = device.strip()
+    m = _COM_PORT_RE.match(value)
+    if m:
+        return f'com{int(m.group(1))}'
+    return value
+
+
+def serial_port_sort_key(device: str) -> tuple[int, str, int, str]:
+    """Natural sort key: COM3 before COM10, /dev/ttyUSB2 before /dev/ttyUSB10."""
+    value = device.strip()
+    m = _COM_PORT_RE.match(value)
+    if m:
+        return (0, 'COM', int(m.group(1)), value.lower())
+    m_num = _TRAILING_NUM_RE.match(value)
+    if m_num:
+        return (1, m_num.group(1).lower(), int(m_num.group(2)), value.lower())
+    return (2, value.lower(), 0, value.lower())
+
+
+def default_stock_transport() -> str:
+    """Match init/initkit/config.py: non-Linux hosts default to serial (no UDP 69 redirect)."""
+    return 'serial' if sys.platform != 'linux' else 'tftp'
+
+
+def default_serial_placeholder() -> str:
+    """Platform-appropriate placeholder for the manual serial port input."""
+    if sys.platform == 'win32' or os.name == 'nt':
+        return 'COM3 (or \\\\.\\COM10)'
+    if sys.platform == 'darwin':
+        return '/dev/cu.usbserial-0001'
+    return '/dev/ttyUSB0'
+
+
 def validate_serial_port(port: str) -> str:
     value = port.strip()
     if not value:
         return 'auto'
     if len(value) > 128 or not SERIAL_RE.match(value) or value.startswith('-'):
         raise ValueError(f'Invalid serial port: {value!r}')
-    return value
+    return normalize_serial_port_name(value)
 
 
 def validate_optional_path(path_str: str, field_name: str = 'Path') -> str | None:
@@ -140,33 +193,167 @@ def validate_unit_serial(serial: str) -> str | None:
     return value
 
 
-def discover_serial_ports(root: Path = ROOT) -> list[tuple[str, str, bool]]:
-    """Auto-discover local serial ports without requiring root or external shells.
+def _is_usb_serial(device: str, desc: str = '', hwid: str = '', vid: object = None) -> bool:
+    if vid is not None:
+        return True
+    blob = f'{device} {desc} {hwid}'.lower()
+    return any(tok in blob for tok in _USB_SERIAL_TOKENS)
 
-    Tries `init/initkit/session.available_ports()` (pyserial) first, then merges any
-    `/dev/ttyUSB*`, `/dev/ttyACM*`, and `/dev/cu.usb*` device nodes found on disk.
+
+def _discover_pyserial_ports() -> list[tuple[str, str, bool]]:
+    try:
+        from serial.tools import list_ports  # type: ignore[import-not-found]
+    except Exception:
+        return []
+    found: list[tuple[str, str, bool]] = []
+    try:
+        for info in list_ports.comports():
+            dev = normalize_serial_port_name(str(info.device))
+            desc = str(getattr(info, 'description', '') or '')
+            hwid = str(getattr(info, 'hwid', '') or '')
+            is_usb = _is_usb_serial(dev, desc, hwid, getattr(info, 'vid', None))
+            found.append((dev, desc or 'Serial adapter', is_usb))
+    except Exception:
+        return []
+    return found
+
+
+def _discover_winreg_serial_ports() -> list[tuple[str, str, bool]]:
+    """Enumerate active Windows COM ports via stdlib `winreg` (`HARDWARE\\DEVICEMAP\\SERIALCOMM`)."""
+    if sys.platform != 'win32' and os.name != 'nt':
+        return []
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+
+    found: list[tuple[str, str, bool]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DEVICEMAP\SERIALCOMM') as key:
+            idx = 0
+            while True:
+                try:
+                    kernel_name, com_val, _ = winreg.EnumValue(key, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not com_val:
+                    continue
+                dev = normalize_serial_port_name(str(com_val))
+                klow = str(kernel_name or '').lower()
+                if 'silab' in klow or 'cp210' in klow:
+                    desc = 'Silicon Labs USB-UART'
+                elif 'ch34' in klow or 'ch910' in klow or 'wch' in klow:
+                    desc = 'WCH CH34x USB-UART'
+                elif 'prolific' in klow or 'pl2303' in klow:
+                    desc = 'Prolific USB-UART'
+                elif 'vcp' in klow or 'ftdi' in klow:
+                    desc = 'FTDI / VCP USB-UART'
+                elif 'usb' in klow:
+                    desc = 'USB Serial Device'
+                else:
+                    desc = str(kernel_name).rsplit('\\', 1)[-1] or 'Windows Serial Port'
+                is_usb = _is_usb_serial(dev, f'{desc} {kernel_name}')
+                found.append((dev, desc, is_usb))
+    except OSError:
+        return []
+    return found
+
+
+def _discover_windows_cim_serial_ports() -> list[tuple[str, str, bool]]:
+    """Last-resort Windows fallback via PowerShell `Get-CimInstance` (safe argv, never shell=True)."""
+    if sys.platform != 'win32' and os.name != 'nt':
+        return []
+    ps = shutil.which('powershell') or shutil.which('pwsh')
+    if not ps:
+        return []
+    ps_script = (
+        "Get-CimInstance Win32_PnPEntity -Filter \"Name LIKE '%(COM%'\" "
+        "| ForEach-Object { \"$($_.Name)|$($_.PNPDeviceID)\" }"
+    )
+    kwargs: dict[str, object] = {
+        'capture_output': True,
+        'text': True,
+        'timeout': 3.0,
+        'check': False,
+    }
+    if hasattr(subprocess, 'CREATE_NO_WINDOW'):
+        kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+    try:
+        res = subprocess.run([ps, '-NoProfile', '-NonInteractive', '-Command', ps_script], **kwargs)  # type: ignore[arg-type]
+    except Exception:
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+
+    found: list[tuple[str, str, bool]] = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, _, pnp_id = line.partition('|')
+        m = _WIN_PNP_COM_RE.search(name)
+        if not m:
+            continue
+        dev = normalize_serial_port_name(m.group(1))
+        desc = name.strip() or 'Windows Serial Port'
+        is_usb = _is_usb_serial(dev, desc, pnp_id)
+        found.append((dev, desc, is_usb))
+    return found
+
+
+def discover_serial_ports(root: Path = ROOT) -> list[tuple[str, str, bool]]:
+    """Auto-discover local serial ports across Linux, macOS, and Windows without root.
+
+    Discovery order (merged & deduplicated, naturally sorted with USB adapters first):
+    1. `init/initkit/session.available_ports()` (pyserial + Windows `winreg`)
+    2. Direct `serial.tools.list_ports.comports()` fallback (if `initkit` failed to import)
+    3. On Windows: stdlib `winreg` (`HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM`), then
+       PowerShell `Get-CimInstance Win32_PnPEntity` if both `pyserial` and `winreg` found nothing.
+    4. On POSIX: `/dev/ttyUSB*`, `/dev/ttyACM*`, `/dev/cu.usb*`, `/dev/cu.SLAB*` globs.
+
     Returns `[(device, description, is_usb), ...]`.
     """
     seen: dict[str, tuple[str, str, bool]] = {}
+    is_windows = sys.platform == 'win32' or os.name == 'nt'
+
+    def _merge(entries: Iterable[tuple[str, str, bool]], *, prefer_new_desc: bool = False) -> None:
+        for raw_dev, raw_desc, raw_usb in entries:
+            dev = normalize_serial_port_name(str(raw_dev))
+            if not dev:
+                continue
+            desc = str(raw_desc or 'Serial adapter').strip()
+            is_usb = bool(raw_usb)
+            key = _serial_port_dedup_key(dev)
+            if key not in seen:
+                seen[key] = (dev, desc, is_usb)
+            else:
+                prev_dev, prev_desc, prev_usb = seen[key]
+                new_desc = desc if (prefer_new_desc and desc and desc != 'n/a') else (prev_desc or desc)
+                seen[key] = (prev_dev, new_desc, prev_usb or is_usb)
 
     init_dir = str(root / 'init')
     try:
         if init_dir not in sys.path:
             sys.path.insert(0, init_dir)
         from initkit import session as init_session  # type: ignore[import-not-found]
-        for dev, desc, is_usb in init_session.available_ports():
-            seen[str(dev)] = (str(dev), str(desc or 'Serial adapter'), bool(is_usb))
+        _merge(init_session.available_ports())
     except Exception:
         pass
 
-    if os.name == 'posix':
+    _merge(_discover_pyserial_ports(), prefer_new_desc=False)
+
+    if is_windows:
+        _merge(_discover_winreg_serial_ports(), prefer_new_desc=False)
+        if not seen:
+            _merge(_discover_windows_cim_serial_ports(), prefer_new_desc=False)
+    elif os.name == 'posix':
         patterns = ('/dev/ttyUSB*', '/dev/ttyACM*', '/dev/cu.usb*', '/dev/cu.SLAB*')
         for pat in patterns:
             for dev in sorted(glob.glob(pat)):
-                if dev not in seen:
-                    seen[dev] = (dev, 'USB serial device', True)
+                _merge([(dev, 'USB serial device', True)])
 
-    return [seen[k] for k in sorted(seen)]
+    return sorted(seen.values(), key=lambda item: (not item[2], serial_port_sort_key(item[0])))
 
 
 def inspect_ota_safety_gates(

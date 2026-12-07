@@ -36,9 +36,12 @@ from .commands import (
     DEFAULT_OTA_HOST,
     DEFAULT_SCRATCH,
     build_command,
+    default_serial_placeholder,
     default_ssh_key_path,
+    default_stock_transport,
     discover_serial_ports,
     inspect_ota_safety_gates,
+    normalize_serial_port_name,
     ota_command,
     ota_verify_command,
     serial_command,
@@ -388,6 +391,7 @@ class W1700KTuiApp(App[None]):
         self._ota_runner = AsyncCommandRunner(runner_override=runner_override)
         self._serial_runner = AsyncCommandRunner(runner_override=runner_override)
         self._discovered_ports: list[tuple[str, str, bool]] = []
+        self._last_active_tab: str = self.initial_tab
         self._pkg_filter: str = ''
         self._pkg_row_width: int = 120
         self._visible_pkg_ids: list[str] = []
@@ -637,8 +641,8 @@ class W1700KTuiApp(App[None]):
                         with Horizontal(classes='field-pair'):
                             yield Label('Manual:', classes='field-label')
                             yield ClipboardInput(
-                                value='' if self.initial_uart == 'auto' else self.initial_uart,
-                                placeholder='/dev/ttyUSB0',
+                                value='' if self.initial_uart == 'auto' else normalize_serial_port_name(self.initial_uart),
+                                placeholder=default_serial_placeholder(),
                                 compact=True,
                                 id='serial-port-manual',
                                 classes='field-input',
@@ -658,7 +662,7 @@ class W1700KTuiApp(App[None]):
                                     ('tftp (UDP 69/7071)', 'tftp'),
                                     ('serial (Kermit)', 'serial'),
                                 ],
-                                value='tftp',
+                                value=default_stock_transport(),
                                 allow_blank=False,
                                 type_to_search=False,
                                 compact=True,
@@ -798,7 +802,12 @@ class W1700KTuiApp(App[None]):
             return
         pane_id = event.pane.id if event.pane is not None else None
         if pane_id and event.tabbed_content.active == pane_id:
+            prev_tab = self._last_active_tab
+            self._last_active_tab = pane_id
             self.screen.scroll_y = 0
+            if pane_id == 'tab-serial' and prev_tab != 'tab-serial':
+                self._refresh_serial_ports()
+                self._refresh_serial_preview()
             self.call_after_refresh(self._focus_active_tab_primary, pane_id)
 
     def action_refresh_state(self) -> None:
@@ -1374,18 +1383,23 @@ class W1700KTuiApp(App[None]):
         options: list[tuple[str, str]] = [('auto — Auto USB UART', 'auto')]
         for dev, desc, is_usb in ports:
             tag = ' [USB]' if is_usb else ''
-            short_desc = (desc[:18] + '…') if desc and len(desc) > 19 else desc
+            clean_desc = (desc or '').strip()
+            suffix = f'({dev})'
+            if clean_desc.lower().endswith(suffix.lower()):
+                clean_desc = clean_desc[: -len(suffix)].rstrip(' -—')
+            short_desc = (clean_desc[:27] + '…') if len(clean_desc) > 28 else clean_desc
             label = f'{dev} — {short_desc}{tag}' if short_desc else f'{dev}{tag}'
             options.append((label, dev))
         sel = self.query_one('#serial-port-select', Select)
-        current = sel.value
+        current = normalize_serial_port_name(str(sel.value)) if isinstance(sel.value, str) else sel.value
+        norm_initial = normalize_serial_port_name(self.initial_uart) if self.initial_uart != 'auto' else 'auto'
         with sel.prevent(Select.Changed):
             sel.set_options(options)
             valid_values = {v for _, v in options}
             if current in valid_values:
                 sel.value = current
-            elif self.initial_uart in valid_values:
-                sel.value = self.initial_uart
+            elif norm_initial in valid_values:
+                sel.value = norm_initial
             else:
                 sel.value = 'auto'
 
@@ -1393,13 +1407,21 @@ class W1700KTuiApp(App[None]):
         if not ports:
             port_hint.update(
                 Text(
-                    '⚠ 0 USB UARTs found — plug in adapter or enter Manual override (115200 8N1).',
+                    '⚠ 0 USB UARTs found — plug in adapter, click Scan, or enter Manual override (115200 8N1).',
                     style='bold yellow',
                 )
             )
         else:
+            names = [p[0] for p in ports]
+            usb_count = sum(1 for p in ports if p[2])
+            kind = 'USB UART' if usb_count else 'serial'
+            shown = ', '.join(names[:4]) + (f' +{len(names) - 4}' if len(names) > 4 else '')
+            multi = ' — pick target port above' if len(ports) > 1 else ''
             port_hint.update(
-                Text(f'✓ {len(ports)} USB UART port(s) detected ({ports[0][0]} · 115200 8N1).', style='green')
+                Text(
+                    f'✓ {len(ports)} {kind} port(s) detected ({shown}{multi} · 115200 8N1).',
+                    style='green',
+                )
             )
 
     # ---- Textual Event Handlers -------------------------------------------------------------
@@ -1631,6 +1653,19 @@ class W1700KTuiApp(App[None]):
         if bid == 'btn-serial-refresh':
             self._refresh_serial_ports()
             self._refresh_serial_preview()
+            if self._discovered_ports:
+                names = ', '.join(p[0] for p in self._discovered_ports[:4])
+                self.notify(
+                    f'Detected {len(self._discovered_ports)} serial port(s): {names}',
+                    severity='information',
+                    timeout=3,
+                )
+            else:
+                self.notify(
+                    'No serial ports detected — plug in USB-UART or enter Manual port.',
+                    severity='warning',
+                    timeout=3,
+                )
             return
         if bid == 'btn-serial-run':
             await self._trigger_serial()

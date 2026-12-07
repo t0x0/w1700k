@@ -27,10 +27,15 @@ from tools.tui.catalog import (  # noqa: E402
 from tools.tui.commands import (  # noqa: E402
     CommandSpec,
     build_command,
+    default_serial_placeholder,
+    default_stock_transport,
+    discover_serial_ports,
     inspect_ota_safety_gates,
+    normalize_serial_port_name,
     ota_command,
     ota_verify_command,
     serial_command,
+    serial_port_sort_key,
     validate_host,
     validate_serial_port,
     validate_unit_serial,
@@ -2147,6 +2152,232 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Ctrl+V', help_body)
                 await pilot.press('escape')
                 await pilot.pause()
+
+
+class WindowsSerialDiscoveryTest(unittest.TestCase):
+    """Regression tests for Windows COM port discovery, sorting, winreg/CIM fallbacks, and flash.py paths."""
+
+    @staticmethod
+    def _make_fake_winreg(entries: list[tuple[str, str, int]]):
+        mod = types.ModuleType('winreg')
+        mod.HKEY_LOCAL_MACHINE = 0x80000002
+
+        class _FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def _open_key(root, subkey):
+            if root != mod.HKEY_LOCAL_MACHINE or subkey != r'HARDWARE\DEVICEMAP\SERIALCOMM':
+                raise FileNotFoundError(subkey)
+            return _FakeKey()
+
+        def _enum_value(_key, idx):
+            if idx < len(entries):
+                return entries[idx]
+            raise OSError('No more data is available')
+
+        mod.OpenKey = _open_key
+        mod.EnumValue = _enum_value
+        return mod
+
+    @staticmethod
+    def _make_fake_serial_modules(port_objs):
+        serial_mod = types.ModuleType('serial')
+        tools_mod = types.ModuleType('serial.tools')
+        lp_mod = types.ModuleType('serial.tools.list_ports')
+        lp_mod.comports = lambda: list(port_objs)
+        tools_mod.list_ports = lp_mod
+        serial_mod.tools = tools_mod
+        return {
+            'serial': serial_mod,
+            'serial.tools': tools_mod,
+            'serial.tools.list_ports': lp_mod,
+        }
+
+    def test_tui_script_declares_pyserial_dependency(self):
+        text = (ROOT / 'tools/w1700k_tui.py').read_text(encoding='utf-8')
+        header = text.split('# ///', 2)[1]
+        self.assertIn('textual>=0.80.0', header)
+        self.assertIn('pyserial>=3.5', header)
+
+    def test_windows_pyserial_and_numeric_com_sorting(self):
+        p12 = types.SimpleNamespace(device='COM12', description='USB-SERIAL CH340 (COM12)', hwid='USB VID:PID=1A86:7523', vid=0x1A86)
+        p3 = types.SimpleNamespace(device='COM3', description='Silicon Labs CP210x USB to UART Bridge (COM3)', hwid='USB VID:PID=10C4:EA60', vid=0x10C4)
+        p5 = types.SimpleNamespace(device='COM5', description='USB-Enhanced-SERIAL CH343 (COM5)', hwid='USB\\VID_1A86', vid=None)
+        p1 = types.SimpleNamespace(device='COM1', description='Communications Port (COM1)', hwid='ACPI\\PNP0501\\1', vid=None)
+        fake_serial = self._make_fake_serial_modules([p12, p1, p5, p3])
+        fake_winreg = self._make_fake_winreg([
+            (r'\Device\Serial0', 'COM1', 1),
+            (r'\Device\VCP0', 'com12', 1),
+            (r'\Device\Silabser0', 'COM3', 1),
+            (r'\Device\CH341SER0', 'COM5', 1),
+        ])
+
+        with mock.patch.object(sys, 'platform', 'win32'), \
+             mock.patch.dict(sys.modules, {**fake_serial, 'winreg': fake_winreg}):
+            ports = discover_serial_ports(ROOT)
+
+        self.assertEqual([p[0] for p in ports], ['COM3', 'COM5', 'COM12', 'COM1'])
+        self.assertTrue(all(p[2] for p in ports[:3]))
+        self.assertFalse(ports[3][2])
+        # Rich pyserial descriptions are preserved over generic winreg fallback strings
+        self.assertIn('CP210x', ports[0][1])
+        self.assertIn('CH340', ports[2][1])
+
+    def test_windows_winreg_fallback_without_pyserial(self):
+        fake_winreg = self._make_fake_winreg([
+            (r'\Device\VCP0', 'COM12', 1),
+            (r'\Device\Silabser0', 'COM3', 1),
+            (r'\Device\USBSER000', 'COM7', 1),
+            (r'\Device\Serial0', 'COM1', 1),
+        ])
+
+        with mock.patch.object(sys, 'platform', 'win32'), \
+             mock.patch.dict(sys.modules, {'serial': None, 'serial.tools': None, 'serial.tools.list_ports': None, 'winreg': fake_winreg}):
+            ports = discover_serial_ports(ROOT)
+            init_dir = str(ROOT / 'init')
+            if init_dir not in sys.path:
+                sys.path.insert(0, init_dir)
+            from initkit import session as init_session
+            sess_ports = init_session.available_ports()
+
+        self.assertEqual([p[0] for p in ports], ['COM3', 'COM7', 'COM12', 'COM1'])
+        self.assertEqual([p[0] for p in sess_ports], ['COM3', 'COM7', 'COM12', 'COM1'])
+        self.assertTrue(ports[0][2])
+        self.assertIn('Silicon Labs', ports[0][1])
+        self.assertTrue(ports[2][2])
+        self.assertIn('FTDI', ports[2][1])
+        self.assertFalse(ports[3][2])
+
+    def test_windows_cim_fallback_when_pyserial_and_winreg_unavailable(self):
+        ps_stdout = (
+            'USB-SERIAL CH340 (COM10)|USB\\VID_1A86&PID_7523\\5&1234\n'
+            'USB Serial Port (COM4)|FTDIBUS\\VID_0403+PID_6001\n'
+        )
+        fake_res = mock.MagicMock(returncode=0, stdout=ps_stdout, stderr='')
+        with mock.patch.object(sys, 'platform', 'win32'), \
+             mock.patch.dict(sys.modules, {'serial': None, 'serial.tools': None, 'serial.tools.list_ports': None, 'winreg': None}), \
+             mock.patch('tools.tui.commands.shutil.which', return_value=r'C:\Windows\System32\powershell.exe'), \
+             mock.patch('tools.tui.commands.subprocess.run', return_value=fake_res) as mrun:
+            ports = discover_serial_ports(ROOT)
+
+        self.assertEqual([p[0] for p in ports], ['COM4', 'COM10'])
+        self.assertTrue(all(p[2] for p in ports))
+        # Verify safe argv list (no shell=True)
+        self.assertIsInstance(mrun.call_args[0][0], list)
+        self.assertFalse(mrun.call_args[1].get('shell', False))
+
+    def test_windows_com_validation_normalization_and_flash_command(self):
+        self.assertEqual(validate_serial_port('com3'), 'COM3')
+        self.assertEqual(validate_serial_port('COM12'), 'COM12')
+        self.assertEqual(validate_serial_port(r'\\.\com12'), r'\\.\COM12')
+        self.assertEqual(normalize_serial_port_name('com9'), 'COM9')
+        self.assertLess(serial_port_sort_key('COM3'), serial_port_sort_key('COM10'))
+        self.assertLess(serial_port_sort_key('COM9'), serial_port_sort_key(r'\\.\COM12'))
+
+        with mock.patch.object(sys, 'platform', 'win32'):
+            self.assertEqual(default_stock_transport(), 'serial')
+            self.assertIn('COM3', default_serial_placeholder())
+
+        spec_std = serial_command('flash', uart='com12', stock_transport='serial', flash_action='system')
+        self.assertEqual(spec_std.argv[:5], ('uv', 'run', 'init/flash.py', '--uart', 'COM12'))
+        spec_unc = serial_command('flash', uart=r'\\.\com12', stock_transport='serial', flash_action='detect-only')
+        self.assertIn(r'\\.\COM12', spec_unc.argv)
+        self.assertIn('--detect-only', spec_unc.argv)
+
+        # Verify initkit.session.resolve_uart & flash.py --list-ports on mocked Windows
+        init_dir = str(ROOT / 'init')
+        if init_dir not in sys.path:
+            sys.path.insert(0, init_dir)
+        from initkit import session as init_session
+
+        self.assertEqual(init_session.resolve_uart('com12'), ('COM12', None))
+        resolved, err = init_session.resolve_uart('auto', ports=[('COM5', 'CH340', True), ('COM1', 'Serial0', False)])
+        self.assertEqual((resolved, err), ('COM5', None))
+        resolved_multi, err_multi = init_session.resolve_uart('auto', ports=[('COM3', 'CP210x', True), ('COM5', 'CH340', True)])
+        self.assertIsNone(resolved_multi)
+        self.assertIn('COM3', err_multi)
+        self.assertIn('COM5', err_multi)
+
+        fake_winreg = self._make_fake_winreg([(r'\Device\VCP0', 'COM12', 1), (r'\Device\Silabser0', 'COM3', 1)])
+        flash_mod = _load_script('flash_win_test', 'init/flash.py')
+        import io
+        buf = io.StringIO()
+        with mock.patch.object(sys, 'platform', 'win32'), \
+             mock.patch.dict(sys.modules, {'serial': None, 'serial.tools': None, 'serial.tools.list_ports': None, 'winreg': fake_winreg}), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = flash_mod.main(['--list-ports'])
+        self.assertEqual(rc, 0)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith('COM3\t'))
+        self.assertTrue(lines[1].startswith('COM12\t'))
+
+
+@unittest.skipUnless(HAS_TEXTUAL, 'textual not installed in this Python interpreter')
+class WindowsSerialPilotTest(unittest.IsolatedAsyncioTestCase):
+    """Headless Textual Pilot tests for Windows serial port rescan, multi-port selection, and COMx manual override."""
+
+    async def test_windows_serial_empty_rescan_multi_port_and_manual_override(self):
+        attached_ports: list[tuple[str, str, bool]] = []
+
+        def fake_discover(_root=ROOT):
+            return list(attached_ports)
+
+        with mock.patch.object(sys, 'platform', 'win32'), \
+             mock.patch('tools.tui.app.discover_serial_ports', side_effect=fake_discover):
+            app = W1700KTuiApp(root=ROOT, initial_tab='serial')
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+
+                # Windows defaults: serial transport (Kermit) & COM3 placeholder
+                self.assertEqual(str(app.query_one('#serial-transport', Select).value), 'serial')
+                self.assertIn('COM3', app.query_one('#serial-port-manual', Input).placeholder)
+                hint0 = app.query_one('#serial-port-hint', Static).render_line(0).text
+                self.assertIn('0 USB UARTs', hint0)
+
+                # User plugs in 2 Windows USB-UARTs and clicks Scan
+                attached_ports[:] = [
+                    ('COM3', 'Silicon Labs CP210x USB to UART Bridge (COM3)', True),
+                    ('COM12', 'USB-SERIAL CH340 (COM12)', True),
+                ]
+                await pilot.click('#btn-serial-refresh')
+                await pilot.pause()
+
+                port_sel = app.query_one('#serial-port-select', Select)
+                hint1 = app.query_one('#serial-port-hint', Static).render_line(0).text
+                self.assertIn('2 USB UART', hint1)
+                self.assertIn('COM3', hint1)
+                self.assertIn('COM12', hint1)
+                self.assertIn('pick target port above', hint1)
+
+                # Select second device (COM12) -> command preview & spec use COM12
+                port_sel.value = 'COM12'
+                await pilot.pause()
+                spec = app.current_serial_spec()
+                self.assertEqual(spec.argv[:5], ('uv', 'run', 'init/flash.py', '--uart', 'COM12'))
+                self.assertIn('--stock-transport', spec.argv)
+                self.assertIn('serial', spec.argv)
+
+                # Manual override with \\.\com15 normalizes cleanly to \\.\COM15
+                manual_in = app.query_one('#serial-port-manual', Input)
+                manual_in.value = r'\\.\com15'
+                await pilot.pause()
+                spec_manual = app.current_serial_spec()
+                self.assertIn(r'\\.\COM15', spec_manual.argv)
+
+                # Switching away and back to Tab 4 auto-rescans newly plugged device
+                await pilot.press('1')
+                await pilot.pause()
+                attached_ports.append(('COM14', 'FTDI USB Serial Port (COM14)', True))
+                await pilot.press('4')
+                await pilot.pause()
+                hint2 = app.query_one('#serial-port-hint', Static).render_line(0).text
+                self.assertIn('3 USB UART', hint2)
+                self.assertIn('COM14', hint2)
 
 
 class AsyncRunnerCancellationTest(unittest.IsolatedAsyncioTestCase):
