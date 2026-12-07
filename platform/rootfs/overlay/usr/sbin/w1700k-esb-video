@@ -29,16 +29,20 @@ settings() {
 	port=${ESB_VIDEO_PORT:-57017}
 	source=${ESB_VIDEO_SOURCE:-}
 	if [ -z "$source" ]; then
-		unix_sock=${ESB_PCAP_UNIX-/tmp/esb.sock}
-		if [ -n "$unix_sock" ]; then
-			source="unix://${unix_sock}"
+		if [ -S "/tmp/esb-mesh.sock" ]; then
+			source="unix:///tmp/esb-mesh.sock"
 		else
-			esb_host=${ESB_LISTEN:-}
-			esb_host=${esb_host%/*}
-			if [ -z "$esb_host" ] || [ "$esb_host" = "0.0.0.0" ]; then
-				esb_host=127.0.0.1
+			unix_sock=${ESB_PCAP_UNIX-/tmp/esb.sock}
+			if [ -n "$unix_sock" ]; then
+				source="unix://${unix_sock}"
+			else
+				esb_host=${ESB_LISTEN:-}
+				esb_host=${esb_host%/*}
+				if [ -z "$esb_host" ] || [ "$esb_host" = "0.0.0.0" ]; then
+					esb_host=127.0.0.1
+				fi
+				source="${esb_host}:${ESB_PORT:-57014}"
 			fi
-			source="${esb_host}:${ESB_PORT:-57014}"
 		fi
 	fi
 }

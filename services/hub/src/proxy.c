@@ -321,7 +321,10 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 		"state", "status", "fleet", "peers",
 		"trust",
 		"pair/token", "pair/join", "pair/clear",
-		"role", "partition", "stepdown", "config"
+		"role", "partition", "plan", "stepdown", "config",
+		"esb", "tracks", "spectrum", "events",
+		"cue", "policy", "telemetry",
+		"ingest/esb", "ingest/track", "ingest/spectrum"
 	};
 
 	if (!sub || !sub[0])

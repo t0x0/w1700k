@@ -62,6 +62,18 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .fleet-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
 .fleet-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .fleet-nodes{display:grid;gap:8px}
+.mesh-coord-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px;border-top:1px solid var(--bd);padding-top:10px}
+.mesh-subcard{background:#11151d;border:1px solid var(--bd);border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.mesh-subcard-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;font-size:12px}
+.mesh-track-list{display:flex;flex-direction:column;gap:6px;max-height:190px;overflow:auto;font-size:11.5px}
+.mesh-track-row{background:#161b26;border:1px solid var(--bd);border-radius:5px;padding:6px 8px;display:flex;flex-direction:column;gap:4px}
+.mesh-rssi-bars{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.mesh-rssi-bar{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--dim)}
+.mesh-rssi-meter{width:46px;height:6px;background:#242b38;border-radius:3px;overflow:hidden;display:inline-block}
+.mesh-rssi-fill{height:100%;background:var(--ok);display:block}
+.mesh-spec-canvas{width:100%;height:96px;background:#0c1017;border:1px solid var(--bd);border-radius:4px;display:block}
+.mesh-cue-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.mesh-cue-bar input{width:92px}
 .node-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:8px 10px}
 .node-row.is-leader{border-color:var(--acc)}
 .node-info{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -204,6 +216,47 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       </div>
     </div>
     <div id="fleet-nodes" class="fleet-nodes"></div>
+    <div class="pair-bar" id="mesh-policy-bar">
+      <label style="display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:12px">
+        <input type="checkbox" id="chk-mesh-autopart" checked>
+        <span>Auto-Partition Same-Role Bands</span>
+      </label>
+      <label style="display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:12px">
+        <input type="checkbox" id="chk-mesh-autofailover">
+        <span>Auto-Failover (&gt;85°C / Disconnect)</span>
+      </label>
+      <span id="mesh-esb-pill" class="pill dim">ESB Merged: 0</span>
+      <span id="mesh-failover-pill" class="pill dim" style="display:none"></span>
+    </div>
+    <div class="mesh-coord-grid" id="mesh-coord-grid">
+      <div class="mesh-subcard">
+        <div class="mesh-subcard-head">
+          <strong>Merged Fleet Tracks &amp; Trilateration</strong>
+          <span id="mesh-tracks-count" class="pill dim">0 tracks</span>
+        </div>
+        <div id="mesh-tracks-list" class="mesh-track-list"></div>
+      </div>
+      <div class="mesh-subcard">
+        <div class="mesh-subcard-head">
+          <strong>Stitched Tri-Band Spectrum</strong>
+          <span id="mesh-spec-info" class="dim">2.4 / 5 / 6 GHz</span>
+        </div>
+        <canvas id="mesh-spec-canvas" class="mesh-spec-canvas" width="360" height="96"></canvas>
+        <div class="mesh-cue-bar">
+          <span class="dim" style="font-size:11.5px">Cue &amp; Track:</span>
+          <select id="sel-cue-kind">
+            <option value="fpv">fpv</option>
+            <option value="droneid">droneid</option>
+            <option value="elrs">elrs</option>
+            <option value="esb">esb</option>
+            <option value="sniffer">sniffer</option>
+          </select>
+          <input type="number" id="inp-cue-freq" value="5800" min="2000" max="7200" step="1" title="Center frequency (MHz)">
+          <button type="button" id="btn-mesh-cue" class="primary">Cue Tracker</button>
+        </div>
+        <div id="mesh-cues-list" class="dim" style="font-size:11px"></div>
+      </div>
+    </div>
     <div class="pair-bar" id="mesh-trust-bar">
       <label for="mesh-trust-sel" style="display:inline-flex;align-items:center;gap:8px;color:var(--dim)">
         <span>Mesh Trust Mode</span>
@@ -1437,6 +1490,7 @@ function renderFleet(mesh) {
 
   if (!panel) return;
   panel.style.display = 'flex';
+  pollMeshFederation();
   const rolePill = $('mesh-role-pill');
   rolePill.textContent = mesh.is_leader ? ('LEADER · epoch ' + (mesh.epoch ?? 0)) : ('FOLLOWER · leader ' + ((mesh.leader && mesh.leader.node_id) || '?'));
   rolePill.className = mesh.is_leader ? 'pill ok' : 'pill warn';
@@ -1464,6 +1518,42 @@ function renderFleet(mesh) {
 
   const sdBtn = $('btn-mesh-stepdown');
   if (sdBtn) sdBtn.style.display = (mesh.is_leader && csize > 1) ? 'inline-flex' : 'none';
+
+  const apChk = $('chk-mesh-autopart');
+  if (apChk && document.activeElement !== apChk) apChk.checked = mesh.auto_partition !== false;
+  const afChk = $('chk-mesh-autofailover');
+  if (afChk && document.activeElement !== afChk) afChk.checked = !!mesh.auto_failover;
+
+  const foPill = $('mesh-failover-pill');
+  if (foPill) {
+    const fos = Array.isArray(mesh.failover_events) ? mesh.failover_events : [];
+    if (fos.length > 0) {
+      const f0 = fos[0];
+      foPill.style.display = 'inline-flex';
+      foPill.className = f0.status === 'executed' ? 'pill warn' : 'pill dim';
+      foPill.textContent = 'Failover (' + f0.reason + '): ' + f0.from_node + ' -> ' + f0.to_node + ' [' + f0.role + ']';
+    } else {
+      foPill.style.display = 'none';
+    }
+  }
+
+  const cuesEl = $('mesh-cues-list');
+  if (cuesEl) {
+    const cues = Array.isArray(mesh.cues) ? mesh.cues : [];
+    if (cues.length > 0) {
+      const c0 = cues[0];
+      cuesEl.textContent = 'Latest cue #' + c0.id + ': ' + c0.kind + ' @ ' + c0.freq_mhz + ' MHz -> ' + (c0.tracker_id || 'none') + ' (' + c0.status + ')';
+    } else {
+      cuesEl.textContent = 'No active cue handoffs.';
+    }
+  }
+
+  const partMap = {};
+  if (Array.isArray(mesh.partitions)) {
+    for (const pt of mesh.partitions) {
+      if (pt && pt.node_id) partMap[pt.node_id] = pt;
+    }
+  }
 
   // Avoid clobbering active dropdown/input focus in fleet panel
   const activeEl = document.activeElement;
@@ -1520,6 +1610,21 @@ function renderFleet(mesh) {
     svcPill.className = 'pill dim';
     svcPill.textContent = 'RF: ' + (n.active_service || 'idle') + (n.assigned_role && n.assigned_role !== n.active_service ? (' -> ' + n.assigned_role) : '');
     info.appendChild(svcPill);
+
+    const part = partMap[n.node_id];
+    if (part && part.label) {
+      const partPill = document.createElement('span');
+      partPill.className = part.slots > 1 ? 'pill ok' : 'pill dim';
+      partPill.textContent = part.role + ' · ' + part.label;
+      info.appendChild(partPill);
+    }
+
+    if (typeof n.temp_c === 'number') {
+      const tPill = document.createElement('span');
+      tPill.className = n.temp_c > 85 ? 'pill bad' : (n.temp_c > 75 ? 'pill warn' : 'pill dim');
+      tPill.textContent = n.temp_c + '°C';
+      info.appendChild(tPill);
+    }
 
     row.appendChild(info);
 
@@ -1618,6 +1723,169 @@ if ($('btn-mesh-stepdown')) {
       poll();
     }
   });
+}
+
+if ($('chk-mesh-autopart')) {
+  $('chk-mesh-autopart').addEventListener('change', async () => {
+    const enabled = $('chk-mesh-autopart').checked;
+    const res = await meshPost('partition', {enabled});
+    if (res) {
+      showToast('Auto-partition ' + (enabled ? 'enabled' : 'disabled'), true);
+      poll();
+    }
+  });
+}
+
+if ($('chk-mesh-autofailover')) {
+  $('chk-mesh-autofailover').addEventListener('change', async () => {
+    const auto_failover = $('chk-mesh-autofailover').checked;
+    const res = await meshPost('policy', {auto_failover});
+    if (res) {
+      showToast('Auto-failover ' + (auto_failover ? 'enabled' : 'set to advise-only'), true);
+      poll();
+    }
+  });
+}
+
+if ($('btn-mesh-cue')) {
+  $('btn-mesh-cue').addEventListener('click', async () => {
+    const kind = ($('sel-cue-kind') && $('sel-cue-kind').value) || 'fpv';
+    const freq_mhz = Number(($('inp-cue-freq') && $('inp-cue-freq').value) || 5800);
+    const band = freq_mhz < 3000 ? 0 : (freq_mhz < 5925 ? 1 : 2);
+    const res = await meshPost('cue', {kind, band, freq_mhz, bw_mhz: 20, rssi_dbm: -60});
+    if (res && res.cue) {
+      showToast('Cued ' + res.cue.tracker_id + ' -> ' + res.cue.kind + ' @ ' + res.cue.freq_mhz + ' MHz', true);
+      poll();
+    }
+  });
+}
+
+let lastMeshFedPoll = 0;
+function renderStitchedSpectrum(spec) {
+  const cv = $('mesh-spec-canvas');
+  if (!cv || !cv.getContext) return;
+  const ctx = cv.getContext('2d');
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#0c1017';
+  ctx.fillRect(0, 0, w, h);
+  if (!spec || !spec.bands) return;
+  const order = [['2.4g', '#38bdf8', '2.4G'], ['5g', '#22c55e', '5G'], ['6g', '#f59e0b', '6G']];
+  const segW = w / 3;
+  let activeBands = 0;
+  order.forEach(([k, color, label], bi) => {
+    const x0 = bi * segW;
+    ctx.strokeStyle = '#1f2937';
+    ctx.beginPath();
+    ctx.moveTo(x0, 0);
+    ctx.lineTo(x0, h);
+    ctx.stroke();
+    ctx.fillStyle = '#9ca3af';
+    ctx.font = '10px monospace';
+    ctx.fillText(label, x0 + 4, 11);
+    const bd = spec.bands[k];
+    if (!bd || !Array.isArray(bd.bins_dbm) || bd.bins_dbm.length < 2) return;
+    activeBands++;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    const bins = bd.bins_dbm;
+    for (let i = 0; i < bins.length; i++) {
+      const px = x0 + 2 + (i / (bins.length - 1)) * (segW - 4);
+      const norm = Math.max(0, Math.min(1, (bins[i] + 115) / 80));
+      const py = h - 4 - norm * (h - 20);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  });
+  const info = $('mesh-spec-info');
+  if (info) info.textContent = activeBands > 0 ? (activeBands + '/3 bands stitched') : '2.4 / 5 / 6 GHz (awaiting slices)';
+}
+
+function renderMergedTracks(tracksData, esbData) {
+  const esbPill = $('mesh-esb-pill');
+  if (esbPill && esbData) {
+    esbPill.textContent = 'ESB Merged: ' + (esbData.unique_packets || 0) + ' uniq / ' + (esbData.dedup_dropped || 0) + ' dedup';
+  }
+  const cntEl = $('mesh-tracks-count');
+  const box = $('mesh-tracks-list');
+  if (!box) return;
+  const tracks = (tracksData && Array.isArray(tracksData.tracks)) ? tracksData.tracks : [];
+  if (cntEl) cntEl.textContent = tracks.length + ' track(s)';
+  box.textContent = '';
+  if (tracks.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'dim';
+    empty.textContent = 'No merged fleet detections yet.';
+    box.appendChild(empty);
+    return;
+  }
+  for (const t of tracks.slice(0, 12)) {
+    const row = document.createElement('div');
+    row.className = 'mesh-track-row';
+    const top = document.createElement('div');
+    top.style.display = 'flex';
+    top.style.justifyContent = 'space-between';
+    top.style.gap = '6px';
+    const title = document.createElement('strong');
+    title.textContent = '[' + (t.category || '?') + '] ' + (t.key || '?') + (t.label ? (' · ' + t.label) : '');
+    const best = document.createElement('span');
+    best.className = 'dim';
+    best.textContent = 'Best: ' + (t.best_node_id || '?') + ' (' + (typeof t.best_rssi_dbm === 'number' ? t.best_rssi_dbm.toFixed(0) : '?') + ' dBm)';
+    top.appendChild(title);
+    top.appendChild(best);
+    row.appendChild(top);
+
+    const bars = document.createElement('div');
+    bars.className = 'mesh-rssi-bars';
+    if (Array.isArray(t.nodes)) {
+      for (const no of t.nodes) {
+        const item = document.createElement('span');
+        item.className = 'mesh-rssi-bar';
+        const lbl = document.createElement('span');
+        lbl.textContent = no.node_id + ' ' + Math.round(no.rssi_dbm) + 'dBm';
+        const meter = document.createElement('span');
+        meter.className = 'mesh-rssi-meter';
+        const fill = document.createElement('span');
+        fill.className = 'mesh-rssi-fill';
+        const pct = Math.max(5, Math.min(100, Math.round(((no.rssi_dbm + 105) / 65) * 100)));
+        fill.style.width = pct + '%';
+        meter.appendChild(fill);
+        item.appendChild(lbl);
+        item.appendChild(meter);
+        bars.appendChild(item);
+      }
+    }
+    row.appendChild(bars);
+
+    if (t.trilat && t.trilat.valid) {
+      const fixEl = document.createElement('div');
+      fixEl.className = 'pill ok';
+      fixEl.style.alignSelf = 'flex-start';
+      fixEl.textContent = 'Trilat (' + t.trilat.nodes_used + ' nodes): ' + t.trilat.lat.toFixed(5) + ', ' + t.trilat.lon.toFixed(5) + ' (±' + t.trilat.err_m.toFixed(1) + 'm)';
+      row.appendChild(fixEl);
+    }
+    box.appendChild(row);
+  }
+}
+
+async function pollMeshFederation() {
+  const now = Date.now();
+  if (now - lastMeshFedPoll < 2500) return;
+  lastMeshFedPoll = now;
+  try {
+    const [trR, esbR, spR] = await Promise.all([
+      fetch('./api/mesh/tracks', {cache: 'no-store'}),
+      fetch('./api/mesh/esb', {cache: 'no-store'}),
+      fetch('./api/mesh/spectrum', {cache: 'no-store'}),
+    ]);
+    const tr = trR.ok ? await trR.json() : null;
+    const esb = esbR.ok ? await esbR.json() : null;
+    const sp = spR.ok ? await spR.json() : null;
+    renderMergedTracks(tr, esb);
+    renderStitchedSpectrum(sp);
+  } catch (_) {}
 }
 
 async function fetchPairToken(rotate) {

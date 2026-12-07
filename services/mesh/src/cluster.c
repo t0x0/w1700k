@@ -284,6 +284,8 @@ void mesh_cluster_build_beacon(struct mesh_cluster *c, uint64_t now_ms,
 	out->seq = next_tx_seq(c);
 	out->uptime_s = c->uptime_s;
 	out->caps_mask = c->caps_mask;
+	out->has_temp = c->has_temp;
+	out->temp_c = c->temp_c;
 	snprintf(out->active_svc, sizeof(out->active_svc), "%.16s", c->active_svc);
 	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.16s", c->assigned_role);
 	snprintf(out->perm_host, sizeof(out->perm_host), "%.23s", c->perm_host);
@@ -511,6 +513,10 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 	p->mesh_port = pkt.mesh_port ? pkt.mesh_port : src_port;
 	p->uptime_s = pkt.uptime_s;
 	p->caps_mask = pkt.caps_mask;
+	if (pkt.has_temp) {
+		p->has_temp = 1;
+		p->temp_c = pkt.temp_c;
+	}
 	p->last_seen_ms = now_ms;
 	p->online = 1;
 
@@ -1036,6 +1042,10 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 	sb_put_json_str(&sb, c->active_svc);
 	sb_puts(&sb, ",\"assigned_role\":");
 	sb_put_json_str(&sb, c->assigned_role);
+	if (c->has_temp)
+		sb_printf(&sb, ",\"temp_c\":%d", (int)c->temp_c);
+	if (c->has_gps)
+		sb_printf(&sb, ",\"lat\":%.6f,\"lon\":%.6f", c->lat, c->lon);
 	sb_puts(&sb, ",\"caps\":");
 	sb_put_caps(&sb, c->caps_mask);
 	sb_puts(&sb, "},\"peers\":[");
@@ -1083,6 +1093,10 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 		sb_put_json_str(&sb, p->assigned_role);
 		sb_puts(&sb, ",\"desired_role\":");
 		sb_put_json_str(&sb, p->desired_role);
+		if (p->has_temp)
+			sb_printf(&sb, ",\"temp_c\":%d", (int)p->temp_c);
+		if (p->has_gps)
+			sb_printf(&sb, ",\"lat\":%.6f,\"lon\":%.6f", p->lat, p->lon);
 		sb_puts(&sb, ",\"caps\":");
 		sb_put_caps(&sb, p->caps_mask);
 		sb_puts(&sb, "}");

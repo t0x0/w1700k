@@ -153,7 +153,7 @@ int mesh_role_valid(const char *role)
 	static const char *const allowed[] = {
 		"idle", "sniffer", "sigwatch", "sniffer+sigwatch",
 		"droneid", "spectrum", "elrs", "esb", "esb-video",
-		"radar", "sdr", "gpsview"
+		"fpv", "radar", "sdr", "gpsview"
 	};
 
 	if (!role || !role[0])
@@ -252,7 +252,17 @@ int mesh_packet_encode(const struct mesh_packet *pkt,
 	else
 		flags &= (uint8_t)~MESH_FLAG_AUTH;
 	out[6] = flags;
-	out[7] = 0;
+	if (pkt->has_temp) {
+		int v = (int)pkt->temp_c + 50;
+
+		if (v < 1)
+			v = 1;
+		else if (v > 255)
+			v = 255;
+		out[7] = (uint8_t)v;
+	} else {
+		out[7] = 0;
+	}
 
 	copy_fixed_str(out + 8, 8, pkt->node_id);
 	memcpy(out + 16, pkt->mac, 6);
@@ -295,6 +305,16 @@ int mesh_packet_decode(const uint8_t *in, size_t len,
 	out->version = in[4];
 	out->msg_type = in[5];
 	out->flags = in[6];
+	if (in[7] != 0) {
+		int t = (int)in[7] - 50;
+
+		if (t < -128)
+			t = -128;
+		else if (t > 127)
+			t = 127;
+		out->has_temp = 1;
+		out->temp_c = (int8_t)t;
+	}
 	read_fixed_str(in + 8, 8, out->node_id, sizeof(out->node_id));
 	if (!mesh_node_id_valid(out->node_id))
 		return -1;

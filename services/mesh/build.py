@@ -23,9 +23,10 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-meshd'
-SOURCES = ('main.c', 'crypto.c', 'proto.c', 'cluster.c')
+SOURCES = ('main.c', 'crypto.c', 'proto.c', 'cluster.c',
+           'partition.c', 'trilat.c', 'federate.c', 'coord.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
-          '-ffunction-sections', '-fdata-sections')
+          '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'
 

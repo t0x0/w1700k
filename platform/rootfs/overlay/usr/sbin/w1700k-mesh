@@ -141,7 +141,7 @@ apply_role() {
 	role=${1:-}
 	case "$role" in
 	idle)
-		for s in sniffer sigwatch droneid spectrum elrs esb esb-video radar sdr; do
+		for s in sniffer sigwatch droneid spectrum elrs esb esb-video fpv radar sdr; do
 			run_ctl "$s" stop
 		done
 		;;
@@ -149,7 +149,7 @@ apply_role() {
 		run_ctl sniffer start
 		run_ctl sigwatch start
 		;;
-	sniffer|sigwatch|droneid|spectrum|elrs|esb|esb-video|radar|sdr|gpsview)
+	sniffer|sigwatch|droneid|spectrum|elrs|esb|esb-video|fpv|radar|sdr|gpsview)
 		run_ctl "$role" start
 		;;
 	*)

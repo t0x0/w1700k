@@ -77,6 +77,8 @@ struct mesh_packet {
 	uint8_t version;
 	uint8_t msg_type;
 	uint8_t flags;
+	uint8_t has_temp;
+	int8_t temp_c;		/* board temperature in C when has_temp != 0 */
 	char node_id[MESH_NODE_ID_MAX];
 	uint8_t mac[6];
 	uint16_t http_port;
@@ -118,6 +120,11 @@ struct mesh_peer {
 	uint64_t epoch;
 	uint32_t uptime_s;
 	uint32_t caps_mask;
+	int8_t temp_c;
+	uint8_t has_temp;
+	int has_gps;
+	double lat;
+	double lon;
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
 	char desired_role[MESH_ROLE_MAX];	/* set by leader when partitioning */
@@ -144,6 +151,11 @@ struct mesh_cluster {
 	uint16_t base_prio;
 	uint32_t caps_mask;
 	uint32_t uptime_s;
+	int8_t temp_c;
+	uint8_t has_temp;
+	int has_gps;
+	double lat;
+	double lon;
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
 
