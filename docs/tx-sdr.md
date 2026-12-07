@@ -224,10 +224,33 @@ Demonstrates a real-time multi-band digital repeater spanning 2.4 GHz and 6 GHz:
 2. ARM captures 40 Msps RX, runs FM-discriminator demodulation + frame sync, and decodes the 32-byte payload (`256/256 bits`).
 3. ARM re-tags the payload (`"RELAY!:..."`) and dispatches it to DSP2 (`6.105 GHz`), which synthesizes 1 Mbps GFSK in real time and verifies reception on Band 2.
 
-### 6.5 Additional High-Value Full-Duplex Applications Unlocked
+### 6.5 Closed-Loop On-Die Loopback RF Self-Test Harness (`w1700k-tx selftest`, `T3-06`)
+Turns every `--with-tx` unit (and offline host CI via `--synthetic`) into a self-contained `0 mW` RF test bench without external signal generators:
+- **Hard `'LPBK'` Safety Interlock (Fail-Closed):** Both CLI (`w1700k-tx selftest`) and HTTP (`GET`/`POST /api/selftest` on `:7702`) strictly verify `TX_MODE == loopback`, `allow_antenna == 0`, `epa_enabled == 0`, and `WM_UNLOCK == MT7996_PROBE_OWN_WM_LOOPBACK_MAGIC` (`0x4b42504c`, `'LPBK'`) against `firmware/stream/guard.h` (`ADIE_CHAIN_EN_LOOP` only, external FEM/ePA physically OFF). Any non-loopback configuration fails closed immediately (non-zero CLI exit / HTTP `403 Forbidden`).
+- **RF Metrology & Closed-Loop Packet Verification (`services/tx/src/selftest.{h,c}`):** Per tested band (`0`, `1`, `2`, or `all`), sequentially synthesizes:
+  1. `LIVE_NCO` CW tone (`+1.25 MHz`) → Hann-windowed FFT **CW SNR** (`cw_snr_db`), **IMRR** at `-f_tone` (`imrr_db`), and **LO/DC leakage** at bin 0 (`lo_leakage_db`).
+  2. Swept/multi-tone passband tones (`-6..+6 MHz`) → peak-to-peak **passband flatness** (`flatness_db`).
+  3. `MOD_GFSK` valid nRF24L01+ Enhanced ShockBurst packet (40-bit addr `e7d3a55ac3`, 16-byte payload, CRC-16/0x1021) → closed-loop demodulation (`esb_decode_ok`, `esb_ber`).
+  4. `MOD_LORA` valid ExpressLRS L150 SF7/BW812.5kHz CR4/8 packet (12-sym preamble, sync `0x12`, 2.25 SFD, 21 SF7 symbols, CRC-14) → closed-loop CSS demodulation (`lora_decode_ok`, `lora_ber`).
+- **Host CI Runner (`tools/loopback_selftest.py`):**
+  - Offline CI (`--synthetic`): invokes `w1700k-txd selftest --synthetic --dump-dir ...` and replays the captured raw14 `.iq` slices directly through production `w1700k-esbd --replay` and `w1700k-elrsd --replay`, verifying 100% decode with `0` bit errors and emitting optional JSON + JUnit XML reports.
+  - Hardware CI (`--host 10.77.0.1` via SSH or `--transport http --http-port 7702`): performs a mandatory pre-flight `'LPBK'` safety check (refusing to run with exit `2` if `TX_MODE != loopback`), records RF metrics + JUnit XML, and restores the unit's previous radio service cleanly.
+
+```sh
+# Offline host CI (0 hardware required; verifies production ESB & ELRS decoders too):
+python3 tools/loopback_selftest.py --synthetic --band all --junit-xml /tmp/loopback-ci.xml
+
+# On-unit CLI self-test (--with-tx unit, strictly ePA OFF / LPBK verified):
+w1700k-tx selftest --band all --json
+
+# Live HTTP endpoint on w1700k-txd (:7702, returns 403 Forbidden outside TX_MODE=loopback):
+curl -s http://10.77.0.1:7702/api/selftest
+curl -s -X POST http://10.77.0.1:7702/api/selftest -H 'Content-Type: application/json' -d '{"band":"all"}'
+```
+
+### 6.6 Additional High-Value Full-Duplex Applications Unlocked
 - **Bidirectional ELRS / LoRa Transceiver:** Existing `services/elrs/` demodulator on ARM + `DSP_CMD_MOD_LORA` on DSP0/1/2 (sub-millisecond turnaround, simultaneous multi-channel listen while transmitting on another hop!).
 - **Cross-Band Frequency Translator / Active Repeater:** Receive 2.4 GHz ISM on Band 0 ICAP0 → ARM DDC/filter → re-transmit on 5 GHz or 6 GHz (or vice versa) in full duplex!
-- **Autonomous Protocol Fuzzing & Loopback CI:** Self-test `services/droneid`, `services/elrs`, `services/esb`, and `services/sniffer` on live RF silicon with zero external signal generator and zero over-the-air radiation!
 
 ---
 
@@ -251,6 +274,7 @@ Demonstrates a real-time multi-band digital repeater spanning 2.4 GHz and 6 GHz:
   - `{"cmd":"gfsk","text":"HELLO","bitrate_kbps":1000,"dev_khz":250,"loop":1}` — live on-DSP GFSK
   - `{"cmd":"lora","sf":7,"bw_khz":500,"preamble":8,"sync_word":18,"loop":1}` — live on-DSP LoRa/CSS
   - `{"cmd":"rx_cap","band":0,"slices":16,"probe_khz":1250}` — triggers full-duplex RX measurement & returns `sig_db`, `imrr_db`, `lo_dbc`
+  - `{"cmd":"selftest","band":"all"}` — runs closed-loop on-die loopback RF self-test (strictly gated on `TX_MODE=loopback` + `'LPBK'` guard; also exposed over HTTP/1.1 `GET /api/selftest` and `POST /api/selftest` on `:7702`)
   - `{"cmd":"stop"}` — immediately disarms TX and restores A-die/D-die registers
 
 #### GNU Radio / Python Quick Client Example
@@ -329,8 +353,11 @@ w1700k-tx relay --band-a 0 --band-b 2 --text "2.4G-TO-6G-LIVE-OK!"
 # 6. On-DSP real-time LoRa/CSS (ELRS-compatible SF7 500 kHz) + full-duplex RX capture
 w1700k-tx tx -b 0 --mod-lora 7,500,8,0x12 --rx /tmp/lora_rx.bin --slices 64
 
-# 7. GNU Radio / SoapySDR-compatible TX network server (loopback ePA OFF)
-w1700k-tx start            # starts managed 2-thread daemon on TCP/UDP :7701 (IQ) & TCP :7702 (JSON)
+# 7. Closed-loop on-die loopback RF self-test (strictly LPBK guard / ePA OFF, 0 mW external)
+w1700k-tx selftest --band all --json
+
+# 8. GNU Radio / SoapySDR-compatible TX network server (loopback ePA OFF)
+w1700k-tx start            # starts managed 2-thread daemon on TCP/UDP :7701 (IQ) & TCP :7702 (JSON+HTTP)
 w1700k-tx status
 w1700k-tx stop             # stops daemon and disarms all 3 bands cleanly
 ```

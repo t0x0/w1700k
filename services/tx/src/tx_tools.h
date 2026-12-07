@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include "radio_tx_hal.h"
+#include "selftest.h"
 
 /* Helper: detect current RX capture sample rate (40 MHz at BW20, 80 MHz at BW40, 160 MHz at BW80) */
 static double detect_rx_fs(const struct radio_io *io, uint32_t band)
@@ -534,7 +535,396 @@ static int cmd_relay(struct dev *d, const struct radio_io *io, uint32_t band_a, 
 }
 
 /* =========================================================================
- * 6. SERVE: Standard SDR TX Network API (TCP/UDP IQ + JSON Control Plane)
+ * 5b. SELFTEST: Closed-Loop On-Die Loopback RF Self-Test Harness (T3-06)
+ *     Strictly enforces 'LPBK' guard (TX_MODE=loopback, ePA OFF, 0 mW external).
+ * ========================================================================= */
+static int selftest_run_hw_band(struct dev *d, const struct radio_io *io, uint32_t band,
+				const struct selftest_guard_state *guard,
+				const struct selftest_limits *lim,
+				const char *dump_dir,
+				struct selftest_band_result *out,
+				char *err, size_t err_len)
+{
+	if (!d || !io || !out || !lim || band > 2u) {
+		if (err && err_len) snprintf(err, err_len, "invalid hardware selftest arguments");
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	out->band = band;
+	out->freq_mhz = band == 0u ? 2442.0 : band == 1u ? 5180.0 : 6105.0;
+
+	/* Fail-closed 'LPBK' safety interlock verification before touching DSP or A-die */
+	if (selftest_guard_verify(guard, err, err_len) != 0) {
+		out->lpbk_guard_verified = 0;
+		out->epa_off = 0;
+		out->pass = 0;
+		snprintf(out->fail_reason, sizeof(out->fail_reason), "%s",
+			 (err && err[0]) ? err : "LPBK guard verification failed");
+		return -1;
+	}
+	uint32_t rd_unlock = 0;
+	if (wm_verify_lpbk_guard(io, &rd_unlock) != 0) {
+		if (err && err_len)
+			snprintf(err, err_len, "WM LPBK guard readback failed (got %#x)", rd_unlock);
+		out->lpbk_guard_verified = 0;
+		out->epa_off = 0;
+		out->pass = 0;
+		snprintf(out->fail_reason, sizeof(out->fail_reason), "WM LPBK readback mismatch");
+		return -1;
+	}
+	out->lpbk_guard_verified = 1;
+	out->epa_off = 1;
+
+	if (stage_wm_helper(io) || dsp_boot_tx(io, band)) {
+		if (err && err_len) snprintf(err, err_len, "failed to boot DSP%u TX engine", band);
+		out->pass = 0;
+		snprintf(out->fail_reason, sizeof(out->fail_reason), "DSP boot failed");
+		return -1;
+	}
+
+	double fs_rx = detect_rx_fs(io, band);
+	uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
+
+	if (adie_loopback_enable_guarded(io, band) != 0) {
+		adie_loopback_disable(io, band);
+		if (err && err_len) snprintf(err, err_len, "guarded loopback A-die enable rejected by WM");
+		out->pass = 0;
+		snprintf(out->fail_reason, sizeof(out->fail_reason), "guarded loopback enable denied");
+		return -1;
+	}
+	if (tx_dfe_arm(io, band, 0x1u, 0x00000c00u, 0) != 0) {
+		tx_dfe_disarm(io, band);
+		adie_loopback_disable(io, band);
+		if (err && err_len) snprintf(err, err_len, "TX DFE arm failed");
+		out->pass = 0;
+		snprintf(out->fail_reason, sizeof(out->fail_reason), "TX DFE arm failed");
+		return -1;
+	}
+
+	w32(io, dtcm + 0x0cu, 0x8308fc08u);
+	w32(io, dtcm + 0x10u, 0x00000c00u);
+	w32(io, dtcm + 0x30u, 0u);
+	w32(io, dtcm + 0x34u, (uint32_t)-1024);
+	w32(io, dtcm + 0x38u, 16384u);
+	w32(io, dtcm + 0x3cu, 0u);
+	w32(io, dtcm + 0x40u, 600u);
+
+	/* 1. CW tone (+1.25 MHz @ 5.0 Msps LIVE_NCO) -> SNR, IMRR, LO/DC leakage */
+	{
+		const double fs_tx = 5.0e6;
+		const double f_tone = 1.25e6;
+		w32(io, dtcm + 0x14u, 128u);
+		w32(io, dtcm + 0x44u, (uint32_t)llround((f_tone / fs_tx) * 4294967296.0));
+		w32(io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
+		usleep(5000);
+
+		uint32_t *raw = NULL;
+		char cw_path[512] = "";
+		if (dump_dir && *dump_dir)
+			snprintf(cw_path, sizeof(cw_path), "%s/band%u_cw.iq", dump_dir, band);
+		int n = rx_capture_buf(d, io, band, 8, &raw, cw_path[0] ? cw_path : NULL);
+		w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
+		if (n >= 8192 && raw) {
+			float *iq = malloc(2u * 8192u * sizeof(float));
+			if (iq) {
+				selftest_unpack_raw14(raw, 8192u, iq);
+				struct selftest_cw_metrics cw_pos = { 0 }, cw_neg = { 0 };
+				selftest_analyze_cw_f32(iq, 8192u, fs_rx, +f_tone, &cw_pos);
+				selftest_analyze_cw_f32(iq, 8192u, fs_rx, -f_tone, &cw_neg);
+				/* Pick the stronger sideband sign in case of A-die mixer inversion */
+				const struct selftest_cw_metrics *best =
+					(cw_pos.tone_mag_db >= cw_neg.tone_mag_db) ? &cw_pos : &cw_neg;
+				out->cw_snr_db = best->cw_snr_db;
+				out->imrr_db = best->imrr_db;
+				out->lo_leakage_db = best->lo_leakage_db;
+				free(iq);
+			}
+		}
+		free(raw);
+	}
+
+	/* 2. Passband flatness sweep (-6..+6 MHz @ 16.0 Msps PLAY_LOOP) */
+	{
+		static const double sweep_hz[SELFTEST_FLATNESS_TONES] = {
+			-6.0e6, -4.0e6, -2.0e6, 1.0e6, 2.0e6, 4.0e6, 6.0e6
+		};
+		const double fs_tx = 16.0e6;
+		double mags[SELFTEST_FLATNESS_TONES];
+		int n_mags = 0;
+		uint32_t *wf = malloc(1024u * sizeof(uint32_t));
+		if (wf) {
+			w32(io, dtcm + 0x14u, 40u); /* 16.0 Msps */
+			for (size_t k = 0; k < SELFTEST_FLATNESS_TONES && !g_stop; k++) {
+				int bin = (int)llround(sweep_hz[k] / (fs_tx / 1024.0));
+				double f_ex = (double)bin * (fs_tx / 1024.0);
+				for (int i = 0; i < 1024; i++) {
+					double ph = 2.0 * M_PI * (double)bin * (double)i / 1024.0;
+					wf[i] = pack_sample((int32_t)llround(500.0 * cos(ph)),
+							    (int32_t)llround(500.0 * sin(ph)), 0, 0);
+				}
+				w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
+				fast_write_words(io, dtcm + DSP_TX_BUF_OFFSET, wf, 1024u);
+				w32(io, dtcm + 0x18u, 1024u);
+				w32(io, dtcm + 0x08u, DSP_CMD_PLAY_LOOP);
+				usleep(3000);
+
+				uint32_t *raw = NULL;
+				int n = rx_capture_buf(d, io, band, 8, &raw, NULL);
+				if (n >= 4096 && raw) {
+					float *iq = malloc(2u * 4096u * sizeof(float));
+					if (iq) {
+						selftest_unpack_raw14(raw, 4096u, iq);
+						struct selftest_cw_metrics mp = { 0 }, mn = { 0 };
+						selftest_analyze_cw_f32(iq, 4096u, fs_rx, +f_ex, &mp);
+						selftest_analyze_cw_f32(iq, 4096u, fs_rx, -f_ex, &mn);
+						mags[n_mags++] = (mp.tone_mag_db >= mn.tone_mag_db)
+								 ? mp.tone_mag_db : mn.tone_mag_db;
+						free(iq);
+					}
+				}
+				free(raw);
+			}
+			w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
+			free(wf);
+		}
+		out->flatness_db = (n_mags == SELFTEST_FLATNESS_TONES)
+				   ? selftest_flatness_from_mags(mags, (size_t)n_mags) : 99.0;
+	}
+
+	/* 3. Closed-loop ESB GFSK packet (1 Mbps, dev 160 kHz, +1.0 MHz IF @ 5.0 Msps MOD_GFSK) */
+	{
+		uint8_t bits[SELFTEST_ESB_TOTAL_BITS + 16];
+		size_t nb = selftest_esb_build_bits(SELFTEST_ESB_ADDR, SELFTEST_ESB_PAYLOAD,
+						    SELFTEST_ESB_PAYLOAD_LEN, 1u, 1u,
+						    bits, sizeof(bits));
+		uint8_t packed[32];
+		memset(packed, 0, sizeof(packed));
+		for (size_t i = 0; i < nb; i++)
+			if (bits[i]) packed[i >> 3] |= (uint8_t)(1u << (7u - (i & 7u)));
+		uint32_t words[8];
+		memcpy(words, packed, sizeof(words));
+
+		fast_write_words(io, dtcm + DSP_TX_BUF_OFFSET, words, 8u);
+		w32(io, dtcm + 0x14u, 128u); /* 5.0 Msps */
+		w32(io, dtcm + 0x44u, (uint32_t)llround((1.0e6 / 5.0e6) * 4294967296.0));
+		w32(io, dtcm + 0x4cu, 5u);   /* sps = 5 -> 1.0 Mbps */
+		w32(io, dtcm + 0x50u, (uint32_t)llround((160.0e3 / 5.0e6) * 4294967296.0));
+		w32(io, dtcm + 0x54u, (uint32_t)nb);
+		w32(io, dtcm + 0x58u, 1u);   /* loop */
+		w32(io, dtcm + 0x08u, DSP_CMD_MOD_GFSK);
+		usleep(5000);
+
+		uint32_t *raw = NULL;
+		char esb_path[512] = "";
+		if (dump_dir && *dump_dir)
+			snprintf(esb_path, sizeof(esb_path), "%s/band%u_esb.iq", dump_dir, band);
+		int n = rx_capture_buf(d, io, band, 32, &raw, esb_path[0] ? esb_path : NULL);
+		w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
+		if (n >= 16384 && raw) {
+			float *iq = malloc(2u * (size_t)n * sizeof(float));
+			if (iq) {
+				selftest_unpack_raw14(raw, (size_t)n, iq);
+				struct selftest_esb_result er_pos, er_neg;
+				selftest_esb_demod_f32(iq, (size_t)n, fs_rx, 1.0e6, +1.0e6,
+						       SELFTEST_ESB_ADDR, SELFTEST_ESB_PAYLOAD,
+						       SELFTEST_ESB_PAYLOAD_LEN, 1u, 1u, &er_pos);
+				selftest_esb_demod_f32(iq, (size_t)n, fs_rx, 1.0e6, -1.0e6,
+						       SELFTEST_ESB_ADDR, SELFTEST_ESB_PAYLOAD,
+						       SELFTEST_ESB_PAYLOAD_LEN, 1u, 1u, &er_neg);
+				const struct selftest_esb_result *er =
+					(er_pos.decode_ok || er_pos.bit_errors <= er_neg.bit_errors)
+					? &er_pos : &er_neg;
+				out->esb_decode_ok = er->decode_ok;
+				out->esb_crc_ok = er->crc_ok;
+				out->esb_bit_errors = er->bit_errors;
+				out->esb_total_bits = er->total_bits;
+				out->esb_ber = er->ber;
+				free(iq);
+			}
+		}
+		free(raw);
+	}
+
+	/* 4. Closed-loop LoRa SF7 / BW812.5kHz (ELRS L150 SYNC via DSP MOD_LORA) */
+	{
+		uint8_t ota[SELFTEST_LORA_OTA_BYTES];
+		uint16_t syms[SELFTEST_LORA_N_SYMS];
+		selftest_lora_build_elrs_sync(SELFTEST_ELRS_UID, ota);
+		selftest_lora_encode_symbols(ota, syms);
+
+		uint32_t words[12];
+		memset(words, 0, sizeof(words));
+		memcpy(words, syms, sizeof(syms));
+		fast_write_words(io, dtcm + DSP_TX_BUF_OFFSET, words, 11u);
+
+		/* 6.5306 Msps (period = 98 @ 640 MHz), osr = 8 -> BW = 816.3 kHz (within 0.47% of 812.5 kHz) */
+		const double fs_lora_tx = 640.0e6 / 98.0;
+		const double bw_lora_tx = fs_lora_tx / 8.0;
+		w32(io, dtcm + 0x14u, 98u);
+		w32(io, dtcm + 0x18u, SELFTEST_LORA_N_SYMS);
+		w32(io, dtcm + 0x44u, (uint32_t)llround((-600.0e3 / fs_lora_tx) * 4294967296.0));
+		w32(io, dtcm + 0x4cu, SELFTEST_LORA_SF);
+		w32(io, dtcm + 0x50u, 8u);
+		w32(io, dtcm + 0x54u, (1u << 16) | SELFTEST_LORA_N_PRE);
+		w32(io, dtcm + 0x58u, SELFTEST_LORA_SYNC_WORD);
+		w32(io, dtcm + 0x08u, DSP_CMD_MOD_LORA);
+		usleep(8000);
+
+		uint32_t *raw = NULL;
+		char lora_path[512] = "";
+		if (dump_dir && *dump_dir)
+			snprintf(lora_path, sizeof(lora_path), "%s/band%u_lora.iq", dump_dir, band);
+		int n = rx_capture_buf(d, io, band, 192, &raw, lora_path[0] ? lora_path : NULL);
+		w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
+		if (n >= 262144 && raw) {
+			float *iq = malloc(2u * (size_t)n * sizeof(float));
+			if (iq) {
+				selftest_unpack_raw14(raw, (size_t)n, iq);
+				struct selftest_lora_result lr_neg, lr_pos;
+				selftest_lora_demod_f32(iq, (size_t)n, fs_rx, bw_lora_tx, -600.0e3,
+							SELFTEST_LORA_SF, SELFTEST_LORA_N_PRE,
+							SELFTEST_LORA_SYNC_WORD,
+							syms, SELFTEST_LORA_N_SYMS, ota,
+							SELFTEST_ELRS_UID, &lr_neg);
+				selftest_lora_demod_f32(iq, (size_t)n, fs_rx, bw_lora_tx, +600.0e3,
+							SELFTEST_LORA_SF, SELFTEST_LORA_N_PRE,
+							SELFTEST_LORA_SYNC_WORD,
+							syms, SELFTEST_LORA_N_SYMS, ota,
+							SELFTEST_ELRS_UID, &lr_pos);
+				const struct selftest_lora_result *lr =
+					(lr_neg.decode_ok || lr_neg.symbol_errors <= lr_pos.symbol_errors)
+					? &lr_neg : &lr_pos;
+				out->lora_decode_ok = lr->decode_ok;
+				out->lora_crc_ok = lr->crc_ok;
+				out->lora_symbol_errors = lr->symbol_errors;
+				out->lora_bit_errors = lr->bit_errors;
+				out->lora_total_bits = lr->total_bits;
+				out->lora_ber = lr->ber;
+				free(iq);
+			}
+		}
+		free(raw);
+	}
+
+	w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
+	tx_dfe_disarm(io, band);
+	adie_loopback_disable(io, band);
+
+	selftest_evaluate_band(out, lim);
+	return 0;
+}
+
+static int selftest_execute(struct dev *d, const struct radio_io *io,
+			    int band_arg, int mode, int allow_antenna, int synthetic,
+			    enum selftest_impairment impair, const char *dump_dir,
+			    struct selftest_report *rep)
+{
+	memset(rep, 0, sizeof(*rep));
+	rep->synthetic = synthetic ? 1 : 0;
+	rep->limits = selftest_default_limits();
+	snprintf(rep->tx_mode, sizeof(rep->tx_mode), "%s", tx_mode_name(mode));
+
+	struct selftest_guard_state g = {
+		.tx_mode = mode,
+		.allow_antenna = allow_antenna ? 1 : 0,
+		.epa_enabled = (mode == TX_MODE_ANTENNA) ? 1 : 0,
+		.wm_unlock_word = synthetic ? SELFTEST_LPBK_MAGIC : 0u,
+	};
+
+	/* Pre-check mode/antenna/epa before touching hardware at all (fail-closed!) */
+	if (mode != TX_MODE_LOOPBACK || allow_antenna) {
+		selftest_guard_verify(&g, rep->err, sizeof(rep->err));
+		rep->ok = 0;
+		rep->pass = 0;
+		rep->lpbk_guard_verified = 0;
+		rep->epa_off = 0;
+		return -1;
+	}
+
+	if (!synthetic) {
+		if (!d || d->fd < 0 || !io || ensure_radio_up(d, io, 0) != 0) {
+			snprintf(rep->err, sizeof(rep->err), "radio bringup failed for hardware selftest");
+			rep->ok = 0;
+			rep->pass = 0;
+			return -1;
+		}
+		if (wm_verify_lpbk_guard(io, &g.wm_unlock_word) != 0) {
+			snprintf(rep->err, sizeof(rep->err),
+				 "selftest rejected: WM LPBK guard verification failed (got %#x)",
+				 g.wm_unlock_word);
+			rep->ok = 0;
+			rep->pass = 0;
+			return -1;
+		}
+	}
+
+	if (selftest_guard_verify(&g, rep->err, sizeof(rep->err)) != 0) {
+		rep->ok = 0;
+		rep->pass = 0;
+		rep->lpbk_guard_verified = 0;
+		rep->epa_off = 0;
+		return -1;
+	}
+
+	rep->lpbk_guard_verified = 1;
+	rep->epa_off = 1;
+
+	int b_start = (band_arg < 0) ? 0 : band_arg;
+	int b_end = (band_arg < 0) ? 2 : band_arg;
+	if (b_start < 0 || b_end > 2 || b_start > b_end) {
+		snprintf(rep->err, sizeof(rep->err), "invalid band %d (expected 0, 1, 2, or all)", band_arg);
+		rep->ok = 0;
+		rep->pass = 0;
+		return -1;
+	}
+
+	int all_pass = 1;
+	for (int b = b_start; b <= b_end; b++) {
+		struct selftest_band_result *br = &rep->bands[rep->n_bands];
+		int brc;
+		if (synthetic) {
+			brc = selftest_run_synthetic_band((uint32_t)b, &g, &rep->limits,
+							  impair, dump_dir, br,
+							  rep->err, sizeof(rep->err));
+		} else {
+			brc = selftest_run_hw_band(d, io, (uint32_t)b, &g, &rep->limits,
+						   dump_dir, br,
+						   rep->err, sizeof(rep->err));
+		}
+		rep->n_bands++;
+		if (brc != 0 || !br->pass)
+			all_pass = 0;
+	}
+
+	rep->ok = 1;
+	rep->pass = (rep->n_bands > 0 && all_pass) ? 1 : 0;
+	return rep->pass ? 0 : -1;
+}
+
+static int cmd_selftest(struct dev *d, const struct radio_io *io,
+			int band_arg, int json_out, int synthetic,
+			int mode, int allow_antenna,
+			enum selftest_impairment impair, const char *dump_dir)
+{
+	struct selftest_report *rep = calloc(1, sizeof(*rep));
+	if (!rep) return -1;
+
+	int rc = selftest_execute(d, io, band_arg, mode, allow_antenna, synthetic, impair, dump_dir, rep);
+	if (json_out) {
+		char *buf = malloc(8192u);
+		if (buf && selftest_format_json(rep, buf, 8192u) > 0)
+			fputs(buf, stdout);
+		free(buf);
+	} else {
+		selftest_print_summary(rep);
+	}
+	fflush(stdout);
+	free(rep);
+	return rc;
+}
+
+/* =========================================================================
+ * 6. SERVE: Standard SDR TX Network API (TCP/UDP IQ + JSON/HTTP Control Plane)
  *    Compatible with GNU Radio TCP/UDP Sink (CF32/CS16/CS8), SoapySDR, Python
  * ========================================================================= */
 struct srv_state {
@@ -555,6 +945,10 @@ struct srv_state {
 	int use_dma_tx; /* 1 when kernel W1700K_SDR_CAP_STREAM_TX + WM TXBR bridge active */
 	uint32_t head;
 	int allow_antenna;
+	int synthetic;
+	int lpbk_guard_verified;
+	int has_last_selftest;
+	struct selftest_report *last_selftest;
 	int tcp_iq;
 	int udp_iq;
 	atomic_int iq_stop;
@@ -565,13 +959,15 @@ static void srv_write_status(const char *path, const struct srv_state *s, const 
 static void srv_disarm(struct srv_state *s)
 {
 	if (!s->armed) return;
-	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
-	if (s->use_dma_tx)
-		w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
-	w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
-	tx_dfe_disarm(s->io, s->band);
-	if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(s->io, s->band);
-	else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_disable(s->io, s->band);
+	if (!s->synthetic) {
+		uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
+		if (s->use_dma_tx)
+			w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
+		w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
+		tx_dfe_disarm(s->io, s->band);
+		if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(s->io, s->band);
+		else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_disable(s->io, s->band);
+	}
 	s->armed = 0;
 	s->streaming = 0;
 	srv_write_status(s->status_path, s, "ready");
@@ -580,6 +976,11 @@ static void srv_disarm(struct srv_state *s)
 static void srv_arm(struct srv_state *s)
 {
 	if (s->armed) return;
+	if (s->synthetic) {
+		s->armed = 1;
+		srv_write_status(s->status_path, s, "active");
+		return;
+	}
 	dsp_boot_tx(s->io, s->band);
 	if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_enable(s->io, s->band);
 	else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_enable(s->io, s->band);
@@ -638,17 +1039,65 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 	if (!strcmp(cmd, "status")) {
 		uint32_t sent = 0, und = 0, st = 0;
-		if (s->armed) {
+		if (s->armed && !s->synthetic) {
 			r32(s->io, dtcm + 0x04u, &st);
 			r32(s->io, dtcm + 0x28u, &und);
 			r32(s->io, dtcm + 0x2cu, &sent);
 		}
+		int epa_off = (s->mode != TX_MODE_ANTENNA && !s->allow_antenna) ? 1 : 0;
 		snprintf(resp, rmax,
 			 "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"gain_db\":%.2f,"
-			 "\"format\":\"%s\",\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"state\":%u,\"samples_sent\":%u,\"underruns\":%u}\n",
+			 "\"format\":\"%s\",\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"synthetic\":%d,"
+			 "\"lpbk_guard_verified\":%s,\"epa_off\":%s,"
+			 "\"state\":%u,\"samples_sent\":%u,\"underruns\":%u}\n",
 			 s->band, s->freq_mhz, s->rate_msps, s->gain_db,
 			 s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
-			 tx_mode_name(s->mode), s->armed, s->use_dma_tx, st, sent, und);
+			 tx_mode_name(s->mode), s->armed, s->use_dma_tx, s->synthetic,
+			 s->lpbk_guard_verified ? "true" : "false",
+			 epa_off ? "true" : "false",
+			 st, sent, und);
+	} else if (!strcmp(cmd, "selftest")) {
+		if (s->mode != TX_MODE_LOOPBACK || s->allow_antenna || !s->lpbk_guard_verified) {
+			snprintf(resp, rmax,
+				 "{\"ok\":false,\"pass\":false,\"tx_mode\":\"%s\","
+				 "\"lpbk_guard_verified\":false,\"epa_off\":false,"
+				 "\"err\":\"selftest rejected: TX_MODE must be loopback with LPBK guard active\"}\n",
+				 tx_mode_name(s->mode));
+			return;
+		}
+		int band_arg = -1;
+		char bstr[16] = "";
+		double bv = -1.0;
+		if (json_get_str(line, "band", bstr, sizeof(bstr))) {
+			if (!strcmp(bstr, "all")) band_arg = -1;
+			else band_arg = atoi(bstr);
+		} else if (json_get_num(line, "band", &bv)) {
+			band_arg = (int)bv;
+		}
+		int run_syn = s->synthetic;
+		double syn_v = 0.0;
+		if (json_get_num(line, "synthetic", &syn_v) && syn_v != 0.0) run_syn = 1;
+		else if (strstr(line, "\"synthetic\":true") || strstr(line, "\"synthetic\": true")) run_syn = 1;
+		enum selftest_impairment impair = SELFTEST_IMPAIR_NONE;
+		char imp_str[32] = "";
+		if (run_syn && json_get_str(line, "impair", imp_str, sizeof(imp_str)))
+			selftest_parse_impairment(imp_str, &impair);
+
+		if (!run_syn) srv_disarm(s);
+		struct selftest_report *rep = s->last_selftest;
+		if (!rep) {
+			rep = calloc(1, sizeof(*rep));
+			s->last_selftest = rep;
+		}
+		if (!rep) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"OOM\"}\n");
+			return;
+		}
+		selftest_execute(s->d, s->io, band_arg, s->mode, s->allow_antenna,
+				 run_syn, impair, NULL, rep);
+		s->has_last_selftest = 1;
+		if (selftest_format_json(rep, resp, rmax) < 0)
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"selftest JSON buffer overflow\"}\n");
 	} else if (!strcmp(cmd, "config")) {
 		double v; char str[32];
 		int need_rearm = 0, band_changed = 0;
@@ -684,7 +1133,17 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"antenna mode requires --allow-antenna\"}\n");
 				return;
 			}
-			if (nm != s->mode) { srv_disarm(s); s->mode = nm; need_rearm = 1; }
+			if (nm != s->mode) {
+				srv_disarm(s);
+				s->mode = nm;
+				need_rearm = 1;
+				if (s->mode == TX_MODE_LOOPBACK && !s->allow_antenna) {
+					uint32_t rd = 0;
+					s->lpbk_guard_verified = s->synthetic ? 1 : (wm_verify_lpbk_guard(s->io, &rd) == 0);
+				} else {
+					s->lpbk_guard_verified = 0;
+				}
+			}
 		}
 		if (json_get_num(line, "freq_mhz", &v)) {
 			double fmin = s->band == 0 ? 2000.0 : s->band == 1 ? 4600.0 : 5800.0;
@@ -694,9 +1153,11 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				return;
 			}
 			s->freq_mhz = v;
-			struct radio_err err = { "" };
-			uint64_t hz = (uint64_t)llround(v * 1e6);
-			radio_rf(s->io, MT7996_PROBE_CTL_RF_TUNE, s->band, (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &err);
+			if (!s->synthetic) {
+				struct radio_err err = { "" };
+				uint64_t hz = (uint64_t)llround(v * 1e6);
+				radio_rf(s->io, MT7996_PROBE_CTL_RF_TUNE, s->band, (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &err);
+			}
 		} else if (band_changed) {
 			s->freq_mhz = s->band == 0 ? 2442.0 : s->band == 1 ? 5180.0 : 6105.0;
 		}
@@ -932,20 +1393,191 @@ static void srv_write_status(const char *path, const struct srv_state *s, const 
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 	FILE *f = fopen(tmp, "wb");
 	if (!f) return;
+	int epa_off = (s->mode != TX_MODE_ANTENNA && !s->allow_antenna) ? 1 : 0;
 	fprintf(f, "{\"state\":\"%s\",\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,"
-		   "\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d}\n",
+		   "\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"synthetic\":%d,"
+		   "\"lpbk_guard_verified\":%s,\"epa_off\":%s}\n",
 		state_str, s->band, s->freq_mhz, s->rate_msps,
-		tx_mode_name(s->mode), s->armed, s->use_dma_tx);
+		tx_mode_name(s->mode), s->armed, s->use_dma_tx, s->synthetic,
+		s->lpbk_guard_verified ? "true" : "false",
+		epa_off ? "true" : "false");
 	fclose(f);
 	rename(tmp, path);
 }
 
-/* Dedicated TX IQ feeder thread: services TCP/UDP :7701 continuously without blocking :7702 JSON/RX. */
+static void srv_send_http_json(int fd, int status, const char *status_text, const char *body)
+{
+	size_t blen = body ? strlen(body) : 0u;
+	char hdr[512];
+	int hlen = snprintf(hdr, sizeof(hdr),
+			    "HTTP/1.1 %d %s\r\n"
+			    "Content-Type: application/json\r\n"
+			    "Cache-Control: no-store\r\n"
+			    "Content-Length: %zu\r\n"
+			    "Connection: close\r\n\r\n",
+			    status, status_text, blen);
+	if (hlen > 0) srv_send_all(fd, hdr, (size_t)hlen);
+	if (blen > 0) srv_send_all(fd, body, blen);
+}
+
+static int parse_http_content_length(const char *hdrs, size_t hdr_len, size_t *out_len)
+{
+	*out_len = 0u;
+	const char *p = hdrs;
+	const char *end = hdrs + hdr_len;
+	while (p < end) {
+		const char *eol = memchr(p, '\n', (size_t)(end - p));
+		size_t llen = eol ? (size_t)(eol - p) : (size_t)(end - p);
+		if (llen >= 15u && strncasecmp(p, "Content-Length:", 15u) == 0) {
+			const char *v = p + 15u;
+			while (v < p + llen && (*v == ' ' || *v == '\t')) v++;
+			char *ep = NULL;
+			unsigned long cl = strtoul(v, &ep, 10);
+			if (ep == v || cl > 4096ul) return -1;
+			*out_len = (size_t)cl;
+			return 0;
+		}
+		if (!eol) break;
+		p = eol + 1;
+	}
+	return 0;
+}
+
+static void srv_handle_http(struct srv_state *s, int fd, const char *req, size_t req_len)
+{
+	const char *hdr_end = strstr(req, "\r\n\r\n");
+	const char *body = hdr_end ? (hdr_end + 4) : "";
+	(void)req_len;
+
+	char method[16] = "", target[128] = "";
+	if (sscanf(req, "%15s %127s", method, target) != 2) {
+		srv_send_http_json(fd, 400, "Bad Request", "{\"ok\":false,\"err\":\"malformed HTTP request\"}\n");
+		return;
+	}
+	/* Strip optional query string for route matching */
+	char path[128];
+	snprintf(path, sizeof(path), "%s", target);
+	char *qmark = strchr(path, '?');
+	if (qmark) *qmark = '\0';
+
+	if (!strcmp(method, "OPTIONS")) {
+		srv_send_http_json(fd, 200, "OK", "{\"ok\":true}\n");
+		return;
+	}
+
+	if (!strcmp(path, "/api/status") && !strcmp(method, "GET")) {
+		char *resp = malloc(1024u);
+		if (!resp) {
+			srv_send_http_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"err\":\"OOM\"}\n");
+			return;
+		}
+		pthread_mutex_lock(&s->lock);
+		srv_handle_ctl(s, "{\"cmd\":\"status\"}", resp, 1024u);
+		pthread_mutex_unlock(&s->lock);
+		srv_send_http_json(fd, 200, "OK", resp);
+		free(resp);
+		return;
+	}
+
+	if (!strcmp(path, "/api/selftest")) {
+		if (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) {
+			srv_send_http_json(fd, 405, "Method Not Allowed",
+					   "{\"ok\":false,\"err\":\"use GET or POST /api/selftest\"}\n");
+			return;
+		}
+		pthread_mutex_lock(&s->lock);
+		int allowed = (s->mode == TX_MODE_LOOPBACK && !s->allow_antenna && s->lpbk_guard_verified);
+		if (!allowed) {
+			char rej[256];
+			snprintf(rej, sizeof(rej),
+				 "{\"ok\":false,\"pass\":false,\"tx_mode\":\"%s\","
+				 "\"lpbk_guard_verified\":false,\"epa_off\":false,"
+				 "\"err\":\"selftest rejected: TX_MODE must be loopback with LPBK guard active\"}\n",
+				 tx_mode_name(s->mode));
+			pthread_mutex_unlock(&s->lock);
+			srv_send_http_json(fd, 403, "Forbidden", rej);
+			return;
+		}
+		char *resp = malloc(8192u);
+		if (!resp) {
+			pthread_mutex_unlock(&s->lock);
+			srv_send_http_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"err\":\"OOM\"}\n");
+			return;
+		}
+		if (!strcmp(method, "GET")) {
+			if (s->has_last_selftest && s->last_selftest) {
+				if (selftest_format_json(s->last_selftest, resp, 8192u) < 0)
+					snprintf(resp, 8192u, "{\"ok\":false,\"err\":\"JSON overflow\"}\n");
+			} else {
+				snprintf(resp, 8192u,
+					 "{\"ok\":true,\"status\":\"idle\",\"tx_mode\":\"loopback\","
+					 "\"synthetic\":%s,\"lpbk_guard_verified\":true,\"epa_off\":true,\"bands\":[]}\n",
+					 s->synthetic ? "true" : "false");
+			}
+			pthread_mutex_unlock(&s->lock);
+			srv_send_http_json(fd, 200, "OK", resp);
+			free(resp);
+			return;
+		}
+
+		/* POST /api/selftest: execute closed-loop loopback self-test */
+		int band_arg = -1;
+		char bstr[16] = "";
+		double bv = -1.0;
+		if (body[0]) {
+			if (json_get_str(body, "band", bstr, sizeof(bstr))) {
+				if (!strcmp(bstr, "all")) band_arg = -1;
+				else band_arg = atoi(bstr);
+			} else if (json_get_num(body, "band", &bv)) {
+				band_arg = (int)bv;
+			}
+		}
+		int run_syn = s->synthetic;
+		double syn_v = 0.0;
+		if (body[0]) {
+			if (json_get_num(body, "synthetic", &syn_v) && syn_v != 0.0) run_syn = 1;
+			else if (strstr(body, "\"synthetic\":true") || strstr(body, "\"synthetic\": true")) run_syn = 1;
+		}
+		enum selftest_impairment impair = SELFTEST_IMPAIR_NONE;
+		char imp_str[32] = "";
+		if (run_syn && body[0] && json_get_str(body, "impair", imp_str, sizeof(imp_str)))
+			selftest_parse_impairment(imp_str, &impair);
+
+		if (!run_syn) srv_disarm(s);
+		if (!s->last_selftest)
+			s->last_selftest = calloc(1, sizeof(*s->last_selftest));
+		if (!s->last_selftest) {
+			pthread_mutex_unlock(&s->lock);
+			free(resp);
+			srv_send_http_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"err\":\"OOM\"}\n");
+			return;
+		}
+		selftest_execute(s->d, s->io, band_arg, s->mode, s->allow_antenna,
+				 run_syn, impair, NULL, s->last_selftest);
+		s->has_last_selftest = 1;
+		if (selftest_format_json(s->last_selftest, resp, 8192u) < 0)
+			snprintf(resp, 8192u, "{\"ok\":false,\"err\":\"selftest JSON overflow\"}\n");
+		pthread_mutex_unlock(&s->lock);
+		srv_send_http_json(fd, 200, "OK", resp);
+		free(resp);
+		return;
+	}
+
+	srv_send_http_json(fd, 404, "Not Found", "{\"ok\":false,\"err\":\"not found\"}\n");
+}
+
+/* Dedicated TX IQ feeder thread: services TCP/UDP :7701 continuously without blocking :7702 JSON/HTTP. */
 static void *srv_iq_thread(void *arg)
 {
 	struct srv_state *st = (struct srv_state *)arg;
 	int iq_cli = -1;
-	uint8_t rxbuf[8192 + 8];
+	uint8_t *rxbuf = malloc(8192u + 8u);
+	uint8_t *ubuf = malloc(8192u);
+	if (!rxbuf || !ubuf) {
+		free(rxbuf);
+		free(ubuf);
+		return NULL;
+	}
 	size_t carry_len = 0;
 
 	while (!g_stop && !atomic_load(&st->iq_stop)) {
@@ -968,9 +1600,8 @@ static void *srv_iq_thread(void *arg)
 			}
 		}
 		if (pfds[1].revents & POLLIN) {
-			uint8_t ubuf[8192];
-			ssize_t n = recv(st->udp_iq, ubuf, sizeof(ubuf), 0);
-			if (n > 0) srv_push_iq_bytes(st, ubuf, (size_t)n);
+			ssize_t n = recv(st->udp_iq, ubuf, 8192u, 0);
+			if (n > 0 && !st->synthetic) srv_push_iq_bytes(st, ubuf, (size_t)n);
 		}
 		if (iq_cli >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
 			ssize_t n = recv(iq_cli, rxbuf + carry_len, 8192, 0);
@@ -981,7 +1612,7 @@ static void *srv_iq_thread(void *arg)
 				pthread_mutex_lock(&st->lock);
 				srv_disarm(st);
 				pthread_mutex_unlock(&st->lock);
-			} else {
+			} else if (!st->synthetic) {
 				size_t total = carry_len + (size_t)n;
 				pthread_mutex_lock(&st->lock);
 				size_t align = (st->fmt == 0) ? 8u : 4u;
@@ -996,33 +1627,58 @@ static void *srv_iq_thread(void *arg)
 		}
 	}
 	if (iq_cli >= 0) close(iq_cli);
+	free(rxbuf);
+	free(ubuf);
 	return NULL;
 }
 
+static int is_http_prefix(const char *buf, size_t len)
+{
+	if (len >= 4 && !memcmp(buf, "GET ", 4)) return 1;
+	if (len >= 5 && !memcmp(buf, "POST ", 5)) return 1;
+	if (len >= 4 && !memcmp(buf, "PUT ", 4)) return 1;
+	if (len >= 5 && !memcmp(buf, "HEAD ", 5)) return 1;
+	if (len >= 7 && !memcmp(buf, "DELETE ", 7)) return 1;
+	if (len >= 8 && !memcmp(buf, "OPTIONS ", 8)) return 1;
+	return 0;
+}
+
 static int cmd_serve(struct dev *d, const struct radio_io *io, const char *listen_ip, int iq_port, int ctl_port,
-		     uint32_t band, int mode, int allow_antenna, const char *status_path)
+		     int http_port, uint32_t band, int mode, int allow_antenna, int synthetic, const char *status_path)
 {
 	if (band > 2) return -1;
 	if (mode == TX_MODE_ANTENNA && !allow_antenna) {
 		fprintf(stderr, "w1700k-txd: antenna mode requires --allow-antenna\n");
 		return -1;
 	}
-	if (ensure_radio_up(d, io, 0)) return -1;
-	if (wm_unlock_guarded(io, allow_antenna) || stage_wm_helper(io) || dsp_boot_tx(io, band))
-		return -1;
 
-	uint32_t txbr_magic = 0;
-	r32(io, MT7996_PROBE_TXBR_MAGIC, &txbr_magic);
-	int use_dma_tx = (dev_has_stream_tx(d) && txbr_magic == MT7996_PROBE_TXBR_MAGIC_VAL) ? 1 : 0;
+	int use_dma_tx = 0;
+	int lpbk_ok = 0;
+	if (!synthetic) {
+		if (ensure_radio_up(d, io, 0)) return -1;
+		if (wm_unlock_guarded(io, allow_antenna) || stage_wm_helper(io) || dsp_boot_tx(io, band))
+			return -1;
+		if (mode == TX_MODE_LOOPBACK && !allow_antenna) {
+			uint32_t rd = 0;
+			lpbk_ok = (wm_verify_lpbk_guard(io, &rd) == 0);
+		}
+		uint32_t txbr_magic = 0;
+		r32(io, MT7996_PROBE_TXBR_MAGIC, &txbr_magic);
+		use_dma_tx = (dev_has_stream_tx(d) && txbr_magic == MT7996_PROBE_TXBR_MAGIC_VAL) ? 1 : 0;
+	} else {
+		lpbk_ok = (mode == TX_MODE_LOOPBACK && !allow_antenna) ? 1 : 0;
+	}
 
 	int tcp_iq = make_listen_sock(listen_ip, iq_port, 0);
 	int udp_iq = make_listen_sock(listen_ip, iq_port, 1);
 	int tcp_ctl = make_listen_sock(listen_ip, ctl_port, 0);
-	if (tcp_iq < 0 || udp_iq < 0 || tcp_ctl < 0) {
+	int tcp_http = (http_port > 0 && http_port != ctl_port) ? make_listen_sock(listen_ip, http_port, 0) : -1;
+	if (tcp_iq < 0 || udp_iq < 0 || tcp_ctl < 0 || (http_port > 0 && http_port != ctl_port && tcp_http < 0)) {
 		perror("socket/bind");
 		if (tcp_iq >= 0) close(tcp_iq);
 		if (udp_iq >= 0) close(udp_iq);
 		if (tcp_ctl >= 0) close(tcp_ctl);
+		if (tcp_http >= 0) close(tcp_http);
 		return -1;
 	}
 
@@ -1032,32 +1688,35 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 		.rate_msps = 0.25, .gain_db = 0.0, .amp = 650,
 		.i_bias = 0, .q_bias = -1024, .iq_gain = 16384, .iq_phase = 0,
 		.fmt = 0, .use_dma_tx = use_dma_tx, .allow_antenna = allow_antenna,
+		.synthetic = synthetic, .lpbk_guard_verified = lpbk_ok,
 		.tcp_iq = tcp_iq, .udp_iq = udp_iq,
 	};
 	atomic_init(&st.iq_stop, 0);
 	pthread_mutex_init(&st.lock, NULL);
 	srv_write_status(status_path, &st, "ready");
-	printf("w1700k-txd serve listening (2-thread) on %s: IQ TCP/UDP :%d (CF32/CS16/CS8), Control TCP :%d (JSON), "
-	       "band=%u mode=%s allow_antenna=%d path=%s\n",
+	printf("w1700k-txd serve listening (2-thread) on %s: IQ TCP/UDP :%d (CF32/CS16/CS8), Control/HTTP TCP :%d (JSON+HTTP), "
+	       "band=%u mode=%s allow_antenna=%d lpbk=%d synthetic=%d path=%s\n",
 	       listen_ip && *listen_ip ? listen_ip : "0.0.0.0",
-	       iq_port, ctl_port, band, tx_mode_name(mode), allow_antenna,
-	       use_dma_tx ? "WFDMA0-TX17+MEM_DMA" : "CTL+MEM_DMA");
+	       iq_port, ctl_port, band, tx_mode_name(mode), allow_antenna, lpbk_ok, synthetic,
+	       synthetic ? "SYNTHETIC" : (use_dma_tx ? "WFDMA0-TX17+MEM_DMA" : "CTL+MEM_DMA"));
 	fflush(stdout);
 
 	pthread_t iq_tid;
 	int have_iq_tid = (pthread_create(&iq_tid, NULL, srv_iq_thread, &st) == 0);
 
 	int ctl_cli = -1;
-	char linebuf[2048];
+	char *linebuf = malloc(8192u);
+	char *rpc_resp = malloc(8192u);
 	size_t line_len = 0;
 
-	/* Main thread: dedicated JSON control & full-duplex RX capture loop on :7702 */
-	while (!g_stop) {
-		struct pollfd pfds[2] = {
-			{ .fd = tcp_ctl, .events = POLLIN },
-			{ .fd = ctl_cli, .events = POLLIN },
+	/* Main thread: dedicated JSON control, HTTP /api/selftest & full-duplex RX capture loop */
+	while (!g_stop && linebuf && rpc_resp) {
+		struct pollfd pfds[3] = {
+			{ .fd = tcp_ctl,  .events = POLLIN },
+			{ .fd = tcp_http, .events = POLLIN },
+			{ .fd = ctl_cli,  .events = POLLIN },
 		};
-		int r = poll(pfds, 2, 200);
+		int r = poll(pfds, 3, 200);
 		if (r <= 0) continue;
 
 		if (pfds[0].revents & POLLIN) {
@@ -1070,14 +1729,27 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 			}
 		}
-		if (ctl_cli >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-			if (line_len >= sizeof(linebuf) - 1) {
+		if (tcp_http >= 0 && (pfds[1].revents & POLLIN)) {
+			int c = accept(tcp_http, NULL, NULL);
+			if (c >= 0) {
+				if (ctl_cli >= 0) close(ctl_cli);
+				ctl_cli = c;
+				line_len = 0;
+				int one = 1;
+				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			}
+		}
+		if (ctl_cli >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+			if (line_len >= 8191u) {
+				if (is_http_prefix(linebuf, line_len))
+					srv_send_http_json(ctl_cli, 413, "Payload Too Large",
+							   "{\"ok\":false,\"err\":\"request too large\"}\n");
 				close(ctl_cli);
 				ctl_cli = -1;
 				line_len = 0;
 				continue;
 			}
-			ssize_t n = recv(ctl_cli, linebuf + line_len, sizeof(linebuf) - 1 - line_len, 0);
+			ssize_t n = recv(ctl_cli, linebuf + line_len, 8191u - line_len, 0);
 			if (n <= 0) {
 				close(ctl_cli);
 				ctl_cli = -1;
@@ -1085,16 +1757,35 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 			} else {
 				line_len += (size_t)n;
 				linebuf[line_len] = '\0';
+				if (is_http_prefix(linebuf, line_len)) {
+					char *hdr_end = strstr(linebuf, "\r\n\r\n");
+					if (hdr_end) {
+						size_t hdr_bytes = (size_t)(hdr_end + 4 - linebuf);
+						size_t clen = 0;
+						if (parse_http_content_length(linebuf, hdr_bytes, &clen) != 0) {
+							srv_send_http_json(ctl_cli, 413, "Payload Too Large",
+									   "{\"ok\":false,\"err\":\"invalid or excessive Content-Length\"}\n");
+							close(ctl_cli);
+							ctl_cli = -1;
+							line_len = 0;
+						} else if (line_len >= hdr_bytes + clen) {
+							srv_handle_http(&st, ctl_cli, linebuf, line_len);
+							close(ctl_cli);
+							ctl_cli = -1;
+							line_len = 0;
+						}
+					}
+					continue;
+				}
 				char *start = linebuf;
 				char *nl;
 				while ((nl = strchr(start, '\n')) != NULL) {
 					*nl = '\0';
 					if (*start && strchr(start, '{')) {
-						char resp[512];
 						pthread_mutex_lock(&st.lock);
-						srv_handle_ctl(&st, start, resp, sizeof(resp));
+						srv_handle_ctl(&st, start, rpc_resp, 8192u);
 						pthread_mutex_unlock(&st.lock);
-						srv_send_all(ctl_cli, resp, strlen(resp));
+						srv_send_all(ctl_cli, rpc_resp, strlen(rpc_resp));
 					}
 					start = nl + 1;
 				}
@@ -1106,14 +1797,19 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 		}
 	}
 
+	free(linebuf);
+	free(rpc_resp);
 	atomic_store(&st.iq_stop, 1);
 	if (have_iq_tid) pthread_join(iq_tid, NULL);
 	pthread_mutex_lock(&st.lock);
 	srv_disarm(&st);
 	srv_write_status(status_path, &st, "stopped");
+	free(st.last_selftest);
+	st.last_selftest = NULL;
 	pthread_mutex_unlock(&st.lock);
 	pthread_mutex_destroy(&st.lock);
 	if (ctl_cli >= 0) close(ctl_cli);
+	if (tcp_http >= 0) close(tcp_http);
 	close(tcp_iq); close(udp_iq); close(tcp_ctl);
 	return 0;
 }

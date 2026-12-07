@@ -7,6 +7,7 @@
 #   w1700k-tx stop      stop w1700k-txd and disarm all 3 bands cleanly
 #   w1700k-tx status    JSON service status
 #   w1700k-tx args      print the serve command line `run` would use
+#   w1700k-tx selftest [--band 0|1|2|all] [--json] [--synthetic]   on-die loopback RF self-test (ePA OFF)
 #   w1700k-tx bench|autocal|vna|radar|relay|tx|bringup|serve [...]   run w1700k-txd directly
 set -u
 CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
@@ -26,7 +27,7 @@ AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
-DAEMON=w1700k-txd
+DAEMON=${W1700K_TXD:-w1700k-txd}
 
 say() { echo "w1700k-tx: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -140,17 +141,49 @@ status() {
 	fi
 }
 
+selftest() {
+	settings
+	shift
+	# Hard 'LPBK' fail-closed safety interlock: never allow selftest outside loopback mode.
+	if [ "${TX_MODE:-loopback}" != "loopback" ]; then
+		die "selftest rejected: TX_MODE=${TX_MODE} (must be loopback, ePA OFF)"
+	fi
+	synthetic=0
+	prev=""
+	for arg in "$@"; do
+		case "$arg" in
+		--synthetic) synthetic=1 ;;
+		--allow-antenna|--mode=antenna|--mode=digital)
+			die "selftest rejected: non-loopback option '$arg' is forbidden" ;;
+		esac
+		if [ "$prev" = "-m" ] || [ "$prev" = "--mode" ]; then
+			if [ "$arg" != "loopback" ]; then
+				die "selftest rejected: mode '$arg' is forbidden (must be loopback)"
+			fi
+		fi
+		prev=$arg
+	done
+	if [ "$synthetic" -eq 0 ]; then
+		if radio_busy_other; then
+			die "selftest rejected: radio is held by another service (stop it first)"
+		fi
+		[ -c "$DEV" ] || die "no $DEV: the radio driver is not loaded"
+	fi
+	exec "$DAEMON" selftest "$@"
+}
+
 case ${1:-} in
 run) run ;;
 start) start ;;
 stop) stop ;;
 status) status ;;
 args) arguments ;;
+selftest) selftest "$@" ;;
 bench|autocal|vna|radar|relay|tx|bringup|serve)
 	exec "$DAEMON" "$@"
 	;;
 *)
-	echo "usage: w1700k-tx run|start|stop|status|args|bench|autocal|vna|radar|relay|tx|bringup|serve ..." >&2
+	echo "usage: w1700k-tx run|start|stop|status|args|selftest|bench|autocal|vna|radar|relay|tx|bringup|serve ..." >&2
 	exit 2
 	;;
 esac

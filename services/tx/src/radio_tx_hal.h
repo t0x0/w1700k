@@ -127,6 +127,18 @@ static int wm_unlock_guarded(const struct radio_io *io, int allow_antenna)
 	return io->ctl(io->ctx, &a, &v, 1, 0, NULL, 0);
 }
 
+/* Enforce and verify the hardware 'LPBK' loopback-only WM guard (fail-closed). */
+static int wm_verify_lpbk_guard(const struct radio_io *io, uint32_t *out_word)
+{
+	uint32_t rd = 0;
+	if (out_word) *out_word = 0;
+	if (!io || !io->ctl) return -1;
+	if (wm_unlock_guarded(io, 0) != 0) return -1;
+	if (io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS + WM_UNLOCK, &rd, 1) != 0) return -1;
+	if (out_word) *out_word = rd;
+	return (rd == MT7996_PROBE_OWN_WM_LOOPBACK_MAGIC) ? 0 : -1;
+}
+
 static int wm_unlock(const struct radio_io *io)
 {
 	return wm_unlock_guarded(io, 1);
@@ -385,6 +397,52 @@ static void adie_loopback_enable(const struct radio_io *io, uint32_t b)
 		for (uint32_t k = 0; k < 4; k++) aw(io, b, k, 0x011, 0x80000000u);
 		aw(io, b, 0, 0x010, 0x40fbfbcfu);
 	}
+}
+
+/* Strictly 'LPBK'-guard-compliant loopback enable (exact ADIE_CHAIN_EN_LOOP only, ePA OFF). */
+static int adie_loopback_enable_guarded(const struct radio_io *io, uint32_t b)
+{
+	if (b == 0) {
+		for (uint32_t k = 0; k < 4; k++) {
+			if (armw(io, 0, k, 0x001, 0x00030300u, 0x00020300u) ||
+			    armw(io, 0, k, 0x605, 0x1u, 0x1u))
+				return -1;
+		}
+		if (armw(io, 0, 0, 0x060, 0x78u, 0x10u) ||
+		    aw(io, 0, 15, 0x070, 0x8888d005u) ||
+		    aw(io, 0, 0, 0x600, 0x00010418u) ||
+		    aw(io, 0, 0, 0x200, 0x00010010u) ||
+		    aw(io, 0, 0, 0x010, 0x40fbfbcfu) ||
+		    aw(io, 0, 1, 0x010, 0x000023c1u) ||
+		    aw(io, 0, 2, 0x010, 0x000023c1u) ||
+		    aw(io, 0, 3, 0x010, 0x000023c1u))
+			return -1;
+		for (uint32_t k = 0; k < 4; k++)
+			if (aw(io, 0, k, 0x011, 0x80000000u))
+				return -1;
+		return 0;
+	}
+	for (uint32_t k = 0; k < 4; k++) {
+		if (armw(io, b, k, 0x001, 0x00030300u, 0x00020300u) ||
+		    armw(io, b, k, 0x4a0, 0x00000600u, 0x00000400u) ||
+		    armw(io, b, k, 0x477, 0x80000000u, 0x00000000u))
+			return -1;
+	}
+	if (armw(io, b, 0, 0x13b, 0x80000000u, 0x80000000u) ||
+	    armw(io, b, 0, 0x12b, 0x00000001u, 0x00000001u) ||
+	    armw(io, b, 15, 0x043, 0xf0000000u, 0xb0000000u) ||
+	    aw(io, b, 0, 0x600, 0x00010110u) ||
+	    armw(io, b, 0, 0x240, 0x40000000u, 0x40000000u) ||
+	    armw(io, b, 0, 0x241, 0x0fe00000u, 0x02800000u) ||
+	    aw(io, b, 0, 0x010, 0x40fbfbcfu) ||
+	    aw(io, b, 1, 0x010, 0x000023c1u) ||
+	    aw(io, b, 2, 0x010, 0x000023c1u) ||
+	    aw(io, b, 3, 0x010, 0x000023c1u))
+		return -1;
+	for (uint32_t k = 0; k < 4; k++)
+		if (aw(io, b, k, 0x011, 0x80000000u))
+			return -1;
+	return 0;
 }
 
 static void adie_loopback_disable(const struct radio_io *io, uint32_t b)

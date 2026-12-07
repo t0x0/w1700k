@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-txd'
-SOURCES = ('main.c',)
+SOURCES = ('main.c', 'selftest.c')
 SHARED_COMMON = ('services/common/src/radio.c',)
 INCLUDES = ('services/tx/src', 'services/common/src', 'include', 'include/uapi', 'firmware')
 CFLAGS = ('-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread')
