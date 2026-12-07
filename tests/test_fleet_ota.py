@@ -325,8 +325,20 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
                     ldr_rebooted['done'] = True
                 return subprocess.CompletedProcess([], 255, stdout='', stderr='')
             if 'verify-storage' in cmd:
+                if ip == '10.77.0.2':
+                    # On real hardware, un-rebooted already-confirmed nodes have erase_completed > 0
+                    # from durable UBIFS mounts, so fresh-boot verify-storage MUST fail if called!
+                    return subprocess.CompletedProcess(
+                        [], 1, stdout='', stderr='W1700K_STORAGE_FAILED: erase_completed is 1\n'
+                    )
                 return subprocess.CompletedProcess(
                     [], 0, stdout='W1700K_STORAGE_READY\nerase_completed=0\nprogram_completed=0\n', stderr=''
+                )
+            if 'W1700K_STEADY_STORAGE_OK' in cmd:
+                return subprocess.CompletedProcess(
+                    [], 0,
+                    stdout='erase_completed=1\nprogram_completed=10\nmarkbad_completed=0\nremap_publications=0\nW1700K_STEADY_STORAGE_OK\n',
+                    stderr='',
                 )
             if '/dev/ubi0_3' in cmd:
                 sha = sha_fol if ip == '10.77.0.2' else sha_ldr
@@ -366,14 +378,30 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
         self.assertEqual(res['completed'], ['fol1', 'ldr1'])
         fol_cmds = [c for ip, c in ssh_log if ip == '10.77.0.2']
         ldr_cmds = [c for ip, c in ssh_log if ip == '10.77.0.1']
-        # Follower already confirmed -> NO redundant reboot and NO failing `system-update confirm`
+        # Follower already confirmed -> NO redundant reboot, NO fresh-boot verify-storage, NO failing confirm;
+        # steady-state storage health + /dev/ubi0_3 SHA-256 WERE checked cleanly with erase=1, program=10!
         self.assertFalse(any('reboot' in c for c in fol_cmds))
+        self.assertFalse(any('verify-storage' in c for c in fol_cmds))
+        self.assertTrue(any('W1700K_STEADY_STORAGE_OK' in c for c in fol_cmds))
         self.assertNotIn('system-update confirm', fol_cmds)
-        self.assertTrue(any('verify-storage' in c for c in fol_cmds))
         self.assertTrue(any('/dev/ubi0_3' in c for c in fol_cmds))
-        # Leader needed upgrade -> rebooted AND confirmed
+        # Leader needed upgrade -> rebooted, fresh-boot verify-storage checked, AND confirmed
         self.assertTrue(any('reboot' in c for c in ldr_cmds))
+        self.assertTrue(any('verify-storage' in c for c in ldr_cmds))
         self.assertIn('system-update confirm', ldr_cmds)
+
+    def test_parse_steady_storage_ok_allows_durable_writes_but_rejects_markbad(self):
+        ok, _ = fo.parse_steady_storage_ok(
+            'erase_completed=3\nprogram_completed=30\nmarkbad_completed=0\nremap_publications=0\nW1700K_STEADY_STORAGE_OK\n'
+        )
+        self.assertTrue(ok)
+        ok_bad, msg_bad = fo.parse_steady_storage_ok(
+            'erase_completed=1\nprogram_completed=10\nmarkbad_completed=1\nW1700K_STEADY_STORAGE_OK\n'
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn('markbad_completed=1', msg_bad)
+        ok_missing, _ = fo.parse_steady_storage_ok('markbad_completed=0\n')
+        self.assertFalse(ok_missing)
 
     def test_resolve_default_ssh_key_env_and_workspace_discovery(self):
         fake_env_key = self.tmp / 'env_id_ed25519'

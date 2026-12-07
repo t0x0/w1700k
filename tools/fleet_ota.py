@@ -208,6 +208,47 @@ def parse_verify_storage_ok(output: str) -> tuple[bool, str]:
     return True, 'W1700K_STORAGE_READY (erase_completed=0, program_completed=0)'
 
 
+STEADY_STORAGE_CMD = (
+    'set -e; '
+    'grep -Eq " /\\.lower squashfs ro[, ]" /proc/mounts; '
+    'if grep -Eq "^/dev/ubiblock0_3 /\\.lower " /proc/mounts; then '
+    '  [ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ]; '
+    'fi; '
+    '! grep -Eq " /durable " /proc/mounts; '
+    'for node in /sys/class/mtd/mtd[0-9]*; do '
+    '  case $node in *ro) continue ;; esac; '
+    '  [ -r "$node/name" ] && [ "$(cat "$node/name")" = durable ] || continue; '
+    '  dm=${node##*mtd}; '
+    '  for ubi in /sys/class/ubi/ubi[0-9]*; do '
+    '    [ -r "$ubi/mtd_num" ] || continue; '
+    '    [ "$(cat "$ubi/mtd_num")" != "$dm" ]; '
+    '  done; '
+    'done; '
+    'cat /sys/kernel/sdr_bmt/counters; '
+    'echo W1700K_STEADY_STORAGE_OK'
+)
+
+
+def parse_steady_storage_ok(output: str) -> tuple[bool, str]:
+    """Validate steady-state storage health on an un-rebooted already-confirmed node (fail-closed).
+
+    Unlike fresh-boot `verify-storage`, `erase_completed` and `program_completed` may be >0
+    from earlier `/durable` UBIFS mounts during `system-update status`/`confirm`, but `/.lower`
+    must be ro SquashFS, `ubi0` read-only, `/durable` detached, and `markbad_completed=0`.
+    """
+    if 'W1700K_STEADY_STORAGE_OK' not in output:
+        return False, 'missing W1700K_STEADY_STORAGE_OK'
+    m_mb = re.search(r'markbad_completed\s*=\s*(\d+)', output)
+    if not m_mb:
+        return False, 'missing markbad_completed counter'
+    if int(m_mb.group(1)) != 0:
+        return False, f'markbad_completed={m_mb.group(1)} != 0'
+    m_rm = re.search(r'remap_publications\s*=\s*(\d+)', output)
+    if m_rm and int(m_rm.group(1)) != 0:
+        return False, f'remap_publications={m_rm.group(1)} != 0'
+    return True, 'W1700K_STEADY_STORAGE_OK (ro rootfs, durable detached, markbad_completed=0)'
+
+
 def resolve_sandbox_scratch(image: Path | None, scratch: Path | None = None) -> tuple[Path, Path]:
     """Resolve (scratch_dir, image_path) compatible with tools/sandbox_deploy.py push."""
     if scratch is not None:
@@ -618,17 +659,30 @@ def _default_verify_storage(node: dict, key: str | None, timeout: int) -> tuple[
                 time.sleep(3.0)
                 continue
 
-            # Unit is now on a new kernel (or already confirmed on target SHA): enforce fail-closed verify-storage + BMT counters
-            r = _ssh_cmd(
-                ip, key,
-                '/usr/sbin/verify-storage && cat /sys/kernel/sdr_bmt/counters',
-                timeout=15,
-            )
-            if r.returncode != 0:
-                return False, f'verify-storage/BMT check exited rc={r.returncode}: {r.stderr.strip() or r.stdout.strip()}'
-            ok, msg = parse_verify_storage_ok(r.stdout)
-            if not ok:
-                return False, msg
+            if already_confirmed:
+                # Un-rebooted already-confirmed node: prior /durable UBIFS mounts make erase/program > 0,
+                # so verify steady-state storage health (ro rootfs, ubi0 ro_mode=1, durable detached, markbad=0).
+                r = _ssh_cmd(ip, key, STEADY_STORAGE_CMD, timeout=15)
+                if r.returncode != 0:
+                    return False, (
+                        f'steady-state storage check exited rc={r.returncode}: '
+                        f'{r.stderr.strip() or r.stdout.strip()}'
+                    )
+                ok, msg = parse_steady_storage_ok(r.stdout)
+                if not ok:
+                    return False, msg
+            else:
+                # Unit is on a fresh reboot: enforce fail-closed zero-NAND verify-storage + BMT counters
+                r = _ssh_cmd(
+                    ip, key,
+                    '/usr/sbin/verify-storage && cat /sys/kernel/sdr_bmt/counters',
+                    timeout=15,
+                )
+                if r.returncode != 0:
+                    return False, f'verify-storage/BMT check exited rc={r.returncode}: {r.stderr.strip() or r.stdout.strip()}'
+                ok, msg = parse_verify_storage_ok(r.stdout)
+                if not ok:
+                    return False, msg
 
             if expected_sha and expected_size:
                 r_sha = _ssh_cmd(
