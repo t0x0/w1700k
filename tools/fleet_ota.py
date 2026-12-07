@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """Zero-downtime sequential rolling Fleet OTA orchestrator for W1700K mesh clusters (T3-03).
 
 Queries the cluster leader's /api/mesh/ota (or /api/mesh/state) endpoint, orders

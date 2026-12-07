@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """Closed-loop on-die loopback RF self-test & hardware CI runner (T3-06).
 
 Runs end-to-end closed-loop RF verification in two modes:
