@@ -16,6 +16,8 @@ import tempfile
 
 _ZIG_MCPU = {
     'rv32ima_zicsr': 'generic_rv32+m+a+zicsr',
+    'rv32imac_zicsr': 'generic_rv32+m+a+c+zicsr',
+    'rv32imac_zicsr_zifencei': 'generic_rv32+m+a+c+zicsr+zifencei',
     'rv32im_zicsr_zifencei': 'generic_rv32+m+zicsr+zifencei',
     'rv32imaf_zicsr_zifencei': 'generic_rv32+m+a+f+zicsr+zifencei',
     'rv32imc': 'generic_rv32+m+c',
@@ -102,6 +104,7 @@ def _zig_tools(zig, need):
         'clang': [*zig, 'cc'],
         'ld.lld': [*zig, 'ld.lld'],
         'llvm-objcopy': [*zig, 'objcopy'],
+        'llvm-objdump': [*zig, 'objdump'],
     }
     res = {t: mapping[t] for t in need}
     res['zig'] = True
