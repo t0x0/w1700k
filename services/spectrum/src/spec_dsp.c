@@ -301,20 +301,7 @@ struct spec_dsp *spec_dsp_new(void)
 		d->full_scale_inv[s] = (float)(1.0 / (fs_amp * fs_amp));
 	}
 
-	/* Spawn persistent helper threads (sleep at 0% CPU when workers <= 1 or idle). */
-	for (uint32_t i = 0; i < SPEC_MAX_WORKERS - 1u; i++) {
-		struct worker_arg *wa = malloc(sizeof(*wa));
-
-		if (!wa)
-			break;
-		wa->d = d;
-		wa->wid = i + 1u;
-		if (pthread_create(&d->thr[i], NULL, worker_main, wa) != 0) {
-			free(wa);
-			break;
-		}
-		d->thr_started++;
-	}
+	/* Helper threads for spec_dsp_psd() are spawned lazily on first multi-worker call. */
 	return d;
 }
 
@@ -351,6 +338,21 @@ void spec_dsp_psd(struct spec_dsp *d, const uint32_t *words, uint32_t n_words,
 	}
 	uint32_t hop = overlap ? (fft_n >> 1) : fft_n;
 	uint32_t n_segs = 1u + (n_words - fft_n) / hop;
+	if (workers > 1u && d->thr_started == 0) {
+		for (uint32_t i = 0; i < SPEC_MAX_WORKERS - 1u; i++) {
+			struct worker_arg *wa = malloc(sizeof(*wa));
+
+			if (!wa)
+				break;
+			wa->d = d;
+			wa->wid = i + 1u;
+			if (pthread_create(&d->thr[i], NULL, worker_main, wa) != 0) {
+				free(wa);
+				break;
+			}
+			d->thr_started++;
+		}
+	}
 	uint32_t max_w = (uint32_t)(d->thr_started + 1);
 	uint32_t active_w = workers;
 

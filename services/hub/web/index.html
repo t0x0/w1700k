@@ -379,7 +379,7 @@ let txFormTouched = false;
 
 function esc(s) {
   return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function showToast(msg, ok) {
@@ -586,8 +586,10 @@ function serviceMetrics(s, radio) {
     if (m & 2) bl.push('5G');
     if (m & 4) bl.push('6G');
     const sweepMs = st.stats && st.stats.avg_sweep_ms ? st.stats.avg_sweep_ms.toFixed(1) + ' ms' : '—';
+    const rHz = (st.config && st.config.rate_hz != null) ? st.config.rate_hz : 5;
+    const rateTxt = rHz === 0 ? 'MAX' : (rHz + ' Hz');
     return [
-      ['Bands / Rate', (bl.join('+') || '2.4G') + ' @ ' + ((st.config && st.config.rate_hz) || 5) + ' Hz'],
+      ['Bands / Rate', (bl.join('+') || '2.4G') + ' @ ' + rateTxt],
       ['Gain / Avg', ((st.config && st.config.gain) || 'agc') + ' · ' + ((st.config && st.config.avg_blocks) || 2) + '×'],
       ['Sweeps / Time', (st.stats ? st.stats.sweeps_total : 0) + ' · ' + sweepMs],
       ['Viewers', st.viewers ?? 0],

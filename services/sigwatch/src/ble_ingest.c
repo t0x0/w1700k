@@ -444,13 +444,16 @@ static void *ble_thread_fn(void *arg)
 
 		atomic_store(&bt->engine->ble_connected, 1);
 		uint64_t last_rx_ms = sw_now_ms();
+		int partial_timeouts = 0;
 
 		while (!atomic_load(bt->stopping)) {
 			/* Parse all complete BGAPI frames already in rx buffer; call rx_fill when incomplete. */
 			int need_more = (rx.len - rx.pos < 4);
+			int consumed_frame = 0;
 
 			if (!need_more) {
-				last_rx_ms = sw_now_ms();
+				uint64_t now_ms = sw_now_ms();
+
 				while (rx.len - rx.pos >= 4) {
 					uint8_t k = rx.buf[rx.pos] & 0xf8u;
 
@@ -475,11 +478,15 @@ static void *ble_thread_fn(void *arg)
 					if (k == BGAPI_EVT) {
 						struct sw_ble_adv adv;
 
-						if (sw_ble_parse_bgapi_evt(rcls, rid, payload, plen, last_rx_ms, &adv))
+						if (sw_ble_parse_bgapi_evt(rcls, rid, payload, plen, now_ms, &adv))
 							sw_engine_on_ble(bt->engine, &adv);
 					}
 					rx.pos += 4u + plen;
+					consumed_frame = 1;
+					partial_timeouts = 0;
 				}
+				if (consumed_frame)
+					last_rx_ms = now_ms;
 				if (rx.len - rx.pos < 4)
 					need_more = 1;
 			}
@@ -487,8 +494,20 @@ static void *ble_thread_fn(void *arg)
 				/* Coalesce ~15 ms of 115200-baud UART bytes (~170B) per wakeup to cut syscall CPU. */
 				if (!atomic_load(bt->stopping))
 					usleep(15000);
-				if (rx_fill(fd, &rx, 500, bt->stopping) != 0) {
+				size_t prev_avail = rx.len - rx.pos;
+
+				if (rx_fill(fd, &rx, 500, bt->stopping) == 0 && (rx.len - rx.pos) > prev_avail) {
+					last_rx_ms = sw_now_ms();
+					partial_timeouts = 0;
+				} else {
+					if (rx.len - rx.pos >= 4 && ++partial_timeouts >= 2) {
+						/* Stalled on partial/corrupt BGAPI header: advance 1 byte to resync. */
+						rx.pos++;
+						partial_timeouts = 0;
+					}
 					if (sw_now_ms() - last_rx_ms > 15000u) {
+						rx.pos = rx.len = 0;
+						partial_timeouts = 0;
 						if (bgapi_ask(fd, &rx, BGAPI_CLS_SYS, BGAPI_CMD_HELLO, NULL, 0,
 							      body, sizeof(body), &rlen, bt->stopping) != 0)
 							break;

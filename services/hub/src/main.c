@@ -118,6 +118,7 @@ struct hub_cfg {
 	int ctl_port;
 	const char *ctl_port_file;
 	const char *ctl_device;
+	const char *reset_bin;
 	int ctl_dry_run;
 	struct service_cfg svcs[NUM_SERVICES];
 };
@@ -166,6 +167,8 @@ struct action_job {
 	int is_gps;
 	int is_efr32;		/* 1 when running w1700k-efr32 on|off [--keep] */
 	int is_patrol;		/* 1 when driven asynchronously by Patrol Mode */
+	int need_radio_reset;	/* 1 to run mt7996-download <dev> --reset when radio is idle after stop */
+	int in_radio_reset;	/* 1 while running final mt7996-download --reset step */
 	int svc_idx;		/* single service index, or current index in all-stop */
 	const char *cmd;	/* "start", "stop", "on", or "off" */
 	const char *arg2;	/* optional second arg (e.g. "--keep" for w1700k-gps) */
@@ -223,6 +226,7 @@ struct hub_server {
 	struct patrol_step_plan patrol_plan;
 	int patrol_primary_ok;
 	char patrol_primary_err[128];
+	char patrol_pending_stop[16];
 	char unit_serial[32];
 	uint64_t requests;
 	char *radio_buf;
@@ -998,23 +1002,91 @@ static void hw_switch_poll(const char *script, const char *key_prefix, struct gp
 		_exit(127);
 	}
 	close(pfd[1]);
+	{
+		int fl = fcntl(pfd[0], F_GETFL, 0);
+
+		if (fl >= 0)
+			fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+	}
 	char buf[256];
 	size_t used = 0;
+	uint64_t deadline = now_ms() + 1500u;
+	int timed_out = 0;
 
 	while (used + 1 < sizeof(buf)) {
+		uint64_t cur = now_ms();
+
+		if (cur >= deadline) {
+			timed_out = 1;
+			break;
+		}
+		struct pollfd rp = { .fd = pfd[0], .events = POLLIN };
+		int pr = poll(&rp, 1, (int)(deadline - cur));
+
+		if (pr < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (pr == 0) {
+			timed_out = 1;
+			break;
+		}
 		ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
 
-		if (n <= 0)
+		if (n > 0) {
+			used += (size_t)n;
+		} else if (n == 0) {
 			break;
-		used += (size_t)n;
+		} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			break;
+		}
 	}
 	buf[used] = '\0';
 	close(pfd[0]);
-	int st = 0;
 
-	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
-		;
-	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+	int st = 0;
+	int reaped = 0;
+
+	if (!timed_out) {
+		uint64_t wait_end = now_ms() + 150u;
+
+		for (;;) {
+			pid_t wr = waitpid(pid, &st, WNOHANG);
+
+			if (wr == pid) {
+				reaped = 1;
+				break;
+			}
+			if (wr < 0 && errno != EINTR) {
+				reaped = 1;
+				break;
+			}
+			if (now_ms() >= wait_end) {
+				timed_out = 1;
+				break;
+			}
+			usleep(5000);
+		}
+	}
+	if (!reaped) {
+		(void)kill(pid, SIGTERM);
+		uint64_t kill_end = now_ms() + 100u;
+
+		while (now_ms() < kill_end) {
+			if (waitpid(pid, &st, WNOHANG) == pid) {
+				reaped = 1;
+				break;
+			}
+			usleep(5000);
+		}
+		if (!reaped) {
+			(void)kill(pid, SIGKILL);
+			while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+				;
+		}
+	}
+	if (timed_out || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
 		g->available = 0;
 		g->valid = 0;
 		return;
@@ -1253,7 +1325,11 @@ static int write_file_atomic(const char *path, const char *text)
 		unlink(tmp);
 		return -1;
 	}
-	return rename(tmp, path) == 0 ? 0 : -1;
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 static void write_hub_status(struct hub_server *h)
@@ -1298,8 +1374,10 @@ static void close_client(struct hub_server *h, int idx)
 		c->file_fd = -1;
 	}
 	c->file_rem = 0;
-	close(c->fd);
-	c->fd = -1;
+	if (c->fd >= 0) {
+		close(c->fd);
+		c->fd = -1;
+	}
 }
 
 static void set_redirect(struct http_client *c, const char *location)
@@ -1391,6 +1469,101 @@ static void job_append_agg(struct action_job *j, const char *svc_id, const char 
 }
 
 static void hub_patrol_on_job_done(struct hub_server *h, int rc, const char *err_text);
+static int svc_is_radio_owner(int idx);
+
+static int any_radio_proc_running(const struct hub_server *h)
+{
+	const char *pnames[NUM_SERVICES + 2];
+	int prun[NUM_SERVICES + 2];
+	int n = 0;
+
+	for (int i = 0; i < NUM_SERVICES; i++) {
+		if (svc_is_radio_owner(i))
+			pnames[n++] = h->cfg.svcs[i].daemon;
+	}
+	pnames[n++] = "mt7996-stream";
+	pnames[n++] = "mt7996-download";
+	scan_running_procs(pnames, n, prun);
+	for (int i = 0; i < n; i++) {
+		if (prun[i])
+			return 1;
+	}
+	return 0;
+}
+
+static int job_try_spawn_radio_reset(struct hub_server *h)
+{
+	struct action_job *j = &h->job;
+
+	if (!j->need_radio_reset || j->in_radio_reset || j->any_fail != 0)
+		return 0;
+	const char *rbin = h->cfg.reset_bin;
+	const char *dev = h->cfg.ctl_device;
+
+	if (!rbin || !rbin[0] || access(rbin, X_OK) != 0 || !dev || !dev[0])
+		return 0;
+	struct stat st;
+
+	if (!h->cfg.ctl_dry_run && (stat(dev, &st) != 0 || !S_ISCHR(st.st_mode)))
+		return 0;
+	if (any_radio_proc_running(h))
+		return 0;
+
+	int pfd[2];
+
+	if (pipe2(pfd, O_CLOEXEC) != 0)
+		return 0;
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return 0;
+	}
+	if (pid == 0) {
+		setpgid(0, 0);
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGHUP, SIG_DFL);
+		int devnull = open("/dev/null", O_RDONLY);
+
+		if (devnull >= 0) {
+			if (devnull != STDIN_FILENO) {
+				dup2(devnull, STDIN_FILENO);
+				close(devnull);
+			}
+		}
+		if (pfd[1] != STDOUT_FILENO)
+			dup2(pfd[1], STDOUT_FILENO);
+		if (pfd[1] != STDERR_FILENO)
+			dup2(pfd[1], STDERR_FILENO);
+		if (pfd[0] > 2)
+			close(pfd[0]);
+		if (pfd[1] > 2)
+			close(pfd[1]);
+		char *argv[4] = { (char *)rbin, (char *)dev, (char *)"--reset", NULL };
+
+		execv(rbin, argv);
+		_exit(127);
+	}
+	(void)setpgid(pid, pid);
+	close(pfd[1]);
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+
+	if (fl >= 0)
+		fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+	j->in_radio_reset = 1;
+	j->step_out[0] = '\0';
+	j->step_used = 0;
+	j->pid = pid;
+	j->pipe_fd = pfd[0];
+	j->step_deadline_ms = now_ms() + 10000u;
+	return 1;
+}
+
+static int job_spawn_step(struct hub_server *h);
+static int find_svc_idx(const struct hub_server *h, const char *id);
 
 static void job_finish(struct hub_server *h)
 {
@@ -1402,6 +1575,22 @@ static void job_finish(struct hub_server *h)
 	j->active = 0;
 	if (was_patrol) {
 		hub_patrol_on_job_done(h, rc, j->step_out);
+		if (!h->job.active && h->patrol.state == PATROL_IDLE && h->patrol_pending_stop[0]) {
+			int sidx = find_svc_idx(h, h->patrol_pending_stop);
+
+			h->patrol_pending_stop[0] = '\0';
+			if (sidx >= 0) {
+				memset(&h->job, 0, sizeof(h->job));
+				h->job.active = 1;
+				h->job.client_idx = -1;
+				h->job.is_patrol = 1;
+				h->job.svc_idx = sidx;
+				h->job.cmd = "stop";
+				h->job.pid = -1;
+				h->job.pipe_fd = -1;
+				job_spawn_step(h);
+			}
+		}
 		return;
 	}
 	if (cidx < 0 || cidx >= HTTP_CLIENTS_MAX || h->clients[cidx].fd < 0)
@@ -1448,6 +1637,8 @@ static int job_spawn_step(struct hub_server *h)
 	       access(h->cfg.svcs[j->svc_idx].script, X_OK) != 0)
 		j->svc_idx++;
 	if (j->is_all && j->svc_idx >= NUM_SERVICES) {
+		if (job_try_spawn_radio_reset(h))
+			return 1;
 		job_finish(h);
 		return 0;
 	}
@@ -1618,6 +1809,17 @@ static void job_step(struct hub_server *h, uint64_t now)
 	while (j->step_used > 0 && (j->step_out[j->step_used - 1] == '\n' || j->step_out[j->step_used - 1] == '\r'))
 		j->step_out[--j->step_used] = '\0';
 
+	if (j->in_radio_reset) {
+		/* Best-effort post-stop MT7996 reset (reclaims pinned DMA rings & L1 GPS desense).
+		 * Never turns a successful service stop into an HTTP 500 error. */
+		if (rc == 0 && h->cfg.state_file && !any_radio_proc_running(h))
+			unlink(h->cfg.state_file);
+		j->in_radio_reset = 0;
+		j->need_radio_reset = 0;
+		job_finish(h);
+		return;
+	}
+
 	if (j->is_all) {
 		if (rc != 0) {
 			j->any_fail = rc;
@@ -1627,6 +1829,8 @@ static void job_step(struct hub_server *h, uint64_t now)
 		job_spawn_step(h);
 	} else {
 		j->any_fail = rc;
+		if (rc == 0 && job_try_spawn_radio_reset(h))
+			return;
 		job_finish(h);
 	}
 }
@@ -1781,7 +1985,7 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		int held = file_exists(sc->run_dir, "hold");
 		int wanted = file_exists(sc->run_dir, "wanted");
 		int has_status = 0;
-		char state[32] = "not running";
+		char state[32] = "stopped";
 
 		if (running && sc->run_dir && sc->run_dir[0] &&
 		    snprintf(status_path, sizeof(status_path), "%s/status.json", sc->run_dir) < (int)sizeof(status_path) &&
@@ -1791,16 +1995,16 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		if (running) {
 			if (!has_status || !json_get_str(svc_json, "state", state, sizeof(state)))
 				snprintf(state, sizeof(state), i == SVC_SDR ? "streaming" : "running");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB && i != SVC_TAP)
+			if (!active_id && svc_is_radio_owner(i))
 				active_id = sc->id;
 		} else if (held) {
 			snprintf(state, sizeof(state), "stopped");
 		} else if (wanted) {
 			snprintf(state, sizeof(state), "starting");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB && i != SVC_TAP)
+			if (!active_id && svc_is_radio_owner(i))
 				active_id = sc->id;
 		} else {
-			snprintf(state, sizeof(state), "not running");
+			snprintf(state, sizeof(state), "stopped");
 		}
 
 		if (emitted++ > 0)
@@ -1824,9 +2028,11 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 			char ov_mode[16] = "loopback";
 			int ov_band = 0;
 			char ov_path[PATH_MAX];
+			FILE *ovf = NULL;
 
-			snprintf(ov_path, sizeof(ov_path), "%s/override.conf", sc->run_dir);
-			FILE *ovf = fopen(ov_path, "r");
+			if (sc->run_dir && sc->run_dir[0] &&
+			    snprintf(ov_path, sizeof(ov_path), "%s/override.conf", sc->run_dir) < (int)sizeof(ov_path))
+				ovf = fopen(ov_path, "r");
 
 			if (ovf) {
 				char line[128];
@@ -2531,6 +2737,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		h->job.active = 1;
 		h->job.client_idx = cidx;
 		h->job.is_all = 1;
+		h->job.need_radio_reset = 1;
 		h->job.svc_idx = 0;
 		h->job.cmd = "stop";
 		h->job.pid = -1;
@@ -2645,10 +2852,23 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	if (svc_is_radio_owner(idx))
 		hub_patrol_manual_override(h, svc, action);
 
+	int want_reset = 0;
+
+	if (is_stop && svc_is_radio_owner(idx)) {
+		const char *chk[2] = { h->cfg.svcs[idx].daemon, "mt7996-stream" };
+		int crun[2] = { 0, 0 };
+		int nchk = (idx == SVC_SDR) ? 2 : 1;
+
+		scan_running_procs(chk, nchk, crun);
+		if (crun[0] || (nchk == 2 && crun[1]))
+			want_reset = 1;
+	}
+
 	memset(&h->job, 0, sizeof(h->job));
 	h->job.active = 1;
 	h->job.client_idx = cidx;
 	h->job.is_all = 0;
+	h->job.need_radio_reset = want_reset;
 	h->job.svc_idx = idx;
 	h->job.cmd = is_start ? "start" : "stop";
 	h->job.pid = -1;
@@ -2803,7 +3023,14 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 		tgt.dst_ip_be = ma.s_addr;
 		snprintf(tgt.dst_ip_str, sizeof(tgt.dst_ip_str), "%s", h->cfg.mesh_host);
 		tgt.dst_port = (uint16_t)h->cfg.mesh_port;
-		snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "/api/%s%s", sub, query);
+		if (snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "/api/%s%s", sub, query) >=
+		    (int)sizeof(tgt.upstream_path)) {
+			const char *err = "{\"error\":\"proxy path too long\"}\n";
+
+			set_response(c, 414, "URI Too Long", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
 		snprintf(tgt.prefix, sizeof(tgt.prefix), "/api/mesh");
 		start_proxy(h, c, method, &tgt, hdr_end);
 		return 1;
@@ -2844,10 +3071,34 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 			return 1;
 		}
 		if (!slash) {
-			/* Redirect validated /svc/<id> -> /svc/<id>/ so relative SPA fetches resolve cleanly */
-			char loc[64];
+			/* Redirect validated /svc/<id> -> /svc/<id>/ (preserving X-Forwarded-Prefix for /peer/<node_id>/svc/<id>) */
+			char loc[128];
+			const char *rbuf = c->req_dyn ? c->req_dyn : c->req;
+			char xfp[48] = "";
+			const char *xf = strcasestr(rbuf, "\r\nX-Forwarded-Prefix:");
 
-			snprintf(loc, sizeof(loc), "/svc/%.24s/", svc_id);
+			if (xf && xf < hdr_end) {
+				const char *v = xf + 21;
+
+				while (v < hdr_end && (*v == ' ' || *v == '\t'))
+					v++;
+				const char *eol = strstr(v, "\r\n");
+
+				if (eol && eol <= hdr_end) {
+					size_t vlen = (size_t)(eol - v);
+
+					while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t' || v[vlen - 1] == '/'))
+						vlen--;
+					if (vlen > 0 && vlen < sizeof(xfp) &&
+					    (strncmp(v, "/peer/", 6) == 0 || strncmp(v, "/node/", 6) == 0)) {
+						memcpy(xfp, v, vlen);
+						xfp[vlen] = '\0';
+						if (!hub_proxy_path_safe(xfp))
+							xfp[0] = '\0';
+					}
+				}
+			}
+			snprintf(loc, sizeof(loc), "%s/svc/%.24s/", xfp, svc_id);
 			set_redirect(c, loc);
 			return 1;
 		}
@@ -2857,7 +3108,14 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 		tgt.dst_ip_be = htonl(INADDR_LOOPBACK);
 		snprintf(tgt.dst_ip_str, sizeof(tgt.dst_ip_str), "127.0.0.1");
 		tgt.dst_port = (uint16_t)spa_port;
-		snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "%s%s", slash, query);
+		if (snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "%s%s", slash, query) >=
+		    (int)sizeof(tgt.upstream_path)) {
+			const char *err = "{\"error\":\"proxy path too long\"}\n";
+
+			set_response(c, 414, "URI Too Long", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return 1;
+		}
 		snprintf(tgt.prefix, sizeof(tgt.prefix), "/svc/%s", svc_id);
 		start_proxy(h, c, method, &tgt, hdr_end);
 		return 1;
@@ -2914,9 +3172,10 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 
 	/* Strictly resolve node_id against paired+online peers in w1700k-meshd state.json */
 	struct hub_peer_entry peer;
+	int allow_lb = (h->cfg.listen && strncmp(h->cfg.listen, "127.", 4) == 0);
 
 	if (!read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768) ||
-	    hub_mesh_lookup_peer(h->mesh_buf, node_id, &peer) != 0) {
+	    hub_mesh_lookup_peer_ex(h->mesh_buf, node_id, &peer, allow_lb) != 0) {
 		const char *err = "{\"error\":\"peer not paired or not online\"}\n";
 
 		set_response(c, 403, "Forbidden", "application/json",
@@ -2930,7 +3189,14 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 	tgt.dst_ip_be = peer.ip_be;
 	snprintf(tgt.dst_ip_str, sizeof(tgt.dst_ip_str), "%s", peer.ip_str);
 	tgt.dst_port = peer.http_port;
-	snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "%s%s", slash, query);
+	if (snprintf(tgt.upstream_path, sizeof(tgt.upstream_path), "%s%s", slash, query) >=
+	    (int)sizeof(tgt.upstream_path)) {
+		const char *err = "{\"error\":\"proxy path too long\"}\n";
+
+		set_response(c, 414, "URI Too Long", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return 1;
+	}
 	snprintf(tgt.prefix, sizeof(tgt.prefix), "%s/%s", base_pfx, node_id);
 	start_proxy(h, c, method, &tgt, hdr_end);
 	return 1;
@@ -3410,26 +3676,37 @@ static void handle_patrol_stop(struct hub_server *h, struct http_client *c, cons
 
 	char prev_svc[16] = "";
 
-	if (h->patrol.active_radio_svc[0])
+	if (h->patrol.active_radio_svc[0]) {
 		snprintf(prev_svc, sizeof(prev_svc), "%s", h->patrol.active_radio_svc);
+	} else if (h->job.active && h->job.is_patrol && h->job.svc_idx >= 0 &&
+		   h->job.svc_idx < NUM_SERVICES && strcmp(h->job.cmd, "start") == 0) {
+		snprintf(prev_svc, sizeof(prev_svc), "%s", h->cfg.svcs[h->job.svc_idx].id);
+	} else if (h->patrol.slot_idx >= 0 && h->patrol.slot_idx < h->patrol.active_mission.slot_count) {
+		snprintf(prev_svc, sizeof(prev_svc), "%s", h->patrol.active_mission.slots[h->patrol.slot_idx].service);
+	}
 
 	int stopped = patrol_stop(&h->patrol, now_ms(), PATROL_REASON_MANUAL_STOP, "operator stopped patrol");
 
 	memset(&h->patrol_plan, 0, sizeof(h->patrol_plan));
 
-	if (stopped && stop_current && prev_svc[0] && !h->job.active) {
-		int idx = find_svc_idx(h, prev_svc);
+	if (stopped && stop_current && prev_svc[0]) {
+		if (!h->job.active) {
+			int idx = find_svc_idx(h, prev_svc);
 
-		if (idx >= 0) {
-			memset(&h->job, 0, sizeof(h->job));
-			h->job.active = 1;
-			h->job.client_idx = -1;
-			h->job.is_patrol = 1;
-			h->job.svc_idx = idx;
-			h->job.cmd = "stop";
-			h->job.pid = -1;
-			h->job.pipe_fd = -1;
-			job_spawn_step(h);
+			if (idx >= 0) {
+				memset(&h->job, 0, sizeof(h->job));
+				h->job.active = 1;
+				h->job.client_idx = -1;
+				h->job.is_patrol = 1;
+				h->job.svc_idx = idx;
+				h->job.cmd = "stop";
+				h->job.pid = -1;
+				h->job.pipe_fd = -1;
+				job_spawn_step(h);
+			}
+		} else if (h->job.is_patrol) {
+			/* Transition start is still in flight; queue stop immediately after it finishes. */
+			snprintf(h->patrol_pending_stop, sizeof(h->patrol_pending_stop), "%s", prev_svc);
 		}
 	}
 
@@ -3667,9 +3944,10 @@ static void handle_request(struct hub_server *h, int cidx)
 
 	if (!strcmp(method, "GET") && !strcmp(path, "/cluster")) {
 		struct hub_leader_info li;
+		int allow_lb = (h->cfg.listen && strncmp(h->cfg.listen, "127.", 4) == 0);
 
 		if (read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768) &&
-		    hub_mesh_parse_leader(h->mesh_buf, &li) == 0 && li.valid && !li.is_leader) {
+		    hub_mesh_parse_leader_ex(h->mesh_buf, &li, allow_lb) == 0 && li.valid && !li.is_leader) {
 			char loc[64];
 
 			if (li.http_port == 80)
@@ -3764,9 +4042,16 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 				size_t hdr_len = (size_t)((hdr_end + 4) - dst);
 				size_t have_body = c->req_len - hdr_len;
 				int hrc = parse_headers(dst, hdr_end, &content_len);
-				int is_tdoa = (strncmp(dst, "POST /api/mesh/tdoa ", 20) == 0 ||
-					       strncmp(dst, "POST /api/mesh/tdoa?", 20) == 0);
-				size_t max_total = is_tdoa ? REQ_TDOA_MAX : sizeof(c->req);
+				int is_large = (strncmp(dst, "POST /api/mesh/tdoa ", 20) == 0 ||
+						strncmp(dst, "POST /api/mesh/tdoa?", 20) == 0 ||
+						strncmp(dst, "POST /api/mesh/ingest/", 22) == 0 ||
+						strncmp(dst, "POST /peer/", 11) == 0 ||
+						strncmp(dst, "PUT /peer/", 10) == 0 ||
+						strncmp(dst, "POST /node/", 11) == 0 ||
+						strncmp(dst, "PUT /node/", 10) == 0 ||
+						strncmp(dst, "POST /svc/", 10) == 0 ||
+						strncmp(dst, "PUT /svc/", 9) == 0);
+				size_t max_total = is_large ? REQ_TDOA_MAX : sizeof(c->req);
 
 				if (hrc == -2) {
 					set_response(c, 501, "Not Implemented", "text/plain",
@@ -3774,7 +4059,7 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 				} else if (hrc < 0) {
 					set_response(c, 400, "Bad Request", "text/plain",
 						     (const uint8_t *)"bad content-length\n", 19);
-				} else if (content_len > max_total - 1 - hdr_len) {
+				} else if (hdr_len >= max_total || content_len > max_total - 1 - hdr_len) {
 					set_response(c, 413, "Payload Too Large", "text/plain",
 						     (const uint8_t *)"too large\n", 10);
 				} else {
@@ -4127,7 +4412,7 @@ static int usage(void)
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
 		"       [--missions FILE] [--ctl-token FILE] [--ctl-port N] [--ctl-port-file FILE]\n"
-		"       [--ctl-device PATH] [--ctl-dry-run]\n");
+		"       [--ctl-device PATH] [--reset-bin PATH] [--ctl-dry-run]\n");
 	return 2;
 }
 
@@ -4355,6 +4640,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->ctl_port_file = v;
 		} else if (!strcmp(a, "--ctl-device")) {
 			c->ctl_device = v;
+		} else if (!strcmp(a, "--reset-bin")) {
+			c->reset_bin = v;
 		} else {
 			say("unknown option: %s", a);
 			return -1;
@@ -4396,6 +4683,7 @@ int main(int argc, char **argv)
 		.ctl_port = CTLD_DEFAULT_PORT,
 		.ctl_port_file = NULL,
 		.ctl_device = "/dev/w1700k-sdr",
+		.reset_bin = "/usr/sbin/mt7996-download",
 		.ctl_dry_run = 0,
 		.svcs = {
 			[SVC_SNIFFER] = {

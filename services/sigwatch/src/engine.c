@@ -4,12 +4,15 @@
  * runtime rulepack loader/saver, and JSON serializers. */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "sigwatch.h"
 
@@ -145,6 +148,192 @@ int sw_parse_hex_bytes(const char *s, uint8_t *out, int max_bytes)
 		}
 	}
 	return hi < 0 ? n : -1;
+}
+
+int sw_parse_hex_u16(const char *s, uint16_t *out)
+{
+	if (!s || !out || !*s)
+		return -1;
+	const char *p = s;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+		p += 2;
+	if (!*p || !isxdigit((unsigned char)*p))
+		return -1;
+	errno = 0;
+	char *end = NULL;
+	unsigned long v = strtoul(p, &end, 16);
+
+	if (errno == ERANGE || !end || *end != '\0' || v == 0 || v > 0xfffful)
+		return -1;
+	*out = (uint16_t)v;
+	return 0;
+}
+
+int sw_sb_try_commit(struct sw_sb *sb, size_t mark, size_t tail_reserve, int *any_trunc)
+{
+	if (sb->truncated || sb->len + tail_reserve >= sb->cap) {
+		sb->len = mark;
+		if (sb->cap > 0 && mark < sb->cap)
+			sb->buf[mark] = '\0';
+		sb->truncated = 0;
+		if (any_trunc)
+			*any_trunc = 1;
+		return 0;
+	}
+	return 1;
+}
+
+static const char *sw_json_skip_ws(const char *p)
+{
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	return p;
+}
+
+static const char *sw_json_skip_str(const char *p)
+{
+	if (*p != '"')
+		return NULL;
+	p++;
+	while (*p) {
+		if (*p == '\\') {
+			p++;
+			if (!*p)
+				return NULL;
+			p++;
+			continue;
+		}
+		if (*p == '"')
+			return p + 1;
+		p++;
+	}
+	return NULL;
+}
+
+static const char *sw_json_skip_val(const char *p)
+{
+	p = sw_json_skip_ws(p);
+	if (!*p)
+		return NULL;
+	if (*p == '"')
+		return sw_json_skip_str(p);
+	if (*p == '{' || *p == '[') {
+		int depth = 0;
+
+		while (*p) {
+			if (*p == '"') {
+				p = sw_json_skip_str(p);
+				if (!p)
+					return NULL;
+				continue;
+			}
+			if (*p == '{' || *p == '[') {
+				depth++;
+			} else if (*p == '}' || *p == ']') {
+				if (--depth == 0)
+					return p + 1;
+			}
+			p++;
+		}
+		return NULL;
+	}
+	while (*p && *p != ',' && *p != '}' && *p != ']' &&
+	       *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+		p++;
+	return p;
+}
+
+/* Locate the value token for a top-level key in a JSON object without matching inside values. */
+static const char *sw_json_find_top_val(const char *obj, const char *key)
+{
+	if (!obj || !key)
+		return NULL;
+	const char *p = sw_json_skip_ws(obj);
+
+	if (*p != '{')
+		return NULL;
+	p = sw_json_skip_ws(p + 1);
+	size_t klen = strlen(key);
+
+	while (*p && *p != '}') {
+		if (*p != '"')
+			return NULL;
+		const char *kstart = p + 1;
+		const char *kend_q = sw_json_skip_str(p);
+
+		if (!kend_q)
+			return NULL;
+		size_t tok_len = (size_t)((kend_q - 1) - kstart);
+		int match = (tok_len == klen && memcmp(kstart, key, klen) == 0);
+
+		p = sw_json_skip_ws(kend_q);
+		if (*p != ':')
+			return NULL;
+		p = sw_json_skip_ws(p + 1);
+		if (match)
+			return p;
+		p = sw_json_skip_val(p);
+		if (!p)
+			return NULL;
+		p = sw_json_skip_ws(p);
+		if (*p == ',') {
+			p = sw_json_skip_ws(p + 1);
+			continue;
+		}
+		if (*p == '}')
+			break;
+		return NULL;
+	}
+	return NULL;
+}
+
+int sw_json_get_str(const char *obj, const char *key, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return 0;
+	const char *p = sw_json_find_top_val(obj, key);
+
+	if (!p || *p != '"')
+		return 0;
+	p++;
+	size_t o = 0;
+
+	while (*p && *p != '"') {
+		char ch = *p++;
+
+		if (ch == '\\') {
+			if (!*p)
+				return 0;
+			char esc = *p++;
+
+			if (esc == 'n') ch = '\n';
+			else if (esc == 'r') ch = '\r';
+			else if (esc == 't') ch = '\t';
+			else ch = esc;
+		}
+		if (o + 1 < cap)
+			out[o++] = ch;
+	}
+	if (*p != '"')
+		return 0;
+	out[o] = '\0';
+	return 1;
+}
+
+int sw_json_get_int(const char *obj, const char *key, int def)
+{
+	const char *p = sw_json_find_top_val(obj, key);
+
+	if (!p || (*p != '-' && !isdigit((unsigned char)*p)))
+		return def;
+	errno = 0;
+	char *end = NULL;
+	long v = strtol(p, &end, 10);
+
+	if (errno == ERANGE || !end || end == p || v < INT_MIN || v > INT_MAX)
+		return def;
+	return (int)v;
 }
 
 /* ---- Bounded String Builder ------------------------------------------------------------------- */
@@ -834,7 +1023,7 @@ void sw_engine_on_wifi(struct sw_engine *e, const struct sw_wifi_frame *f)
 		snprintf(s->label, sizeof(s->label), "%s", f->ssid);
 	if (f->gps.valid)
 		s->gps = f->gps;
-	else if (e->last_gps.valid && f->ts_ms - e->last_gps_ms < 5000u)
+	else if (e->last_gps.valid && (f->ts_ms <= e->last_gps_ms || f->ts_ms - e->last_gps_ms < 5000u))
 		s->gps = e->last_gps;
 
 	s->allowlisted = is_allowlisted_locked(e, f->sa, s->label);
@@ -978,7 +1167,7 @@ void sw_engine_on_ble(struct sw_engine *e, const struct sw_ble_adv *a)
 	s->hits++;
 	if (a->name[0])
 		snprintf(s->label, sizeof(s->label), "%s", a->name);
-	if (e->last_gps.valid && a->ts_ms - e->last_gps_ms < 5000u)
+	if (e->last_gps.valid && (a->ts_ms <= e->last_gps_ms || a->ts_ms - e->last_gps_ms < 5000u))
 		s->gps = e->last_gps;
 
 	s->allowlisted = is_allowlisted_locked(e, a->mac, s->label);
@@ -1413,68 +1602,25 @@ static void format_rule_value(const struct sw_rule *r, char *out, size_t cap)
 	}
 }
 
-/* Minimal JSON string/int extractor for flat rule/allow objects */
-static int j_get_str(const char *obj, const char *key, char *out, size_t cap)
-{
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(obj, pat);
-
-	if (!p)
-		return 0;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	if (*p != '"')
-		return 0;
-	p++;
-	size_t o = 0;
-
-	while (*p && *p != '"' && o + 1 < cap) {
-		if (*p == '\\' && p[1])
-			p++;
-		out[o++] = *p++;
-	}
-	out[o] = '\0';
-	return 1;
-}
-
-static int j_get_int(const char *obj, const char *key, int def)
-{
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(obj, pat);
-
-	if (!p)
-		return def;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	if (*p != '-' && !isdigit((unsigned char)*p))
-		return def;
-	return atoi(p);
-}
-
 static int parse_rule_obj(const char *obj, struct sw_rule *r)
 {
 	char id[40] = "", name[64] = "", cat[24] = "WATCHLIST", tier[16] = "HIGH";
 	char kind_s[24] = "", val[64] = "";
 
-	if (!j_get_str(obj, "kind", kind_s, sizeof(kind_s)) || !j_get_str(obj, "value", val, sizeof(val)))
+	if (!sw_json_get_str(obj, "kind", kind_s, sizeof(kind_s)) ||
+	    !sw_json_get_str(obj, "value", val, sizeof(val)))
 		return 0;
-	j_get_str(obj, "id", id, sizeof(id));
-	j_get_str(obj, "name", name, sizeof(name));
-	j_get_str(obj, "category", cat, sizeof(cat));
-	j_get_str(obj, "tier", tier, sizeof(tier));
+	sw_json_get_str(obj, "id", id, sizeof(id));
+	sw_json_get_str(obj, "name", name, sizeof(name));
+	sw_json_get_str(obj, "category", cat, sizeof(cat));
+	sw_json_get_str(obj, "tier", tier, sizeof(tier));
 
 	memset(r, 0, sizeof(*r));
 	snprintf(r->id, sizeof(r->id), "%s", id[0] ? id : "custom");
 	snprintf(r->name, sizeof(r->name), "%s", name[0] ? name : val);
 	r->cat = sw_cat_parse(cat);
 	r->tier = sw_tier_parse(tier);
-	r->weight = j_get_int(obj, "weight", 3);
+	r->weight = sw_json_get_int(obj, "weight", 3);
 	if (r->weight < 0) r->weight = 0;
 	if (r->weight > 10) r->weight = 10;
 	r->kind = match_kind_parse(kind_s);
@@ -1491,17 +1637,34 @@ static int parse_rule_obj(const char *obj, struct sw_rule *r)
 		if (sw_parse_hex_bytes(val, r->bytes, 16) != 16)
 			return 0;
 	} else if (r->kind == SW_MATCH_BLE_UUID16 || r->kind == SW_MATCH_BLE_COMPANY) {
-		unsigned long v = strtoul(val, NULL, 16);
-
-		if (v == 0 || v > 0xfffful)
+		if (sw_parse_hex_u16(val, &r->u16) != 0)
 			return 0;
-		r->u16 = (uint16_t)v;
 	} else {
 		if (!val[0])
 			return 0;
 		snprintf(r->text, sizeof(r->text), "%.*s", (int)sizeof(r->text) - 1, val);
 	}
 	return 1;
+}
+
+static int rule_id_exists_locked(const struct sw_engine *e, const char *id)
+{
+	for (int i = 0; i < e->n_rules; i++) {
+		if (strcmp(e->rules[i].id, id) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static void track_custom_id_locked(struct sw_engine *e, const char *id)
+{
+	if (!id || strncmp(id, "usr-", 4) != 0 || !isdigit((unsigned char)id[4]))
+		return;
+	char *end = NULL;
+	unsigned long n = strtoul(id + 4, &end, 10);
+
+	if (end && *end == '\0' && n < UINT32_MAX && (uint32_t)n >= e->next_custom_id)
+		e->next_custom_id = (uint32_t)n;
 }
 
 int sw_engine_load_rules_file(struct sw_engine *e, const char *path)
@@ -1517,10 +1680,13 @@ int sw_engine_load_rules_file(struct sw_engine *e, const char *path)
 
 	pthread_mutex_lock(&e->lock);
 	while (fgets(line, sizeof(line), f)) {
-		if (strstr(line, "\"allow\"") || strstr(line, "\"type\":\"allow\"")) {
+		char type_s[16] = "";
+		int has_type = sw_json_get_str(line, "type", type_s, sizeof(type_s));
+
+		if (has_type && strcmp(type_s, "allow") == 0) {
 			char val[48] = "", note[48] = "";
 
-			if (j_get_str(line, "value", val, sizeof(val)) && e->n_allow < SW_MAX_ALLOW) {
+			if (sw_json_get_str(line, "value", val, sizeof(val)) && e->n_allow < SW_MAX_ALLOW) {
 				struct sw_allow_entry a = { 0 };
 				uint8_t mb[6];
 				int mlen = sw_parse_hex_bytes(val, mb, 6);
@@ -1533,15 +1699,17 @@ int sw_engine_load_rules_file(struct sw_engine *e, const char *path)
 					a.is_mac = 0;
 					snprintf(a.text, sizeof(a.text), "%s", val);
 				}
-				j_get_str(line, "note", note, sizeof(note));
+				sw_json_get_str(line, "note", note, sizeof(note));
 				snprintf(a.note, sizeof(a.note), "%s", note);
 				e->allow[e->n_allow++] = a;
 			}
-		} else if (strstr(line, "\"kind\"")) {
+		} else if (!has_type || strcmp(type_s, "rule") == 0) {
 			struct sw_rule r;
 
-			if (parse_rule_obj(line, &r) && e->n_rules < SW_MAX_RULES)
+			if (parse_rule_obj(line, &r) && e->n_rules < SW_MAX_RULES) {
+				track_custom_id_locked(e, r.id);
 				e->rules[e->n_rules++] = r;
+			}
 		}
 	}
 	rebuild_rule_index_locked(e);
@@ -1556,7 +1724,8 @@ static int save_custom_locked(struct sw_engine *e)
 		return 0;
 	char tmp[300];
 
-	snprintf(tmp, sizeof(tmp), "%s.tmp", e->rules_path);
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", e->rules_path) >= (int)sizeof(tmp))
+		return -1;
 	FILE *f = fopen(tmp, "w");
 
 	if (!f)
@@ -1564,8 +1733,9 @@ static int save_custom_locked(struct sw_engine *e)
 
 	char line[512];
 	struct sw_sb sb;
+	int ok = 1;
 
-	for (int i = 0; i < e->n_rules; i++) {
+	for (int i = 0; i < e->n_rules && ok; i++) {
 		const struct sw_rule *r = &e->rules[i];
 
 		if (!r->custom)
@@ -1582,9 +1752,10 @@ static int save_custom_locked(struct sw_engine *e)
 			     sw_cat_name(r->cat), sw_tier_name(r->tier), r->weight, match_kind_name(r->kind));
 		sw_sb_put_json_str(&sb, val);
 		sw_sb_puts(&sb, "}\n");
-		fputs(line, f);
+		if (sb.truncated || fputs(line, f) == EOF)
+			ok = 0;
 	}
-	for (int i = 0; i < e->n_allow; i++) {
+	for (int i = 0; i < e->n_allow && ok; i++) {
 		const struct sw_allow_entry *a = &e->allow[i];
 		char val[48];
 
@@ -1602,10 +1773,22 @@ static int save_custom_locked(struct sw_engine *e)
 		sw_sb_puts(&sb, ",\"note\":");
 		sw_sb_put_json_str(&sb, a->note);
 		sw_sb_puts(&sb, "}\n");
-		fputs(line, f);
+		if (sb.truncated || fputs(line, f) == EOF)
+			ok = 0;
 	}
-	fclose(f);
-	return rename(tmp, e->rules_path);
+	if (ferror(f))
+		ok = 0;
+	if (fclose(f) != 0)
+		ok = 0;
+	if (!ok) {
+		unlink(tmp);
+		return -1;
+	}
+	if (rename(tmp, e->rules_path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 int sw_engine_save_custom_rules(struct sw_engine *e)
@@ -1628,8 +1811,14 @@ int sw_engine_add_custom_rule(struct sw_engine *e, const struct sw_rule *r)
 
 	nr.custom = 1;
 	nr.enabled = 1;
-	if (!nr.id[0])
-		snprintf(nr.id, sizeof(nr.id), "usr-%d", e->n_rules + 1);
+	if (!nr.id[0]) {
+		do {
+			e->next_custom_id++;
+			snprintf(nr.id, sizeof(nr.id), "usr-%u", e->next_custom_id);
+		} while (rule_id_exists_locked(e, nr.id));
+	} else {
+		track_custom_id_locked(e, nr.id);
+	}
 	e->rules[e->n_rules++] = nr;
 	rebuild_rule_index_locked(e);
 	save_custom_locked(e);
@@ -1817,6 +2006,7 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
 {
 	uint64_t now = sw_now_ms();
+	int any_trunc = 0;
 
 	pthread_mutex_lock(&e->lock);
 	sw_sb_puts(sb, "{\"sightings\":[");
@@ -1829,12 +2019,12 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
 			continue;
 		if (matches_only && s->cat == SW_CAT_NONE)
 			continue;
+		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(s->mac, mac);
 		if (!first)
 			sw_sb_puts(sb, ",");
-		first = 0;
 		double age_s = now >= s->last_seen_ms ? (double)(now - s->last_seen_ms) / 1000.0 : 0.0;
 		double dur_s = s->last_seen_ms >= s->first_seen_ms ?
 			       (double)(s->last_seen_ms - s->first_seen_ms) / 1000.0 : 0.0;
@@ -1874,13 +2064,20 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
 		if (s->gps.valid)
 			sw_sb_printf(sb, ",\"gps\":{\"lat\":%.6f,\"lon\":%.6f}", s->gps.lat, s->gps.lon);
 		sw_sb_puts(sb, "}");
+		if (!sw_sb_try_commit(sb, mark, 32u, &any_trunc))
+			break;
+		first = 0;
 	}
 	sw_sb_puts(sb, "]}");
+	if (any_trunc)
+		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
 }
 
 void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 {
+	int any_trunc = 0;
+
 	pthread_mutex_lock(&e->lock);
 	sw_sb_puts(sb, "{\"alerts\":[");
 	int start = (e->alert_head - e->alert_count + SW_MAX_ALERTS) % SW_MAX_ALERTS;
@@ -1891,12 +2088,12 @@ void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 
 		if (a->seq <= since_seq)
 			continue;
+		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(a->mac, mac);
 		if (!first)
 			sw_sb_puts(sb, ",");
-		first = 0;
 		sw_sb_printf(sb,
 			     "{\"seq\":%llu,\"ts_ms\":%llu,\"mac\":\"%s\",\"radio\":\"%s\","
 			     "\"band\":\"%s\",\"freq_mhz\":%u,\"rssi\":%d,"
@@ -1913,16 +2110,24 @@ void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 		sw_sb_puts(sb, ",\"detail\":");
 		sw_sb_put_json_str(sb, a->detail);
 		sw_sb_puts(sb, "}");
+		if (!sw_sb_try_commit(sb, mark, 32u, &any_trunc))
+			break;
+		first = 0;
 	}
 	sw_sb_puts(sb, "]}");
+	if (any_trunc)
+		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
 }
 
 void sw_json_rules(struct sw_engine *e, struct sw_sb *sb)
 {
+	int any_trunc = 0;
+
 	pthread_mutex_lock(&e->lock);
 	sw_sb_puts(sb, "{\"rules\":[");
 	for (int i = 0; i < e->n_rules; i++) {
+		size_t mark = sb->len;
 		const struct sw_rule *r = &e->rules[i];
 		char val[64];
 
@@ -1938,9 +2143,12 @@ void sw_json_rules(struct sw_engine *e, struct sw_sb *sb)
 		sw_sb_put_json_str(sb, val);
 		sw_sb_printf(sb, ",\"custom\":%s,\"enabled\":%s}",
 			     r->custom ? "true" : "false", r->enabled ? "true" : "false");
+		if (!sw_sb_try_commit(sb, mark, 64u, &any_trunc))
+			break;
 	}
 	sw_sb_puts(sb, "],\"allowlist\":[");
 	for (int i = 0; i < e->n_allow; i++) {
+		size_t mark = sb->len;
 		const struct sw_allow_entry *a = &e->allow[i];
 		char val[48];
 
@@ -1959,13 +2167,19 @@ void sw_json_rules(struct sw_engine *e, struct sw_sb *sb)
 		sw_sb_puts(sb, ",\"note\":");
 		sw_sb_put_json_str(sb, a->note);
 		sw_sb_puts(sb, "}");
+		if (!sw_sb_try_commit(sb, mark, 32u, &any_trunc))
+			break;
 	}
 	sw_sb_puts(sb, "]}");
+	if (any_trunc)
+		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
 }
 
 void sw_json_dfs(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 {
+	int any_trunc = 0;
+
 	pthread_mutex_lock(&e->lock);
 	int dc = atomic_load(&e->dfs_connected);
 	int dfreq = atomic_load(&e->dfs_freq_mhz);
@@ -1990,9 +2204,10 @@ void sw_json_dfs(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 
 		if (ev->seq <= since_seq)
 			continue;
+		size_t mark = sb->len;
+
 		if (!first)
 			sw_sb_puts(sb, ",");
-		first = 0;
 		sw_sb_printf(sb,
 			     "{\"seq\":%llu,\"ts_ms\":%llu,\"freq_mhz\":%u,\"channel\":%u,"
 			     "\"rssi\":%d,\"w0\":\"0x%08x\",\"w1\":\"0x%08x\","
@@ -2006,7 +2221,12 @@ void sw_json_dfs(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 			     ev->is_test ? "true" : "false");
 		sw_sb_put_json_str(sb, ev->kind);
 		sw_sb_puts(sb, "}");
+		if (!sw_sb_try_commit(sb, mark, 32u, &any_trunc))
+			break;
+		first = 0;
 	}
 	sw_sb_puts(sb, "]}");
+	if (any_trunc)
+		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
 }

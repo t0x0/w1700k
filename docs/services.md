@@ -187,7 +187,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 ## 4. Counter-Surveillance — SigWatch (`services/sigwatch/`)
 
-`w1700k-sigwatchd` is a lightweight companion service (`SIGWATCH_ENABLE=0` at boot, toggled from the Control Hub or `w1700k-sigwatch start`) that fuses live tri-band 802.11 management frames from `w1700k-sniffd` (`TCP :57012`, including embedded PPI/Kismet GPS coordinates), strictly passive BLE advertisement scanning on the onboard **EFR32MG21** (`/dev/ttyS1`, Silicon Labs BGAPI at 115200 baud, zero `SCAN_REQ` / zero RF transmit), and **Band-0 WF4 background DFS / RDD radar pulse monitoring** (Die 0 MT7976GN `k=4` independent TTG PLL -> `CONN_AFE0` 5th ADC -> Band-0 `BGRX`/`RDD1` -> PHY AHB bridge -> SYSRAM `0x0041F400` -> lock-free WM patch-SRAM ring at `0x0090EC00`, polled via `W1700K_SDR_CTL` without disturbing Band 0 ICAP0 streaming or Band 1/2 MAC monitoring). It serves a live counter-surveillance SPA on `http://10.77.0.1:57018/`.
+`w1700k-sigwatchd` is a lightweight companion service (`SIGWATCH_ENABLE=0` at boot, toggled from the Control Hub or `w1700k-sigwatch start`) that fuses live tri-band 802.11 management frames from `w1700k-sniffd` (`TCP :57012`, including embedded PPI/Kismet GPS coordinates), strictly passive BLE advertisement scanning on the onboard **EFR32MG21** (`/dev/ttyS1`, Silicon Labs BGAPI at 115200 baud, zero `SCAN_REQ` / zero RF transmit), and **Band-0 WF4 background DFS / RDD radar pulse monitoring** (Die 0 MT7976GN `k=4` independent TTG PLL -> `CONN_AFE0` 5th ADC -> Band-0 `BGRX`/`RDD1` -> PHY AHB bridge -> SYSRAM `0x0041F400` -> lock-free WM patch-SRAM ring at `0x0090b580`, gated strictly on `"session":"sniffer"` in `/tmp/w1700k-state.json` and polled via `W1700K_SDR_CTL` without disturbing Band 0 ICAP0 streaming or Band 1/2 MAC monitoring). It serves a live counter-surveillance SPA on `http://10.77.0.1:57018/`.
 
 ### Detection Categories & Scoring
 
@@ -239,8 +239,8 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/gpsview.conf`)
 
 - `GET /` — Embedded GNSS Viewer, RTK & RF Jamming SPA.
-- `GET /api/status`, `GET /events` (SSE), `GET /api/rtcm/download[?seconds=N]`, `POST /api/control` (`mode`, `rate_ms`, `aic`, `jam_scan`, `reset_survey`, `refresh_info`).
-- Config keys (`gpsview.conf`): `GPSVIEW_ENABLE=0`, `GPSVIEW_LISTEN=""`, `GPSVIEW_PORT=57019`, `GPSVIEW_RAW_PORT=57020`, `GPSVIEW_NMEA_PORT=57021`, `GPSVIEW_DEV=/dev/ttyS2`, `GPSVIEW_BAUD=921600`, `GPSVIEW_MODE=waas`, `GPSVIEW_RATE_MS=1000`, `GPSVIEW_EXTRA=""`.
+- `GET /api/status`, `GET /api/waterfall[?band=0..2&limit=N]`, `GET /events` (SSE), `GET /api/rtcm/download[?seconds=N]`, `POST /api/control` (`mode`, `rate_ms`, `aic`, `jam_scan`, `jam_continuous`, `jam_bands`, `jam_dwell_ms`, `jam_waterfall_clear`, `rtk_set_ref`, `rtk_reset`, `reset_survey`, `refresh_info`).
+- Config keys (`gpsview.conf`): `GPSVIEW_ENABLE=0`, `GPSVIEW_LISTEN=""` (defaults to `0.0.0.0`), `GPSVIEW_PORT=57019`, `GPSVIEW_RAW_PORT=57020`, `GPSVIEW_NMEA_PORT=57021`, `GPSVIEW_DEV=/dev/ttyS2`, `GPSVIEW_BAUD=921600`, `GPSVIEW_MODE=waas`, `GPSVIEW_RATE_MS=1000`, `GPSVIEW_EXTRA=""`.
 
 ---
 
@@ -509,6 +509,31 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
 
 ---
 
+## 14. Declarative Package Management & Selective Service Packaging
+
+As the service suite grows, operators can choose exact subsets of optional services to stay comfortably under the **7,618,560 B** NAND rootfs UBI cap and the **5,500,000 B (~5.25 MiB)** W25N04LV automatic OTA rollback threshold without breaking existing default builds.
+
+- **Catalog (`services/manifest.json`):** Declares every existing package (`base`, `hub`, `netd`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, opt-in `tx`) plus planned roadmap slots (`mesh`, `fpvd`, `ddcd`, `auracastd`, `tapd`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
+- **Built-in Profiles:** `minimal` (`base`, `hub`, `netd`, `sdr`), `default` (all RX services), `counter-uas`, `ism-esb`, `rf-survey`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
+- **Package Manager (`tools/pkg_manager.py`):** Resolves transitive dependencies (e.g., selecting `sigwatch` auto-adds `sniffer`; selecting `esb-video` auto-adds `esb`), protects required packages (`base`, `hub`, `netd`), measures dynamic compressed sizes from built binaries when present, and prunes unselected optional binaries/scripts/configs/`inittab` lines while stamping `/etc/w1700k/packages.json` and refusing to remove core OS, Dropbear SSH, `authorized_keys`, `network.conf`, `w1700k-netd`, or `system-update` files.
+
+```sh
+# Inspect catalog, profiles, and projected SquashFS budget (including dynamic binary sizes):
+uv run build.py --list-packages
+uv run tools/sandbox_deploy.py packages list --include-planned
+uv run tools/sandbox_deploy.py packages budget --profile counter-uas
+
+# Selective Buildroot / build.py build (all existing flags unchanged):
+uv run build.py --profile counter-uas sdr rootfs images
+uv run build.py --packages sniffer,sigwatch,gps --exclude-packages radar sdr rootfs images
+
+# Selective sandbox build & SquashFS repack (all 4 pre-flash safety gates remain enforced):
+uv run tools/sandbox_deploy.py build --profile ism-esb
+uv run tools/sandbox_deploy.py pack --profile ism-esb --prune-unselected
+```
+
+---
+
 ## 15. Building & Offline Replay on Host
 
 Every service builds natively on the host for offline IQ/PCAP replay and testing:
@@ -532,29 +557,4 @@ To build static ARM64 unit binaries and pack them into `rootfs.squashfs`:
 ```sh
 uv run build.py sdr rootfs images             # RX-only image (default, no TX)
 uv run build.py sdr rootfs images --with-tx   # full-duplex image including w1700k-txd / w1700k-tx
-```
-
----
-
-## 14. Declarative Package Management & Selective Service Packaging
-
-As the service suite grows, operators can choose exact subsets of optional services to stay comfortably under the **7,618,560 B** NAND rootfs UBI cap and the **5,500,000 B (~5.25 MiB)** W25N04LV automatic OTA rollback threshold without breaking existing default builds.
-
-- **Catalog (`services/manifest.json`):** Declares every existing package (`base`, `hub`, `netd`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, opt-in `tx`) plus planned roadmap slots (`mesh`, `fpvd`, `ddcd`, `auracastd`, `tapd`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
-- **Built-in Profiles:** `minimal` (`base`, `hub`, `netd`, `sdr`), `default` (all RX services), `counter-uas`, `ism-esb`, `rf-survey`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
-- **Package Manager (`tools/pkg_manager.py`):** Resolves transitive dependencies (e.g., selecting `sigwatch` auto-adds `sniffer`; selecting `esb-video` auto-adds `esb`), protects required packages (`base`, `hub`, `netd`), measures dynamic compressed sizes from built binaries when present, and prunes unselected optional binaries/scripts/configs/`inittab` lines while stamping `/etc/w1700k/packages.json` and refusing to remove core OS, Dropbear SSH, `authorized_keys`, `network.conf`, `w1700k-netd`, or `system-update` files.
-
-```sh
-# Inspect catalog, profiles, and projected SquashFS budget (including dynamic binary sizes):
-uv run build.py --list-packages
-uv run tools/sandbox_deploy.py packages list --include-planned
-uv run tools/sandbox_deploy.py packages budget --profile counter-uas
-
-# Selective Buildroot / build.py build (all existing flags unchanged):
-uv run build.py --profile counter-uas sdr rootfs images
-uv run build.py --packages sniffer,sigwatch,gps --exclude-packages radar sdr rootfs images
-
-# Selective sandbox build & SquashFS repack (all 4 pre-flash safety gates remain enforced):
-uv run tools/sandbox_deploy.py build --profile ism-esb
-uv run tools/sandbox_deploy.py pack --profile ism-esb --prune-unselected
 ```

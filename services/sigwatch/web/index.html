@@ -475,7 +475,7 @@ const HUB_URL = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? locat
 $('hub-link').href = HUB_URL;
 
 function esc(s) {
-  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function rssiPct(r) {
@@ -573,7 +573,7 @@ async function refreshSightings() {
   });
   $('scope-count').textContent = rows.length + ' shown';
   $('tbody-sightings').innerHTML = rows.slice(0, 250).map(s => {
-    const tierCls = s.category === 'AMBIENT' ? 'tag-AMBIENT' : ('tag-' + s.tier);
+    const tierCls = s.category === 'AMBIENT' ? 'tag-AMBIENT' : ('tag-' + esc(s.tier));
     let ridHtml = '';
     if (s.rid) {
       const parts = ['RID (' + s.rid.transport + ')'];
@@ -1577,7 +1577,7 @@ function buildWigleRows() {
     seen.set(key, {
       mac: ap.bssid || '', ssid: ap.ssid || '', security: ap.security || 'OPEN',
       firstSeen: nowIso, channel: ap.channel || 0,
-      rssi: (ap.rssi_max != null && ap.rssi_max > -128) ? ap.rssi_max : ((ap.rssi_last != null && ap.rssi_last > -128) ? ap.rssi_last : -100),
+      rssi: (ap.rssi_max != null && ap.rssi_max > -128) ? ap.rssi_max : ((ap.rssi != null && ap.rssi > -128) ? ap.rssi : ((ap.rssi_last != null && ap.rssi_last > -128) ? ap.rssi_last : -100)),
       lat, lon, alt, accuracy: 0, type: 'WIFI'
     });
   });

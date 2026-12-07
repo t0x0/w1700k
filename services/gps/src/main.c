@@ -309,8 +309,13 @@ static void write_file_atomic(const char *path, const char *content)
 
 	if (!f)
 		return;
-	fwrite(content, 1, strlen(content), f);
-	fclose(f);
+	size_t len = strlen(content);
+	int ok = (fwrite(content, 1, len, f) == len);
+
+	if (fclose(f) != 0 || !ok) {
+		unlink(tmp);
+		return;
+	}
 	rename(tmp, path);
 }
 
@@ -335,6 +340,7 @@ struct http_client {
 	size_t resp_sent;
 	int owns_resp;
 	uint64_t last_ms;
+	uint64_t stall_since_ms;
 };
 
 struct gpsd_app {
@@ -365,11 +371,14 @@ struct gpsd_app {
 	struct http_client http[MAX_HTTP_CLIENTS];
 	int raw_fds[MAX_TCP_CLIENTS];
 	int nmea_fds[MAX_TCP_CLIENTS];
+	uint64_t raw_stall_ms[MAX_TCP_CLIENTS];
+	uint64_t nmea_stall_ms[MAX_TCP_CLIENTS];
 
 	struct pair_cmd pq[PAIR_Q_MAX];
 	int pq_head;
 	int pq_count;
 	uint64_t pq_hold_until_ms;
+	uint64_t last_orphan_jam_ms;
 
 	struct gnss_state st;
 	char *json_buf;
@@ -410,31 +419,62 @@ static void pair_queue_pop(struct gpsd_app *app)
 	app->pq_count--;
 }
 
+static int pair_queue_has_cmd(const struct gpsd_app *app, int cmd_id)
+{
+	for (int i = 0; i < app->pq_count; i++) {
+		int idx = (app->pq_head + i) % PAIR_Q_MAX;
+
+		if (app->pq[idx].cmd_id == cmd_id)
+			return 1;
+	}
+	return 0;
+}
+
 static void pair_queue_tick(struct gpsd_app *app, uint64_t now);
 static void schedule_next_jam_band(struct gpsd_app *app, uint64_t now);
+static void pair_queue_exit_jam_scan(struct gpsd_app *app, uint64_t now);
 
 static void pair_queue_on_ack(void *ctx, int cmd_id, int result)
 {
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
+	uint64_t now = now_ms();
 
+	if (cmd_id == 4 && (result == 0 || result == 1)) {
+		app->st.jam_in_scan_mode = 0;
+		app->st.jam_want_scan = 0;
+		app->st.jam_scanning = 0;
+		app->st.jam_got_hdr = 0;
+	}
 	if (result == 1 && cmd_id != 4)
 		return; /* 1 = command processing; wait for final 0/err (except PAIR004 hot start) */
 	if (cmd_id == 392 && result != 0) {
 		app->st.jam_scanning = 0;
+		app->st.jam_want_scan = 0;
 		app->st.jam_got_hdr = 0;
 		app->st.jam_err = 1;
-		schedule_next_jam_band(app, now_ms());
+		app->st.dirty = 1;
+		if (app->pq_count > 0 && app->pq[app->pq_head].cmd_id == 392)
+			pair_queue_pop(app);
+		if (app->st.jam_continuous)
+			schedule_next_jam_band(app, now);
+		else if (app->st.jam_in_scan_mode)
+			pair_queue_exit_jam_scan(app, now);
+		return;
 	}
 	if (app->pq_count > 0 && app->pq[app->pq_head].cmd_id == cmd_id) {
 		pair_queue_pop(app);
 		if (cmd_id == 4) {
 			/* Allow ~900 ms for AG3352 hot-start before re-applying mode & AGC */
-			app->pq_hold_until_ms = now_ms() + 900;
+			app->pq_hold_until_ms = now + 900;
 			return;
 		}
 		/* Immediately dispatch next command while the AG3352 UART is awake! */
 		if (app->pq_count > 0)
-			pair_queue_tick(app, now_ms());
+			pair_queue_tick(app, now);
+	} else if (cmd_id == 4 && result == 0 && app->pq_hold_until_ms > 0) {
+		/* Follow-up PAIR001,004,0 after PAIR001,004,1: ensure full 900 ms quiet window */
+		if (app->pq_hold_until_ms < now + 900)
+			app->pq_hold_until_ms = now + 900;
 	}
 }
 
@@ -505,30 +545,68 @@ static void pair_queue_append_mode(struct gpsd_app *app, enum gps_op_mode mode, 
 
 static void pair_queue_apply_mode(struct gpsd_app *app, enum gps_op_mode mode, int rate_ms)
 {
+	uint64_t now = now_ms();
+	int had_pair004 = pair_queue_has_cmd(app, 4);
+	int need_exit_scan = app->st.jam_scanning || app->st.jam_continuous ||
+			     app->st.jam_in_scan_mode || app->st.jam_want_scan;
+	uint64_t keep_hold = (app->pq_hold_until_ms > now) ? app->pq_hold_until_ms : 0;
+
+	if (need_exit_scan) {
+		app->st.jam_continuous = 0;
+		app->st.jam_next_ms = 0;
+		app->st.jam_scanning = 0;
+		app->st.jam_want_scan = 0;
+		app->st.jam_got_hdr = 0;
+		app->st.jam_in_scan_mode = 1;
+	}
 	app->st.mode = mode;
 	app->st.rate_ms = rate_ms;
-	/* Clear pending queue so operator switches take immediate effect */
+	/* Clear pending queue so operator switches take immediate effect, while
+	 * preserving any queued $PAIR004 scan-exit and active hot-start settle hold. */
 	app->pq_head = 0;
 	app->pq_count = 0;
-	app->pq_hold_until_ms = 0;
+	app->pq_hold_until_ms = keep_hold;
+	if (need_exit_scan || had_pair004)
+		pair_queue_push(app, 4, "PAIR004");
 	pair_queue_append_mode(app, mode, rate_ms);
 }
 
-/* Exit $PAIR392 scan cleanly via hot-start ($PAIR004) and restore active mode + 1 Hz AGC */
+/* Exit $PAIR392 scan cleanly via hot-start ($PAIR004) and restore active mode + 1 Hz AGC.
+ * Keeps jam_in_scan_mode = 1 until $PAIR004 is actually ACKed by AG3352Q. */
 static void pair_queue_exit_jam_scan(struct gpsd_app *app, uint64_t now)
 {
-	app->st.jam_in_scan_mode = 0;
+	uint64_t keep_hold = (app->pq_hold_until_ms > now) ? app->pq_hold_until_ms : 0;
+
+	app->st.jam_scanning = 0;
+	app->st.jam_want_scan = 0;
 	app->st.jam_got_hdr = 0;
+	app->st.jam_in_scan_mode = 1;
 	app->pq_head = 0;
 	app->pq_count = 0;
-	app->pq_hold_until_ms = 0;
+	app->pq_hold_until_ms = keep_hold;
 	pair_queue_push(app, 4, "PAIR004");
 	pair_queue_append_mode(app, app->st.mode, app->st.rate_ms);
 	pair_queue_tick(app, now);
 }
 
+static void on_unexpected_jam(void *ctx)
+{
+	struct gpsd_app *app = (struct gpsd_app *)ctx;
+	uint64_t now = now_ms();
+
+	if (app->st.jam_want_scan || app->st.jam_in_scan_mode ||
+	    pair_queue_has_cmd(app, 4) || app->pq_hold_until_ms > now)
+		return;
+	if (app->last_orphan_jam_ms != 0 && now < app->last_orphan_jam_ms + 10000ULL)
+		return;
+	app->last_orphan_jam_ms = now;
+	pair_queue_exit_jam_scan(app, now);
+}
+
 static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
 {
+	uint64_t keep_hold = (app->pq_hold_until_ms > now) ? app->pq_hold_until_ms : 0;
+
 	if (band < 0 || band >= GPSD_WF_BANDS)
 		band = 0;
 	memset(app->st.jam_bins, 0, sizeof(app->st.jam_bins));
@@ -544,6 +622,7 @@ static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
 	app->st.jam_peak_mhz = 0.0;
 	app->st.jam_peak_db = 0.0;
 	app->st.jam_scanning = 1;
+	app->st.jam_want_scan = 1;
 	app->st.jam_got_hdr = 0;
 	app->st.jam_in_scan_mode = 1;
 	app->st.jam_err = 0;
@@ -555,7 +634,7 @@ static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
 
 	app->pq_head = 0;
 	app->pq_count = 0;
-	app->pq_hold_until_ms = 0;
+	app->pq_hold_until_ms = keep_hold;
 	snprintf(jcmd, sizeof(jcmd), "PAIR392,%d,1,0,2", band);
 	pair_queue_push(app, 392, jcmd);
 	pair_queue_tick(app, now);
@@ -624,6 +703,11 @@ static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 		return;
 	app->pq_hold_until_ms = 0;
 	struct pair_cmd *c = &app->pq[app->pq_head];
+	if (c->cmd_id == 392 && app->st.jam_got_hdr) {
+		/* $PAIRJAM,1 already arrived even if $PAIR001,392,0 ACK was dropped */
+		pair_queue_pop(app);
+		return;
+	}
 	int max_tries = (c->cmd_id == 392 || c->cmd_id == 4) ? 50 : 25;
 	uint64_t max_ms = (c->cmd_id == 392 || c->cmd_id == 4) ? 9500ULL : 5000ULL;
 
@@ -634,11 +718,14 @@ static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 		pair_queue_pop(app);
 		if (exhausted_id == 392 && app->st.jam_scanning && !app->st.jam_got_hdr) {
 			app->st.jam_scanning = 0;
+			app->st.jam_want_scan = 0;
 			app->st.jam_got_hdr = 0;
 			app->st.jam_err = 1;
 			app->st.dirty = 1;
 			if (app->st.jam_continuous)
 				schedule_next_jam_band(app, now);
+			else if (app->st.jam_in_scan_mode)
+				pair_queue_exit_jam_scan(app, now);
 		}
 		return;
 	}
@@ -760,17 +847,29 @@ static int tcp_listen(const char *ip, int port, int *bound_port)
 	return fd;
 }
 
-static void broadcast_fds(int *fds, int max_n, const void *buf, size_t len)
+static void broadcast_fds(int *fds, uint64_t *stall_ms, int max_n, const void *buf, size_t len)
 {
+	uint64_t now = now_ms();
+
 	for (int i = 0; i < max_n; i++) {
 		if (fds[i] < 0)
 			continue;
 		ssize_t n = send(fds[i], buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
-		if ((n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-		    (n >= 0 && (size_t)n != len)) {
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!stall_ms[i])
+				stall_ms[i] = now;
+			else if (now - stall_ms[i] > 15000u) {
+				close(fds[i]);
+				fds[i] = -1;
+				stall_ms[i] = 0;
+			}
+		} else if ((n < 0 && errno != EINTR) || (n >= 0 && (size_t)n != len)) {
 			close(fds[i]);
 			fds[i] = -1;
+			stall_ms[i] = 0;
+		} else if (n > 0) {
+			stall_ms[i] = 0;
 		}
 	}
 }
@@ -785,7 +884,7 @@ static void on_clean_nmea(void *ctx, const char *line, size_t len)
 	memcpy(buf, line, len);
 	buf[len] = '\r';
 	buf[len + 1] = '\n';
-	broadcast_fds(app->nmea_fds, MAX_TCP_CLIENTS, buf, len + 2);
+	broadcast_fds(app->nmea_fds, app->nmea_stall_ms, MAX_TCP_CLIENTS, buf, len + 2);
 }
 
 static void close_http_client(struct http_client *c);
@@ -793,6 +892,7 @@ static void close_http_client(struct http_client *c);
 static void on_rtcm_frame(void *ctx, const uint8_t *frame, size_t len)
 {
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
+	uint64_t now = now_ms();
 
 	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
 		struct http_client *c = &app->http[i];
@@ -801,9 +901,16 @@ static void on_rtcm_frame(void *ctx, const uint8_t *frame, size_t len)
 			continue;
 		ssize_t w = send(c->fd, frame, len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
-		if ((w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-		    (w >= 0 && (size_t)w != len))
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!c->stall_since_ms)
+				c->stall_since_ms = now;
+			else if (now - c->stall_since_ms > 15000u)
+				close_http_client(c);
+		} else if ((w < 0 && errno != EINTR) || (w >= 0 && (size_t)w != len)) {
 			close_http_client(c);
+		} else if (w > 0) {
+			c->stall_since_ms = 0;
+		}
 	}
 }
 
@@ -866,12 +973,21 @@ static size_t build_waterfall_json(const struct gpsd_app *app, int band_filter, 
 			  (double)ring->last_peak_db, (double)ring->last_peak_mhz);
 		int start = (ring->head - cnt + GPSD_WF_DEPTH) % GPSD_WF_DEPTH;
 
+		/* Always keep room for sweep JSON + closing brackets so output is never truncated */
 		for (int i = 0; i < cnt; i++) {
 			int idx = (start + i) % GPSD_WF_DEPTH;
+			size_t mark = sb.len;
 
+			if (sb.len + 2048 >= sb.cap)
+				break;
 			if (i > 0)
 				sb_puts(&sb, ",");
 			sb_wf_sweep_json(&sb, b, &ring->rows[idx]);
+			if (sb.len + 64 >= sb.cap) {
+				sb.len = mark;
+				sb.buf[sb.len] = '\0';
+				break;
+			}
 		}
 		sb_puts(&sb, "]}");
 	}
@@ -1347,7 +1463,7 @@ static void write_hub_status_file(struct gpsd_app *app, uint64_t now)
 		sats_view++;
 		if (st->sats[i].snr > max_snr) max_snr = st->sats[i].snr;
 	}
-	char buf[768];
+	char buf[1536];
 	struct sb sb;
 
 	sb_init(&sb, buf, sizeof(buf));
@@ -1499,7 +1615,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				l = GPSD_WF_DEPTH;
 			limit = (int)l;
 		}
-		size_t wf_cap = 262144;
+		size_t wf_cap = 524288;
 		char *wf_buf = malloc(wf_cap);
 
 		if (!wf_buf) {
@@ -1516,12 +1632,19 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 		long secs = 0;
 		const char *sp = strstr(qs, "seconds=");
 
-		if (sp)
-			secs = strtol(sp + 8, NULL, 10);
-		if (secs < 0)
-			secs = 0;
-		if (secs > 86400)
-			secs = 86400;
+		if (sp) {
+			char *end = NULL;
+
+			errno = 0;
+			secs = strtol(sp + 8, &end, 10);
+			if (end == sp + 8 || (*end != '\0' && *end != '&') ||
+			    errno == ERANGE || secs < 0 || secs > 86400) {
+				const char *err = "{\"ok\":false,\"error\":\"seconds must be an integer in 0..86400\"}\n";
+
+				set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+				return;
+			}
+		}
 		const char *hdr =
 			"HTTP/1.1 200 OK\r\n"
 			"Content-Type: application/octet-stream\r\n"
@@ -1638,15 +1761,23 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				return;
 			}
 			if (!strcmp(action, "jam_scan")) {
+	int had_band = (strstr(body, "\"band\"") != NULL);
 				int band = 0;
 
-				json_get_int(body, "band", &band);
+				if (had_band && !json_get_int(body, "band", &band)) {
+					const char *err = "{\"ok\":false,\"error\":\"band must be integer 0 (GPS L1), 1 (GLO G1), or 2 (BDS B1I)\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
 				if (band < 0 || band > 2) {
 					const char *err = "{\"ok\":false,\"error\":\"band must be 0 (GPS L1), 1 (GLO G1), or 2 (BDS B1I)\"}\n";
 
 					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
 					return;
 				}
+				app->st.jam_continuous = 0;
+				app->st.jam_next_ms = 0;
 				start_jam_scan_band(app, band, now);
 				char out[128];
 
@@ -1730,6 +1861,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				} else if (!app->st.jam_continuous) {
 					app->st.jam_next_ms = 0;
 					app->st.jam_scanning = 0;
+					app->st.jam_want_scan = 0;
 					app->st.jam_got_hdr = 0;
 					if (app->st.jam_in_scan_mode)
 						pair_queue_exit_jam_scan(app, now);
@@ -1829,9 +1961,16 @@ static void push_sse_all(struct gpsd_app *app, uint64_t now)
 			continue;
 		ssize_t w = send(c->fd, frame, flen, MSG_NOSIGNAL | MSG_DONTWAIT);
 
-		if ((w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-		    (w >= 0 && (size_t)w != flen))
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!c->stall_since_ms)
+				c->stall_since_ms = now;
+			else if (now - c->stall_since_ms > 15000u)
+				close_http_client(c);
+		} else if ((w < 0 && errno != EINTR) || (w >= 0 && (size_t)w != flen)) {
 			close_http_client(c);
+		} else if (w > 0) {
+			c->stall_since_ms = 0;
+		}
 	}
 	free(frame);
 }
@@ -1871,6 +2010,7 @@ int main(int argc, char **argv)
 	app->st.on_rtcm = on_rtcm_frame;
 	app->st.on_jam_done = on_jam_done;
 	app->st.on_wf_sweep = on_wf_sweep;
+	app->st.on_unexpected_jam = on_unexpected_jam;
 	app->st.cb_ctx = app;
 
 	for (int i = 1; i < argc; i++) {
@@ -2033,7 +2173,7 @@ int main(int argc, char **argv)
 
 						app->uart_rx_bytes += (uint64_t)n;
 						app->uart_last_rx_ms = now;
-						broadcast_fds(app->raw_fds, MAX_TCP_CLIENTS, buf, (size_t)n);
+						broadcast_fds(app->raw_fds, app->raw_stall_ms, MAX_TCP_CLIENTS, buf, (size_t)n);
 						gnss_feed(&app->st, buf, (size_t)n, now);
 						if (fresh_burst &&
 						    (app->uart_last_kick_ms == 0 || now >= app->uart_last_kick_ms + 60))
@@ -2065,6 +2205,7 @@ int main(int argc, char **argv)
 				} else if (tag == -3 || tag == -4) {
 					int lfd = (tag == -3) ? app->raw_listen_fd : app->nmea_listen_fd;
 					int *arr = (tag == -3) ? app->raw_fds : app->nmea_fds;
+					uint64_t *stalls = (tag == -3) ? app->raw_stall_ms : app->nmea_stall_ms;
 					int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 
 					if (cfd >= 0) {
@@ -2075,6 +2216,7 @@ int main(int argc, char **argv)
 						for (int i = 0; i < MAX_TCP_CLIENTS; i++) {
 							if (arr[i] < 0) {
 								arr[i] = cfd;
+								stalls[i] = 0;
 								placed = 1;
 								break;
 							}
@@ -2085,7 +2227,8 @@ int main(int argc, char **argv)
 				} else if (tag >= 0) {
 					struct http_client *c = &app->http[tag];
 
-					if (pfds[k].revents & (POLLERR | POLLHUP)) {
+					if ((pfds[k].revents & POLLERR) ||
+					    ((pfds[k].revents & POLLHUP) && !(pfds[k].revents & POLLIN))) {
 						close_http_client(c);
 						continue;
 					}
@@ -2111,15 +2254,44 @@ int main(int argc, char **argv)
 						const char *hdr_end = strstr(c->req, "\r\n\r\n");
 
 						if (hdr_end) {
+							size_t hdr_len = (size_t)(hdr_end + 4 - c->req);
 							size_t cl = 0;
+							int bad_cl = 0;
 							const char *clp = strcasestr(c->req, "\r\nContent-Length:");
 
-							if (clp && clp < hdr_end)
-								cl = (size_t)strtoul(clp + 17, NULL, 10);
-							size_t have_body = c->req_len - (size_t)(hdr_end + 4 - c->req);
+							if (clp && clp < hdr_end) {
+								const char *v = clp + 17;
 
-							if (have_body >= cl || c->req_len + 1 >= sizeof(c->req))
+								while (*v == ' ' || *v == '\t')
+									v++;
+								if (!isdigit((unsigned char)*v)) {
+									bad_cl = 1;
+								} else {
+									char *end = NULL;
+
+									errno = 0;
+									unsigned long ul = strtoul(v, &end, 10);
+									if (end == v || errno == ERANGE)
+										bad_cl = 1;
+									else
+										cl = (size_t)ul;
+								}
+							}
+							size_t have_body = c->req_len - hdr_len;
+
+							if (bad_cl) {
+								set_http_resp(c, 400, "Bad Request", "application/json",
+									      "{\"ok\":false,\"error\":\"invalid Content-Length\"}\n", 47);
+							} else if (cl > sizeof(c->req) - 1 - hdr_len) {
+								set_http_resp(c, 413, "Payload Too Large", "application/json",
+									      "{\"ok\":false,\"error\":\"request too large\"}\n", 42);
+							} else if (have_body >= cl) {
+								c->req[hdr_len + cl] = '\0';
 								handle_http_request(app, c, now);
+							}
+						} else if (c->req_len + 1 >= sizeof(c->req)) {
+							set_http_resp(c, 413, "Payload Too Large", "application/json",
+								      "{\"ok\":false,\"error\":\"headers too large\"}\n", 42);
 						}
 					}
 					if ((pfds[k].revents & POLLOUT) && c->resp_sent < c->resp_len) {
@@ -2157,6 +2329,7 @@ int main(int argc, char **argv)
 		if (app->st.jam_scanning && app->st.jam_req_ms > 0 && now > app->st.jam_req_ms + 25000) {
 			int had_sweeps = app->st.jam_sweeps_done > 0;
 			app->st.jam_scanning = 0;
+			app->st.jam_want_scan = 0;
 			app->st.jam_got_hdr = 0;
 			app->st.jam_err = !had_sweeps;
 			if (had_sweeps)

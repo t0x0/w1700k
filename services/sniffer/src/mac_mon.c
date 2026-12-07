@@ -217,10 +217,16 @@ static int retune_band(struct mac_mon *m, uint32_t band, const struct lo_step *s
 	rc = radio_rf(&m->io, MT7996_PROBE_CTL_RF_TUNE, band, (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &err);
 	if (m->rf_lock)
 		pthread_mutex_unlock(m->rf_lock);
-	/* Always clear pause even if RF TUNE returned RF_UNLOCKED so band stays active. */
+	/* On RF TUNE failure, only clear pause so the WM keeps tagging frames with its previous LO/mask. */
+	if (rc < 0) {
+		uint32_t resume_v[1] = { 0u };
+
+		(void)ctl_write(&m->io, a1, resume_v, 1);
+		return -1;
+	}
 	if (ctl_write(&m->io, a3, v3, 3))
 		return -1;
-	return rc < 0 ? -1 : 0;
+	return 0;
 }
 
 static void drain_span(struct mac_mon *m, uint32_t *rd_idx, uint32_t end_idx, uint64_t *n5, uint64_t *n6)

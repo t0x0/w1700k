@@ -46,11 +46,13 @@ struct http_client {
 	size_t out_sent;
 	char *sse_buf;
 	size_t sse_len;
+	int sse_partial;
 	uint8_t *audio_ring;
 	size_t audio_head;
 	size_t audio_tail;
 	size_t audio_len;
 	uint64_t last_tx_ms;
+	uint64_t last_act_ms;
 };
 
 struct spec_http {
@@ -137,12 +139,10 @@ struct spec_http *spec_http_new(const char *listen_ip, int port,
 	s->json_buf = malloc(HTTP_JSON_BUF_CAP);
 	if (!s->frame_buf || !s->frame_buf_b64 || !s->json_buf)
 		goto fail;
-	if (pipe(s->wake_pipe) == 0) {
-		set_nonblock(s->wake_pipe[0]);
-		set_nonblock(s->wake_pipe[1]);
-	}
+	if (pipe2(s->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0)
+		s->wake_pipe[0] = s->wake_pipe[1] = -1;
 
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
 	if (fd < 0)
 		goto fail;
@@ -286,9 +286,13 @@ static void sse_append_locked(struct http_client *c, const char *data, size_t le
 {
 	if (!c->sse_buf || !len)
 		return;
-	/* If client is backed up, drop queued old frames so waterfall stays live. */
-	if (c->sse_len + len > HTTP_SSE_BUF_CAP)
+	/* If client is backed up, drop queued unsent frames ONLY when no partial frame is
+	 * already on the wire; otherwise drop the incoming frame to preserve SSE framing. */
+	if (c->sse_len + len > HTTP_SSE_BUF_CAP) {
+		if (c->sse_partial)
+			return;
 		c->sse_len = 0;
+	}
 	if (len <= HTTP_SSE_BUF_CAP) {
 		memcpy(c->sse_buf + c->sse_len, data, len);
 		c->sse_len += len;
@@ -630,8 +634,10 @@ static void handle_request(struct spec_http *s, int idx)
 		}
 		c->sse_buf = sse_buf;
 		c->sse_len = 0;
+		c->sse_partial = 0;
 		c->use_b64 = strstr(query, "fmt=b64") != NULL;
 		c->last_tx_ms = mono_ms();
+		c->last_act_ms = c->last_tx_ms;
 		sse_append_locked(c, sse_hdr, sizeof(sse_hdr) - 1, c->last_tx_ms);
 		c->is_sse = 1;
 		__atomic_add_fetch(&s->sse_count, 1, __ATOMIC_RELEASE);
@@ -643,6 +649,8 @@ static void handle_request(struct spec_http *s, int idx)
 
 		body = body ? body + 4 : "";
 		char resp[1024];
+
+		resp[0] = '\0';
 		int rc = s->on_control ? s->on_control(s->cb_ctx, body, resp, sizeof(resp)) : -1;
 
 		if (rc == 0)
@@ -697,6 +705,14 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 
 		if (c->fd < 0)
 			continue;
+		if (!c->is_sse && !c->is_audio && c->last_act_ms && now - c->last_act_ms > 10000u) {
+			close_client_locked(s, i);
+			continue;
+		}
+		if (c->is_sse && c->sse_len > 0 && c->last_act_ms && now - c->last_act_ms > 15000u) {
+			close_client_locked(s, i);
+			continue;
+		}
 		if (c->is_sse && c->sse_len == 0 && now - c->last_tx_ms >= HTTP_PING_MS)
 			sse_append_locked(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
@@ -731,7 +747,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 		}
 		if (idx == -1) {
 			for (;;) {
-				int cfd = accept(s->listen_fd, NULL, NULL);
+				int cfd = accept4(s->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 
 				if (cfd < 0)
 					break;
@@ -750,9 +766,9 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				int one = 1;
 
 				setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-				set_nonblock(cfd);
 				memset(&s->cli[slot], 0, sizeof(s->cli[slot]));
 				s->cli[slot].fd = cfd;
+				s->cli[slot].last_act_ms = mono_ms();
 			}
 			continue;
 		}
@@ -760,7 +776,11 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 
 		if (c->fd < 0)
 			continue;
-		if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+		if (pfds[k].revents & (POLLERR | POLLNVAL)) {
+			close_client_locked(s, idx);
+			continue;
+		}
+		if ((pfds[k].revents & POLLHUP) && !(pfds[k].revents & (POLLIN | POLLOUT))) {
 			close_client_locked(s, idx);
 			continue;
 		}
@@ -769,7 +789,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				char sink[64];
 				ssize_t n = recv(c->fd, sink, sizeof(sink), 0);
 
-				if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+				if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 					close_client_locked(s, idx);
 					continue;
 				}
@@ -777,10 +797,11 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				ssize_t n = recv(c->fd, c->req + c->req_len, sizeof(c->req) - 1 - c->req_len, 0);
 
 				if (n <= 0) {
-					if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+					if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
 						close_client_locked(s, idx);
 					continue;
 				}
+				c->last_act_ms = mono_ms();
 				c->req_len += (size_t)n;
 				c->req[c->req_len] = '\0';
 				const char *hdr_end = strstr(c->req, "\r\n\r\n");
@@ -811,9 +832,15 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				ssize_t n = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
 				if (n > 0) {
-					if ((size_t)n < c->sse_len)
+					c->last_act_ms = mono_ms();
+					if ((size_t)n < c->sse_len) {
 						memmove(c->sse_buf, c->sse_buf + n, c->sse_len - (size_t)n);
-					c->sse_len -= (size_t)n;
+						c->sse_len -= (size_t)n;
+						c->sse_partial = 1;
+					} else {
+						c->sse_len = 0;
+						c->sse_partial = 0;
+					}
 				} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
 					close_client_locked(s, idx);
 				}

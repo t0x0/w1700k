@@ -243,6 +243,22 @@ class SpectrumDaemonTest(unittest.TestCase):
             _, st = http_json(base + '/api/status')
             self.assertEqual(st['config']['bands_mask'], 1)
 
+            # Wrong-typed fields, integer overflow, and malformed JSON must all return 400
+            for bad_payload in (
+                json.dumps({'bands_mask': 'all'}).encode(),
+                json.dumps({'bands_mask': 4294967297}).encode(),
+                json.dumps({'paused': 'yes'}).encode(),
+                b'{malformed',
+            ):
+                req = urllib.request.Request(
+                    base + '/api/control', data=bad_payload, method='POST',
+                    headers={'Content-Type': 'application/json'},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+
             # Open SSE client, confirm viewer increments, close cleanly, confirm viewers drops to 0
             with urllib.request.urlopen(base + '/events', timeout=3) as resp:
                 deadline = time.monotonic() + 3.0

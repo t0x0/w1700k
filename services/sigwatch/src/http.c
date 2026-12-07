@@ -30,6 +30,7 @@ struct sw_client {
 	int is_sse;
 	uint64_t last_seq;
 	uint64_t last_ms;
+	uint64_t stall_since_ms;
 	char req[REQ_BUF_SZ];
 	size_t req_len;
 	uint8_t *resp_heap;
@@ -62,6 +63,7 @@ static void send_resp(struct sw_client *c, int code, const char *status, const c
 			    "HTTP/1.1 %d %s\r\n"
 			    "Content-Type: %s\r\n"
 			    "Content-Length: %zu\r\n"
+			    "Access-Control-Allow-Origin: *\r\n"
 			    "Cache-Control: no-store\r\n"
 			    "Connection: close\r\n\r\n",
 			    code, status, ctype, blen);
@@ -114,60 +116,16 @@ static void write_status_file(struct sw_engine *e, const struct sw_http_cfg *cfg
 		unlink(tmp);
 }
 
-/* Simple flat JSON field extractor for POST /api/rules & /api/allow */
-static int post_get_str(const char *body, const char *key, char *out, size_t cap)
-{
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(body, pat);
-
-	if (!p)
-		return 0;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	if (*p != '"')
-		return 0;
-	p++;
-	size_t o = 0;
-
-	while (*p && *p != '"' && o + 1 < cap) {
-		if (*p == '\\' && p[1])
-			p++;
-		out[o++] = *p++;
-	}
-	out[o] = '\0';
-	return 1;
-}
-
-static int post_get_int(const char *body, const char *key, int def)
-{
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(body, pat);
-
-	if (!p)
-		return def;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	if (*p != '-' && !isdigit((unsigned char)*p))
-		return def;
-	return atoi(p);
-}
-
 static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const char *body)
 {
 	char action[24] = "add";
 
-	post_get_str(body, "action", action, sizeof(action));
+	sw_json_get_str(body, "action", action, sizeof(action));
 
 	if (!strcmp(action, "del_rule")) {
 		char id[40] = "";
 
-		if (!post_get_str(body, "id", id, sizeof(id)) || sw_engine_del_custom_rule(e, id) != 0) {
+		if (!sw_json_get_str(body, "id", id, sizeof(id)) || sw_engine_del_custom_rule(e, id) != 0) {
 			send_resp(c, 400, "Bad Request", "application/json",
 				  "{\"ok\":false,\"error\":\"rule not found\"}", 37, 1);
 			return;
@@ -178,12 +136,12 @@ static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const ch
 	if (!strcmp(action, "add_allow")) {
 		char val[48] = "", note[48] = "";
 
-		if (!post_get_str(body, "value", val, sizeof(val)) || !val[0]) {
+		if (!sw_json_get_str(body, "value", val, sizeof(val)) || !val[0]) {
 			send_resp(c, 400, "Bad Request", "application/json",
 				  "{\"ok\":false,\"error\":\"missing value\"}", 36, 1);
 			return;
 		}
-		post_get_str(body, "note", note, sizeof(note));
+		sw_json_get_str(body, "note", note, sizeof(note));
 		struct sw_allow_entry a = { 0 };
 		uint8_t mb[6];
 		int mlen = sw_parse_hex_bytes(val, mb, 6);
@@ -206,7 +164,7 @@ static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const ch
 		return;
 	}
 	if (!strcmp(action, "del_allow")) {
-		int idx = post_get_int(body, "idx", -1);
+		int idx = sw_json_get_int(body, "idx", -1);
 
 		if (sw_engine_del_allow(e, idx) != 0) {
 			send_resp(c, 400, "Bad Request", "application/json",
@@ -216,20 +174,26 @@ static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const ch
 		send_resp(c, 200, "OK", "application/json", "{\"ok\":true}", 11, 1);
 		return;
 	}
+	if (strcmp(action, "add") != 0 && strcmp(action, "add_rule") != 0) {
+		send_resp(c, 400, "Bad Request", "application/json",
+			  "{\"ok\":false,\"error\":\"unknown action\"}", 37, 1);
+		return;
+	}
 
-	/* Default: add custom rule */
+	/* Add custom rule */
 	char id[40] = "", name[64] = "", cat[24] = "WATCHLIST", tier[16] = "HIGH";
 	char kind_s[24] = "", val[64] = "";
 
-	if (!post_get_str(body, "kind", kind_s, sizeof(kind_s)) || !post_get_str(body, "value", val, sizeof(val)) || !val[0]) {
+	if (!sw_json_get_str(body, "kind", kind_s, sizeof(kind_s)) ||
+	    !sw_json_get_str(body, "value", val, sizeof(val)) || !val[0]) {
 		send_resp(c, 400, "Bad Request", "application/json",
 			  "{\"ok\":false,\"error\":\"kind and value required\"}", 46, 1);
 		return;
 	}
-	post_get_str(body, "id", id, sizeof(id));
-	post_get_str(body, "name", name, sizeof(name));
-	post_get_str(body, "category", cat, sizeof(cat));
-	post_get_str(body, "tier", tier, sizeof(tier));
+	sw_json_get_str(body, "id", id, sizeof(id));
+	sw_json_get_str(body, "name", name, sizeof(name));
+	sw_json_get_str(body, "category", cat, sizeof(cat));
+	sw_json_get_str(body, "tier", tier, sizeof(tier));
 
 	struct sw_rule r = { 0 };
 
@@ -237,7 +201,7 @@ static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const ch
 	snprintf(r.name, sizeof(r.name), "%s", name[0] ? name : val);
 	r.cat = sw_cat_parse(cat);
 	r.tier = sw_tier_parse(tier);
-	r.weight = post_get_int(body, "weight", 3);
+	r.weight = sw_json_get_int(body, "weight", 3);
 	if (r.weight < 0) r.weight = 0;
 	if (r.weight > 10) r.weight = 10;
 
@@ -260,18 +224,12 @@ static void handle_post_rules(struct sw_engine *e, struct sw_client *c, const ch
 		snprintf(r.text, sizeof(r.text), "%.*s", (int)sizeof(r.text) - 1, val);
 	} else if (!strcmp(kind_s, "ble_uuid16")) {
 		r.kind = SW_MATCH_BLE_UUID16;
-		unsigned long v = strtoul(val, NULL, 16);
-
-		if (v == 0 || v > 0xfffful)
+		if (sw_parse_hex_u16(val, &r.u16) != 0)
 			goto bad_val;
-		r.u16 = (uint16_t)v;
 	} else if (!strcmp(kind_s, "ble_company")) {
 		r.kind = SW_MATCH_BLE_COMPANY;
-		unsigned long v = strtoul(val, NULL, 16);
-
-		if (v == 0 || v > 0xfffful)
+		if (sw_parse_hex_u16(val, &r.u16) != 0)
 			goto bad_val;
-		r.u16 = (uint16_t)v;
 	} else if (!strcmp(kind_s, "ble_uuid128")) {
 		r.kind = SW_MATCH_BLE_UUID128;
 		if (sw_parse_hex_bytes(val, r.bytes, 16) != 16)
@@ -306,6 +264,28 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 	const char *body = strstr(c->req, "\r\n\r\n");
 
 	body = body ? body + 4 : "";
+
+	if (!strcmp(method, "OPTIONS")) {
+		static const char opt_resp[] =
+			"HTTP/1.1 204 No Content\r\n"
+			"Access-Control-Allow-Origin: *\r\n"
+			"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+			"Access-Control-Allow-Headers: Content-Type\r\n"
+			"Content-Length: 0\r\n"
+			"Connection: close\r\n\r\n";
+		uint8_t *buf = malloc(sizeof(opt_resp) - 1);
+
+		if (!buf) {
+			client_close(c);
+			return;
+		}
+		memcpy(buf, opt_resp, sizeof(opt_resp) - 1);
+		c->resp_heap = buf;
+		c->resp_ptr = buf;
+		c->resp_len = sizeof(opt_resp) - 1;
+		c->resp_sent = 0;
+		return;
+	}
 
 	if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/index.html"))) {
 		send_resp(c, 200, "OK", "text/html; charset=utf-8",
@@ -373,14 +353,14 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 	if (!strcmp(method, "POST") && !strcmp(path, "/api/dfs")) {
 		char action[24] = "";
 
-		post_get_str(body, "action", action, sizeof(action));
+		sw_json_get_str(body, "action", action, sizeof(action));
 		if (!strcmp(action, "test_pulse")) {
 			atomic_store(&e->dfs_req_test_pulse, 1);
 			send_resp(c, 200, "OK", "application/json", "{\"ok\":true}", 11, 1);
 			return;
 		}
 		if (!strcmp(action, "tune")) {
-			int freq = post_get_int(body, "freq_mhz", -1);
+			int freq = sw_json_get_int(body, "freq_mhz", -1);
 
 			if (freq != 0 && !(freq >= 5000 && freq <= 6000) && !(freq >= 2400 && freq <= 2484)) {
 				send_resp(c, 400, "Bad Request", "application/json",
@@ -399,7 +379,8 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 			  "{\"ok\":false,\"error\":\"unknown dfs action\"}", 41, 1);
 		return;
 	}
-	if (!strcmp(method, "GET") && !strncmp(path, "/api/sightings", 14)) {
+	if (!strcmp(method, "GET") && !strncmp(path, "/api/sightings", 14) &&
+	    (path[14] == '\0' || path[14] == '?')) {
 		int matches_only = strstr(path, "matches=1") != NULL;
 		struct sw_sb sb;
 
@@ -408,11 +389,17 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
 		return;
 	}
-	if (!strcmp(method, "GET") && !strncmp(path, "/api/alerts", 11)) {
+	if (!strcmp(method, "GET") && !strncmp(path, "/api/alerts", 11) &&
+	    (path[11] == '\0' || path[11] == '?')) {
+		uint64_t since = 0;
+		const char *sp = strstr(path, "since=");
+
+		if (sp)
+			since = strtoull(sp + 6, NULL, 10);
 		struct sw_sb sb;
 
 		sw_sb_init(&sb, work_buf, work_cap);
-		sw_json_alerts(e, &sb, 0);
+		sw_json_alerts(e, &sb, since);
 		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
 		return;
 	}
@@ -437,6 +424,7 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 		static const char sse_hdr[] =
 			"HTTP/1.1 200 OK\r\n"
 			"Content-Type: text/event-stream\r\n"
+			"Access-Control-Allow-Origin: *\r\n"
 			"Cache-Control: no-cache\r\n"
 			"Connection: keep-alive\r\n\r\n";
 
@@ -465,6 +453,8 @@ static void sse_push_updates(struct sw_engine *e, const struct sw_http_cfg *cfg,
 	char listen_s[80];
 	struct sw_sb sb;
 
+	uint64_t now_ms = sw_now_ms();
+
 	if (push_status) {
 		snprintf(listen_s, sizeof(listen_s), "%s:%d", cfg->listen, cfg->port);
 		sw_sb_init(&sb, work_buf, work_cap);
@@ -476,9 +466,16 @@ static void sse_push_updates(struct sw_engine *e, const struct sw_http_cfg *cfg,
 				continue;
 			ssize_t w = send(clients[i].fd, sb.buf, sb.len, MSG_NOSIGNAL);
 
-			if ((w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
-			    (w >= 0 && (size_t)w != sb.len))
+			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				if (!clients[i].stall_since_ms)
+					clients[i].stall_since_ms = now_ms;
+				else if (now_ms - clients[i].stall_since_ms > 15000u)
+					client_close(&clients[i]);
+			} else if (w < 0 || (size_t)w != sb.len) {
 				client_close(&clients[i]);
+			} else {
+				clients[i].stall_since_ms = 0;
+			}
 		}
 	}
 
@@ -498,11 +495,17 @@ static void sse_push_updates(struct sw_engine *e, const struct sw_http_cfg *cfg,
 		sw_sb_puts(&sb, "\n\n");
 		ssize_t w = send(clients[i].fd, sb.buf, sb.len, MSG_NOSIGNAL);
 
-		if ((w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
-		    (w >= 0 && (size_t)w != sb.len))
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!clients[i].stall_since_ms)
+				clients[i].stall_since_ms = now_ms;
+			else if (now_ms - clients[i].stall_since_ms > 15000u)
+				client_close(&clients[i]);
+		} else if (w < 0 || (size_t)w != sb.len) {
 			client_close(&clients[i]);
-		else if (w > 0)
+		} else {
+			clients[i].stall_since_ms = 0;
 			clients[i].last_seq = cur_seq;
+		}
 	}
 }
 
@@ -593,22 +596,33 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 
 				if (c->fd < 0)
 					continue;
-				if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				if (pfds[k].revents & (POLLERR | POLLNVAL)) {
+					client_close(c);
+					continue;
+				}
+				if ((pfds[k].revents & POLLHUP) && !(pfds[k].revents & (POLLIN | POLLOUT))) {
 					client_close(c);
 					continue;
 				}
 				if ((pfds[k].revents & POLLIN) && !c->resp_ptr) {
 					if (c->is_sse) {
 						char tmp[64];
+						ssize_t g = recv(c->fd, tmp, sizeof(tmp), 0);
 
-						if (recv(c->fd, tmp, sizeof(tmp), 0) <= 0)
+						if (g == 0 || (g < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
 							client_close(c);
 						continue;
 					}
 					ssize_t g = recv(c->fd, c->req + c->req_len,
 							 sizeof(c->req) - 1 - c->req_len, 0);
 
-					if (g <= 0) {
+					if (g < 0) {
+						if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+							continue;
+						client_close(c);
+						continue;
+					}
+					if (g == 0) {
 						client_close(c);
 						continue;
 					}
@@ -667,8 +681,10 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 							send_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10, 1);
 							continue;
 						}
-						if (c->req_len >= hdr_sz + clen)
+						if (c->req_len >= hdr_sz + clen) {
+							c->req[hdr_sz + clen] = '\0';
 							handle_request(e, cfg, c, work_buf, RESP_BUF_SZ, sse_cnt);
+						}
 					} else if (c->req_len >= sizeof(c->req) - 1) {
 						send_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10, 1);
 					}

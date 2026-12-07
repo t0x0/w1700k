@@ -274,18 +274,46 @@ static int split_fields(char *buf, char *fields[], int max_f)
 	return n;
 }
 
-static int parse_ddmm(const char *s, const char *hemi, double *out)
+static int parse_finite_double(const char *s, double *out)
+{
+	if (!s || !*s)
+		return 0;
+	char *end = NULL;
+	double v = strtod(s, &end);
+
+	if (end == s || *end != '\0' || !isfinite(v))
+		return 0;
+	*out = v;
+	return 1;
+}
+
+static int parse_ddmm(const char *s, const char *hemi, double *out, double max_deg)
 {
 	if (!s || !*s || !hemi || !*hemi)
 		return 0;
-	double raw = strtod(s, NULL);
+	if (max_deg <= 90.0) {
+		if (*hemi != 'N' && *hemi != 'S')
+			return 0;
+	} else {
+		if (*hemi != 'E' && *hemi != 'W')
+			return 0;
+	}
+	char *end = NULL;
+	double raw = strtod(s, &end);
+
+	if (end == s || *end != '\0' || !isfinite(raw) || raw < 0.0 || raw > max_deg * 100.0)
+		return 0;
 	int deg = (int)(raw / 100.0);
 	double mins = raw - (double)deg * 100.0;
+
+	if (mins < 0.0 || mins >= 60.0)
+		return 0;
 	double v = (double)deg + mins / 60.0;
+
+	if (!isfinite(v) || v > max_deg)
+		return 0;
 	if (*hemi == 'S' || *hemi == 'W')
 		v = -v;
-	if (fabs(v) > 180.0)
-		return 0;
 	*out = v;
 	return 1;
 }
@@ -541,11 +569,12 @@ void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out)
 
 static int talker_to_sysid(const char *t)
 {
-	if (!strcmp(t, "GP")) return 1;
-	if (!strcmp(t, "GL")) return 2;
-	if (!strcmp(t, "GA")) return 3;
-	if (!strcmp(t, "GB") || !strcmp(t, "BD")) return 4;
-	if (!strcmp(t, "GQ")) return 5;
+	if (!t) return 0;
+	if (!strncmp(t, "GP", 2)) return 1;
+	if (!strncmp(t, "GL", 2)) return 2;
+	if (!strncmp(t, "GA", 2)) return 3;
+	if (!strncmp(t, "GB", 2) || !strncmp(t, "BD", 2)) return 4;
+	if (!strncmp(t, "GQ", 2) || !strncmp(t, "QZ", 2)) return 5;
 	return 0;
 }
 
@@ -737,9 +766,32 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			st->agc_hist_count++;
 	} else if (!strcmp(f[0], "PAIRJAM") && nf >= 2) {
 		int kind = atoi(f[1]);
+		if (!st->jam_want_scan) {
+			/* Ignore trailing $PAIRJAM after scan completion/cancel so looping
+			 * AG3352Q output cannot re-arm jam_scanning or wipe jam_bins.
+			 * If we were not in scan mode at all (e.g. post-crash restart), notify
+			 * the daemon so it can recover the receiver via $PAIR004. */
+			if (!st->jam_in_scan_mode && st->on_unexpected_jam &&
+			    (kind == 1 || kind == 2 || kind == 3 || kind == 4))
+				st->on_unexpected_jam(st->cb_ctx);
+			return;
+		}
 		if (kind == 1 && nf >= 8) {
 			/* $PAIRJAM,1,<count>,<start_hz>,<num_sweeps>,<step_hz>,<bw_hz>,<band> */
-			st->jam_start_hz = strtoull(f[3], NULL, 10);
+			uint64_t start_hz = strtoull(f[3], NULL, 10);
+			int rx_band = st->jam_band;
+			if (start_hz > 0) {
+				if (start_hz < 1568000000ULL)
+					rx_band = 2; /* BeiDou B1I */
+				else if (start_hz < 1590000000ULL)
+					rx_band = 0; /* GPS L1 */
+				else
+					rx_band = 1; /* GLONASS G1 */
+				/* Reject stale in-flight $PAIRJAM,1 from a previous band */
+				if (st->jam_in_scan_mode && rx_band != st->jam_band)
+					return;
+			}
+			st->jam_start_hz = start_hz;
 			st->jam_sweeps_total = atoi(f[4]);
 			if (st->jam_sweeps_total < 1)
 				st->jam_sweeps_total = 10;
@@ -747,14 +799,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 				st->jam_sweeps_total = 100;
 			st->jam_step_hz = (uint32_t)strtoul(f[5], NULL, 10);
 			st->jam_bw_hz = (uint32_t)strtoul(f[6], NULL, 10);
-			if (st->jam_start_hz > 0) {
-				if (st->jam_start_hz < 1568000000ULL)
-					st->jam_band = 2; /* BeiDou B1I */
-				else if (st->jam_start_hz < 1590000000ULL)
-					st->jam_band = 0; /* GPS L1 */
-				else
-					st->jam_band = 1; /* GLONASS G1 */
-			}
+			st->jam_band = rx_band;
 			memset(st->jam_bins, 0, sizeof(st->jam_bins));
 			st->jam_bin_count = 0;
 			st->jam_sweeps_done = 0;
@@ -787,6 +832,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 					/* Firmware keeps sweeping past total_sw in mode 2; stop cleanly */
 					st->jam_sweeps_done = total_sw;
 					st->jam_scanning = 0;
+					st->jam_want_scan = 0;
 					st->jam_got_hdr = 0;
 					st->jam_err = 0;
 					st->jam_last_ms = now_ms;
@@ -816,6 +862,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 					recompute_jam_stats(st);
 					if (sweep == total_sw - 1 && chunk == 4) {
 						st->jam_scanning = 0;
+						st->jam_want_scan = 0;
 						st->jam_got_hdr = 0;
 						st->jam_err = 0;
 						gnss_record_waterfall(st, now_ms);
@@ -829,6 +876,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 				return;
 
 			st->jam_scanning = 0;
+			st->jam_want_scan = 0;
 			st->jam_got_hdr = 0;
 			st->jam_err = 0;
 			st->jam_last_ms = now_ms;
@@ -886,15 +934,17 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 	const char *kind = f[0] + 2;
 
 	if (!strcmp(kind, "GGA") && nf >= 12) {
+		double tmp = 0.0;
+
 		st->cnt_gga++;
 		st->fix_quality = *f[6] ? atoi(f[6]) : 0;
 		st->sats_used_gga = *f[7] ? atoi(f[7]) : 0;
-		if (*f[8]) st->hdop = strtod(f[8], NULL);
-		if (*f[9]) { st->alt_msl = strtod(f[9], NULL); st->have_alt = 1; }
-		if (*f[11]) { st->geoid_sep = strtod(f[11], NULL); st->have_geoid = 1; }
+		if (parse_finite_double(f[8], &tmp) && tmp >= 0.0) st->hdop = tmp;
+		if (parse_finite_double(f[9], &tmp)) { st->alt_msl = tmp; st->have_alt = 1; }
+		if (parse_finite_double(f[11], &tmp)) { st->geoid_sep = tmp; st->have_geoid = 1; }
 		double lat = 0, lon = 0;
 		if (st->fix_quality >= 1 && st->fix_quality <= 5 &&
-		    parse_ddmm(f[2], f[3], &lat) && parse_ddmm(f[4], f[5], &lon)) {
+		    parse_ddmm(f[2], f[3], &lat, 90.0) && parse_ddmm(f[4], f[5], &lon, 180.0)) {
 			format_utc_time(f[1], st->utc_time, sizeof(st->utc_time));
 			st->lat = lat;
 			st->lon = lon;
@@ -908,27 +958,38 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 		}
 		st->dirty = 1;
 	} else if (!strcmp(kind, "RMC") && nf >= 10) {
+		double tmp = 0.0;
+
 		st->cnt_rmc++;
 		st->rmc_valid = (f[2][0] == 'A');
 		if (!st->rmc_valid) {
-			clear_fix_telemetry(st);
+			if (st->have_fix && st->fix_quality >= 1 && st->fix_quality <= 5) {
+				/* Marginal indoor lock: GGA already reported a valid fix while RMC
+				 * is still 'V'. Preserve have_fix/position/time/GST/EPE and clear
+				 * only RMC-derived date/clock offset so 1980 epochs never leak. */
+				st->utc_date[0] = '\0';
+				st->have_clock_off = 0;
+				st->clock_off_ms = 0;
+			} else {
+				clear_fix_telemetry(st);
+			}
 		} else {
 			format_utc_time(f[1], st->utc_time, sizeof(st->utc_time));
 			double lat = 0, lon = 0;
-			if (parse_ddmm(f[3], f[4], &lat) && parse_ddmm(f[5], f[6], &lon)) {
+			if (parse_ddmm(f[3], f[4], &lat, 90.0) && parse_ddmm(f[5], f[6], &lon, 180.0)) {
 				st->lat = lat;
 				st->lon = lon;
 				st->have_fix = 1;
 				st->last_fix_ms = now_ms;
 			}
 		}
-		if (*f[7]) {
-			st->speed_knots = strtod(f[7], NULL);
+		if (parse_finite_double(f[7], &tmp) && tmp >= 0.0) {
+			st->speed_knots = tmp;
 			st->speed_kmh = st->speed_knots * 1.852;
 			st->speed_ms = st->speed_knots * 0.514444;
 		}
-		if (*f[8]) {
-			st->course_true = strtod(f[8], NULL);
+		if (parse_finite_double(f[8], &tmp)) {
+			st->course_true = tmp;
 			st->have_course = 1;
 		}
 		if (st->rmc_valid && strlen(f[9]) == 6 &&
@@ -985,13 +1046,15 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 		}
 		st->dirty = 1;
 	} else if (!strcmp(kind, "GSA") && nf >= 18) {
+		double tmp = 0.0;
+
 		st->cnt_gsa++;
 		int dims = *f[2] ? atoi(f[2]) : 1;
 		if (dims >= 1 && dims <= 3)
 			st->fix_dims = dims;
-		if (*f[15]) st->pdop = strtod(f[15], NULL);
-		if (*f[16]) st->hdop = strtod(f[16], NULL);
-		if (*f[17]) st->vdop = strtod(f[17], NULL);
+		if (parse_finite_double(f[15], &tmp) && tmp >= 0.0) st->pdop = tmp;
+		if (parse_finite_double(f[16], &tmp) && tmp >= 0.0) st->hdop = tmp;
+		if (parse_finite_double(f[17], &tmp) && tmp >= 0.0) st->vdop = tmp;
 		int sys_id = (nf >= 19 && *f[18]) ? atoi(f[18]) : talker_to_sysid(talker);
 		if (sys_id >= 0 && sys_id < 8) {
 			st->gsa[sys_id].sys_id = sys_id;
@@ -1105,11 +1168,13 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 		}
 		st->dirty = 1;
 	} else if (!strcmp(kind, "VTG") && nf >= 8) {
+		double tmp = 0.0;
+
 		st->cnt_vtg++;
-		if (*f[1]) { st->course_true = strtod(f[1], NULL); st->have_course = 1; }
-		if (*f[3]) st->course_mag = strtod(f[3], NULL);
-		if (*f[5]) st->speed_knots = strtod(f[5], NULL);
-		if (*f[7]) { st->speed_kmh = strtod(f[7], NULL); st->speed_ms = st->speed_kmh / 3.6; }
+		if (parse_finite_double(f[1], &tmp)) { st->course_true = tmp; st->have_course = 1; }
+		if (parse_finite_double(f[3], &tmp)) st->course_mag = tmp;
+		if (parse_finite_double(f[5], &tmp) && tmp >= 0.0) st->speed_knots = tmp;
+		if (parse_finite_double(f[7], &tmp) && tmp >= 0.0) { st->speed_kmh = tmp; st->speed_ms = st->speed_kmh / 3.6; }
 	} else if (!strcmp(kind, "ZDA") && nf >= 5) {
 		st->cnt_zda++;
 		if (*f[2] && *f[3] && *f[4]) {

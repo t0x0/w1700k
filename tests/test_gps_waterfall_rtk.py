@@ -959,6 +959,232 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
         self.assertFalse(st['gst']['valid'])
         self.assertFalse(st['epe']['valid'])
 
+    def test_scan_exit_mode_switch_preserves_pair004_hold_and_recovers_nack_timeout(self):
+        """Regression tests for #10/#16:
+        1) Stopping scan + immediate mode switch preserves queued $PAIR004 AND 900 ms hold window.
+        2) Mode switch directly during an active scan cancels scan and prepends $PAIR004.
+        3) Single-shot $PAIR392 NACK triggers $PAIR004 scan-exit recovery.
+        4) Trailing $PAIRJAM,1 after scan completion does not re-arm jam_scanning or wipe bins.
+        5) Orphaned $PAIRJAM stream when not in scan mode triggers $PAIR004 recovery.
+        """
+        stop_ev = threading.Event()
+        events = []  # (monotonic_ts, cid, detail)
+        lock = threading.Lock()
+        delay_pair004_ack = threading.Event()
+        nack_392 = threading.Event()
+        drop_392 = threading.Event()
+
+        def responder():
+            buf = ''
+            while not stop_ev.is_set():
+                r, _, _ = select.select([self.master_fd], [], [], 0.02)
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                now_t = time.monotonic()
+                buf += chunk.decode('ascii', errors='ignore')
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    line = line.strip()
+                    if not (line.startswith('$PAIR') and '*' in line):
+                        continue
+                    body = line[1:line.index('*')]
+                    parts = body[4:].split(',')
+                    if not parts[0].isdigit():
+                        continue
+                    cid = int(parts[0])
+                    with lock:
+                        events.append((now_t, cid, body))
+                    if cid == 4 and delay_pair004_ack.is_set():
+                        # Do not ACK PAIR004 yet (simulates mode switch racing before PAIR004 ACK)
+                        continue
+                    if cid == 392 and nack_392.is_set():
+                        os.write(self.master_fd, nmea('PAIR001,392,3'))
+                        continue
+                    if cid == 392 and drop_392.is_set():
+                        # Drop PAIR392 ACK completely to exercise 9.5 s single-shot timeout recovery
+                        continue
+                    os.write(self.master_fd, nmea(f'PAIR001,{cid},0'))
+                    if cid == 392:
+                        os.write(self.master_fd, nmea('PAIRJAM,1,1,1573369900,10,410025,2046000,1'))
+                        bins = ','.join(['400'] * 49)
+                        os.write(self.master_fd, nmea(f'PAIRJAM,2,1,{bins}'))
+
+        t_pty = threading.Thread(target=responder, daemon=True)
+        t_pty.start()
+        time.sleep(0.2)
+        try:
+            # Drain startup init queue
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            # Case 0 (post-crash restart): Orphaned $PAIRJAM stream when NOT in scan mode triggers PAIR004
+            with lock:
+                events.clear()
+            os.write(self.master_fd, nmea('PAIRJAM,1,1,1573369900,10,410025,2046000,1'))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with lock:
+                    cids = [c for _, c, _ in events]
+                if 4 in cids:
+                    break
+                time.sleep(0.05)
+            with lock:
+                cids = [c for _, c, _ in events]
+            self.assertIn(4, cids, f'orphaned PAIRJAM stream must trigger PAIR004 recovery: {events}')
+            _, sraw = self.http_req('GET', '/api/status')
+            self.assertFalse(json.loads(sraw)['rf']['jam']['scanning'], 'orphaned PAIRJAM,1 must not arm jam_scanning')
+
+            # Drain queue after orphan recovery before Case 1
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            # Case 1: Start continuous scan, hold PAIR004 ACK, stop continuous, then IMMEDIATELY switch mode
+            with lock:
+                events.clear()
+            delay_pair004_ack.set()
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'jam_continuous': True, 'jam_bands': [0], 'jam_dwell_ms': 300}))
+            self.assertEqual(code, 200)
+            time.sleep(0.25)
+
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'jam_continuous': False}))
+            self.assertEqual(code, 200)
+            # Mode switch arrives BEFORE PAIR004 is ACKed -> must NOT clobber PAIR004!
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'mode': 'standard', 'rate_ms': 1000}))
+            self.assertEqual(code, 200)
+            time.sleep(0.15)
+
+            # Now allow PAIR004 to be ACKed and verify mode commands wait for 900 ms hold window
+            with lock:
+                events.clear()
+            delay_pair004_ack.clear()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with lock:
+                    cids = [c for _, c, _ in events]
+                if 4 in cids and 410 in cids:
+                    break
+                time.sleep(0.05)
+
+            with lock:
+                p4_ts = [ts for ts, c, _ in events if c == 4]
+                p410_ts = [ts for ts, c, _ in events if c == 410]
+            self.assertTrue(p4_ts, f'PAIR004 was clobbered by immediate mode switch! events={events}')
+            self.assertTrue(p410_ts, f'standard mode PAIR410 never followed PAIR004! events={events}')
+            self.assertGreaterEqual(p410_ts[0] - p4_ts[0], 0.75, 'mode commands did not respect 900 ms PAIR004 hold')
+
+            # Drain queue before Case 2
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            # Case 2: Mode switch DURING an active scan cancels scan & prepends PAIR004
+            with lock:
+                events.clear()
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'action': 'jam_scan', 'band': 0}))
+            self.assertEqual(code, 200)
+            time.sleep(0.2)
+            # Switch directly to waas without calling jam_continuous:false first
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'mode': 'waas', 'rate_ms': 1000}))
+            self.assertEqual(code, 200)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with lock:
+                    cids = [c for _, c, _ in events]
+                if 4 in cids and 410 in cids:
+                    break
+                time.sleep(0.05)
+            with lock:
+                cids = [c for _, c, _ in events]
+            self.assertIn(4, cids, f'mode switch during active scan must send PAIR004: {events}')
+            self.assertLess(cids.index(4), cids.index(410), 'PAIR004 must precede mode commands')
+
+            # Case 2b: Trailing $PAIRJAM,1 right after scan cancel must NOT re-arm jam_scanning
+            os.write(self.master_fd, nmea('PAIRJAM,1,1,1573369900,10,410025,2046000,1'))
+            time.sleep(0.15)
+            _, sraw = self.http_req('GET', '/api/status')
+            st = json.loads(sraw)
+            self.assertFalse(st['rf']['jam']['scanning'], 'trailing PAIRJAM,1 must not re-arm jam_scanning')
+
+            # Drain queue before Case 3
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            # Case 3: Single-shot $PAIR392 NACK must recover via $PAIR004
+            with lock:
+                events.clear()
+            nack_392.set()
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'action': 'jam_scan', 'band': 0}))
+            self.assertEqual(code, 200)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with lock:
+                    cids = [c for _, c, _ in events]
+                if 4 in cids:
+                    break
+                time.sleep(0.05)
+            nack_392.clear()
+            with lock:
+                cids = [c for _, c, _ in events]
+            self.assertIn(4, cids, f'single-shot PAIR392 NACK must trigger PAIR004 exit: {events}')
+
+            # Drain queue before Case 4
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            # Case 4: Single-shot $PAIR392 timeout (9.5 s, zero ACK) must trigger $PAIR004 recovery
+            with lock:
+                events.clear()
+            drop_392.set()
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'action': 'jam_scan', 'band': 0}))
+            self.assertEqual(code, 200)
+            deadline = time.monotonic() + 13.5
+            while time.monotonic() < deadline:
+                with lock:
+                    cids = [c for _, c, _ in events]
+                if 4 in cids:
+                    break
+                time.sleep(0.1)
+            drop_392.clear()
+            with lock:
+                cids = [c for _, c, _ in events]
+            self.assertIn(4, cids, f'single-shot PAIR392 timeout must trigger PAIR004 exit: {events}')
+
+            # Case 5: HTTP input hardening (413 oversized body, 400 non-int band & seconds)
+            code, _ = self.http_req('POST', '/api/control', json.dumps({'action': 'jam_scan', 'band': 'bogus'}))
+            self.assertEqual(code, 400)
+            code, _ = self.http_req('GET', '/api/rtcm/download?seconds=abc')
+            self.assertEqual(code, 400)
+            code, _ = self.http_req('POST', '/api/control', 'x' * 5000)
+            self.assertEqual(code, 413)
+        finally:
+            stop_ev.set()
+            t_pty.join(timeout=2.0)
+
 
 class GpsParserAsanUbsanTests(unittest.TestCase):
     def test_c_parser_waterfall_and_rtk_ring_asan_ubsan(self):

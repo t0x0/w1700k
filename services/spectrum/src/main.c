@@ -72,6 +72,8 @@ struct app_state {
 	struct spec_stats stats;
 	struct spec_frame last_frame[SPEC_NUM_BANDS];
 	int have_frame[SPEC_NUM_BANDS];
+	uint64_t next_band_job_seq[SPEC_NUM_BANDS];
+	uint64_t published_band_job_seq[SPEC_NUM_BANDS];
 	uint64_t frame_seq;
 	uint64_t last_emit_ms;
 	char state_str[32];
@@ -387,7 +389,7 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 	return pos + tail;
 }
 
-static void write_status_and_state(struct app_state *app)
+static void write_status_only(struct app_state *app)
 {
 	if (app->o.status_path) {
 		char buf[4096];
@@ -396,6 +398,11 @@ static void write_status_and_state(struct app_state *app)
 		if (n > 0)
 			write_file_atomic(app->o.status_path, buf);
 	}
+}
+
+static void write_status_and_state(struct app_state *app)
+{
+	write_status_only(app);
 	if (app->o.state_path && app->o.state_path[0] && !app->o.demo) {
 		char sbuf[512];
 		uint32_t bands_mask;
@@ -411,208 +418,51 @@ static void write_status_and_state(struct app_state *app)
 	}
 }
 
-/* Simple JSON field extractors (zero dependencies). */
-static int json_get_int(const char *s, const char *key, int *out)
+/* Strict zero-dependency JSON object helpers shared by /api/control, /api/audio, /api/micmon. */
+static int json_object_balanced(const char *p)
 {
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
-
-	if (!p)
+	if (!p || *p != '{')
 		return 0;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	char *end = NULL;
-	long v = strtol(p, &end, 10);
+	char stk[32];
+	int sp = 0, in_str = 0, done = 0;
+	const char *scan = p;
 
-	if (end == p)
-		return 0;
-	*out = (int)v;
-	return 1;
-}
-
-static int json_get_bool(const char *s, const char *key, int *out)
-{
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
-
-	if (!p)
-		return 0;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	if (!strncmp(p, "true", 4)) {
-		*out = 1;
-		return 1;
-	}
-	if (!strncmp(p, "false", 5)) {
-		*out = 0;
-		return 1;
-	}
-	return 0;
-}
-
-static int json_get_str(const char *s, const char *key, char *out, size_t cap)
-{
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
-
-	if (!p)
-		return 0;
-	p += strlen(pat);
-	while (*p && (*p == ' ' || *p == '\t' || *p == ':'))
-		p++;
-	if (*p != '"')
-		return 0;
-	p++;
-	size_t i = 0;
-
-	while (*p && *p != '"' && i + 1 < cap)
-		out[i++] = *p++;
-	out[i] = '\0';
-	return 1;
-}
-
-static int parse_gain_str(const char *s, struct spec_gain *out)
-{
-	if (!strcmp(s, "agc") || !strcmp(s, "auto")) {
-		out->agc = 1;
-		out->lna = 4;
-		out->lpf = 9;
-		return 0;
-	}
-	int lna = -1, lpf = -1, used = 0;
-
-	if (sscanf(s, "%d,%d%n", &lna, &lpf, &used) == 2 && s[used] == '\0' &&
-	    lna >= 0 && lna <= 4 && lpf >= 0 && lpf <= 9) {
-		out->agc = 0;
-		out->lna = lna;
-		out->lpf = lpf;
-		return 0;
-	}
-	return -1;
-}
-
-static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
-{
-	struct app_state *app = ctx;
-	int val;
-	char str[32];
-
-	pthread_mutex_lock(&app->lock);
-	struct spec_config nc = app->cfg;
-	int gain_dirty = 0;
-
-	if (json_get_int(body, "bands_mask", &val)) {
-		if (val < 1 || val > (int)SPEC_BAND_MASK_ALL) {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"bands_mask must be 1..7\"}\n");
-			return -1;
+	while (*scan) {
+		if (done) {
+			if (*scan != ' ' && *scan != '\t' && *scan != '\r' && *scan != '\n')
+				return 0;
+			scan++;
+			continue;
 		}
-		nc.bands_mask = (uint32_t)val;
-	}
-	if (json_get_int(body, "perf", &val)) {
-		if (val < SPEC_PERF_MIN || val > SPEC_PERF_MAX) {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"perf must be 1..7\"}\n");
-			return -1;
+		if (in_str) {
+			if (*scan == '\\' && scan[1])
+				scan += 2;
+			else if (*scan == '"') {
+				in_str = 0;
+				scan++;
+			} else {
+				scan++;
+			}
+			continue;
 		}
-		const struct spec_perf_profile *prof = spec_perf_profile(val);
+		if (*scan == '"') {
+			in_str = 1;
+		} else if (*scan == '{' || *scan == '[') {
+			if (sp >= (int)sizeof(stk))
+				return 0;
+			stk[sp++] = *scan;
+		} else if (*scan == '}' || *scan == ']') {
+			char want = (*scan == '}') ? '{' : '[';
 
-		nc.perf = prof->level;
-		nc.rate_hz = prof->default_rate_hz;
-		nc.avg_blocks = prof->default_avg;
-	}
-	if (json_get_int(body, "rate_hz", &val)) {
-		if (val < 0 || val > 60) {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"rate_hz must be 0 (max) or 1..60\"}\n");
-			return -1;
+			if (sp <= 0 || stk[sp - 1] != want)
+				return 0;
+			sp--;
+			if (sp == 0)
+				done = 1;
 		}
-		nc.rate_hz = val;
+		scan++;
 	}
-	if (json_get_int(body, "avg_blocks", &val)) {
-		if (val != 1 && val != 2 && val != 4) {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"avg_blocks must be 1, 2, or 4\"}\n");
-			return -1;
-		}
-		nc.avg_blocks = val;
-	}
-	if (json_get_bool(body, "paused", &val))
-		nc.paused = val;
-	if (json_get_str(body, "gain", str, sizeof(str))) {
-		struct spec_gain ng;
-
-		if (parse_gain_str(str, &ng) < 0) {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be agc or LNA,LPF (0..4,0..9)\"}\n");
-			return -1;
-		}
-		nc.gain = ng;
-		gain_dirty = 1;
-	}
-	app->cfg = nc;
-	if (gain_dirty)
-		app->gain_dirty = 1;
-	pthread_mutex_unlock(&app->lock);
-
-	const struct spec_perf_profile *prof = spec_perf_profile(nc.perf);
-
-	snprintf(resp, resp_cap,
-		 "{\"ok\":true,\"bands_mask\":%u,\"perf\":%d,\"perf_name\":\"%s\","
-		 "\"fft_n\":%u,\"rate_hz\":%d,\"avg_blocks\":%d,\"paused\":%s}\n",
-		 nc.bands_mask, prof->level, prof->name, prof->fft_n,
-		 nc.rate_hz, nc.avg_blocks, nc.paused ? "true" : "false");
-	return 0;
-}
-
-/* ---- Audio Demodulator API (/api/audio, /api/audio/pcm) & Strict JSON Helpers ---------------- */
-
-static int is_audio_active(const struct app_state *app)
-{
-	if (!app || !app->audio || !app->http)
-		return 0;
-	return atomic_load_explicit(&app->audio_enabled_flag, memory_order_relaxed) != 0 &&
-	       spec_http_audio_client_count(app->http) > 0;
-}
-
-static int compute_audio_step_offset(int band, double freq_mhz, double *out_offset_hz, double *out_fs_hz)
-{
-	const struct spec_band_plan *pl = spec_band_plan((uint32_t)band);
-
-	if (!pl)
-		return -1;
-	for (uint32_t s = 0; s < pl->n_steps; s++) {
-		const struct spec_step *st = &pl->steps[s];
-
-		if (freq_mhz >= st->use_start_mhz && freq_mhz <= st->use_stop_mhz) {
-			*out_offset_hz = freq_mhz * 1e6 - (double)st->lo_hz;
-			*out_fs_hz = pl->fs_hz;
-			return 0;
-		}
-	}
-	/* Fallback to nearest step center inside band */
-	const struct spec_step *best = &pl->steps[0];
-	double best_d = fabs(freq_mhz * 1e6 - (double)best->lo_hz);
-
-	for (uint32_t s = 1; s < pl->n_steps; s++) {
-		double d = fabs(freq_mhz * 1e6 - (double)pl->steps[s].lo_hz);
-
-		if (d < best_d) {
-			best_d = d;
-			best = &pl->steps[s];
-		}
-	}
-	*out_offset_hz = freq_mhz * 1e6 - (double)best->lo_hz;
-	*out_fs_hz = pl->fs_hz;
-	return 0;
+	return !in_str && sp == 0 && done;
 }
 
 /* Find top-level JSON value pointer for key; returns NULL if absent. */
@@ -693,10 +543,11 @@ static int json_parse_double_val(const char *v, double *out)
 		return -1;
 	if (!((*v >= '0' && *v <= '9') || *v == '-'))
 		return -1;
+	errno = 0;
 	char *end = NULL;
 	double x = strtod(v, &end);
 
-	if (end == v || !json_delim_ok(*end) || !isfinite(x))
+	if (errno == ERANGE || end == v || !json_delim_ok(*end) || !isfinite(x))
 		return -1;
 	*out = x;
 	return 0;
@@ -708,10 +559,11 @@ static int json_parse_int_val(const char *v, int *out)
 		return -1;
 	if (!((*v >= '0' && *v <= '9') || *v == '-'))
 		return -1;
+	errno = 0;
 	char *end = NULL;
 	long x = strtol(v, &end, 10);
 
-	if (end == v || !json_delim_ok(*end) || x < INT_MIN || x > INT_MAX)
+	if (errno == ERANGE || end == v || !json_delim_ok(*end) || x < INT_MIN || x > INT_MAX)
 		return -1;
 	*out = (int)x;
 	return 0;
@@ -737,6 +589,158 @@ static int json_parse_str_val(const char *v, char *out, size_t cap)
 	if (*v != '"')
 		return -1;
 	out[i] = '\0';
+	return 0;
+}
+
+static int parse_gain_str(const char *s, struct spec_gain *out)
+{
+	if (!strcmp(s, "agc") || !strcmp(s, "auto")) {
+		out->agc = 1;
+		out->lna = 4;
+		out->lpf = 9;
+		return 0;
+	}
+	int lna = -1, lpf = -1, used = 0;
+
+	if (sscanf(s, "%d,%d%n", &lna, &lpf, &used) == 2 && s[used] == '\0' &&
+	    lna >= 0 && lna <= 4 && lpf >= 0 && lpf <= 9) {
+		out->agc = 0;
+		out->lna = lna;
+		out->lpf = lpf;
+		return 0;
+	}
+	return -1;
+}
+
+static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
+{
+	struct app_state *app = ctx;
+	const char *p = body ? body : "";
+
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (!json_object_balanced(p)) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
+		return -1;
+	}
+
+	int val = 0;
+	char str[32];
+	const char *v;
+
+	pthread_mutex_lock(&app->lock);
+	struct spec_config nc = app->cfg;
+	int gain_dirty = 0;
+
+	if ((v = json_find_top_val(p, "bands_mask")) != NULL) {
+		if (json_parse_int_val(v, &val) < 0 || val < 1 || val > (int)SPEC_BAND_MASK_ALL) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"bands_mask must be 1..7\"}\n");
+			return -1;
+		}
+		nc.bands_mask = (uint32_t)val;
+	}
+	if ((v = json_find_top_val(p, "perf")) != NULL) {
+		if (json_parse_int_val(v, &val) < 0 || val < SPEC_PERF_MIN || val > SPEC_PERF_MAX) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"perf must be 1..7\"}\n");
+			return -1;
+		}
+		const struct spec_perf_profile *prof = spec_perf_profile(val);
+
+		nc.perf = prof->level;
+		nc.rate_hz = prof->default_rate_hz;
+		nc.avg_blocks = prof->default_avg;
+	}
+	if ((v = json_find_top_val(p, "rate_hz")) != NULL) {
+		if (json_parse_int_val(v, &val) < 0 || val < 0 || val > 60) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"rate_hz must be 0 (max) or 1..60\"}\n");
+			return -1;
+		}
+		nc.rate_hz = val;
+	}
+	if ((v = json_find_top_val(p, "avg_blocks")) != NULL) {
+		if (json_parse_int_val(v, &val) < 0 || (val != 1 && val != 2 && val != 4)) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"avg_blocks must be 1, 2, or 4\"}\n");
+			return -1;
+		}
+		nc.avg_blocks = val;
+	}
+	if ((v = json_find_top_val(p, "paused")) != NULL) {
+		if (json_parse_bool_val(v, &val) < 0) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"paused must be boolean\"}\n");
+			return -1;
+		}
+		nc.paused = val;
+	}
+	if ((v = json_find_top_val(p, "gain")) != NULL) {
+		struct spec_gain ng;
+
+		if (json_parse_str_val(v, str, sizeof(str)) < 0 || parse_gain_str(str, &ng) < 0) {
+			pthread_mutex_unlock(&app->lock);
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be agc or LNA,LPF (0..4,0..9)\"}\n");
+			return -1;
+		}
+		nc.gain = ng;
+		gain_dirty = 1;
+	}
+	app->cfg = nc;
+	if (gain_dirty)
+		app->gain_dirty = 1;
+	pthread_mutex_unlock(&app->lock);
+
+	const struct spec_perf_profile *prof = spec_perf_profile(nc.perf);
+
+	snprintf(resp, resp_cap,
+		 "{\"ok\":true,\"bands_mask\":%u,\"perf\":%d,\"perf_name\":\"%s\","
+		 "\"fft_n\":%u,\"rate_hz\":%d,\"avg_blocks\":%d,\"paused\":%s}\n",
+		 nc.bands_mask, prof->level, prof->name, prof->fft_n,
+		 nc.rate_hz, nc.avg_blocks, nc.paused ? "true" : "false");
+	return 0;
+}
+
+/* ---- Audio Demodulator API (/api/audio, /api/audio/pcm) & Strict JSON Helpers ---------------- */
+
+static int is_audio_active(const struct app_state *app)
+{
+	if (!app || !app->audio || !app->http)
+		return 0;
+	return atomic_load_explicit(&app->audio_enabled_flag, memory_order_relaxed) != 0 &&
+	       spec_http_audio_client_count(app->http) > 0;
+}
+
+static int compute_audio_step_offset(int band, double freq_mhz, double *out_offset_hz, double *out_fs_hz)
+{
+	const struct spec_band_plan *pl = spec_band_plan((uint32_t)band);
+
+	if (!pl)
+		return -1;
+	for (uint32_t s = 0; s < pl->n_steps; s++) {
+		const struct spec_step *st = &pl->steps[s];
+
+		if (freq_mhz >= st->use_start_mhz && freq_mhz <= st->use_stop_mhz) {
+			*out_offset_hz = freq_mhz * 1e6 - (double)st->lo_hz;
+			*out_fs_hz = pl->fs_hz;
+			return 0;
+		}
+	}
+	/* Fallback to nearest step center inside band */
+	const struct spec_step *best = &pl->steps[0];
+	double best_d = fabs(freq_mhz * 1e6 - (double)best->lo_hz);
+
+	for (uint32_t s = 1; s < pl->n_steps; s++) {
+		double d = fabs(freq_mhz * 1e6 - (double)pl->steps[s].lo_hz);
+
+		if (d < best_d) {
+			best_d = d;
+			best = &pl->steps[s];
+		}
+	}
+	*out_offset_hz = freq_mhz * 1e6 - (double)best->lo_hz;
+	*out_fs_hz = pl->fs_hz;
 	return 0;
 }
 
@@ -790,42 +794,9 @@ static int on_audio_post(void *ctx, const char *body, char *resp, size_t resp_ca
 
 	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
 		p++;
-	if (*p != '{') {
-		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"expected JSON object\"}\n");
+	if (!json_object_balanced(p)) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
 		return -1;
-	}
-	/* Verify balanced top-level JSON object braces (reject truncated payloads). */
-	{
-		int depth = 0, in_str = 0;
-		const char *scan = p;
-
-		while (*scan) {
-			if (in_str) {
-				if (*scan == '\\' && scan[1])
-					scan += 2;
-				else if (*scan == '"') {
-					in_str = 0;
-					scan++;
-				} else {
-					scan++;
-				}
-				continue;
-			}
-			if (*scan == '"') {
-				in_str = 1;
-			} else if (*scan == '{') {
-				depth++;
-			} else if (*scan == '}') {
-				depth--;
-				if (depth < 0)
-					break;
-			}
-			scan++;
-		}
-		if (in_str || depth != 0) {
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"malformed JSON object\"}\n");
-			return -1;
-		}
 	}
 
 	pthread_mutex_lock(&app->audio_lock);
@@ -1016,52 +987,6 @@ static int is_micmon_active(const struct app_state *app)
 	return app && app->micmon && micmon_is_enabled(app->micmon);
 }
 
-static int json_object_balanced(const char *p)
-{
-	if (!p || *p != '{')
-		return 0;
-	char stk[32];
-	int sp = 0, in_str = 0, done = 0;
-	const char *scan = p;
-
-	while (*scan) {
-		if (done) {
-			if (*scan != ' ' && *scan != '\t' && *scan != '\r' && *scan != '\n')
-				return 0;
-			scan++;
-			continue;
-		}
-		if (in_str) {
-			if (*scan == '\\' && scan[1])
-				scan += 2;
-			else if (*scan == '"') {
-				in_str = 0;
-				scan++;
-			} else {
-				scan++;
-			}
-			continue;
-		}
-		if (*scan == '"') {
-			in_str = 1;
-		} else if (*scan == '{' || *scan == '[') {
-			if (sp >= (int)sizeof(stk))
-				return 0;
-			stk[sp++] = *scan;
-		} else if (*scan == '}' || *scan == ']') {
-			char want = (*scan == '}') ? '{' : '[';
-
-			if (sp <= 0 || stk[sp - 1] != want)
-				return 0;
-			sp--;
-			if (sp == 0)
-				done = 1;
-		}
-		scan++;
-	}
-	return !in_str && sp == 0 && done;
-}
-
 static int on_micmon_get(void *ctx, char *buf, size_t cap)
 {
 	struct app_state *app = ctx;
@@ -1191,6 +1116,7 @@ struct band_job {
 	uint32_t steps_done;
 	uint64_t t0_ms;
 	uint64_t retunes;
+	uint64_t job_seq;
 	pthread_mutex_t mu;
 	float band_db[SPEC_MAX_BINS];
 	float sorted[SPEC_MAX_BINS];
@@ -1228,11 +1154,19 @@ struct pipe_ctx {
 	int thr_started;
 };
 
-static void publish_completed_frame(struct app_state *app, struct spec_frame *frame, uint64_t retunes)
+static void publish_completed_frame(struct app_state *app, struct spec_frame *frame,
+				    uint64_t retunes, uint64_t job_seq)
 {
 	uint64_t t1 = now_ms();
 
 	pthread_mutex_lock(&app->lock);
+	if (job_seq != 0u && job_seq < app->published_band_job_seq[frame->band]) {
+		/* Older concurrent worker finished after a newer sweep of the same band: drop stale frame. */
+		pthread_mutex_unlock(&app->lock);
+		return;
+	}
+	if (job_seq != 0u)
+		app->published_band_job_seq[frame->band] = job_seq;
 	frame->seq = ++app->frame_seq;
 	app->last_frame[frame->band] = *frame;
 	app->have_frame[frame->band] = 1;
@@ -1289,7 +1223,6 @@ static void *pipe_worker_main(void *arg)
 		/* Compute FFT for this frequency step on this worker core (zero contention). */
 		spec_dsp_psd_slot(p->app->dsp, wid, sj->iq, sj->n_words,
 				  sj->fft_n, sj->overlap, sj->step_db);
-		audio_tap_step(p->app, sj->plan, sj->step, sj->iq, sj->n_words);
 
 		/* Merge into band_db and check if this was the final frequency step for this band. */
 		int finalize_now = 0;
@@ -1319,7 +1252,7 @@ static void *pipe_worker_main(void *arg)
 				spec_dsp_finalize_buf(spec_band_plan(bj->band), bj->out_bins, bj->fft_n,
 						      bj->perf, bj->band_db, bj->sorted, bj->filled,
 						      0, wall_ms(), ms, &bj->frame);
-				publish_completed_frame(p->app, &bj->frame, bj->retunes);
+				publish_completed_frame(p->app, &bj->frame, bj->retunes, bj->job_seq);
 			}
 			pthread_mutex_lock(&p->mu);
 			bj->in_use = 0;
@@ -1413,7 +1346,8 @@ static void pipe_free(struct pipe_ctx *p)
 }
 
 static struct band_job *pipe_alloc_band(struct pipe_ctx *p, uint32_t band, uint32_t out_bins,
-					uint32_t fft_n, int perf, uint32_t steps_total, uint64_t t0_ms)
+					uint32_t fft_n, int perf, uint32_t steps_total, uint64_t t0_ms,
+					uint64_t job_seq)
 {
 	pthread_mutex_lock(&p->mu);
 	for (;;) {
@@ -1431,6 +1365,7 @@ static struct band_job *pipe_alloc_band(struct pipe_ctx *p, uint32_t band, uint3
 				bj->steps_done = 0;
 				bj->t0_ms = t0_ms;
 				bj->retunes = 0;
+				bj->job_seq = job_seq;
 				pthread_mutex_unlock(&p->mu);
 				for (uint32_t k = 0; k < out_bins; k++)
 					bj->band_db[k] = SPEC_MIN_DB;
@@ -1579,8 +1514,9 @@ static void *sweep_main(void *arg)
 			char cerr[200] = "";
 
 			if (use_pipe) {
+				uint64_t jseq = ++app->next_band_job_seq[b];
 				struct band_job *bj = pipe_alloc_band(app->pipe, b, out_bins, fft_n,
-								      prof->level, pl->n_steps, t0);
+								      prof->level, pl->n_steps, t0, jseq);
 				if (!bj)
 					break;
 				uint32_t submitted = 0;
@@ -1612,6 +1548,8 @@ static void *sweep_main(void *arg)
 						usleep(50000);
 						break;
 					}
+					/* Run audio tap in strict chronological capture order before worker handoff. */
+					audio_tap_step(app, pl, st, sj->iq, n_words);
 					bj->retunes = app->cap.retunes;
 					sj->bj = bj;
 					sj->plan = pl;
@@ -1661,7 +1599,7 @@ static void *sweep_main(void *arg)
 
 			spec_dsp_finalize(app->dsp, pl, out_bins, fft_n, prof->level,
 					  band_db, 0, wall_ms(), ms, frame);
-			publish_completed_frame(app, frame, app->cap.retunes);
+			publish_completed_frame(app, frame, app->cap.retunes, ++app->next_band_job_seq[b]);
 		}
 
 		/* Sleep remaining interval (0 ms wait at rate_hz == 0 / Level 7 Max). */
@@ -1909,7 +1847,9 @@ int main(int argc, char **argv)
 		}
 		write_status_and_state(&app);
 		if (bring_up_all_bands(&app) < 0) {
-			write_status_and_state(&app);
+			write_status_only(&app);
+			if (app.o.state_path && app.o.state_path[0])
+				unlink(app.o.state_path);
 			close(app.dev.fd);
 			spec_http_free(app.http);
 			micmon_free(app.micmon);
