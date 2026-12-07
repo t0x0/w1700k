@@ -396,12 +396,63 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
         )
         self.assertTrue(ok)
         ok_bad, msg_bad = fo.parse_steady_storage_ok(
-            'erase_completed=1\nprogram_completed=10\nmarkbad_completed=1\nW1700K_STEADY_STORAGE_OK\n'
+            'erase_completed=1\nprogram_completed=10\nmarkbad_completed=1\nremap_publications=0\nW1700K_STEADY_STORAGE_OK\n'
         )
         self.assertFalse(ok_bad)
         self.assertIn('markbad_completed=1', msg_bad)
-        ok_missing, _ = fo.parse_steady_storage_ok('markbad_completed=0\n')
+        ok_remap, msg_remap = fo.parse_steady_storage_ok(
+            'erase_completed=1\nprogram_completed=10\nmarkbad_completed=0\nremap_publications=1\nW1700K_STEADY_STORAGE_OK\n'
+        )
+        self.assertFalse(ok_remap)
+        self.assertIn('remap_publications=1', msg_remap)
+        ok_no_remap, _ = fo.parse_steady_storage_ok(
+            'erase_completed=1\nprogram_completed=10\nmarkbad_completed=0\nW1700K_STEADY_STORAGE_OK\n'
+        )
+        self.assertFalse(ok_no_remap)
+        ok_missing, _ = fo.parse_steady_storage_ok('markbad_completed=0\nremap_publications=0\n')
         self.assertFalse(ok_missing)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX sh test')
+    def test_steady_storage_cmd_fails_under_posix_sh_when_durable_mounted(self):
+        mounts_bad = self.tmp / 'mounts_bad'
+        mounts_bad.write_text(
+            'overlay / overlay rw 0 0\n'
+            '/dev/loop0 /.lower squashfs ro,relatime 0 0\n'
+            'ubi1:durable /durable ubifs rw,relatime 0 0\n',
+            encoding='utf-8',
+        )
+        counters = self.tmp / 'counters'
+        counters.write_text(
+            'erase_completed=1\nprogram_completed=10\nmarkbad_completed=0\nremap_publications=0\n',
+            encoding='utf-8',
+        )
+        # Parameterize /proc/mounts and /sys/kernel/sdr_bmt/counters in STEADY_STORAGE_CMD and execute under real /bin/sh
+        cmd_bad = (
+            fo.STEADY_STORAGE_CMD
+            .replace('/proc/mounts', str(mounts_bad))
+            .replace('/sys/kernel/sdr_bmt/counters', str(counters))
+            .replace('/sys/class/mtd/mtd[0-9]*', str(self.tmp / 'nomtd*'))
+        )
+        r_bad = subprocess.run(['sh', '-c', cmd_bad], capture_output=True, text=True)
+        self.assertNotEqual(r_bad.returncode, 0, 'STEADY_STORAGE_CMD must fail when /durable is mounted!')
+        self.assertNotIn('W1700K_STEADY_STORAGE_OK', r_bad.stdout)
+
+        mounts_ok = self.tmp / 'mounts_ok'
+        mounts_ok.write_text(
+            'overlay / overlay rw 0 0\n'
+            '/dev/loop0 /.lower squashfs ro,relatime 0 0\n',
+            encoding='utf-8',
+        )
+        cmd_ok = (
+            fo.STEADY_STORAGE_CMD
+            .replace('/proc/mounts', str(mounts_ok))
+            .replace('/sys/kernel/sdr_bmt/counters', str(counters))
+            .replace('/sys/class/mtd/mtd[0-9]*', str(self.tmp / 'nomtd*'))
+        )
+        r_ok = subprocess.run(['sh', '-c', cmd_ok], capture_output=True, text=True)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        ok, _ = fo.parse_steady_storage_ok(r_ok.stdout)
+        self.assertTrue(ok)
 
     def test_resolve_default_ssh_key_env_and_workspace_discovery(self):
         fake_env_key = self.tmp / 'env_id_ed25519'

@@ -214,7 +214,9 @@ STEADY_STORAGE_CMD = (
     'if grep -Eq "^/dev/ubiblock0_3 /\\.lower " /proc/mounts; then '
     '  [ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ]; '
     'fi; '
-    '! grep -Eq " /durable " /proc/mounts; '
+    'if grep -Eq " /durable " /proc/mounts; then '
+    '  echo "W1700K_STEADY_STORAGE_FAILED: /durable is mounted" >&2; exit 1; '
+    'fi; '
     'for node in /sys/class/mtd/mtd[0-9]*; do '
     '  case $node in *ro) continue ;; esac; '
     '  [ -r "$node/name" ] && [ "$(cat "$node/name")" = durable ] || continue; '
@@ -234,7 +236,8 @@ def parse_steady_storage_ok(output: str) -> tuple[bool, str]:
 
     Unlike fresh-boot `verify-storage`, `erase_completed` and `program_completed` may be >0
     from earlier `/durable` UBIFS mounts during `system-update status`/`confirm`, but `/.lower`
-    must be ro SquashFS, `ubi0` read-only, `/durable` detached, and `markbad_completed=0`.
+    must be ro SquashFS, `ubi0` read-only, `/durable` detached, `markbad_completed=0`, and
+    `remap_publications=0`.
     """
     if 'W1700K_STEADY_STORAGE_OK' not in output:
         return False, 'missing W1700K_STEADY_STORAGE_OK'
@@ -244,9 +247,11 @@ def parse_steady_storage_ok(output: str) -> tuple[bool, str]:
     if int(m_mb.group(1)) != 0:
         return False, f'markbad_completed={m_mb.group(1)} != 0'
     m_rm = re.search(r'remap_publications\s*=\s*(\d+)', output)
-    if m_rm and int(m_rm.group(1)) != 0:
+    if not m_rm:
+        return False, 'missing remap_publications counter'
+    if int(m_rm.group(1)) != 0:
         return False, f'remap_publications={m_rm.group(1)} != 0'
-    return True, 'W1700K_STEADY_STORAGE_OK (ro rootfs, durable detached, markbad_completed=0)'
+    return True, 'W1700K_STEADY_STORAGE_OK (ro rootfs, durable detached, markbad=0, remap=0)'
 
 
 def resolve_sandbox_scratch(image: Path | None, scratch: Path | None = None) -> tuple[Path, Path]:
