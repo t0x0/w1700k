@@ -106,7 +106,8 @@ class TxSelftestE2ETests(unittest.TestCase):
             build = subprocess.run(
                 [
                     cc, '-std=gnu11', '-O1', '-g',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-fno-omit-frame-pointer',
                     '-Wall', '-Wextra', '-Werror',
                     f'-I{TX_DIR / "src"}', f'-I{ROOT / "include"}', f'-I{ROOT / "firmware"}',
                     str(ROOT / 'tests/tx_selftest_check.c'),
@@ -388,6 +389,96 @@ class TxSelftestE2ETests(unittest.TestCase):
         rootfs_py = (ROOT / 'platform/rootfs/build.py').read_text(encoding='utf-8')
         self.assertIn("TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}", rootfs_py)
         self.assertIn("TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'", rootfs_py)
+
+    def test_09_http_json_and_ssh_hardening(self) -> None:
+        import loopback_selftest
+
+        # SSH option-injection & band validation hardening
+        for bad_host in ('-oProxyCommand=id', '10.0.0.1 evil', 'host\nfoo', ''):
+            with self.assertRaises(ValueError):
+                loopback_selftest.run_host_ssh_ci(bad_host, 'root', None, '0')
+        for bad_user in ('-root', 'root@evil', 'a b', ''):
+            with self.assertRaises(ValueError):
+                loopback_selftest.run_host_ssh_ci('10.77.0.1', bad_user, None, '0')
+        for bad_band in ('0;id', '3', 'bogus', ''):
+            with self.assertRaises(ValueError):
+                loopback_selftest.run_host_ssh_ci('10.77.0.1', 'root', None, bad_band)
+
+        # HTTP & JSON hardening against live serve --synthetic
+        iq_port = _free_port()
+        ctl_port = _free_port()
+        proc = subprocess.Popen(
+            [str(TXD_BIN), 'serve', '--listen', '127.0.0.1',
+             '--port', str(iq_port), '--ctl-port', str(ctl_port),
+             '-b', '0', '-m', 'loopback', '--synthetic'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            _wait_tcp(ctl_port)
+
+            # Invalid band / float overflow / invalid impair MUST return 400 Bad Request
+            for bad_body in (
+                {'band': 'bogus'},
+                {'band': 1e30},
+                {'band': 99},
+                {'band': -1},
+                {'band': 1.5},
+                {'impair': 'not_a_mode'},
+            ):
+                st, doc = _http_req(ctl_port, 'POST', '/api/selftest', bad_body)
+                self.assertEqual(st, 400, f'expected 400 for {bad_body}, got {st} {doc}')
+                self.assertFalse(doc['ok'])
+
+            # Invalid JSON RPC band / overflow MUST return ok=False without UB
+            with socket.create_connection(('127.0.0.1', ctl_port), timeout=5.0) as s:
+                s.sendall(b'{"cmd":"selftest","band":"bogus"}\n{"cmd":"selftest","band":1e30}\n')
+                f = s.makefile('r')
+                r1 = json.loads(f.readline())
+                r2 = json.loads(f.readline())
+            self.assertFalse(r1['ok'])
+            self.assertFalse(r2['ok'])
+
+            def _raw_http(payload: bytes) -> str:
+                with socket.create_connection(('127.0.0.1', ctl_port), timeout=5.0) as s:
+                    s.sendall(payload)
+                    chunks = []
+                    while True:
+                        d = s.recv(4096)
+                        if not d:
+                            break
+                        chunks.append(d)
+                return b''.join(chunks).decode('utf-8', errors='replace')
+
+            # Transfer-Encoding -> 501
+            resp_te = _raw_http(
+                b'POST /api/selftest HTTP/1.1\r\nHost: localhost\r\n'
+                b'Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n'
+            )
+            self.assertTrue(resp_te.startswith('HTTP/1.1 501 '), resp_te)
+
+            # Duplicate Content-Length -> 400
+            resp_dup = _raw_http(
+                b'POST /api/selftest HTTP/1.1\r\nHost: localhost\r\n'
+                b'Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}'
+            )
+            self.assertTrue(resp_dup.startswith('HTTP/1.1 400 '), resp_dup)
+
+            # Trailing garbage after Content-Length digits -> 400
+            resp_garb = _raw_http(
+                b'POST /api/selftest HTTP/1.1\r\nHost: localhost\r\n'
+                b'Content-Length: 2xyz\r\n\r\n{}'
+            )
+            self.assertTrue(resp_garb.startswith('HTTP/1.1 400 '), resp_garb)
+
+            # Oversized Content-Length -> 413
+            resp_big = _raw_http(
+                b'POST /api/selftest HTTP/1.1\r\nHost: localhost\r\n'
+                b'Content-Length: 99999\r\n\r\n'
+            )
+            self.assertTrue(resp_big.startswith('HTTP/1.1 413 '), resp_big)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 if __name__ == '__main__':

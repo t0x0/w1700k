@@ -381,6 +381,9 @@ static int cmd_radar(struct dev *d, const struct radio_io *io, uint32_t band, do
 static int demod_gfsk_packet(const uint32_t *words, int n, double fs_rx, double bitrate_hz,
 			     const char *sync_prefix, char *out_text, int max_bytes)
 {
+	if (!words || !sync_prefix || !out_text || n <= 0 || max_bytes <= 0 ||
+	    fs_rx <= 0.0 || bitrate_hz <= 0.0)
+		return -1;
 	int sps = (int)llround(fs_rx / bitrate_hz);
 	if (sps < 4 || n < sps * 64) return -1;
 	double mean_r = 0, mean_i = 0;
@@ -389,18 +392,20 @@ static int demod_gfsk_packet(const uint32_t *words, int n, double fs_rx, double 
 
 	/* Simple moving-average LPF (boxcar = sps/2) + FM discriminator */
 	int wlen = sps / 2;
-	double *ir = calloc(n, sizeof(double)), *iq = calloc(n, sizeof(double));
+	double *ir = calloc((size_t)n, sizeof(double)), *iq = calloc((size_t)n, sizeof(double));
+	if (!ir || !iq) { free(ir); free(iq); return -1; }
 	double sr = 0, si = 0;
 	for (int i = 0; i < n; i++) {
 		double r = unpack_s14(words[i]) - mean_r, q = unpack_s14(words[i] >> 16) - mean_i;
 		sr += r; si += q;
 		if (i >= wlen) {
 			sr -= (unpack_s14(words[i - wlen]) - mean_r);
-			si -= (unpack_s14(words[i - wlen] >> 16) - mean_i);
+			si -= (unpack_s14(words[i - wlen]) - mean_i);
 		}
 		ir[i] = sr; iq[i] = si;
 	}
-	double *df = calloc(n, sizeof(double));
+	double *df = calloc((size_t)n, sizeof(double));
+	if (!df) { free(ir); free(iq); return -1; }
 	for (int i = 1; i < n; i++) {
 		double re = ir[i] * ir[i - 1] + iq[i] * iq[i - 1];
 		double im = iq[i] * ir[i - 1] - ir[i] * iq[i - 1];
@@ -1006,7 +1011,15 @@ static int json_get_num(const char *s, const char *key, double *out)
 	if (!p) return 0;
 	p = strchr(p + strlen(pat), ':');
 	if (!p) return 0;
-	*out = strtod(p + 1, NULL);
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p == '\0' || *p == '"') return 0;
+	char *end = NULL;
+	double v = strtod(p, &end);
+	if (end == p || !isfinite(v)) return 0;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+	if (*end != '\0' && *end != ',' && *end != '}' && *end != ']') return 0;
+	*out = v;
 	return 1;
 }
 
@@ -1018,8 +1031,9 @@ static int json_get_str(const char *s, const char *key, char *out, size_t max)
 	if (!p) return 0;
 	p = strchr(p + strlen(pat), ':');
 	if (!p) return 0;
-	p = strchr(p, '"');
-	if (!p) return 0;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p != '"') return 0;
 	p++;
 	const char *e = strchr(p, '"');
 	if (!e) return 0;
@@ -1027,6 +1041,81 @@ static int json_get_str(const char *s, const char *key, char *out, size_t max)
 	if (n >= max) n = max - 1;
 	memcpy(out, p, n); out[n] = '\0';
 	return 1;
+}
+
+static int json_has_key(const char *s, const char *key)
+{
+	char pat[64];
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(s, pat);
+	if (!p) return 0;
+	p += strlen(pat);
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	return (*p == ':');
+}
+
+/* Strictly validate selftest JSON parameters (band, synthetic, impair) with zero UB. */
+static int parse_selftest_params(const char *body, int daemon_synthetic,
+				 int *out_band, int *out_syn,
+				 enum selftest_impairment *out_impair,
+				 char *err, size_t err_len)
+{
+	*out_band = -1;
+	*out_syn = daemon_synthetic ? 1 : 0;
+	*out_impair = SELFTEST_IMPAIR_NONE;
+	if (!body || !*body) return 0;
+
+	if (json_has_key(body, "band")) {
+		char bstr[32] = "";
+		double bv = -1.0;
+		if (json_get_str(body, "band", bstr, sizeof(bstr))) {
+			if (!strcmp(bstr, "all")) *out_band = -1;
+			else if (!strcmp(bstr, "0")) *out_band = 0;
+			else if (!strcmp(bstr, "1")) *out_band = 1;
+			else if (!strcmp(bstr, "2")) *out_band = 2;
+			else {
+				snprintf(err, err_len, "invalid band '%s' (expected 0, 1, 2, or all)", bstr);
+				return -1;
+			}
+		} else if (json_get_num(body, "band", &bv)) {
+			if (!isfinite(bv) || bv < 0.0 || bv > 2.0 || floor(bv) != bv) {
+				snprintf(err, err_len, "band out of range [0..2]");
+				return -1;
+			}
+			*out_band = (int)bv;
+		} else {
+			snprintf(err, err_len, "invalid band value (expected 0, 1, 2, or \"all\")");
+			return -1;
+		}
+	}
+
+	if (json_has_key(body, "synthetic")) {
+		double syn_v = 0.0;
+		if (json_get_num(body, "synthetic", &syn_v)) {
+			if (syn_v != 0.0) *out_syn = 1;
+		} else if (strstr(body, "\"synthetic\":true") || strstr(body, "\"synthetic\": true")) {
+			*out_syn = 1;
+		} else if (strstr(body, "\"synthetic\":false") || strstr(body, "\"synthetic\": false")) {
+			if (!daemon_synthetic) *out_syn = 0;
+		} else {
+			snprintf(err, err_len, "invalid synthetic flag");
+			return -1;
+		}
+	}
+
+	if (json_has_key(body, "impair")) {
+		char imp_str[32] = "";
+		if (!json_get_str(body, "impair", imp_str, sizeof(imp_str)) ||
+		    selftest_parse_impairment(imp_str, out_impair) != 0) {
+			snprintf(err, err_len, "invalid impair mode");
+			return -1;
+		}
+		if (!*out_syn && *out_impair != SELFTEST_IMPAIR_NONE) {
+			snprintf(err, err_len, "impair mode is only supported in synthetic mode");
+			return -1;
+		}
+	}
+	return 0;
 }
 
 static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, size_t rmax)
@@ -1065,23 +1154,13 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				 tx_mode_name(s->mode));
 			return;
 		}
-		int band_arg = -1;
-		char bstr[16] = "";
-		double bv = -1.0;
-		if (json_get_str(line, "band", bstr, sizeof(bstr))) {
-			if (!strcmp(bstr, "all")) band_arg = -1;
-			else band_arg = atoi(bstr);
-		} else if (json_get_num(line, "band", &bv)) {
-			band_arg = (int)bv;
-		}
-		int run_syn = s->synthetic;
-		double syn_v = 0.0;
-		if (json_get_num(line, "synthetic", &syn_v) && syn_v != 0.0) run_syn = 1;
-		else if (strstr(line, "\"synthetic\":true") || strstr(line, "\"synthetic\": true")) run_syn = 1;
+		int band_arg = -1, run_syn = s->synthetic;
 		enum selftest_impairment impair = SELFTEST_IMPAIR_NONE;
-		char imp_str[32] = "";
-		if (run_syn && json_get_str(line, "impair", imp_str, sizeof(imp_str)))
-			selftest_parse_impairment(imp_str, &impair);
+		char perr[128] = "";
+		if (parse_selftest_params(line, s->synthetic, &band_arg, &run_syn, &impair, perr, sizeof(perr)) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"pass\":false,\"err\":\"%s\"}\n", perr);
+			return;
+		}
 
 		if (!run_syn) srv_disarm(s);
 		struct selftest_report *rep = s->last_selftest;
@@ -1416,26 +1495,47 @@ static void srv_send_http_json(int fd, int status, const char *status_text, cons
 			    "Content-Length: %zu\r\n"
 			    "Connection: close\r\n\r\n",
 			    status, status_text, blen);
-	if (hlen > 0) srv_send_all(fd, hdr, (size_t)hlen);
-	if (blen > 0) srv_send_all(fd, body, blen);
+	if (hlen > 0 && (size_t)hlen < sizeof(hdr))
+		srv_send_all(fd, hdr, (size_t)hlen);
+	if (blen > 0)
+		srv_send_all(fd, body, blen);
 }
 
+/* Parse HTTP headers for Content-Length & Transfer-Encoding.
+ * Returns:
+ *   0  -> OK (*out_len populated)
+ *  -1  -> 400 Bad Request (duplicate/malformed Content-Length)
+ *  -2  -> 501 Not Implemented (Transfer-Encoding not supported)
+ *  -3  -> 413 Payload Too Large (Content-Length > 4096)
+ */
 static int parse_http_content_length(const char *hdrs, size_t hdr_len, size_t *out_len)
 {
 	*out_len = 0u;
+	int seen_cl = 0;
 	const char *p = hdrs;
 	const char *end = hdrs + hdr_len;
 	while (p < end) {
 		const char *eol = memchr(p, '\n', (size_t)(end - p));
 		size_t llen = eol ? (size_t)(eol - p) : (size_t)(end - p);
+		if (llen >= 18u && strncasecmp(p, "Transfer-Encoding:", 18u) == 0)
+			return -2;
 		if (llen >= 15u && strncasecmp(p, "Content-Length:", 15u) == 0) {
+			if (seen_cl) return -1;
+			seen_cl = 1;
 			const char *v = p + 15u;
-			while (v < p + llen && (*v == ' ' || *v == '\t')) v++;
-			char *ep = NULL;
-			unsigned long cl = strtoul(v, &ep, 10);
-			if (ep == v || cl > 4096ul) return -1;
+			const char *lend = p + llen;
+			while (v < lend && (*v == ' ' || *v == '\t')) v++;
+			if (v >= lend || *v < '0' || *v > '9') return -1;
+			unsigned long cl = 0;
+			while (v < lend && *v >= '0' && *v <= '9') {
+				if (cl > 4096ul) return -3;
+				cl = cl * 10ul + (unsigned long)(*v - '0');
+				v++;
+			}
+			while (v < lend && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
+			if (v != lend) return -1;
+			if (cl > 4096ul) return -3;
 			*out_len = (size_t)cl;
-			return 0;
 		}
 		if (!eol) break;
 		p = eol + 1;
@@ -1521,27 +1621,18 @@ static void srv_handle_http(struct srv_state *s, int fd, const char *req, size_t
 		}
 
 		/* POST /api/selftest: execute closed-loop loopback self-test */
-		int band_arg = -1;
-		char bstr[16] = "";
-		double bv = -1.0;
-		if (body[0]) {
-			if (json_get_str(body, "band", bstr, sizeof(bstr))) {
-				if (!strcmp(bstr, "all")) band_arg = -1;
-				else band_arg = atoi(bstr);
-			} else if (json_get_num(body, "band", &bv)) {
-				band_arg = (int)bv;
-			}
-		}
-		int run_syn = s->synthetic;
-		double syn_v = 0.0;
-		if (body[0]) {
-			if (json_get_num(body, "synthetic", &syn_v) && syn_v != 0.0) run_syn = 1;
-			else if (strstr(body, "\"synthetic\":true") || strstr(body, "\"synthetic\": true")) run_syn = 1;
-		}
+		int band_arg = -1, run_syn = s->synthetic;
 		enum selftest_impairment impair = SELFTEST_IMPAIR_NONE;
-		char imp_str[32] = "";
-		if (run_syn && body[0] && json_get_str(body, "impair", imp_str, sizeof(imp_str)))
-			selftest_parse_impairment(imp_str, &impair);
+		char perr[128] = "";
+		if (parse_selftest_params(body, s->synthetic, &band_arg, &run_syn, &impair, perr, sizeof(perr)) != 0) {
+			snprintf(resp, 8192u,
+				 "{\"ok\":false,\"pass\":false,\"tx_mode\":\"loopback\","
+				 "\"lpbk_guard_verified\":true,\"epa_off\":true,\"err\":\"%s\"}\n", perr);
+			pthread_mutex_unlock(&s->lock);
+			srv_send_http_json(fd, 400, "Bad Request", resp);
+			free(resp);
+			return;
+		}
 
 		if (!run_syn) srv_disarm(s);
 		if (!s->last_selftest)
@@ -1554,11 +1645,17 @@ static void srv_handle_http(struct srv_state *s, int fd, const char *req, size_t
 		}
 		selftest_execute(s->d, s->io, band_arg, s->mode, s->allow_antenna,
 				 run_syn, impair, NULL, s->last_selftest);
+		int rep_ok = s->last_selftest->ok;
 		s->has_last_selftest = 1;
-		if (selftest_format_json(s->last_selftest, resp, 8192u) < 0)
+		if (selftest_format_json(s->last_selftest, resp, 8192u) < 0) {
 			snprintf(resp, 8192u, "{\"ok\":false,\"err\":\"selftest JSON overflow\"}\n");
+			rep_ok = 0;
+		}
 		pthread_mutex_unlock(&s->lock);
-		srv_send_http_json(fd, 200, "OK", resp);
+		if (rep_ok)
+			srv_send_http_json(fd, 200, "OK", resp);
+		else
+			srv_send_http_json(fd, 400, "Bad Request", resp);
 		free(resp);
 		return;
 	}
@@ -1705,6 +1802,8 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	int have_iq_tid = (pthread_create(&iq_tid, NULL, srv_iq_thread, &st) == 0);
 
 	int ctl_cli = -1;
+	int ctl_cli_is_http_port = 0;
+	double ctl_cli_t0 = 0.0;
 	char *linebuf = malloc(8192u);
 	char *rpc_resp = malloc(8192u);
 	size_t line_len = 0;
@@ -1717,6 +1816,17 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 			{ .fd = ctl_cli,  .events = POLLIN },
 		};
 		int r = poll(pfds, 3, 200);
+		if (ctl_cli >= 0 && (line_len > 0 || ctl_cli_is_http_port) &&
+		    (now_sec() - ctl_cli_t0) > 5.0) {
+			if (ctl_cli_is_http_port || is_http_prefix(linebuf, line_len))
+				srv_send_http_json(ctl_cli, 408, "Request Timeout",
+						   "{\"ok\":false,\"err\":\"HTTP request timeout\"}\n");
+			close(ctl_cli);
+			ctl_cli = -1;
+			ctl_cli_is_http_port = 0;
+			line_len = 0;
+			continue;
+		}
 		if (r <= 0) continue;
 
 		if (pfds[0].revents & POLLIN) {
@@ -1724,6 +1834,8 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 			if (c >= 0) {
 				if (ctl_cli >= 0) close(ctl_cli);
 				ctl_cli = c;
+				ctl_cli_is_http_port = 0;
+				ctl_cli_t0 = now_sec();
 				line_len = 0;
 				int one = 1;
 				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1734,6 +1846,8 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 			if (c >= 0) {
 				if (ctl_cli >= 0) close(ctl_cli);
 				ctl_cli = c;
+				ctl_cli_is_http_port = 1;
+				ctl_cli_t0 = now_sec();
 				line_len = 0;
 				int one = 1;
 				setsockopt(ctl_cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1741,11 +1855,12 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 		}
 		if (ctl_cli >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
 			if (line_len >= 8191u) {
-				if (is_http_prefix(linebuf, line_len))
+				if (ctl_cli_is_http_port || is_http_prefix(linebuf, line_len))
 					srv_send_http_json(ctl_cli, 413, "Payload Too Large",
 							   "{\"ok\":false,\"err\":\"request too large\"}\n");
 				close(ctl_cli);
 				ctl_cli = -1;
+				ctl_cli_is_http_port = 0;
 				line_len = 0;
 				continue;
 			}
@@ -1753,25 +1868,44 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 			if (n <= 0) {
 				close(ctl_cli);
 				ctl_cli = -1;
+				ctl_cli_is_http_port = 0;
 				line_len = 0;
 			} else {
 				line_len += (size_t)n;
 				linebuf[line_len] = '\0';
-				if (is_http_prefix(linebuf, line_len)) {
+				if (ctl_cli_is_http_port || is_http_prefix(linebuf, line_len)) {
 					char *hdr_end = strstr(linebuf, "\r\n\r\n");
 					if (hdr_end) {
 						size_t hdr_bytes = (size_t)(hdr_end + 4 - linebuf);
 						size_t clen = 0;
-						if (parse_http_content_length(linebuf, hdr_bytes, &clen) != 0) {
-							srv_send_http_json(ctl_cli, 413, "Payload Too Large",
-									   "{\"ok\":false,\"err\":\"invalid or excessive Content-Length\"}\n");
+						int cl_rc = parse_http_content_length(linebuf, hdr_bytes, &clen);
+						if (cl_rc == -2) {
+							srv_send_http_json(ctl_cli, 501, "Not Implemented",
+									   "{\"ok\":false,\"err\":\"Transfer-Encoding not supported\"}\n");
 							close(ctl_cli);
 							ctl_cli = -1;
+							ctl_cli_is_http_port = 0;
+							line_len = 0;
+						} else if (cl_rc == -1) {
+							srv_send_http_json(ctl_cli, 400, "Bad Request",
+									   "{\"ok\":false,\"err\":\"invalid or duplicate Content-Length\"}\n");
+							close(ctl_cli);
+							ctl_cli = -1;
+							ctl_cli_is_http_port = 0;
+							line_len = 0;
+						} else if (cl_rc == -3 || hdr_bytes + clen > 8191u) {
+							srv_send_http_json(ctl_cli, 413, "Payload Too Large",
+									   "{\"ok\":false,\"err\":\"HTTP payload too large\"}\n");
+							close(ctl_cli);
+							ctl_cli = -1;
+							ctl_cli_is_http_port = 0;
 							line_len = 0;
 						} else if (line_len >= hdr_bytes + clen) {
-							srv_handle_http(&st, ctl_cli, linebuf, line_len);
+							linebuf[hdr_bytes + clen] = '\0';
+							srv_handle_http(&st, ctl_cli, linebuf, hdr_bytes + clen);
 							close(ctl_cli);
 							ctl_cli = -1;
+							ctl_cli_is_http_port = 0;
 							line_len = 0;
 						}
 					}
@@ -1788,6 +1922,7 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 						srv_send_all(ctl_cli, rpc_resp, strlen(rpc_resp));
 					}
 					start = nl + 1;
+					ctl_cli_t0 = now_sec();
 				}
 				size_t rem = (size_t)(linebuf + line_len - start);
 				if (rem > 0 && start != linebuf)

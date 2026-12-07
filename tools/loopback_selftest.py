@@ -268,16 +268,46 @@ def run_host_http_ci(host: str, port: int, band: str, timeout: float = 60.0) -> 
     return (0 if overall else 1), report
 
 
+VALID_BANDS = frozenset({'0', '1', '2', 'all'})
+
+
+def _validate_ssh_token(label: str, value: str, *, allow_colon: bool = False) -> str:
+    """Reject leading '-', whitespace, control chars, or shell/option-injection tokens."""
+    if not value or value.startswith('-'):
+        raise ValueError(f'invalid SSH {label}: must not be empty or start with "-"')
+    allowed_extra = '.-_:' if allow_colon else '.-_'
+    for ch in value:
+        if ord(ch) < 0x21 or ord(ch) >= 0x7f:
+            raise ValueError(f'invalid SSH {label}: whitespace or control character rejected')
+        if not (ch.isalnum() or ch in allowed_extra):
+            raise ValueError(f'invalid SSH {label}: disallowed character {ch!r}')
+    return value
+
+
+def _validate_band(band: str) -> str:
+    if band not in VALID_BANDS:
+        raise ValueError(f'invalid band {band!r} (expected one of 0, 1, 2, all)')
+    return band
+
+
 def _ssh_cmd(host: str, user: str, key: str | None, remote_cmd: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    safe_host = _validate_ssh_token('host', host, allow_colon=True)
+    safe_user = _validate_ssh_token('user', user, allow_colon=False)
     cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
     if key:
+        if key.startswith('-'):
+            raise ValueError('invalid SSH key path: must not start with "-"')
         cmd += ['-i', key]
-    cmd += [f'{user}@{host}', remote_cmd]
+    cmd += ['--', f'{safe_user}@{safe_host}', remote_cmd]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def run_host_ssh_ci(host: str, user: str, key: str | None, band: str, timeout: float = 90.0) -> tuple[int, dict]:
     """Run hardware CI on a --with-tx unit over SSH with pre-flight LPBK guard & clean service restore."""
+    _validate_ssh_token('host', host, allow_colon=True)
+    _validate_ssh_token('user', user, allow_colon=False)
+    safe_band = _validate_band(band)
+
     # 1. Pre-flight check: verify w1700k-tx exists and TX_MODE == loopback with NO --allow-antenna!
     pre = _ssh_cmd(host, user, key, '/usr/sbin/w1700k-tx args', timeout=15.0)
     if pre.returncode != 0:
@@ -317,7 +347,7 @@ def run_host_ssh_ci(host: str, user: str, key: str | None, band: str, timeout: f
     try:
         if prev_service:
             _ssh_cmd(host, user, key, f'/usr/sbin/w1700k-{prev_service} stop', timeout=20.0)
-        run = _ssh_cmd(host, user, key, f'/usr/sbin/w1700k-tx selftest --band {band} --json', timeout=timeout)
+        run = _ssh_cmd(host, user, key, f'/usr/sbin/w1700k-tx selftest --band {safe_band} --json', timeout=timeout)
         if not run.stdout.strip():
             return 1, {
                 'ok': False, 'pass': False, 'ci_pass': False,

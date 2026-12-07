@@ -391,6 +391,102 @@ static void test_full_synthetic_bands_and_impairments(void)
 	printf("[PASS] test_full_synthetic_bands_and_impairments\n");
 }
 
+static void test_nan_and_nonfinite_fail_closed(void)
+{
+	struct selftest_limits lim = selftest_default_limits();
+	struct selftest_band_result base = {
+		.band = 0u,
+		.freq_mhz = 2442.0,
+		.cw_snr_db = 55.0,
+		.imrr_db = 50.0,
+		.lo_leakage_db = -45.0,
+		.flatness_db = 0.5,
+		.esb_decode_ok = 1,
+		.esb_crc_ok = 1,
+		.esb_bit_errors = 0,
+		.esb_total_bits = 201,
+		.esb_ber = 0.0,
+		.lora_decode_ok = 1,
+		.lora_crc_ok = 1,
+		.lora_symbol_errors = 0,
+		.lora_bit_errors = 0,
+		.lora_total_bits = 64,
+		.lora_ber = 0.0,
+		.lpbk_guard_verified = 1,
+		.epa_off = 1,
+	};
+	selftest_evaluate_band(&base, &lim);
+	assert(base.pass == 1);
+
+	/* Every single metric set to NAN or +/-INFINITY MUST fail closed (pass == 0) */
+	double bad_vals[3] = { (double)NAN, (double)INFINITY, -(double)INFINITY };
+	for (int v = 0; v < 3; v++) {
+		double bv = bad_vals[v];
+		struct selftest_band_result r;
+
+		r = base; r.cw_snr_db = bv;
+		selftest_evaluate_band(&r, &lim);
+		assert(r.pass == 0 && strstr(r.fail_reason, "non-finite") != NULL);
+
+		r = base; r.imrr_db = bv;
+		selftest_evaluate_band(&r, &lim);
+		assert(r.pass == 0);
+
+		r = base; r.lo_leakage_db = bv;
+		selftest_evaluate_band(&r, &lim);
+		assert(r.pass == 0);
+
+		r = base; r.flatness_db = bv;
+		selftest_evaluate_band(&r, &lim);
+		assert(r.pass == 0);
+
+		r = base; r.esb_ber = bv;
+		selftest_evaluate_band(&r, &lim);
+		assert(r.pass == 0);
+
+		r = base; r.lora_ber = bv;
+		selftest_evaluate_band(&r, &lim);
+		assert(r.pass == 0);
+	}
+
+	/* selftest_format_json MUST never emit invalid JSON tokens ("nan" / "inf") */
+	struct selftest_report rep;
+	memset(&rep, 0, sizeof(rep));
+	rep.ok = 1;
+	rep.pass = 0;
+	rep.limits = lim;
+	rep.n_bands = 1;
+	rep.bands[0] = base;
+	rep.bands[0].cw_snr_db = (double)NAN;
+	rep.bands[0].imrr_db = (double)INFINITY;
+	selftest_evaluate_band(&rep.bands[0], &lim);
+	char *jbuf = malloc(4096u);
+	assert(jbuf != NULL);
+	assert(selftest_format_json(&rep, jbuf, 4096u) > 0);
+	assert(strstr(jbuf, "nan") == NULL && strstr(jbuf, "NaN") == NULL);
+	assert(strstr(jbuf, "inf") == NULL && strstr(jbuf, "Inf") == NULL);
+	free(jbuf);
+
+	/* Non-finite IQ rejected cleanly by CW & multitone analyzers; pack_raw14 has zero UB */
+	const size_t n = 256u;
+	float *iq = calloc(2u * n, sizeof(float));
+	uint32_t *raw = calloc(n, sizeof(uint32_t));
+	assert(iq && raw);
+	iq[10] = NAN;
+	iq[11] = INFINITY;
+	iq[12] = -INFINITY;
+	struct selftest_cw_metrics cw = { 0 };
+	assert(selftest_analyze_cw_f32(iq, n, 40.0e6, 1.25e6, &cw) != 0);
+	double f1 = 1.25e6, flat = 0.0;
+	assert(selftest_analyze_multitone_f32(iq, n, 40.0e6, &f1, 1u, NULL, &flat) != 0);
+	selftest_pack_raw14(iq, n, raw);
+	assert(raw[5] == 0u);
+	free(iq);
+	free(raw);
+
+	printf("[PASS] test_nan_and_nonfinite_fail_closed\n");
+}
+
 int main(void)
 {
 	test_lpbk_safety_guard();
@@ -399,6 +495,7 @@ int main(void)
 	test_esb_loopback_and_impairment();
 	test_lora_loopback_and_impairment();
 	test_full_synthetic_bands_and_impairments();
+	test_nan_and_nonfinite_fail_closed();
 	printf("ALL tx_selftest_check TESTS PASSED\n");
 	return 0;
 }

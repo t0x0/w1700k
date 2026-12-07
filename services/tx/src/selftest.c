@@ -226,8 +226,12 @@ void selftest_unpack_raw14(const uint32_t *words, size_t n, float *iq_out)
 void selftest_pack_raw14(const float *iq_in, size_t n, uint32_t *words_out)
 {
 	for (size_t i = 0; i < n; i++) {
-		long vi = lroundf(iq_in[2 * i] * 8191.0f);
-		long vq = lroundf(iq_in[2 * i + 1] * 8191.0f);
+		float fi = isfinite(iq_in[2 * i]) ? iq_in[2 * i] : 0.0f;
+		float fq = isfinite(iq_in[2 * i + 1]) ? iq_in[2 * i + 1] : 0.0f;
+		if (fi > 1.0f) fi = 1.0f; else if (fi < -1.0f) fi = -1.0f;
+		if (fq > 1.0f) fq = 1.0f; else if (fq < -1.0f) fq = -1.0f;
+		long vi = lroundf(fi * 8191.0f);
+		long vq = lroundf(fq * 8191.0f);
 		if (vi > 8191) vi = 8191; else if (vi < -8192) vi = -8192;
 		if (vq > 8191) vq = 8191; else if (vq < -8192) vq = -8192;
 		words_out[i] = (((uint32_t)vi & 0x3fffu) << 16) | ((uint32_t)vq & 0x3fffu);
@@ -266,9 +270,14 @@ static double integrate_bin_power(const double *pwr, size_t n, size_t center, si
 int selftest_analyze_cw_f32(const float *iq, size_t n, double fs_hz, double f_tone_hz,
 			    struct selftest_cw_metrics *out)
 {
-	if (!iq || !out || !is_pow2(n) || fs_hz <= 0.0 || fabs(f_tone_hz) <= 0.0 ||
-	    fabs(f_tone_hz) >= 0.48 * fs_hz)
+	if (!iq || !out || !is_pow2(n) || !isfinite(fs_hz) || !isfinite(f_tone_hz) ||
+	    fs_hz <= 0.0 || fabs(f_tone_hz) <= 0.0 || fabs(f_tone_hz) >= 0.48 * fs_hz)
 		return -1;
+
+	for (size_t i = 0; i < 2u * n; i++) {
+		if (!isfinite(iq[i]))
+			return -1;
+	}
 
 	double *re = malloc(n * sizeof(double));
 	double *im = malloc(n * sizeof(double));
@@ -341,9 +350,10 @@ int selftest_analyze_cw_f32(const float *iq, size_t n, double fs_hz, double f_to
 
 double selftest_flatness_from_mags(const double *mags_db, size_t n)
 {
-	if (!mags_db || n == 0u) return 99.0;
+	if (!mags_db || n == 0u || !isfinite(mags_db[0])) return 99.0;
 	double lo = mags_db[0], hi = mags_db[0];
 	for (size_t i = 1; i < n; i++) {
+		if (!isfinite(mags_db[i])) return 99.0;
 		if (mags_db[i] < lo) lo = mags_db[i];
 		if (mags_db[i] > hi) hi = mags_db[i];
 	}
@@ -354,8 +364,16 @@ int selftest_analyze_multitone_f32(const float *iq, size_t n, double fs_hz,
 				   const double *freqs_hz, size_t n_freqs,
 				   double *out_mags_db, double *out_flatness_db)
 {
-	if (!iq || !freqs_hz || n_freqs == 0u || !is_pow2(n) || fs_hz <= 0.0)
+	if (!iq || !freqs_hz || n_freqs == 0u || !is_pow2(n) || !isfinite(fs_hz) || fs_hz <= 0.0)
 		return -1;
+	for (size_t f = 0; f < n_freqs; f++) {
+		if (!isfinite(freqs_hz[f]) || fabs(freqs_hz[f]) >= 0.48 * fs_hz)
+			return -1;
+	}
+	for (size_t i = 0; i < 2u * n; i++) {
+		if (!isfinite(iq[i]))
+			return -1;
+	}
 
 	double *re = malloc(n * sizeof(double));
 	double *im = malloc(n * sizeof(double));
@@ -1211,6 +1229,20 @@ void selftest_evaluate_band(struct selftest_band_result *res, const struct selft
 		snprintf(res->fail_reason, sizeof(res->fail_reason), "LPBK guard or ePA-off check failed");
 		return;
 	}
+	if (!isfinite(res->cw_snr_db) || !isfinite(res->imrr_db) ||
+	    !isfinite(res->lo_leakage_db) || !isfinite(res->flatness_db) ||
+	    !isfinite(res->esb_ber) || !isfinite(res->lora_ber)) {
+		res->pass = 0;
+		snprintf(res->fail_reason, sizeof(res->fail_reason), "non-finite RF metric");
+		return;
+	}
+	if (!isfinite(lim->min_cw_snr_db) || !isfinite(lim->min_imrr_db) ||
+	    !isfinite(lim->max_lo_leakage_db) || !isfinite(lim->max_flatness_db) ||
+	    !isfinite(lim->max_esb_ber) || !isfinite(lim->max_lora_ber)) {
+		res->pass = 0;
+		snprintf(res->fail_reason, sizeof(res->fail_reason), "non-finite RF limit");
+		return;
+	}
 	if (res->cw_snr_db < lim->min_cw_snr_db) {
 		res->pass = 0;
 		snprintf(res->fail_reason, sizeof(res->fail_reason),
@@ -1517,6 +1549,11 @@ static void json_escape(const char *src, char *dst, size_t cap)
 	dst[j] = '\0';
 }
 
+static double json_safe_num(double v)
+{
+	return isfinite(v) ? v : 0.0;
+}
+
 int selftest_format_json(const struct selftest_report *rep, char *buf, size_t cap)
 {
 	if (!rep || !buf || cap < 64u) return -1;
@@ -1539,12 +1576,12 @@ int selftest_format_json(const struct selftest_report *rep, char *buf, size_t ca
 			 rep->lpbk_guard_verified ? "true" : "false",
 			 rep->epa_off ? "true" : "false",
 			 err_esc,
-			 rep->limits.min_cw_snr_db,
-			 rep->limits.min_imrr_db,
-			 rep->limits.max_lo_leakage_db,
-			 rep->limits.max_flatness_db,
-			 rep->limits.max_esb_ber,
-			 rep->limits.max_lora_ber);
+			 json_safe_num(rep->limits.min_cw_snr_db),
+			 json_safe_num(rep->limits.min_imrr_db),
+			 json_safe_num(rep->limits.max_lo_leakage_db),
+			 json_safe_num(rep->limits.max_flatness_db),
+			 json_safe_num(rep->limits.max_esb_ber),
+			 json_safe_num(rep->limits.max_lora_ber));
 	if (n < 0 || (size_t)n >= cap - off) return -1;
 	off += (size_t)n;
 
@@ -1564,16 +1601,16 @@ int selftest_format_json(const struct selftest_report *rep, char *buf, size_t ca
 			     "\"lpbk_guard_verified\":%s,\"epa_off\":%s,"
 			     "\"pass\":%s,\"fail_reason\":\"%s\"}",
 			     i > 0 ? "," : "",
-			     b->band, b->freq_mhz,
-			     b->cw_snr_db, b->imrr_db,
-			     b->lo_leakage_db, b->flatness_db,
+			     b->band, json_safe_num(b->freq_mhz),
+			     json_safe_num(b->cw_snr_db), json_safe_num(b->imrr_db),
+			     json_safe_num(b->lo_leakage_db), json_safe_num(b->flatness_db),
 			     b->esb_decode_ok ? "true" : "false",
 			     b->esb_crc_ok ? "true" : "false",
-			     b->esb_bit_errors, b->esb_total_bits, b->esb_ber,
+			     b->esb_bit_errors, b->esb_total_bits, json_safe_num(b->esb_ber),
 			     b->lora_decode_ok ? "true" : "false",
 			     b->lora_crc_ok ? "true" : "false",
 			     b->lora_symbol_errors, b->lora_bit_errors,
-			     b->lora_total_bits, b->lora_ber,
+			     b->lora_total_bits, json_safe_num(b->lora_ber),
 			     b->lpbk_guard_verified ? "true" : "false",
 			     b->epa_off ? "true" : "false",
 			     b->pass ? "true" : "false",
