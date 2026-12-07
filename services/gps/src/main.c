@@ -1524,11 +1524,13 @@ static void sb_append_rtk_solver_json(struct sb *sb, const struct gpsd_app *app,
 		  rtk_fin(sol->de_m), rtk_fin(sol->dn_m), rtk_fin(sol->du_m), rtk_fin(sol->baseline_m),
 		  rtk_fin(sol->ratio), rtk_fin(sol->rms_code_m), rtk_fin(sol->rms_phase_m), rtk_fin(sol->pos_std_m));
 	if (!compact) {
-		sb_printf(sb, ",\"pivot_prn\":%d,\"tow_s\":%.3f,\"age_s\":%.3f,"
+		sb_printf(sb, ",\"common_gps\":%d,\"common_gal\":%d,\"common_bds\":%d,"
+			  "\"pivot_prn\":%d,\"tow_s\":%.3f,\"age_s\":%.3f,"
 			  "\"base_frames\":%llu,\"base_bad_crc\":%llu,"
 			  "\"base_have_arp\":%s,\"base_lat\":%.7f,\"base_lon\":%.7f,\"base_alt_ellip\":%.3f,"
 			  "\"epochs_solved\":%llu,\"epochs_fixed\":%llu,\"epochs_float\":%llu,"
 			  "\"epochs_dgps\":%llu,\"cycle_slips\":%llu,\"auto_switched_msm7\":%s,\"last_error\":",
+			  sol->common_gps, sol->common_gal, sol->common_bds,
 			  sol->pivot_prn, rtk_fin(sol->tow_s), rtk_fin(sol->age_s),
 			  (unsigned long long)app->rtk.base_frames,
 			  (unsigned long long)app->rtk.base_framer.bad_crc,

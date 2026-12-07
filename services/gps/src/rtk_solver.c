@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Zero-dependency C11 RTCM3 decoder + L1 Differential / Float-RTK / Fixed-RTK solver.
+ * Zero-dependency C11 RTCM3 decoder + Multi-GNSS L1/E1/B1I Differential / Float-RTK / Fixed-RTK
+ * solver (GPS + Galileo + BeiDou).
  */
 #include "rtk_solver.h"
 
@@ -7,23 +8,49 @@
 #include <math.h>
 #include <string.h>
 
-#define PI          3.14159265358979323846
-#define D2R         (PI / 180.0)
-#define R2D         (180.0 / PI)
-#define CLIGHT      299792458.0
-#define FREQ_L1     1575.42e6
-#define LAMBDA_L1   (CLIGHT / FREQ_L1)
-#define RANGE_MS    (CLIGHT * 0.001)
-#define MU_GPS      3.986005e14
-#define OMGE        7.2921151467e-5
-#define WGS84_A     6378137.0
-#define WGS84_F     (1.0 / 298.257223563)
-#define WGS84_E2    (WGS84_F * (2.0 - WGS84_F))
+#define PI           3.14159265358979323846
+#define D2R          (PI / 180.0)
+#define R2D          (180.0 / PI)
+#define CLIGHT       299792458.0
+#define FREQ_L1      1575.42e6
+#define FREQ_E1      1575.42e6
+#define FREQ_B1I     1561.098e6
+#define LAMBDA_L1    (CLIGHT / FREQ_L1)
+#define LAMBDA_E1    (CLIGHT / FREQ_E1)
+#define LAMBDA_B1I   (CLIGHT / FREQ_B1I)
+#define RANGE_MS     (CLIGHT * 0.001)
+#define MU_GPS       3.986005e14
+#define MU_GAL       3.986004418e14
+#define MU_BDS       3.986004418e14
+#define OMGE_GPS     7.2921151467e-5
+#define OMGE_BDS     7.2921150e-5
+#define BDS_TO_GPS_S 14.0
+#define WGS84_A      6378137.0
+#define WGS84_F      (1.0 / 298.257223563)
+#define WGS84_E2     (WGS84_F * (2.0 - WGS84_F))
 
-#define EL_MASK_RAD (10.0 * D2R)
-#define SIGMA_CODE  0.35    /* Base L1 pseudorange std dev (m) */
-#define SIGMA_PHASE 0.004   /* Base L1 carrier phase std dev (m) */
-#define MAX_BASE_M  100000.0 /* Sanity cap: 100 km max local mesh baseline */
+#define PR_MIN_M     1.5e7
+#define PR_MAX_M     4.6e7   /* Covers MEO (20-29 Mm) and BeiDou IGSO/GEO (35-42 Mm) */
+#define SQRTA_MIN    4000.0
+#define SQRTA_MAX    7000.0  /* Covers GPS/GAL/BDS MEO and BDS IGSO/GEO (~6493 m^0.5) */
+
+#define EL_MASK_RAD  (10.0 * D2R)
+#define SIGMA_CODE   0.35    /* Base L1/E1/B1I pseudorange std dev (m) */
+#define SIGMA_PHASE  0.004   /* Base L1/E1/B1I carrier phase std dev (m) */
+#define MAX_BASE_M   100000.0 /* Sanity cap: 100 km max local mesh baseline */
+
+/* ---- Unified Satellite Indexing ---- */
+
+int rtk_sat_index(uint8_t sys, uint8_t prn)
+{
+	if (sys == RTK_SYS_GPS && prn >= 1 && prn <= RTK_MAX_GPS_PRN)
+		return RTK_SAT_OFF_GPS + (int)(prn - 1);
+	if (sys == RTK_SYS_GAL && prn >= 1 && prn <= RTK_MAX_GAL_PRN)
+		return RTK_SAT_OFF_GAL + (int)(prn - 1);
+	if (sys == RTK_SYS_BDS && prn >= 1 && prn <= RTK_MAX_BDS_PRN)
+		return RTK_SAT_OFF_BDS + (int)(prn - 1);
+	return -1;
+}
 
 /* ---- CRC-24Q (RTCM3 standard polynomial 0x1864CFB) ---- */
 
@@ -223,6 +250,15 @@ static double wrap_gps_dt(double dt)
 	return dt;
 }
 
+static double wrap_tow_week(double tow)
+{
+	if (tow >= 604800.0)
+		tow -= 604800.0;
+	else if (tow < 0.0)
+		tow += 604800.0;
+	return tow;
+}
+
 static double geodist(const double sat_ecef[3], const double rcv_ecef[3], double los[3])
 {
 	double dx = sat_ecef[0] - rcv_ecef[0];
@@ -238,35 +274,45 @@ static double geodist(const double sat_ecef[3], const double rcv_ecef[3], double
 		los[2] = dz / r;
 	}
 	/* Sagnac Earth-rotation range correction */
-	return r + OMGE * (sat_ecef[0] * rcv_ecef[1] - sat_ecef[1] * rcv_ecef[0]) / CLIGHT;
+	return r + OMGE_GPS * (sat_ecef[0] * rcv_ecef[1] - sat_ecef[1] * rcv_ecef[0]) / CLIGHT;
 }
 
-/* ---- IS-GPS-200 Broadcast Ephemeris -> SV ECEF & Clock ---- */
+/* ---- Multi-GNSS Broadcast Ephemeris -> SV ECEF & Clock (GPS / Galileo / BeiDou) ---- */
 
-static int gps_eph_pos(const struct rtk_gps_eph *e, double tow_rx, double pr_m,
-		       double sat_ecef[3], double *dts_out)
+int rtk_eph_pos(const struct rtk_eph *e, double tow_gps_rx, double pr_m,
+		double sat_ecef[3], double *dts_out)
 {
-	if (!e || !e->valid || e->svh != 0)
+	if (!e || !e->valid || e->svh != 0 || e->sys >= RTK_NSYS)
 		return -1;
-	if (e->sqrt_a < 4000.0 || e->sqrt_a > 6500.0 || e->e < 0.0 || e->e >= 0.05)
+	if (e->sqrt_a < SQRTA_MIN || e->sqrt_a > SQRTA_MAX || e->e < 0.0 || e->e >= 0.05)
 		return -1;
-	if (!isfinite(pr_m) || pr_m < 1.5e7 || pr_m > 3.5e7)
+	if (!isfinite(pr_m) || pr_m < PR_MIN_M || pr_m > PR_MAX_M)
 		return -1;
 
-	double t_tx = tow_rx - pr_m / CLIGHT;
+	const double mu = (e->sys == RTK_SYS_GPS) ? MU_GPS :
+			  ((e->sys == RTK_SYS_GAL) ? MU_GAL : MU_BDS);
+	const double omge = (e->sys == RTK_SYS_BDS) ? OMGE_BDS : OMGE_GPS;
+
+	/* Convert unified GPST receive time into constellation time (BDT = GPST - 14.0 s) */
+	double t_tx = tow_gps_rx - pr_m / CLIGHT;
+
+	if (e->sys == RTK_SYS_BDS)
+		t_tx -= BDS_TO_GPS_S;
+	t_tx = wrap_tow_week(t_tx);
+
 	double dt_clk = wrap_gps_dt(t_tx - e->toc);
 
 	if (fabs(dt_clk) > 14400.0)
 		return -1;
 	double dts = e->af0 + e->af1 * dt_clk + e->af2 * dt_clk * dt_clk;
-	double t = t_tx - dts;
+	double t = wrap_tow_week(t_tx - dts);
 	double tk = wrap_gps_dt(t - e->toe);
 
 	if (fabs(tk) > 14400.0)
 		return -1;
 
 	double A = e->sqrt_a * e->sqrt_a;
-	double n0 = sqrt(MU_GPS / (A * A * A));
+	double n0 = sqrt(mu / (A * A * A));
 	double n = n0 + e->deln;
 	double M = e->m0 + n * tk;
 	double E = M;
@@ -298,15 +344,33 @@ static int gps_eph_pos(const struct rtk_gps_eph *e, double tow_rx, double pr_m,
 
 	double xp = r * cos(u);
 	double yp = r * sin(u);
-	double omk = e->omg0 + (e->omgd - OMGE) * tk - OMGE * e->toe;
-	double cosO = cos(omk), sinO = sin(omk);
 	double cosI = cos(inc), sinI = sin(inc);
 
-	sat_ecef[0] = xp * cosO - yp * cosI * sinO;
-	sat_ecef[1] = xp * sinO + yp * cosI * cosO;
-	sat_ecef[2] = yp * sinI;
+	if (e->sys == RTK_SYS_BDS && (e->prn <= 5 || e->prn >= 59 || fabs(e->i0) < 15.0 * D2R)) {
+		/* BDS-SIS-ICD GEO rotation: Rz(OMGE_BDS * tk) * Rx(-5 deg) * [xg, yg, zg]^T */
+		double omk = e->omg0 + e->omgd * tk - omge * e->toe;
+		double cosO = cos(omk), sinO = sin(omk);
+		double xg = xp * cosO - yp * cosI * sinO;
+		double yg = xp * sinO + yp * cosI * cosO;
+		double zg = yp * sinI;
+		double sin5 = sin(-5.0 * D2R), cos5 = cos(-5.0 * D2R);
+		double sino = sin(omge * tk), coso = cos(omge * tk);
+		double y1 = yg * cos5 + zg * sin5;
+		double z1 = -yg * sin5 + zg * cos5;
 
-	double rel = -2.0 * sqrt(MU_GPS * A) * e->e * sinE / (CLIGHT * CLIGHT);
+		sat_ecef[0] =  xg * coso + y1 * sino;
+		sat_ecef[1] = -xg * sino + y1 * coso;
+		sat_ecef[2] =  z1;
+	} else {
+		double omk = e->omg0 + (e->omgd - omge) * tk - omge * e->toe;
+		double cosO = cos(omk), sinO = sin(omk);
+
+		sat_ecef[0] = xp * cosO - yp * cosI * sinO;
+		sat_ecef[1] = xp * sinO + yp * cosI * cosO;
+		sat_ecef[2] = yp * sinI;
+	}
+
+	double rel = -2.0 * sqrt(mu * A) * e->e * sinE / (CLIGHT * CLIGHT);
 
 	if (dts_out)
 		*dts_out = dts + rel;
@@ -316,7 +380,7 @@ static int gps_eph_pos(const struct rtk_gps_eph *e, double tow_rx, double pr_m,
 	return 0;
 }
 
-/* ---- RTCM3 Message Decoders (1005/1006, 1019, 1074/1077) ---- */
+/* ---- RTCM3 Message Decoders (1005/1006, 1019, 1042, 1045/1046, MSM4/MSM7) ---- */
 
 static int decode_rtcm_1005_1006(struct rtk_solver *s, struct rtcm_bits *b,
 				 int mtype, int is_base, uint64_t now_ms)
@@ -400,15 +464,18 @@ static int decode_rtcm_1019(struct rtk_solver *s, struct rtcm_bits *b, uint64_t 
 	uint32_t svh = getbitu(b, 6);
 	(void)getbitu(b, 2); /* L2 P + fit interval */
 
-	if (b->err || prn < 1 || prn > RTK_MAX_PRN)
+	int si = rtk_sat_index(RTK_SYS_GPS, (uint8_t)prn);
+
+	if (b->err || si < 0)
 		return -1;
 
-	struct rtk_gps_eph *e = &s->eph[prn - 1];
+	struct rtk_eph *e = &s->eph[si];
 
+	e->sys = RTK_SYS_GPS;
 	e->prn = (uint8_t)prn;
 	e->week = (uint16_t)week;
 	e->svh = (uint8_t)svh;
-	e->iode = (uint8_t)iode;
+	e->iode = (uint16_t)iode;
 	e->iodc = (uint16_t)iodc;
 	e->toc = (double)toc * 16.0;
 	e->toe = (double)toe * 16.0;
@@ -432,15 +499,217 @@ static int decode_rtcm_1019(struct rtk_solver *s, struct rtcm_bits *b, uint64_t 
 	e->idot = (double)idot * ldexp(1.0, -43) * PI;
 	e->tgd = (double)tgd * ldexp(1.0, -31);
 	e->rx_ms = now_ms;
-	e->valid = (e->svh == 0 && e->sqrt_a >= 4000.0 && e->e < 0.05) ? 1 : 0;
+	e->valid = (e->svh == 0 && e->sqrt_a >= SQRTA_MIN && e->sqrt_a <= SQRTA_MAX && e->e < 0.05) ? 1 : 0;
 	s->eph_count++;
 	return 1019;
 }
 
-static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
-			       int mtype, int is_base, uint64_t now_ms)
+static int decode_rtcm_1045_1046(struct rtk_solver *s, struct rtcm_bits *b,
+				 int mtype, uint64_t now_ms)
 {
-	int is_msm7 = (mtype == 1077);
+	uint32_t prn = getbitu(b, 6);
+	uint32_t week = getbitu(b, 12);
+	uint32_t iodnav = getbitu(b, 10);
+	(void)getbitu(b, 8); /* SISA */
+	int32_t idot = getbits(b, 14);
+	uint32_t toc = getbitu(b, 14);
+	int32_t af2 = getbits(b, 6);
+	int32_t af1 = getbits(b, 21);
+	int32_t af0 = getbits(b, 31);
+	int32_t crs = getbits(b, 16);
+	int32_t deln = getbits(b, 16);
+	int32_t m0 = getbits(b, 32);
+	int32_t cuc = getbits(b, 16);
+	uint32_t ecc = getbitu(b, 32);
+	int32_t cus = getbits(b, 16);
+	uint32_t sqrta = getbitu(b, 32);
+	uint32_t toe = getbitu(b, 14);
+	int32_t cic = getbits(b, 16);
+	int32_t omg0 = getbits(b, 32);
+	int32_t cis = getbits(b, 16);
+	int32_t i0 = getbits(b, 32);
+	int32_t crc = getbits(b, 16);
+	int32_t omg = getbits(b, 32);
+	int32_t omgd = getbits(b, 24);
+	int32_t bgd_e5a = getbits(b, 10);
+	int32_t bgd_use = bgd_e5a;
+	uint32_t svh = 0;
+
+	if (mtype == 1046) {
+		int32_t bgd_e5b = getbits(b, 10);
+		(void)getbitu(b, 2); /* E5b HS */
+		(void)getbitu(b, 1); /* E5b DVS */
+		uint32_t e1b_hs = getbitu(b, 2);
+		uint32_t e1b_dvs = getbitu(b, 1);
+		(void)getbitu(b, 2); /* reserved */
+
+		bgd_use = bgd_e5b;
+		svh = (e1b_hs << 1) | e1b_dvs;
+	} else {
+		uint32_t e5a_hs = getbitu(b, 2);
+		uint32_t e5a_dvs = getbitu(b, 1);
+		(void)getbitu(b, 7); /* reserved */
+
+		svh = (e5a_hs << 1) | e5a_dvs;
+	}
+
+	int si = rtk_sat_index(RTK_SYS_GAL, (uint8_t)prn);
+
+	if (b->err || si < 0)
+		return -1;
+
+	struct rtk_eph *e = &s->eph[si];
+
+	e->sys = RTK_SYS_GAL;
+	e->prn = (uint8_t)prn;
+	e->week = (uint16_t)week;
+	e->svh = (uint8_t)svh;
+	e->iode = (uint16_t)iodnav;
+	e->iodc = (uint16_t)iodnav;
+	e->toc = (double)toc * 60.0;
+	e->toe = (double)toe * 60.0;
+	e->af2 = (double)af2 * ldexp(1.0, -59);
+	e->af1 = (double)af1 * ldexp(1.0, -46);
+	e->af0 = (double)af0 * ldexp(1.0, -34);
+	e->crs = (double)crs * ldexp(1.0, -5);
+	e->deln = (double)deln * ldexp(1.0, -43) * PI;
+	e->m0 = (double)m0 * ldexp(1.0, -31) * PI;
+	e->cuc = (double)cuc * ldexp(1.0, -29);
+	e->e = (double)ecc * ldexp(1.0, -33);
+	e->cus = (double)cus * ldexp(1.0, -29);
+	e->sqrt_a = (double)sqrta * ldexp(1.0, -19);
+	e->cic = (double)cic * ldexp(1.0, -29);
+	e->omg0 = (double)omg0 * ldexp(1.0, -31) * PI;
+	e->cis = (double)cis * ldexp(1.0, -29);
+	e->i0 = (double)i0 * ldexp(1.0, -31) * PI;
+	e->crc = (double)crc * ldexp(1.0, -5);
+	e->omg = (double)omg * ldexp(1.0, -31) * PI;
+	e->omgd = (double)omgd * ldexp(1.0, -43) * PI;
+	e->idot = (double)idot * ldexp(1.0, -43) * PI;
+	e->tgd = (double)bgd_use * ldexp(1.0, -32);
+	e->rx_ms = now_ms;
+	e->valid = (e->svh == 0 && e->sqrt_a >= SQRTA_MIN && e->sqrt_a <= SQRTA_MAX && e->e < 0.05) ? 1 : 0;
+	s->eph_count++;
+	return mtype;
+}
+
+static int decode_rtcm_1042(struct rtk_solver *s, struct rtcm_bits *b, uint64_t now_ms)
+{
+	uint32_t prn = getbitu(b, 6);
+	uint32_t week = getbitu(b, 13);
+	(void)getbitu(b, 4); /* URAI */
+	int32_t idot = getbits(b, 14);
+	uint32_t aode = getbitu(b, 5);
+	uint32_t toc = getbitu(b, 17);
+	int32_t af2 = getbits(b, 11);
+	int32_t af1 = getbits(b, 22);
+	int32_t af0 = getbits(b, 24);
+	uint32_t aodc = getbitu(b, 5);
+	int32_t crs = getbits(b, 18);
+	int32_t deln = getbits(b, 16);
+	int32_t m0 = getbits(b, 32);
+	int32_t cuc = getbits(b, 18);
+	uint32_t ecc = getbitu(b, 32);
+	int32_t cus = getbits(b, 18);
+	uint32_t sqrta = getbitu(b, 32);
+	uint32_t toe = getbitu(b, 17);
+	int32_t cic = getbits(b, 18);
+	int32_t omg0 = getbits(b, 32);
+	int32_t cis = getbits(b, 18);
+	int32_t i0 = getbits(b, 32);
+	int32_t crc = getbits(b, 18);
+	int32_t omg = getbits(b, 32);
+	int32_t omgd = getbits(b, 24);
+	int32_t tgd1 = getbits(b, 10);
+	(void)getbits(b, 10); /* TGD2 */
+	uint32_t svh = getbitu(b, 1); /* SatH1: 0 = healthy */
+
+	int si = rtk_sat_index(RTK_SYS_BDS, (uint8_t)prn);
+
+	if (b->err || si < 0)
+		return -1;
+
+	struct rtk_eph *e = &s->eph[si];
+
+	e->sys = RTK_SYS_BDS;
+	e->prn = (uint8_t)prn;
+	e->week = (uint16_t)week;
+	e->svh = (uint8_t)svh;
+	e->iode = (uint16_t)aode;
+	e->iodc = (uint16_t)aodc;
+	e->toc = (double)toc * 8.0;
+	e->toe = (double)toe * 8.0;
+	e->af2 = (double)af2 * ldexp(1.0, -66);
+	e->af1 = (double)af1 * ldexp(1.0, -50);
+	e->af0 = (double)af0 * ldexp(1.0, -33);
+	e->crs = (double)crs * ldexp(1.0, -6);
+	e->deln = (double)deln * ldexp(1.0, -43) * PI;
+	e->m0 = (double)m0 * ldexp(1.0, -31) * PI;
+	e->cuc = (double)cuc * ldexp(1.0, -31);
+	e->e = (double)ecc * ldexp(1.0, -33);
+	e->cus = (double)cus * ldexp(1.0, -31);
+	e->sqrt_a = (double)sqrta * ldexp(1.0, -19);
+	e->cic = (double)cic * ldexp(1.0, -31);
+	e->omg0 = (double)omg0 * ldexp(1.0, -31) * PI;
+	e->cis = (double)cis * ldexp(1.0, -31);
+	e->i0 = (double)i0 * ldexp(1.0, -31) * PI;
+	e->crc = (double)crc * ldexp(1.0, -6);
+	e->omg = (double)omg * ldexp(1.0, -31) * PI;
+	e->omgd = (double)omgd * ldexp(1.0, -43) * PI;
+	e->idot = (double)idot * ldexp(1.0, -43) * PI;
+	e->tgd = (double)tgd1 * 1e-10;
+	e->rx_ms = now_ms;
+	e->valid = (e->svh == 0 && e->sqrt_a >= SQRTA_MIN && e->sqrt_a <= SQRTA_MAX && e->e < 0.05) ? 1 : 0;
+	s->eph_count++;
+	return 1042;
+}
+
+static int msm_sig_prio(uint8_t sys, uint8_t sig_id)
+{
+	if (sys == RTK_SYS_GPS) {
+		/* L1: 2=L1 C/A (preferred), 3=L1 P, 4=L1 Z-track */
+		if (sig_id == 2)
+			return 3;
+		if (sig_id == 3 || sig_id == 4)
+			return 1;
+		return 0;
+	}
+	if (sys == RTK_SYS_GAL) {
+		/* E1: 2=E1 C (AG3352Q), 5=E1 B+C, 4=E1 B, 3=E1 A, 6=E1 A+B+C */
+		if (sig_id == 2)
+			return 4;
+		if (sig_id == 5)
+			return 3;
+		if (sig_id == 4)
+			return 2;
+		if (sig_id == 3 || sig_id == 6)
+			return 1;
+		return 0;
+	}
+	if (sys == RTK_SYS_BDS) {
+		/* B1I: 2=B1I (AG3352Q), 3=B1I Q, 4=B1I I+Q */
+		if (sig_id == 2)
+			return 3;
+		if (sig_id == 3 || sig_id == 4)
+			return 1;
+		return 0;
+	}
+	return 0;
+}
+
+static double sys_lambda_m(uint8_t sys)
+{
+	if (sys == RTK_SYS_BDS)
+		return LAMBDA_B1I;
+	if (sys == RTK_SYS_GAL)
+		return LAMBDA_E1;
+	return LAMBDA_L1;
+}
+
+static int decode_rtcm_msm(struct rtk_solver *s, struct rtcm_bits *b,
+			   int mtype, uint8_t sys, int is_base, uint64_t now_ms)
+{
+	int is_msm7 = ((mtype % 10) == 7);
 	uint32_t stn_id = getbitu(b, 12);
 	uint32_t tow_ms = getbitu(b, 30);
 	int mmb = (int)getbitu(b, 1);  /* DF393 multiple message bit (1 = more MSM frames follow) */
@@ -456,6 +725,16 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 	if (b->err || tow_ms >= 604800000u)
 		return -1;
 
+	/* Convert epoch time to unified GPST (BDT lags GPST by exactly 14.0 s) */
+	double tow_s = (double)tow_ms * 1e-3;
+
+	if (sys == RTK_SYS_BDS)
+		tow_s = wrap_tow_week(tow_s + BDS_TO_GPS_S);
+
+	struct rtk_epoch_obs *dst = is_base ? &s->base_obs : &s->rover_obs;
+	int same_epoch = (dst->valid && dst->stn_id == (uint16_t)stn_id &&
+			  fabs(wrap_gps_dt(dst->tow_s - tow_s)) < 1e-4);
+
 	uint8_t sats[64];
 	uint8_t sigs[32];
 	int nsat = 0, nsig = 0;
@@ -468,7 +747,16 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 		if (sig_mask & (1u << (31 - j)))
 			sigs[nsig++] = (uint8_t)(j + 1);
 	}
-	if (nsat <= 0 || nsig <= 0 || nsat * nsig > 64)
+	if (nsat == 0 || nsig == 0) {
+		/* Empty constellation MSM with MMB=0 still terminates an active epoch */
+		if (same_epoch && mmb == 0) {
+			dst->mmb = 0;
+			dst->rx_ms = now_ms;
+			return mtype;
+		}
+		return 0;
+	}
+	if (nsat * nsig > 64)
 		return -1;
 
 	uint8_t cell_mask[64];
@@ -538,11 +826,6 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 	if (b->err)
 		return -1;
 
-	struct rtk_epoch_obs *dst = is_base ? &s->base_obs : &s->rover_obs;
-	double tow_s = (double)tow_ms * 1e-3;
-	int same_epoch = (dst->valid && dst->stn_id == (uint16_t)stn_id &&
-			  fabs(dst->tow_s - tow_s) < 1e-4);
-
 	if (!same_epoch) {
 		memset(dst, 0, sizeof(*dst));
 		dst->valid = 1;
@@ -557,6 +840,7 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 	const int32_t cp_inval = is_msm7 ? -8388608 : -2097152;
 	const double pr_scale = RANGE_MS * (is_msm7 ? ldexp(1.0, -29) : ldexp(1.0, -24));
 	const double cp_scale = RANGE_MS * (is_msm7 ? ldexp(1.0, -31) : ldexp(1.0, -29));
+	const double lambda_m = sys_lambda_m(sys);
 
 	for (int i = 0; i < nsat; i++) {
 		double rough_m = (r_int[i] == 255u)
@@ -569,23 +853,23 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 			int c = cidx++;
 			uint8_t prn = sats[i];
 			uint8_t sig_id = sigs[j];
+			int sat_idx = rtk_sat_index(sys, prn);
+			int prio = msm_sig_prio(sys, sig_id);
 
-			/* Accept GPS L1 signals (sig_id 2 = L1 C/A, 3 = L1 P, 4 = L1 Z-track) */
-			if (prn < 1 || prn > RTK_MAX_PRN || sig_id < 2 || sig_id > 4)
+			if (sat_idx < 0 || prio <= 0)
 				continue;
 			if (r_int[i] == 255u)
 				continue;
 
-			/* Prefer L1 C/A (sig_id == 2) if PRN already recorded in this epoch */
 			int slot = -1;
 
 			for (int k = 0; k < dst->count; k++) {
-				if (dst->obs[k].prn == prn) {
+				if (dst->obs[k].sat_idx == (uint8_t)sat_idx) {
 					slot = k;
 					break;
 				}
 			}
-			if (slot >= 0 && dst->obs[slot].sig_id == 2 && sig_id != 2)
+			if (slot >= 0 && msm_sig_prio(sys, dst->obs[slot].sig_id) >= prio)
 				continue;
 			if (slot < 0) {
 				if (dst->count >= RTK_MAX_EPOCH_OBS)
@@ -596,15 +880,18 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 			struct rtk_sv_obs *o = &dst->obs[slot];
 
 			memset(o, 0, sizeof(*o));
+			o->sys = sys;
 			o->prn = prn;
+			o->sat_idx = (uint8_t)sat_idx;
 			o->sig_id = sig_id;
 			o->lock_ind = lock_ind[c];
 			o->half_cyc = half_cyc[c];
 			o->cnr_dbhz = cnr[c];
+			o->lambda_m = lambda_m;
 			if (fine_pr[c] != pr_inval) {
 				double pr = rough_m + (double)fine_pr[c] * pr_scale;
 
-				if (isfinite(pr) && pr > 1.5e7 && pr < 3.5e7) {
+				if (isfinite(pr) && pr > PR_MIN_M && pr < PR_MAX_M) {
 					o->has_pr = 1;
 					o->pr_m = pr;
 				}
@@ -612,9 +899,9 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 			if (fine_cp[c] != cp_inval) {
 				double cp_m = rough_m + (double)fine_cp[c] * cp_scale;
 
-				if (isfinite(cp_m) && cp_m > 1.5e7 && cp_m < 3.5e7) {
+				if (isfinite(cp_m) && cp_m > PR_MIN_M && cp_m < PR_MAX_M) {
 					o->has_cp = 1;
-					o->cp_cyc = cp_m / LAMBDA_L1;
+					o->cp_cyc = cp_m / lambda_m;
 				}
 			}
 		}
@@ -675,17 +962,18 @@ static void cholesky_solve_vec(const double *L, int n, const double *b, double *
 	}
 }
 
-/* Solve A * X = B where A is n x n SPD and B is n x m (row-major). Returns 0 on success. */
+/* Solve A * X = B where A is n x n SPD and B is n x m (row-major).
+ * Supports B == X (in-place per column). Returns 0 on success. */
 static int spd_solve_mat(const double *A, int n, const double *B, double *X, int m)
 {
-	double L[32 * 32];
+	double L[RTK_MAX_KF_OBS * RTK_MAX_KF_OBS];
 
-	if (n <= 0 || n > 32 || m <= 0)
+	if (n <= 0 || n > RTK_MAX_KF_OBS || m <= 0)
 		return -1;
 	if (cholesky_decomp(L, A, n) != 0)
 		return -1;
 
-	double col_b[32], col_x[32];
+	double col_b[RTK_MAX_KF_OBS], col_x[RTK_MAX_KF_OBS];
 
 	for (int j = 0; j < m; j++) {
 		for (int i = 0; i < n; i++)
@@ -790,7 +1078,7 @@ static void lambda_reduction(int n, double *L, double *D, double *Z, double *Zin
 	int k1 = n - 2;
 	int guard = 0;
 
-	while (k >= 0 && guard++ < 512) {
+	while (k >= 0 && guard++ < 2048) {
 		if (k <= k1) {
 			for (int i = k + 1; i < n; i++)
 				lambda_gauss(n, L, Z, Zinv, i, k);
@@ -835,7 +1123,7 @@ static int lambda_search(int n, const double *L, const double *D, const double *
 
 	step[k] = (y <= 0.0) ? 1.0 : -1.0;
 
-	for (int iter = 0; iter < 10000; iter++) {
+	for (int iter = 0; iter < 20000; iter++) {
 		double newdist = dist[k] + y * y / D[k];
 
 		if (newdist < maxdist) {
@@ -964,8 +1252,11 @@ static int rtk_lambda_resolve(int n, const double *a_hat, const double *Q,
 /* ---- Matched Satellite Pair Structure ---- */
 
 struct rtk_match {
+	uint8_t sys;
 	uint8_t prn;
+	uint8_t sat_idx;
 	int has_cp;
+	double lambda_m;
 	double pr_b, pr_r;
 	double cp_b, cp_r;
 	uint16_t lock_b, lock_r;
@@ -979,20 +1270,12 @@ struct rtk_match {
 	double sig_phase;
 };
 
-/* ---- Weighted Least-Squares Code DD (DGPS) ---- */
+/* ---- Per-Constellation Weighted Least-Squares Code DD (DGPS) ---- */
 
 static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, int nm,
-			  int pivot, double b_out[3], double *rms_out)
+			  const int piv[RTK_NSYS], double b_out[3], double *rms_out)
 {
-	int n_dd = nm - 1;
-
-	if (n_dd < 3)
-		return -1;
-
-	double b[3] = { 0.0, 0.0, 0.0 };
 	double r_b[RTK_MAX_FILTER_SV];
-	int idx_map[RTK_MAX_FILTER_SV];
-	int k = 0;
 
 	for (int i = 0; i < nm; i++) {
 		double rb = geodist(m[i].sat_ecef_b, base_ecef, NULL);
@@ -1000,85 +1283,104 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 		if (rb < 0.0)
 			return -1;
 		r_b[i] = rb - CLIGHT * m[i].dts_b;
-		if (i != pivot)
-			idx_map[k++] = i;
 	}
 
-	/* Exact DD code covariance inverse via Sherman-Morrison:
-	 * R = diag(d_i) + c * 1 * 1^T, where d_i = 2*sig_i^2, c = 2*sig_p^2. */
-	double inv_d[RTK_MAX_FILTER_SV];
-	double sum_inv_d = 0.0;
-	double c = 2.0 * m[pivot].sig_code * m[pivot].sig_code;
+	/* Group non-pivot satellites by constellation (skipping singletons with piv[c] < 0) */
+	int blk_idx[RTK_NSYS][RTK_MAX_FILTER_SV];
+	int blk_n[RTK_NSYS] = { 0, 0, 0 };
+	double inv_d[RTK_NSYS][RTK_MAX_FILTER_SV];
+	double sm_alpha[RTK_NSYS] = { 0.0, 0.0, 0.0 };
+	int n_dd = 0;
 
-	for (int i = 0; i < n_dd; i++) {
-		double s = m[idx_map[i]].sig_code;
+	for (int c = 0; c < RTK_NSYS; c++) {
+		if (piv[c] < 0)
+			continue;
+		double sum_inv_d = 0.0;
 
-		inv_d[i] = 1.0 / (2.0 * s * s);
-		sum_inv_d += inv_d[i];
+		for (int i = 0; i < nm; i++) {
+			if (m[i].sys != (uint8_t)c || i == piv[c])
+				continue;
+			int k = blk_n[c]++;
+			double sc = m[i].sig_code;
+
+			blk_idx[c][k] = i;
+			inv_d[c][k] = 1.0 / (2.0 * sc * sc);
+			sum_inv_d += inv_d[c][k];
+		}
+		if (blk_n[c] > 0) {
+			double cp = 2.0 * m[piv[c]].sig_code * m[piv[c]].sig_code;
+
+			sm_alpha[c] = cp / (1.0 + cp * sum_inv_d);
+			n_dd += blk_n[c];
+		}
 	}
-	double sm_alpha = c / (1.0 + c * sum_inv_d);
+	if (n_dd < 3)
+		return -1;
 
+	double b[3] = { 0.0, 0.0, 0.0 };
 	double rms = 0.0;
 
 	for (int it = 0; it < 6; it++) {
 		double rcv[3] = { base_ecef[0] + b[0], base_ecef[1] + b[1], base_ecef[2] + b[2] };
-		double los_p[3];
-		double gd_rp = geodist(m[pivot].sat_ecef_r, rcv, los_p);
-
-		if (gd_rp < 0.0)
-			return -1;
-		double r_rp = gd_rp - CLIGHT * m[pivot].dts_r;
-
-		double H[RTK_MAX_FILTER_SV][3];
-		double v[RTK_MAX_FILTER_SV];
+		double N[9] = { 0 };
+		double g[3] = { 0 };
 		double sum_v2 = 0.0;
 
-		for (int i = 0; i < n_dd; i++) {
-			int si = idx_map[i];
-			double los_i[3];
-			double gd_ri = geodist(m[si].sat_ecef_r, rcv, los_i);
+		/* Exact block-diagonal Sherman-Morrison R^{-1} applied independently per constellation */
+		for (int c = 0; c < RTK_NSYS; c++) {
+			int nc = blk_n[c];
 
-			if (gd_ri < 0.0)
+			if (nc <= 0)
+				continue;
+			int pi = piv[c];
+			double los_p[3];
+			double gd_rp = geodist(m[pi].sat_ecef_r, rcv, los_p);
+
+			if (gd_rp < 0.0)
 				return -1;
-			double r_ri = gd_ri - CLIGHT * m[si].dts_r;
-			double dd_obs = (m[si].pr_r - m[si].pr_b) - (m[pivot].pr_r - m[pivot].pr_b);
-			double dd_pred = (r_ri - r_b[si]) - (r_rp - r_b[pivot]);
+			double r_rp = gd_rp - CLIGHT * m[pi].dts_r;
+			double Hc[RTK_MAX_FILTER_SV][3];
+			double vc[RTK_MAX_FILTER_SV];
+			double sum_inv_v = 0.0;
+			double sum_inv_h[3] = { 0.0, 0.0, 0.0 };
 
-			v[i] = dd_obs - dd_pred;
-			sum_v2 += v[i] * v[i];
-			H[i][0] = -(los_i[0] - los_p[0]);
-			H[i][1] = -(los_i[1] - los_p[1]);
-			H[i][2] = -(los_i[2] - los_p[2]);
+			for (int k = 0; k < nc; k++) {
+				int si = blk_idx[c][k];
+				double los_i[3];
+				double gd_ri = geodist(m[si].sat_ecef_r, rcv, los_i);
+
+				if (gd_ri < 0.0)
+					return -1;
+				double r_ri = gd_ri - CLIGHT * m[si].dts_r;
+				double dd_obs = (m[si].pr_r - m[si].pr_b) - (m[pi].pr_r - m[pi].pr_b);
+				double dd_pred = (r_ri - r_b[si]) - (r_rp - r_b[pi]);
+
+				vc[k] = dd_obs - dd_pred;
+				sum_v2 += vc[k] * vc[k];
+				Hc[k][0] = -(los_i[0] - los_p[0]);
+				Hc[k][1] = -(los_i[1] - los_p[1]);
+				Hc[k][2] = -(los_i[2] - los_p[2]);
+				sum_inv_v += inv_d[c][k] * vc[k];
+				sum_inv_h[0] += inv_d[c][k] * Hc[k][0];
+				sum_inv_h[1] += inv_d[c][k] * Hc[k][1];
+				sum_inv_h[2] += inv_d[c][k] * Hc[k][2];
+			}
+			for (int k = 0; k < nc; k++) {
+				double wv = inv_d[c][k] * (vc[k] - sm_alpha[c] * sum_inv_v);
+				double wh[3] = {
+					inv_d[c][k] * (Hc[k][0] - sm_alpha[c] * sum_inv_h[0]),
+					inv_d[c][k] * (Hc[k][1] - sm_alpha[c] * sum_inv_h[1]),
+					inv_d[c][k] * (Hc[k][2] - sm_alpha[c] * sum_inv_h[2]),
+				};
+				for (int r = 0; r < 3; r++) {
+					g[r] += Hc[k][r] * wv;
+					for (int col = 0; col < 3; col++)
+						N[r * 3 + col] += Hc[k][r] * wh[col];
+				}
+			}
 		}
 		rms = sqrt(sum_v2 / (double)n_dd);
 
-		/* Apply R^{-1} to H and v in O(n_dd) */
-		double sum_inv_v = 0.0;
-		double sum_inv_h[3] = { 0.0, 0.0, 0.0 };
-
-		for (int i = 0; i < n_dd; i++) {
-			sum_inv_v += inv_d[i] * v[i];
-			sum_inv_h[0] += inv_d[i] * H[i][0];
-			sum_inv_h[1] += inv_d[i] * H[i][1];
-			sum_inv_h[2] += inv_d[i] * H[i][2];
-		}
-
-		double N[9] = { 0 };
-		double g[3] = { 0 };
-
-		for (int i = 0; i < n_dd; i++) {
-			double wv = inv_d[i] * (v[i] - sm_alpha * sum_inv_v);
-			double wh[3] = {
-				inv_d[i] * (H[i][0] - sm_alpha * sum_inv_h[0]),
-				inv_d[i] * (H[i][1] - sm_alpha * sum_inv_h[1]),
-				inv_d[i] * (H[i][2] - sm_alpha * sum_inv_h[2]),
-			};
-			for (int r = 0; r < 3; r++) {
-				g[r] += H[i][r] * wv;
-				for (int col = 0; col < 3; col++)
-					N[r * 3 + col] += H[i][r] * wh[col];
-			}
-		}
 		/* Tiny Tikhonov regularization for numerical safety */
 		N[0] += 1e-8;
 		N[4] += 1e-8;
@@ -1109,12 +1411,12 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 	return 0;
 }
 
-/* ---- EKF Float-RTK + LAMBDA Fixed-RTK Epoch Update ---- */
+/* ---- EKF Float-RTK + LAMBDA Fixed-RTK Helpers ---- */
 
-static int kf_find_prn(const struct rtk_solver *s, uint8_t prn)
+static int kf_find_sat(const struct rtk_solver *s, uint8_t sat_idx)
 {
 	for (int i = 0; i < s->kf_n_sv; i++) {
-		if (s->kf_prns[i] == prn)
+		if (s->kf_sats[i] == sat_idx)
 			return i;
 	}
 	return -1;
@@ -1125,7 +1427,7 @@ static void kf_save_snap(const struct rtk_solver *s, struct rtk_kf_snap *sn)
 	sn->valid = 1;
 	sn->kf_init = s->kf_init;
 	sn->kf_n_sv = s->kf_n_sv;
-	memcpy(sn->kf_prns, s->kf_prns, sizeof(sn->kf_prns));
+	memcpy(sn->kf_sats, s->kf_sats, sizeof(sn->kf_sats));
 	memcpy(sn->kf_x, s->kf_x, sizeof(sn->kf_x));
 	memcpy(sn->kf_P, s->kf_P, sizeof(sn->kf_P));
 	sn->kf_last_ms = s->kf_last_ms;
@@ -1141,7 +1443,7 @@ static void kf_restore_snap(struct rtk_solver *s, const struct rtk_kf_snap *sn)
 {
 	s->kf_init = sn->kf_init;
 	s->kf_n_sv = sn->kf_n_sv;
-	memcpy(s->kf_prns, sn->kf_prns, sizeof(s->kf_prns));
+	memcpy(s->kf_sats, sn->kf_sats, sizeof(s->kf_sats));
 	memcpy(s->kf_x, sn->kf_x, sizeof(s->kf_x));
 	memcpy(s->kf_P, sn->kf_P, sizeof(s->kf_P));
 	s->kf_last_ms = sn->kf_last_ms;
@@ -1151,6 +1453,266 @@ static void kf_restore_snap(struct rtk_solver *s, const struct rtk_kf_snap *sn)
 	memcpy(s->prev_lock_r, sn->prev_lock_r, sizeof(s->prev_lock_r));
 	memcpy(s->prev_tow, sn->prev_tow, sizeof(s->prev_tow));
 	memcpy(s->prev_l_minus_p, sn->prev_l_minus_p, sizeof(s->prev_l_minus_p));
+}
+
+/* Joseph-form multi-constellation EKF measurement update (separate stack frame from LAMBDA).
+ * Returns 0 on valid SPD update into upd_x / upd_P, -1 otherwise. */
+static int kf_meas_update(const double base_ecef[3], const struct rtk_match *pm, int np,
+			  const int ppiv[RTK_NSYS], const int *dd_sat, const int *dd_piv, int n_dd,
+			  const double *r_b, const double *new_x, const double *new_P,
+			  double *upd_x, double *upd_P)
+{
+	int new_nx = 3 + np;
+	int nm_kf = 2 * n_dd;
+
+	if (n_dd < 3 || nm_kf > RTK_MAX_KF_OBS || new_nx > RTK_MAX_NX)
+		return -1;
+
+	double rcv[3] = {
+		base_ecef[0] + new_x[0],
+		base_ecef[1] + new_x[1],
+		base_ecef[2] + new_x[2],
+	};
+	double los_p[RTK_NSYS][3];
+	double r_rp[RTK_NSYS] = { 0.0, 0.0, 0.0 };
+
+	for (int c = 0; c < RTK_NSYS; c++) {
+		if (ppiv[c] < 0)
+			continue;
+		double gd_rp = geodist(pm[ppiv[c]].sat_ecef_r, rcv, los_p[c]);
+
+		if (gd_rp < 0.0)
+			return -1;
+		r_rp[c] = gd_rp - CLIGHT * pm[ppiv[c]].dts_r;
+	}
+
+	double H[RTK_MAX_KF_OBS * RTK_MAX_NX];
+	double R[RTK_MAX_KF_OBS * RTK_MAX_KF_OBS];
+	double v[RTK_MAX_KF_OBS];
+
+	memset(H, 0, sizeof(H));
+	memset(R, 0, sizeof(R));
+
+	for (int i = 0; i < n_dd; i++) {
+		int si = dd_sat[i];
+		int pi = dd_piv[i];
+		int c = (int)pm[si].sys;
+		double lam = pm[si].lambda_m;
+		double los_i[3];
+		double gd_ri = geodist(pm[si].sat_ecef_r, rcv, los_i);
+
+		if (gd_ri < 0.0)
+			return -1;
+		double r_ri = gd_ri - CLIGHT * pm[si].dts_r;
+		double dd_rho = (r_ri - r_b[si]) - (r_rp[c] - r_b[pi]);
+		double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) - (pm[pi].cp_r - pm[pi].cp_b)) * lam;
+		double dd_pr_m = (pm[si].pr_r - pm[si].pr_b) - (pm[pi].pr_r - pm[pi].pr_b);
+		double dd_n_m = (new_x[3 + si] - new_x[3 + pi]) * lam;
+
+		/* Row i: Carrier-phase DD */
+		v[i] = dd_cp_m - (dd_rho + dd_n_m);
+		H[i * new_nx + 0] = -(los_i[0] - los_p[c][0]);
+		H[i * new_nx + 1] = -(los_i[1] - los_p[c][1]);
+		H[i * new_nx + 2] = -(los_i[2] - los_p[c][2]);
+		H[i * new_nx + (3 + pi)] = -lam;
+		H[i * new_nx + (3 + si)] = lam;
+
+		/* Row n_dd + i: Code DD */
+		int ci = n_dd + i;
+
+		v[ci] = dd_pr_m - dd_rho;
+		H[ci * new_nx + 0] = -(los_i[0] - los_p[c][0]);
+		H[ci * new_nx + 1] = -(los_i[1] - los_p[c][1]);
+		H[ci * new_nx + 2] = -(los_i[2] - los_p[c][2]);
+
+		/* Exact block-diagonal DD measurement covariance R (by constellation pivot) */
+		double sig_lp2 = 2.0 * pm[pi].sig_phase * pm[pi].sig_phase;
+		double sig_cp2 = 2.0 * pm[pi].sig_code * pm[pi].sig_code;
+
+		for (int j = 0; j < n_dd; j++) {
+			if (dd_piv[j] != pi)
+				continue;
+			double rp_ij = sig_lp2 + (i == j ? 2.0 * pm[si].sig_phase * pm[si].sig_phase : 0.0);
+			double rc_ij = sig_cp2 + (i == j ? 2.0 * pm[si].sig_code * pm[si].sig_code : 0.0);
+
+			R[i * nm_kf + j] = rp_ij;
+			R[ci * nm_kf + (n_dd + j)] = rc_ij;
+		}
+	}
+
+	/* Reject gross outliers before KF update */
+	for (int i = 0; i < nm_kf; i++) {
+		if (!isfinite(v[i]) || fabs(v[i]) > 1000.0)
+			return -1;
+	}
+
+	/* buf_nm serves first as PHt (new_nx x nm_kf), later reused as KR (new_nx x nm_kf) */
+	double buf_nm[RTK_MAX_NX * RTK_MAX_KF_OBS];
+	double S[RTK_MAX_KF_OBS * RTK_MAX_KF_OBS];
+
+	for (int i = 0; i < new_nx; i++) {
+		for (int j = 0; j < nm_kf; j++) {
+			double sum = 0.0;
+
+			for (int k = 0; k < new_nx; k++)
+				sum += new_P[i * new_nx + k] * H[j * new_nx + k];
+			buf_nm[i * nm_kf + j] = sum;
+		}
+	}
+	/* S = H * PHt + R (nm_kf x nm_kf) */
+	for (int i = 0; i < nm_kf; i++) {
+		for (int j = 0; j < nm_kf; j++) {
+			double sum = R[i * nm_kf + j];
+
+			for (int k = 0; k < new_nx; k++)
+				sum += H[i * new_nx + k] * buf_nm[k * nm_kf + j];
+			S[i * nm_kf + j] = sum;
+		}
+	}
+	for (int i = 0; i < nm_kf; i++) {
+		for (int j = i + 1; j < nm_kf; j++) {
+			double avg = 0.5 * (S[i * nm_kf + j] + S[j * nm_kf + i]);
+
+			S[i * nm_kf + j] = avg;
+			S[j * nm_kf + i] = avg;
+		}
+	}
+
+	/* Transpose PHt into KT, then solve S * K^T = PHt^T in-place -> KT (nm_kf x new_nx) */
+	double KT[RTK_MAX_KF_OBS * RTK_MAX_NX];
+
+	for (int i = 0; i < nm_kf; i++) {
+		for (int j = 0; j < new_nx; j++)
+			KT[i * new_nx + j] = buf_nm[j * nm_kf + i];
+	}
+	if (spd_solve_mat(S, nm_kf, KT, KT, new_nx) != 0)
+		return -1;
+
+	/* State update: x += K * v */
+	for (int i = 0; i < new_nx; i++) {
+		double dx = 0.0;
+
+		for (int j = 0; j < nm_kf; j++)
+			dx += KT[j * new_nx + i] * v[j];
+		upd_x[i] = new_x[i] + dx;
+	}
+
+	/* Joseph-form covariance update: P = (I - K*H)*P*(I - K*H)^T + K*R*K^T */
+	double IKH[RTK_MAX_NX * RTK_MAX_NX];
+	double tmpP[RTK_MAX_NX * RTK_MAX_NX];
+
+	for (int i = 0; i < new_nx; i++) {
+		for (int j = 0; j < new_nx; j++) {
+			double kh = 0.0;
+
+			for (int k = 0; k < nm_kf; k++)
+				kh += KT[k * new_nx + i] * H[k * new_nx + j];
+			IKH[i * new_nx + j] = (i == j ? 1.0 : 0.0) - kh;
+		}
+	}
+	for (int i = 0; i < new_nx; i++) {
+		for (int j = 0; j < new_nx; j++) {
+			double sum = 0.0;
+
+			for (int k = 0; k < new_nx; k++)
+				sum += IKH[i * new_nx + k] * new_P[k * new_nx + j];
+			tmpP[i * new_nx + j] = sum;
+		}
+	}
+	for (int i = 0; i < new_nx; i++) {
+		for (int j = 0; j < new_nx; j++) {
+			double sum = 0.0;
+
+			for (int k = 0; k < new_nx; k++)
+				sum += tmpP[i * new_nx + k] * IKH[j * new_nx + k];
+			upd_P[i * new_nx + j] = sum;
+		}
+	}
+	/* Reuse buf_nm as KR = K * R (new_nx x nm_kf), then add KR * K^T */
+	for (int i = 0; i < new_nx; i++) {
+		for (int j = 0; j < nm_kf; j++) {
+			double sum = 0.0;
+
+			for (int k = 0; k < nm_kf; k++)
+				sum += KT[k * new_nx + i] * R[k * nm_kf + j];
+			buf_nm[i * nm_kf + j] = sum;
+		}
+	}
+	for (int i = 0; i < new_nx; i++) {
+		for (int j = 0; j < new_nx; j++) {
+			double sum = 0.0;
+
+			for (int k = 0; k < nm_kf; k++)
+				sum += buf_nm[i * nm_kf + k] * KT[k * new_nx + j];
+			upd_P[i * new_nx + j] += sum;
+		}
+	}
+
+	/* Symmetrize & verify SPD diagonal */
+	for (int i = 0; i < new_nx; i++) {
+		if (!isfinite(upd_x[i]) || !isfinite(upd_P[i * new_nx + i]) ||
+		    upd_P[i * new_nx + i] <= 0.0)
+			return -1;
+		for (int j = i + 1; j < new_nx; j++) {
+			double avg = 0.5 * (upd_P[i * new_nx + j] + upd_P[j * new_nx + i]);
+
+			upd_P[i * new_nx + j] = avg;
+			upd_P[j * new_nx + i] = avg;
+		}
+	}
+	return 0;
+}
+
+static int eval_dd_phase_rms(const double base_ecef[3], const double baseline[3],
+			     const struct rtk_match *pm, const int ppiv[RTK_NSYS],
+			     const int *dd_sat, const int *dd_piv, int n_dd,
+			     const double *r_b, const double *dd_amb, double *rms_out)
+{
+	double bnorm = sqrt(baseline[0] * baseline[0] +
+			    baseline[1] * baseline[1] +
+			    baseline[2] * baseline[2]);
+
+	if (!isfinite(bnorm) || bnorm > MAX_BASE_M)
+		return -1;
+
+	double rcv[3] = {
+		base_ecef[0] + baseline[0],
+		base_ecef[1] + baseline[1],
+		base_ecef[2] + baseline[2],
+	};
+	double r_rp[RTK_NSYS] = { 0.0, 0.0, 0.0 };
+
+	for (int c = 0; c < RTK_NSYS; c++) {
+		if (ppiv[c] < 0)
+			continue;
+		double gd_p = geodist(pm[ppiv[c]].sat_ecef_r, rcv, NULL);
+
+		if (gd_p < 0.0)
+			return -1;
+		r_rp[c] = gd_p - CLIGHT * pm[ppiv[c]].dts_r;
+	}
+
+	double sum2 = 0.0;
+
+	for (int i = 0; i < n_dd; i++) {
+		int si = dd_sat[i];
+		int pi = dd_piv[i];
+		int c = (int)pm[si].sys;
+		double lam = pm[si].lambda_m;
+		double gd_i = geodist(pm[si].sat_ecef_r, rcv, NULL);
+
+		if (gd_i < 0.0)
+			return -1;
+		double r_ri = gd_i - CLIGHT * pm[si].dts_r;
+		double dd_rho = (r_ri - r_b[si]) - (r_rp[c] - r_b[pi]);
+		double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) -
+				  (pm[pi].cp_r - pm[pi].cp_b)) * lam;
+		double res = dd_cp_m - (dd_rho + dd_amb[i] * lam);
+
+		sum2 += res * res;
+	}
+	*rms_out = sqrt(sum2 / (double)n_dd);
+	return isfinite(*rms_out) ? 0 : -1;
 }
 
 static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
@@ -1170,8 +1732,8 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		return;
 	int cur_eph_cnt = rtk_solver_eph_count(s);
 	int same_pair = (s->have_solved_pair &&
-			 fabs(s->rover_obs.tow_s - s->last_solved_rover_tow) < 1e-4 &&
-			 fabs(s->base_obs.tow_s - s->last_solved_base_tow) < 1e-4);
+			 fabs(wrap_gps_dt(s->rover_obs.tow_s - s->last_solved_rover_tow)) < 1e-4 &&
+			 fabs(wrap_gps_dt(s->base_obs.tow_s - s->last_solved_base_tow)) < 1e-4);
 
 	if (same_pair &&
 	    s->rover_obs.count == s->last_solved_rover_cnt &&
@@ -1179,35 +1741,36 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	    cur_eph_cnt == s->last_solved_eph_cnt)
 		return;
 
-	/* Match common GPS L1 satellites with valid ephemeris & elevation >= 10 deg */
+	/* Match common GPS + Galileo + BeiDou satellites with valid ephemeris & el >= 10 deg */
 	struct rtk_match m[RTK_MAX_FILTER_SV];
 	int nm = 0;
+	int sys_cnt[RTK_NSYS] = { 0, 0, 0 };
+	int sys_ph_cnt[RTK_NSYS] = { 0, 0, 0 };
 	int n_phase = 0;
 
-	for (int ir = 0; ir < s->rover_obs.count && nm < RTK_MAX_FILTER_SV; ir++) {
+	for (int ir = 0; ir < s->rover_obs.count; ir++) {
 		const struct rtk_sv_obs *ro = &s->rover_obs.obs[ir];
 
-		if (!ro->has_pr || ro->prn < 1 || ro->prn > RTK_MAX_PRN)
+		if (!ro->has_pr || ro->sat_idx >= RTK_MAX_SAT || ro->sys >= RTK_NSYS)
 			continue;
 		const struct rtk_sv_obs *bo = NULL;
 
 		for (int ib = 0; ib < s->base_obs.count; ib++) {
-			if (s->base_obs.obs[ib].prn == ro->prn && s->base_obs.obs[ib].has_pr) {
+			if (s->base_obs.obs[ib].sat_idx == ro->sat_idx && s->base_obs.obs[ib].has_pr) {
 				bo = &s->base_obs.obs[ib];
 				break;
 			}
 		}
 		if (!bo)
 			continue;
-		const struct rtk_gps_eph *ep = &s->eph[ro->prn - 1];
+		const struct rtk_eph *ep = &s->eph[ro->sat_idx];
 		double sat_ecef_r[3], dts_r = 0.0;
 		double sat_ecef_b[3], dts_b = 0.0;
 
-		/* Always evaluate Base & Rover SV positions separately: even at dt_obs == 0,
-		 * unsteered TCXO clock offsets (+/-0.5 ms -> +/-150 km) shift transmission time t_tx. */
-		if (gps_eph_pos(ep, s->rover_obs.tow_s, ro->pr_m, sat_ecef_r, &dts_r) != 0)
+		/* Evaluate Base & Rover SV positions separately (handles unsteered TCXO clock offsets) */
+		if (rtk_eph_pos(ep, s->rover_obs.tow_s, ro->pr_m, sat_ecef_r, &dts_r) != 0)
 			continue;
-		if (gps_eph_pos(ep, s->base_obs.tow_s, bo->pr_m, sat_ecef_b, &dts_b) != 0)
+		if (rtk_eph_pos(ep, s->base_obs.tow_s, bo->pr_m, sat_ecef_b, &dts_b) != 0)
 			continue;
 		double az = 0.0, el = 0.0;
 
@@ -1215,16 +1778,49 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		if (el < EL_MASK_RAD)
 			continue;
 
-		struct rtk_match *dst = &m[nm++];
+		int has_cp = (ro->has_cp && bo->has_cp && !ro->half_cyc && !bo->half_cyc) ? 1 : 0;
+		int slot = -1;
 
+		if (nm < RTK_MAX_FILTER_SV) {
+			slot = nm++;
+		} else {
+			/* Table full (>24 SVs): replace lowest-elevation entry from a constellation with >=3 SVs */
+			double worst_score = 1e9;
+
+			for (int k = 0; k < nm; k++) {
+				if (sys_cnt[m[k].sys] < 3)
+					continue;
+				double score = m[k].el_rad + (m[k].has_cp ? 2.0 : 0.0);
+
+				if (score < worst_score) {
+					worst_score = score;
+					slot = k;
+				}
+			}
+			double cand_score = el + (has_cp ? 2.0 : 0.0);
+
+			if (slot < 0 || cand_score <= worst_score)
+				continue;
+			sys_cnt[m[slot].sys]--;
+			if (m[slot].has_cp) {
+				sys_ph_cnt[m[slot].sys]--;
+				n_phase--;
+			}
+		}
+
+		struct rtk_match *dst = &m[slot];
+
+		dst->sys = ro->sys;
 		dst->prn = ro->prn;
+		dst->sat_idx = ro->sat_idx;
+		dst->lambda_m = ro->lambda_m;
 		dst->pr_b = bo->pr_m;
 		dst->pr_r = ro->pr_m;
 		dst->cp_b = bo->cp_cyc;
 		dst->cp_r = ro->cp_cyc;
 		dst->lock_b = bo->lock_ind;
 		dst->lock_r = ro->lock_ind;
-		dst->has_cp = (ro->has_cp && bo->has_cp && !ro->half_cyc && !bo->half_cyc) ? 1 : 0;
+		dst->has_cp = has_cp;
 		memcpy(dst->sat_ecef_r, sat_ecef_r, sizeof(sat_ecef_r));
 		dst->dts_r = dts_r;
 		memcpy(dst->sat_ecef_b, sat_ecef_b, sizeof(sat_ecef_b));
@@ -1236,42 +1832,70 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 
 		dst->sig_code = SIGMA_CODE * elev_fac;
 		dst->sig_phase = SIGMA_PHASE * elev_fac;
-		if (dst->has_cp)
+
+		sys_cnt[ro->sys]++;
+		if (has_cp) {
+			sys_ph_cnt[ro->sys]++;
 			n_phase++;
+		}
 	}
 
 	s->sol.common_sats = nm;
+	s->sol.common_gps = sys_cnt[RTK_SYS_GPS];
+	s->sol.common_gal = sys_cnt[RTK_SYS_GAL];
+	s->sol.common_bds = sys_cnt[RTK_SYS_BDS];
 	s->sol.phase_sats = n_phase;
 	s->sol.tow_s = s->rover_obs.tow_s;
 	s->sol.age_s = dt_obs;
 
-	if (nm < 4)
+	/* Select one highest-elevation pivot per constellation with >= 2 matched SVs */
+	int piv[RTK_NSYS] = { -1, -1, -1 };
+	int n_dd_code = 0;
+
+	for (int c = 0; c < RTK_NSYS; c++) {
+		if (sys_cnt[c] < 2)
+			continue;
+		int prefer_cp = (sys_ph_cnt[c] >= 2);
+		double best_el = -1.0;
+
+		for (int i = 0; i < nm; i++) {
+			if (m[i].sys != (uint8_t)c)
+				continue;
+			if (prefer_cp && !m[i].has_cp)
+				continue;
+			if (m[i].el_rad > best_el) {
+				best_el = m[i].el_rad;
+				piv[c] = i;
+			}
+		}
+		if (piv[c] >= 0)
+			n_dd_code += sys_cnt[c] - 1;
+	}
+	if (n_dd_code < 3)
 		return;
 
-	/* Select highest-elevation pivot satellite (preferring one with carrier phase if n_phase >= 4) */
-	int pivot = -1;
-	double best_el = -1.0;
+	/* Primary pivot PRN for telemetry: GPS pivot if active, else highest-elevation pivot */
+	int primary_piv = piv[RTK_SYS_GPS];
 
-	for (int i = 0; i < nm; i++) {
-		if (n_phase >= 4 && !m[i].has_cp)
-			continue;
-		if (m[i].el_rad > best_el) {
-			best_el = m[i].el_rad;
-			pivot = i;
+	if (primary_piv < 0) {
+		double best_el = -1.0;
+
+		for (int c = 0; c < RTK_NSYS; c++) {
+			if (piv[c] >= 0 && m[piv[c]].el_rad > best_el) {
+				best_el = m[piv[c]].el_rad;
+				primary_piv = piv[c];
+			}
 		}
 	}
-	if (pivot < 0)
-		return;
 
-	/* Step 1: Weighted Least-Squares Code DD (DGPS) */
+	/* Step 1: Per-Constellation Weighted Least-Squares Code DD (DGPS) */
 	double b_dgps[3], rms_code = 0.0;
 
-	if (solve_dgps_wls(s->base_ecef, m, nm, pivot, b_dgps, &rms_code) != 0)
+	if (solve_dgps_wls(s->base_ecef, m, nm, piv, b_dgps, &rms_code) != 0)
 		return;
 
-	/* Latch solved epoch pair only after WLS succeeds (so split MSM or late 1019 never locks out).
-	 * On a new epoch pair, snapshot pre-epoch EKF state; on same-pair re-evaluation (e.g., late 1019),
-	 * roll back to that pre-epoch prior so duplicate measurements never collapse kf_P covariance! */
+	/* Latch solved epoch pair only after WLS succeeds. On same-pair re-evaluation (late eph),
+	 * roll back to pre-epoch prior so duplicate measurements never collapse kf_P covariance. */
 	int is_re_eval = (same_pair && s->pre_snap.valid);
 
 	if (is_re_eval)
@@ -1295,19 +1919,44 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	double rms_phase = 0.0;
 	double pos_std = rms_code;
 
-	/* Step 2: Sequential EKF Float-RTK + LAMBDA Fixed-RTK when >= 4 carrier-phase SVs exist */
-	if (n_phase >= 4) {
-		/* Gather phase-capable matched satellites with pivot at index 0 */
-		struct rtk_match pm[RTK_MAX_FILTER_SV];
-		int np = 0;
+	/* Step 2: Gather phase-capable SVs from constellations with >= 2 phase SVs */
+	struct rtk_match pm[RTK_MAX_FILTER_SV];
+	int np = 0;
+	int ppiv[RTK_NSYS] = { -1, -1, -1 };
+	int dd_sat[RTK_MAX_FILTER_SV];
+	int dd_piv[RTK_MAX_FILTER_SV];
+	int n_dd = 0;
 
-		pm[np++] = m[pivot];
+	for (int c = 0; c < RTK_NSYS; c++) {
+		if (sys_ph_cnt[c] < 2)
+			continue;
+		int best_m = -1;
+		double best_el = -1.0;
+
 		for (int i = 0; i < nm; i++) {
-			if (i != pivot && m[i].has_cp)
-				pm[np++] = m[i];
+			if (m[i].sys == (uint8_t)c && m[i].has_cp && m[i].el_rad > best_el) {
+				best_el = m[i].el_rad;
+				best_m = i;
+			}
 		}
+		if (best_m < 0)
+			continue;
+		int p_idx = np;
 
-		/* Detect cycle slips & rebuild compact filter state retaining surviving SV ambiguities */
+		ppiv[c] = p_idx;
+		pm[np++] = m[best_m];
+		for (int i = 0; i < nm; i++) {
+			if (i != best_m && m[i].sys == (uint8_t)c && m[i].has_cp) {
+				dd_sat[n_dd] = np;
+				dd_piv[n_dd] = p_idx;
+				n_dd++;
+				pm[np++] = m[i];
+			}
+		}
+	}
+
+	/* Sequential EKF Float-RTK + LAMBDA Fixed-RTK when >= 3 phase double differences exist */
+	if (n_dd >= 3 && np <= RTK_MAX_FILTER_SV) {
 		double dt_kf = 1.0;
 		int time_reset = 0;
 
@@ -1334,7 +1983,6 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			new_P[1 * new_nx + 1] = 9.0;
 			new_P[2 * new_nx + 2] = 9.0;
 		} else {
-			/* Copy prior baseline & covariance; inflate position variance if rover moved > 0.8 m */
 			double jump2 = (b_dgps[0] - s->kf_x[0]) * (b_dgps[0] - s->kf_x[0]) +
 				       (b_dgps[1] - s->kf_x[1]) * (b_dgps[1] - s->kf_x[1]) +
 				       (b_dgps[2] - s->kf_x[2]) * (b_dgps[2] - s->kf_x[2]);
@@ -1361,18 +2009,19 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		int old_nx = 3 + s->kf_n_sv;
 
 		for (int i = 0; i < np; i++) {
-			uint8_t prn = pm[i].prn;
-			int oi = time_reset ? -1 : kf_find_prn(s, prn);
-			double l_minus_p = (pm[i].cp_r - pm[i].cp_b) - (pm[i].pr_r - pm[i].pr_b) / LAMBDA_L1;
+			uint8_t sidx = pm[i].sat_idx;
+			int oi = time_reset ? -1 : kf_find_sat(s, sidx);
+			double l_minus_p = (pm[i].cp_r - pm[i].cp_b) -
+					   (pm[i].pr_r - pm[i].pr_b) / pm[i].lambda_m;
 			int slip = 0;
 
-			if (oi >= 0 && s->prev_valid[prn - 1]) {
-				double dt_sv = fabs(wrap_gps_dt(s->rover_obs.tow_s - s->prev_tow[prn - 1]));
+			if (oi >= 0 && s->prev_valid[sidx]) {
+				double dt_sv = fabs(wrap_gps_dt(s->rover_obs.tow_s - s->prev_tow[sidx]));
 
 				if (dt_sv > 5.0 ||
-				    pm[i].lock_b < s->prev_lock_b[prn - 1] ||
-				    pm[i].lock_r < s->prev_lock_r[prn - 1] ||
-				    fabs(l_minus_p - s->prev_l_minus_p[prn - 1]) > 8.0) {
+				    pm[i].lock_b < s->prev_lock_b[sidx] ||
+				    pm[i].lock_r < s->prev_lock_r[sidx] ||
+				    fabs(l_minus_p - s->prev_l_minus_p[sidx]) > 8.0) {
 					slip = 1;
 					s->sol.cycle_slips++;
 				}
@@ -1384,7 +2033,6 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			} else {
 				old_idx[i] = oi;
 				new_x[3 + i] = s->kf_x[3 + oi];
-				/* Copy pos-amb cross covariance (only when position was retained) */
 				if (new_P[0 * new_nx + 0] < 15.0) {
 					for (int r = 0; r < 3; r++) {
 						double v = s->kf_P[r * old_nx + (3 + oi)];
@@ -1395,7 +2043,6 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 				}
 			}
 		}
-		/* Copy surviving amb-amb covariances + tiny process noise */
 		for (int i = 0; i < np; i++) {
 			if (old_idx[i] < 0)
 				continue;
@@ -1408,368 +2055,132 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			new_P[(3 + i) * new_nx + (3 + i)] += 1e-8 * dt_kf;
 		}
 
-		/* Build 2*(np-1) measurement update: carrier-phase DD + code DD */
-		int n_dd = np - 1;
-		int nm_kf = 2 * n_dd; /* <= 30 */
-		double H[32 * RTK_MAX_NX];
-		double R[32 * 32];
-		double v[32];
 		double r_b[RTK_MAX_FILTER_SV];
-		double rcv[3] = {
-			s->base_ecef[0] + new_x[0],
-			s->base_ecef[1] + new_x[1],
-			s->base_ecef[2] + new_x[2],
-		};
-		double los_p[3];
-		double gd_rp = geodist(pm[0].sat_ecef_r, rcv, los_p);
-		double r_rp = gd_rp - CLIGHT * pm[0].dts_r;
-		int geom_ok = (gd_rp > 0.0);
+		int geom_ok = 1;
 
-		for (int i = 0; i < np && geom_ok; i++) {
+		for (int i = 0; i < np; i++) {
 			double gd_b = geodist(pm[i].sat_ecef_b, s->base_ecef, NULL);
 
-			if (gd_b < 0.0)
+			if (gd_b < 0.0) {
 				geom_ok = 0;
-			else
-				r_b[i] = gd_b - CLIGHT * pm[i].dts_b;
+				break;
+			}
+			r_b[i] = gd_b - CLIGHT * pm[i].dts_b;
 		}
 
-		if (geom_ok && nm_kf <= 32) {
-			memset(H, 0, sizeof(H));
-			memset(R, 0, sizeof(R));
-			double sig_lp2 = 2.0 * pm[0].sig_phase * pm[0].sig_phase;
-			double sig_cp2 = 2.0 * pm[0].sig_code * pm[0].sig_code;
+		double upd_x[RTK_MAX_NX];
+		double upd_P[RTK_MAX_NX * RTK_MAX_NX];
 
-			for (int i = 0; i < n_dd; i++) {
-				int si = i + 1;
-				double los_i[3];
-				double gd_ri = geodist(pm[si].sat_ecef_r, rcv, los_i);
+		if (geom_ok &&
+		    kf_meas_update(s->base_ecef, pm, np, ppiv, dd_sat, dd_piv, n_dd,
+				   r_b, new_x, new_P, upd_x, upd_P) == 0) {
+			/* Commit EKF state */
+			s->kf_init = 1;
+			s->kf_n_sv = np;
+			for (int i = 0; i < np; i++) {
+				uint8_t sidx = pm[i].sat_idx;
 
-				if (gd_ri < 0.0) {
-					geom_ok = 0;
-					break;
-				}
-				double r_ri = gd_ri - CLIGHT * pm[si].dts_r;
-				double dd_rho = (r_ri - r_b[si]) - (r_rp - r_b[0]);
-				double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) - (pm[0].cp_r - pm[0].cp_b)) * LAMBDA_L1;
-				double dd_pr_m = (pm[si].pr_r - pm[si].pr_b) - (pm[0].pr_r - pm[0].pr_b);
-				double dd_n_m = (new_x[3 + si] - new_x[3 + 0]) * LAMBDA_L1;
+				s->kf_sats[i] = sidx;
+				s->prev_valid[sidx] = 1;
+				s->prev_lock_b[sidx] = pm[i].lock_b;
+				s->prev_lock_r[sidx] = pm[i].lock_r;
+				s->prev_tow[sidx] = s->rover_obs.tow_s;
+				s->prev_l_minus_p[sidx] = (pm[i].cp_r - pm[i].cp_b) -
+							  (pm[i].pr_r - pm[i].pr_b) / pm[i].lambda_m;
+			}
+			memcpy(s->kf_x, upd_x, (size_t)new_nx * sizeof(double));
+			memcpy(s->kf_P, upd_P, (size_t)(new_nx * new_nx) * sizeof(double));
+			s->kf_last_ms = now_ms;
+			s->kf_last_tow = s->rover_obs.tow_s;
 
-				/* Row i: Carrier-phase DD */
-				v[i] = dd_cp_m - (dd_rho + dd_n_m);
-				H[i * new_nx + 0] = -(los_i[0] - los_p[0]);
-				H[i * new_nx + 1] = -(los_i[1] - los_p[1]);
-				H[i * new_nx + 2] = -(los_i[2] - los_p[2]);
-				H[i * new_nx + (3 + 0)] = -LAMBDA_L1;
-				H[i * new_nx + (3 + si)] = LAMBDA_L1;
+			/* Form per-constellation DD float ambiguities a_hat */
+			double a_hat[RTK_MAX_FILTER_SV];
 
-				/* Row n_dd + i: Code DD */
-				int ci = n_dd + i;
+			for (int i = 0; i < n_dd; i++)
+				a_hat[i] = upd_x[3 + dd_sat[i]] - upd_x[3 + dd_piv[i]];
 
-				v[ci] = dd_pr_m - dd_rho;
-				H[ci * new_nx + 0] = -(los_i[0] - los_p[0]);
-				H[ci * new_nx + 1] = -(los_i[1] - los_p[1]);
-				H[ci * new_nx + 2] = -(los_i[2] - los_p[2]);
+			double flt_rms = 999.0;
+			int flt_ok = (eval_dd_phase_rms(s->base_ecef, upd_x, pm, ppiv,
+							dd_sat, dd_piv, n_dd, r_b,
+							a_hat, &flt_rms) == 0);
+			double tr_p = upd_P[0 * new_nx + 0] +
+				      upd_P[1 * new_nx + 1] +
+				      upd_P[2 * new_nx + 2];
 
-				/* Exact DD measurement covariance R */
-				for (int j = 0; j < n_dd; j++) {
-					double rp_ij = sig_lp2 + (i == j ? 2.0 * pm[si].sig_phase * pm[si].sig_phase : 0.0);
-					double rc_ij = sig_cp2 + (i == j ? 2.0 * pm[si].sig_code * pm[si].sig_code : 0.0);
-
-					R[i * nm_kf + j] = rp_ij;
-					R[ci * nm_kf + (n_dd + j)] = rc_ij;
-				}
+			rms_phase = flt_rms;
+			if (flt_ok && flt_rms < 0.25 && tr_p < 4.0) {
+				memcpy(b_best, upd_x, 3 * sizeof(double));
+				sol_st = RTK_SOL_FLOAT;
+				fix_q = 5;
+				pos_std = sqrt(tr_p);
 			}
 
-			/* Reject gross outliers before KF update */
-			for (int i = 0; i < nm_kf && geom_ok; i++) {
-				if (!isfinite(v[i]) || fabs(v[i]) > 1000.0)
-					geom_ok = 0;
-			}
+			/* Step 3: Multi-Constellation LAMBDA Integer Ambiguity Resolution */
+			if (n_dd >= 4 && tr_p < 2.25) {
+				double Q_aa[RTK_MAX_FILTER_SV * RTK_MAX_FILTER_SV];
+				double Q_ba[3 * RTK_MAX_FILTER_SV];
 
-			if (geom_ok) {
-				/* PHt = P * H^T (new_nx x nm_kf) */
-				double PHt[RTK_MAX_NX * 32];
-				double S[32 * 32];
+				for (int i = 0; i < n_dd; i++) {
+					int si = dd_sat[i];
+					int pi = dd_piv[i];
 
-				for (int i = 0; i < new_nx; i++) {
-					for (int j = 0; j < nm_kf; j++) {
-						double sum = 0.0;
+					for (int r = 0; r < 3; r++)
+						Q_ba[r * n_dd + i] =
+							upd_P[r * new_nx + (3 + si)] -
+							upd_P[r * new_nx + (3 + pi)];
+					for (int j = 0; j < n_dd; j++) {
+						int sj = dd_sat[j];
+						int pj = dd_piv[j];
 
-						for (int k = 0; k < new_nx; k++)
-							sum += new_P[i * new_nx + k] * H[j * new_nx + k];
-						PHt[i * nm_kf + j] = sum;
+						Q_aa[i * n_dd + j] =
+							upd_P[(3 + si) * new_nx + (3 + sj)] -
+							upd_P[(3 + si) * new_nx + (3 + pj)] -
+							upd_P[(3 + pi) * new_nx + (3 + sj)] +
+							upd_P[(3 + pi) * new_nx + (3 + pj)];
 					}
 				}
-				/* S = H * PHt + R (nm_kf x nm_kf) */
-				for (int i = 0; i < nm_kf; i++) {
-					for (int j = 0; j < nm_kf; j++) {
-						double sum = R[i * nm_kf + j];
+				for (int i = 0; i < n_dd; i++) {
+					for (int j = i + 1; j < n_dd; j++) {
+						double avg = 0.5 * (Q_aa[i * n_dd + j] +
+								    Q_aa[j * n_dd + i]);
 
-						for (int k = 0; k < new_nx; k++)
-							sum += H[i * new_nx + k] * PHt[k * nm_kf + j];
-						S[i * nm_kf + j] = sum;
-					}
-				}
-				/* Symmetrize S */
-				for (int i = 0; i < nm_kf; i++) {
-					for (int j = i + 1; j < nm_kf; j++) {
-						double avg = 0.5 * (S[i * nm_kf + j] + S[j * nm_kf + i]);
-
-						S[i * nm_kf + j] = avg;
-						S[j * nm_kf + i] = avg;
+						Q_aa[i * n_dd + j] = avg;
+						Q_aa[j * n_dd + i] = avg;
 					}
 				}
 
-				/* Solve S * K^T = PHt^T -> K (new_nx x nm_kf) */
-				double PHt_T[32 * RTK_MAX_NX];
-				double KT[32 * RTK_MAX_NX];
+				double a_fix[RTK_MAX_FILTER_SV];
+				double cand_ratio = 0.0;
 
-				for (int i = 0; i < nm_kf; i++) {
-					for (int j = 0; j < new_nx; j++)
-						PHt_T[i * new_nx + j] = PHt[j * nm_kf + i];
-				}
-				if (spd_solve_mat(S, nm_kf, PHt_T, KT, new_nx) == 0) {
-					/* State update: x += K * v */
-					double upd_x[RTK_MAX_NX];
+				if (rtk_lambda_resolve(n_dd, a_hat, Q_aa, a_fix, &cand_ratio) == 0) {
+					ratio = cand_ratio;
+					if (cand_ratio >= RTK_RATIO_THRESH) {
+						double da[RTK_MAX_FILTER_SV];
+						double qinv_da[RTK_MAX_FILTER_SV];
 
-					for (int i = 0; i < new_nx; i++) {
-						double dx = 0.0;
+						for (int i = 0; i < n_dd; i++)
+							da[i] = a_hat[i] - a_fix[i];
+						if (spd_solve_mat(Q_aa, n_dd, da, qinv_da, 1) == 0) {
+							double b_fix[3];
 
-						for (int j = 0; j < nm_kf; j++)
-							dx += KT[j * new_nx + i] * v[j];
-						upd_x[i] = new_x[i] + dx;
-					}
-					/* Joseph-form covariance update: P = (I - K*H)*P*(I - K*H)^T + K*R*K^T */
-					double IKH[RTK_MAX_NX * RTK_MAX_NX];
-					double tmpP[RTK_MAX_NX * RTK_MAX_NX];
-					double upd_P[RTK_MAX_NX * RTK_MAX_NX];
+							for (int r = 0; r < 3; r++) {
+								double corr = 0.0;
 
-					for (int i = 0; i < new_nx; i++) {
-						for (int j = 0; j < new_nx; j++) {
-							double kh = 0.0;
-
-							for (int k = 0; k < nm_kf; k++)
-								kh += KT[k * new_nx + i] * H[k * new_nx + j];
-							IKH[i * new_nx + j] = (i == j ? 1.0 : 0.0) - kh;
-						}
-					}
-					for (int i = 0; i < new_nx; i++) {
-						for (int j = 0; j < new_nx; j++) {
-							double sum = 0.0;
-
-							for (int k = 0; k < new_nx; k++)
-								sum += IKH[i * new_nx + k] * new_P[k * new_nx + j];
-							tmpP[i * new_nx + j] = sum;
-						}
-					}
-					for (int i = 0; i < new_nx; i++) {
-						for (int j = 0; j < new_nx; j++) {
-							double sum = 0.0;
-
-							for (int k = 0; k < new_nx; k++)
-								sum += tmpP[i * new_nx + k] * IKH[j * new_nx + k];
-							upd_P[i * new_nx + j] = sum;
-						}
-					}
-					/* Add K * R * K^T */
-					double KR[RTK_MAX_NX * 32];
-
-					for (int i = 0; i < new_nx; i++) {
-						for (int j = 0; j < nm_kf; j++) {
-							double sum = 0.0;
-
-							for (int k = 0; k < nm_kf; k++)
-								sum += KT[k * new_nx + i] * R[k * nm_kf + j];
-							KR[i * nm_kf + j] = sum;
-						}
-					}
-					for (int i = 0; i < new_nx; i++) {
-						for (int j = 0; j < new_nx; j++) {
-							double sum = 0.0;
-
-							for (int k = 0; k < nm_kf; k++)
-								sum += KR[i * nm_kf + k] * KT[k * new_nx + j];
-							upd_P[i * new_nx + j] += sum;
-						}
-					}
-					/* Symmetrize upd_P */
-					int p_ok = 1;
-
-					for (int i = 0; i < new_nx && p_ok; i++) {
-						if (!isfinite(upd_x[i]) || !isfinite(upd_P[i * new_nx + i]) ||
-						    upd_P[i * new_nx + i] <= 0.0)
-							p_ok = 0;
-						for (int j = i + 1; j < new_nx; j++) {
-							double avg = 0.5 * (upd_P[i * new_nx + j] + upd_P[j * new_nx + i]);
-
-							upd_P[i * new_nx + j] = avg;
-							upd_P[j * new_nx + i] = avg;
-						}
-					}
-
-					if (p_ok) {
-						/* Commit EKF state */
-						s->kf_init = 1;
-						s->kf_n_sv = np;
-						for (int i = 0; i < np; i++) {
-							s->kf_prns[i] = pm[i].prn;
-							int pi = pm[i].prn - 1;
-
-							s->prev_valid[pi] = 1;
-							s->prev_lock_b[pi] = pm[i].lock_b;
-							s->prev_lock_r[pi] = pm[i].lock_r;
-							s->prev_tow[pi] = s->rover_obs.tow_s;
-							s->prev_l_minus_p[pi] = (pm[i].cp_r - pm[i].cp_b) -
-										(pm[i].pr_r - pm[i].pr_b) / LAMBDA_L1;
-						}
-						memcpy(s->kf_x, upd_x, (size_t)new_nx * sizeof(double));
-						memcpy(s->kf_P, upd_P, (size_t)(new_nx * new_nx) * sizeof(double));
-						s->kf_last_ms = now_ms;
-						s->kf_last_tow = s->rover_obs.tow_s;
-
-						/* Compute post-fit float phase residual */
-						double b_flt_norm = sqrt(upd_x[0] * upd_x[0] +
-									 upd_x[1] * upd_x[1] +
-									 upd_x[2] * upd_x[2]);
-						double rcv_f[3] = {
-							s->base_ecef[0] + upd_x[0],
-							s->base_ecef[1] + upd_x[1],
-							s->base_ecef[2] + upd_x[2],
-						};
-						double gd_fp = geodist(pm[0].sat_ecef_r, rcv_f, NULL);
-						int flt_geom_ok = (gd_fp > 0.0 && isfinite(b_flt_norm) &&
-								   b_flt_norm <= MAX_BASE_M);
-						double r_fp = gd_fp - CLIGHT * pm[0].dts_r;
-						double ph_sum2 = 0.0;
-
-						for (int i = 0; i < n_dd && flt_geom_ok; i++) {
-							int si = i + 1;
-							double gd_fi = geodist(pm[si].sat_ecef_r, rcv_f, NULL);
-
-							if (gd_fi < 0.0) {
-								flt_geom_ok = 0;
-								break;
+								for (int i = 0; i < n_dd; i++)
+									corr += Q_ba[r * n_dd + i] * qinv_da[i];
+								b_fix[r] = upd_x[r] - corr;
 							}
-							double r_fi = gd_fi - CLIGHT * pm[si].dts_r;
-							double dd_rho = (r_fi - r_b[si]) - (r_fp - r_b[0]);
-							double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) -
-									  (pm[0].cp_r - pm[0].cp_b)) * LAMBDA_L1;
-							double dd_n_m = (upd_x[3 + si] - upd_x[3 + 0]) * LAMBDA_L1;
-							double res = dd_cp_m - (dd_rho + dd_n_m);
+							double fx_rms = 999.0;
 
-							ph_sum2 += res * res;
-						}
-						rms_phase = flt_geom_ok ? sqrt(ph_sum2 / (double)n_dd) : 999.0;
-						double tr_p = upd_P[0 * new_nx + 0] +
-							      upd_P[1 * new_nx + 1] +
-							      upd_P[2 * new_nx + 2];
-
-						if (flt_geom_ok && isfinite(rms_phase) && rms_phase < 0.25 && tr_p < 4.0) {
-							memcpy(b_best, upd_x, 3 * sizeof(double));
-							sol_st = RTK_SOL_FLOAT;
-							fix_q = 5;
-							pos_std = sqrt(tr_p);
-						}
-
-						/* Step 3: Form DD float ambiguities & try LAMBDA integer fix */
-						if (n_dd >= 4 && tr_p < 2.25) {
-							double a_hat[RTK_MAX_FILTER_SV];
-							double Q_aa[RTK_MAX_FILTER_SV * RTK_MAX_FILTER_SV];
-							double Q_ba[3 * RTK_MAX_FILTER_SV];
-
-							for (int i = 0; i < n_dd; i++) {
-								int si = i + 1;
-
-								a_hat[i] = upd_x[3 + si] - upd_x[3 + 0];
-								for (int r = 0; r < 3; r++)
-									Q_ba[r * n_dd + i] =
-										upd_P[r * new_nx + (3 + si)] -
-										upd_P[r * new_nx + (3 + 0)];
-								for (int j = 0; j < n_dd; j++) {
-									int sj = j + 1;
-
-									Q_aa[i * n_dd + j] =
-										upd_P[(3 + si) * new_nx + (3 + sj)] -
-										upd_P[(3 + si) * new_nx + (3 + 0)] -
-										upd_P[(3 + 0) * new_nx + (3 + sj)] +
-										upd_P[(3 + 0) * new_nx + (3 + 0)];
-								}
-							}
-							/* Symmetrize Q_aa */
-							for (int i = 0; i < n_dd; i++) {
-								for (int j = i + 1; j < n_dd; j++) {
-									double avg = 0.5 * (Q_aa[i * n_dd + j] +
-											    Q_aa[j * n_dd + i]);
-									Q_aa[i * n_dd + j] = avg;
-									Q_aa[j * n_dd + i] = avg;
-								}
-							}
-
-							double a_fix[RTK_MAX_FILTER_SV];
-							double cand_ratio = 0.0;
-
-							if (rtk_lambda_resolve(n_dd, a_hat, Q_aa, a_fix, &cand_ratio) == 0) {
-								ratio = cand_ratio;
-								if (cand_ratio >= RTK_RATIO_THRESH) {
-									/* b_fix = b_float - Q_ba * Q_aa^{-1} * (a_hat - a_fix) */
-									double da[RTK_MAX_FILTER_SV];
-									double qinv_da[RTK_MAX_FILTER_SV];
-
-									for (int i = 0; i < n_dd; i++)
-										da[i] = a_hat[i] - a_fix[i];
-									if (spd_solve_mat(Q_aa, n_dd, da, qinv_da, 1) == 0) {
-										double b_fix[3];
-
-										for (int r = 0; r < 3; r++) {
-											double corr = 0.0;
-
-											for (int i = 0; i < n_dd; i++)
-												corr += Q_ba[r * n_dd + i] * qinv_da[i];
-											b_fix[r] = upd_x[r] - corr;
-										}
-										/* Verify fixed baseline bounds & phase residual */
-										double b_fix_norm = sqrt(b_fix[0] * b_fix[0] +
-													 b_fix[1] * b_fix[1] +
-													 b_fix[2] * b_fix[2]);
-										double rcv_x[3] = {
-											s->base_ecef[0] + b_fix[0],
-											s->base_ecef[1] + b_fix[1],
-											s->base_ecef[2] + b_fix[2],
-										};
-										double gd_xp = geodist(pm[0].sat_ecef_r, rcv_x, NULL);
-										int fx_geom_ok = (gd_xp > 0.0 && isfinite(b_fix_norm) &&
-												  b_fix_norm <= MAX_BASE_M);
-										double r_xp = gd_xp - CLIGHT * pm[0].dts_r;
-										double fx_sum2 = 0.0;
-
-										for (int i = 0; i < n_dd && fx_geom_ok; i++) {
-											int si = i + 1;
-											double gd_xi = geodist(pm[si].sat_ecef_r, rcv_x, NULL);
-
-											if (gd_xi < 0.0) {
-												fx_geom_ok = 0;
-												break;
-											}
-											double r_xi = gd_xi - CLIGHT * pm[si].dts_r;
-											double dd_rho = (r_xi - r_b[si]) - (r_xp - r_b[0]);
-											double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) -
-													  (pm[0].cp_r - pm[0].cp_b)) * LAMBDA_L1;
-											double res = dd_cp_m - (dd_rho + a_fix[i] * LAMBDA_L1);
-
-											fx_sum2 += res * res;
-										}
-										double fx_rms = fx_geom_ok ? sqrt(fx_sum2 / (double)n_dd) : 999.0;
-
-										if (fx_geom_ok && isfinite(fx_rms) && fx_rms < 0.05) {
-											memcpy(b_best, b_fix, sizeof(b_fix));
-											rms_phase = fx_rms;
-											sol_st = RTK_SOL_FIXED;
-											fix_q = 4;
-											pos_std = fmax(fx_rms, 0.005);
-										}
-									}
-								}
+							if (eval_dd_phase_rms(s->base_ecef, b_fix, pm, ppiv,
+									      dd_sat, dd_piv, n_dd, r_b,
+									      a_fix, &fx_rms) == 0 &&
+							    fx_rms < 0.05) {
+								memcpy(b_best, b_fix, sizeof(b_fix));
+								rms_phase = fx_rms;
+								sol_st = RTK_SOL_FIXED;
+								fix_q = 4;
+								pos_std = fmax(fx_rms, 0.005);
 							}
 						}
 					}
@@ -1800,7 +2211,7 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	s->sol.status = sol_st;
 	s->sol.valid = 1;
 	s->sol.fix_quality = fix_q;
-	s->sol.pivot_prn = m[pivot].prn;
+	s->sol.pivot_prn = (primary_piv >= 0) ? m[primary_piv].prn : 0;
 	memcpy(s->sol.rover_ecef, rover_ecef, sizeof(rover_ecef));
 	s->sol.lat = lat;
 	s->sol.lon = lon;
@@ -1850,7 +2261,7 @@ void rtk_solver_reset_filter(struct rtk_solver *s)
 		return;
 	s->kf_init = 0;
 	s->kf_n_sv = 0;
-	memset(s->kf_prns, 0, sizeof(s->kf_prns));
+	memset(s->kf_sats, 0, sizeof(s->kf_sats));
 	memset(s->kf_x, 0, sizeof(s->kf_x));
 	memset(s->kf_P, 0, sizeof(s->kf_P));
 	memset(s->prev_valid, 0, sizeof(s->prev_valid));
@@ -1876,6 +2287,9 @@ void rtk_solver_reset_base(struct rtk_solver *s)
 	s->sol.fix_quality = 0;
 	s->sol.have_base_arp = 0;
 	s->sol.common_sats = 0;
+	s->sol.common_gps = 0;
+	s->sol.common_gal = 0;
+	s->sol.common_bds = 0;
 	s->sol.phase_sats = 0;
 	s->sol.ratio = 0.0;
 }
@@ -1915,20 +2329,31 @@ int rtk_solver_feed_frame(struct rtk_solver *s, const uint8_t *frame, size_t len
 		return decode_rtcm_1005_1006(s, &b, mtype, is_base, now_ms);
 	case 1019:
 		return decode_rtcm_1019(s, &b, now_ms);
+	case 1042:
+		return decode_rtcm_1042(s, &b, now_ms);
+	case 1045:
+	case 1046:
+		return decode_rtcm_1045_1046(s, &b, mtype, now_ms);
 	case 1074:
 	case 1077:
-		return decode_rtcm_gps_msm(s, &b, mtype, is_base, now_ms);
+		return decode_rtcm_msm(s, &b, mtype, RTK_SYS_GPS, is_base, now_ms);
+	case 1094:
+	case 1097:
+		return decode_rtcm_msm(s, &b, mtype, RTK_SYS_GAL, is_base, now_ms);
+	case 1124:
+	case 1127:
+		return decode_rtcm_msm(s, &b, mtype, RTK_SYS_BDS, is_base, now_ms);
 	default:
 		/* RTCM 10403.3 §3.5.12: DF393 (MMB) spans ALL constellations in an epoch
-		 * (e.g. AG3352Q emits GPS 1077 MMB=1 -> GLO 1087 -> GAL 1097 -> BDS 1127 MMB=0).
-		 * Any non-GPS MSM1..7 (1081..1137) with matching stn_id proves GPS 107x is complete
-		 * for this epoch (whether its own MMB is 0 or 1), so flush dst->mmb immediately. */
-		if (mtype >= 1081 && mtype <= 1137 && (mtype % 10) >= 1 && (mtype % 10) <= 7) {
+		 * (e.g. AG3352Q emits 1077 MMB=1 -> 1087 MMB=1 -> 1097 MMB=1 -> 1127 MMB=1 -> 1117 MMB=0).
+		 * Only clear dst->mmb when an unsupported MSM frame arrives with MMB=0 so
+		 * Galileo (109x) and BeiDou (112x) frames following GLONASS (108x) merge cleanly. */
+		if (mtype >= 1071 && mtype <= 1137 && (mtype % 10) >= 1 && (mtype % 10) <= 7) {
 			uint32_t stn_id = getbitu(&b, 12);
 			(void)getbitu(&b, 30); /* constellation epoch time */
-			(void)getbitu(&b, 1);  /* DF393 MMB */
+			int mmb = (int)getbitu(&b, 1); /* DF393 MMB */
 
-			if (!b.err) {
+			if (!b.err && mmb == 0) {
 				struct rtk_epoch_obs *dst = is_base ? &s->base_obs : &s->rover_obs;
 
 				if (dst->valid && dst->mmb && dst->stn_id == (uint16_t)stn_id) {
@@ -2068,8 +2493,8 @@ void rtk_solver_tick(struct rtk_solver *s, int link_connected, int solver_enable
 		s->sol.fix_quality = 0;
 		return;
 	}
-	/* Filtered GPS-only NTRIP / str2str relays can strip 1087..1127 without rewriting
-	 * GPS 1077's MMB=1 bit; flush any pending MMB=1 epoch after 50 ms so solving never stalls. */
+	/* Filtered NTRIP / str2str relays can strip trailing MSM frames without rewriting
+	 * MMB=1; flush any pending MMB=1 epoch after 50 ms so solving never stalls. */
 	int flushed = 0;
 
 	if (s->base_obs.valid && s->base_obs.mmb && now_ms >= s->base_obs.rx_ms + 50u) {
@@ -2091,6 +2516,9 @@ void rtk_solver_tick(struct rtk_solver *s, int link_connected, int solver_enable
 		s->sol.fix_quality = 0;
 		s->sol.status = RTK_SOL_WAIT_OBS;
 		s->sol.common_sats = 0;
+		s->sol.common_gps = 0;
+		s->sol.common_gal = 0;
+		s->sol.common_bds = 0;
 		s->sol.phase_sats = 0;
 		rtk_solver_reset_filter(s);
 	}
@@ -2117,7 +2545,7 @@ int rtk_solver_eph_count(const struct rtk_solver *s)
 		return 0;
 	int n = 0;
 
-	for (int i = 0; i < RTK_MAX_PRN; i++) {
+	for (int i = 0; i < RTK_MAX_SAT; i++) {
 		if (s->eph[i].valid)
 			n++;
 	}

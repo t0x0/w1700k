@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: MIT
- * Zero-dependency C11 RTCM3 decoder + L1 Differential / Float-RTK / Fixed-RTK solver
- * for W1700K on-device mesh RTK (services/gps/).
+ * Zero-dependency C11 RTCM3 decoder + Multi-GNSS L1/E1/B1I Differential / Float-RTK / Fixed-RTK
+ * solver for W1700K on-device mesh RTK (services/gps/).
  *
  * Supports:
  *   - RTCM3 1005/1006 (Base Station ARP ECEF XYZ)
  *   - RTCM3 1019 (GPS L1 Broadcast Ephemeris -> Keplerian SV ECEF + clock + Sagnac)
- *   - RTCM3 1074/1077 (GPS L1 MSM4/MSM7 pseudorange, carrier phase, lock time, CNR)
- *   - Weighted Least-Squares Code Double-Difference (DGPS)
- *   - Joseph-form Sequential EKF Float-RTK with cycle-slip & lock-time tracking
+ *   - RTCM3 1046/1045 (Galileo I/NAV & F/NAV Broadcast Ephemeris -> SV ECEF + clock)
+ *   - RTCM3 1042 (BeiDou Broadcast Ephemeris -> MEO/IGSO & GEO -5 deg SV ECEF + clock, BDT<->GPST)
+ *   - RTCM3 1074/1077 (GPS L1), 1094/1097 (Galileo E1), 1124/1127 (BeiDou B1I) MSM4/MSM7
+ *   - Per-constellation Weighted Least-Squares Code Double-Difference (DGPS)
+ *   - Joseph-form Sequential EKF Float-RTK with per-constellation pivots & cycle-slip tracking
  *   - Exact LAMBDA Z-decorrelation + bounded Schnorr-Euchner Integer Ambiguity Resolution
  *     with ratio test -> FIXED (cm-level) / FLOAT / DGPS ENU baseline & WGS-84 position.
  */
@@ -17,10 +19,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum rtk_gnss_sys {
+	RTK_SYS_GPS = 0,        /* GPS PRN 1..32     -> sat_idx 0..31 */
+	RTK_SYS_GAL = 1,        /* Galileo PRN 1..36 -> sat_idx 32..67 */
+	RTK_SYS_BDS = 2,        /* BeiDou PRN 1..63  -> sat_idx 68..130 */
+	RTK_NSYS = 3,
+};
+
 #define RTK_MAX_PRN         32      /* GPS PRN 1..32 */
-#define RTK_MAX_EPOCH_OBS   32      /* Max GPS L1 obs per epoch */
-#define RTK_MAX_FILTER_SV   16      /* Max active SVs in EKF ambiguity state */
-#define RTK_MAX_NX          (3 + RTK_MAX_FILTER_SV)
+#define RTK_MAX_GPS_PRN     32      /* GPS PRN 1..32 */
+#define RTK_MAX_GAL_PRN     36      /* Galileo PRN 1..36 */
+#define RTK_MAX_BDS_PRN     63      /* BeiDou PRN 1..63 */
+#define RTK_SAT_OFF_GPS     0
+#define RTK_SAT_OFF_GAL     32
+#define RTK_SAT_OFF_BDS     68
+#define RTK_MAX_SAT         132     /* Unified multi-GNSS slot table (0..130 used) */
+
+#define RTK_MAX_EPOCH_OBS   64      /* Max combined GPS+GAL+BDS obs per epoch */
+#define RTK_MAX_FILTER_SV   24      /* Max active SVs in EKF ambiguity state */
+#define RTK_MAX_NX          (3 + RTK_MAX_FILTER_SV) /* 27 */
+#define RTK_MAX_KF_OBS      48      /* Max 2 * n_dd measurement rows (<= 46) */
 #define RTK_STALE_OBS_MS    10000u  /* Base obs stale threshold (10 s) */
 #define RTK_STALE_ARP_MS    180000u /* Base ARP stale threshold (3 min) */
 #define RTK_EPOCH_TOL_S     2.0     /* Max |tow_rover - tow_base| for DD match */
@@ -35,15 +53,16 @@ enum rtk_sol_status {
 	RTK_SOL_FIXED = 5,      /* Carrier-phase integer-fixed RTK (cm-level, NMEA quality 4) */
 };
 
-struct rtk_gps_eph {
+struct rtk_eph {
 	int valid;
-	uint8_t prn;            /* 1..32 */
+	uint8_t sys;            /* enum rtk_gnss_sys */
+	uint8_t prn;            /* GPS 1..32, GAL 1..36, BDS 1..63 */
 	uint16_t week;
 	uint8_t svh;            /* 0 = healthy */
-	uint8_t iode;
-	uint16_t iodc;
-	double toc;             /* clock reference TOW (s) */
-	double toe;             /* ephemeris reference TOW (s) */
+	uint16_t iode;          /* GPS IODE / GAL IODnav / BDS AODE */
+	uint16_t iodc;          /* GPS IODC / BDS AODC */
+	double toc;             /* clock reference TOW (s, in constellation time) */
+	double toe;             /* ephemeris reference TOW (s, in constellation time) */
 	double af0, af1, af2;   /* clock polynomial */
 	double crs, crc;        /* radius harmonics (m) */
 	double cus, cuc;        /* arg-of-lat harmonics (rad) */
@@ -57,27 +76,30 @@ struct rtk_gps_eph {
 	double omg;             /* argument of perigee (rad) */
 	double omgd;            /* rate of RAAN (rad/s) */
 	double idot;            /* rate of inclination (rad/s) */
-	double tgd;             /* group delay (s) */
+	double tgd;             /* group delay / BGD (s) */
 	uint64_t rx_ms;
 };
 
 struct rtk_sv_obs {
-	uint8_t prn;            /* 1..32 */
-	uint8_t sig_id;         /* RTCM3 GPS signal ID (2 = L1 C/A) */
+	uint8_t sys;            /* enum rtk_gnss_sys */
+	uint8_t prn;            /* Constellation PRN */
+	uint8_t sat_idx;        /* Unified index 0..130 */
+	uint8_t sig_id;         /* RTCM3 constellation signal ID */
 	uint8_t half_cyc;       /* 1 if half-cycle ambiguity unresolved */
 	uint8_t has_pr;
 	uint8_t has_cp;
 	uint16_t lock_ind;      /* MSM4 (0..15) or MSM7 (0..1023) lock time indicator */
 	float cnr_dbhz;         /* C/N0 in dB-Hz */
-	double pr_m;            /* L1 pseudorange (m) */
-	double cp_cyc;          /* L1 carrier phase (cycles) */
+	double lambda_m;        /* Carrier wavelength (m): L1/E1 or B1I */
+	double pr_m;            /* Pseudorange (m) */
+	double cp_cyc;          /* Carrier phase (cycles) */
 };
 
 struct rtk_epoch_obs {
 	int valid;
 	int mmb;                /* DF393 Multiple Message Bit (1 = more MSM frames follow) */
 	uint16_t stn_id;
-	double tow_s;           /* GPS time of week (s) */
+	double tow_s;           /* Unified GPS time of week (s) */
 	uint64_t rx_ms;
 	int count;
 	struct rtk_sv_obs obs[RTK_MAX_EPOCH_OBS];
@@ -97,10 +119,13 @@ struct rtk_solution {
 	enum rtk_sol_status status;
 	int valid;              /* 1 if DGPS, FLOAT, or FIXED */
 	int fix_quality;        /* NMEA quality: 0=none, 2=DGPS, 4=RTK fix, 5=RTK float */
-	int common_sats;        /* Common base/rover GPS L1 SVs matched */
+	int common_sats;        /* Total common base/rover SVs matched (GPS+GAL+BDS) */
+	int common_gps;         /* Common matched GPS L1 SVs */
+	int common_gal;         /* Common matched Galileo E1 SVs */
+	int common_bds;         /* Common matched BeiDou B1I SVs */
 	int phase_sats;         /* Common SVs with valid carrier phase */
-	int pivot_prn;          /* Highest-elevation pivot PRN */
-	double tow_s;           /* Matched rover epoch TOW (s) */
+	int pivot_prn;          /* Primary pivot PRN (GPS if active, else highest-el pivot) */
+	double tow_s;           /* Matched rover epoch TOW (s, GPST) */
 	double age_s;           /* |tow_rover - tow_base| (s) */
 
 	/* Solved rover position (WGS-84) */
@@ -140,16 +165,16 @@ struct rtk_kf_snap {
 	int valid;
 	int kf_init;
 	int kf_n_sv;
-	uint8_t kf_prns[RTK_MAX_FILTER_SV];
+	uint8_t kf_sats[RTK_MAX_FILTER_SV];
 	double kf_x[RTK_MAX_NX];
 	double kf_P[RTK_MAX_NX * RTK_MAX_NX];
 	uint64_t kf_last_ms;
 	double kf_last_tow;
-	uint8_t prev_valid[RTK_MAX_PRN];
-	uint16_t prev_lock_b[RTK_MAX_PRN];
-	uint16_t prev_lock_r[RTK_MAX_PRN];
-	double prev_tow[RTK_MAX_PRN];
-	double prev_l_minus_p[RTK_MAX_PRN];
+	uint8_t prev_valid[RTK_MAX_SAT];
+	uint16_t prev_lock_b[RTK_MAX_SAT];
+	uint16_t prev_lock_r[RTK_MAX_SAT];
+	double prev_tow[RTK_MAX_SAT];
+	double prev_l_minus_p[RTK_MAX_SAT];
 	enum rtk_sol_status last_status;
 };
 
@@ -163,10 +188,10 @@ struct rtk_solver {
 	double base_alt_ellip;
 	uint64_t arp_rx_ms;
 
-	/* Broadcast GPS ephemerides (PRN 1..32 -> index prn-1) */
-	struct rtk_gps_eph eph[RTK_MAX_PRN];
+	/* Broadcast ephemerides indexed by unified sat_idx (GPS 0..31, GAL 32..67, BDS 68..130) */
+	struct rtk_eph eph[RTK_MAX_SAT];
 
-	/* Latest decoded Base & Rover GPS L1 epochs */
+	/* Latest decoded Base & Rover multi-GNSS epochs */
 	struct rtk_epoch_obs base_obs;
 	struct rtk_epoch_obs rover_obs;
 	int have_solved_pair;
@@ -184,23 +209,23 @@ struct rtk_solver {
 	struct rtk_rtcm_framer base_framer;
 
 	/* EKF state: x[0..2] = baseline ECEF (Rover - Base, m);
-	 *            x[3..3+n_sv-1] = single-difference L1 ambiguities (cycles). */
+	 *            x[3..3+n_sv-1] = single-difference ambiguities (cycles) keyed by kf_sats[]. */
 	int kf_init;
 	int kf_n_sv;
-	uint8_t kf_prns[RTK_MAX_FILTER_SV];
+	uint8_t kf_sats[RTK_MAX_FILTER_SV];
 	double kf_x[RTK_MAX_NX];
 	double kf_P[RTK_MAX_NX * RTK_MAX_NX];
 	uint64_t kf_last_ms;
 	double kf_last_tow;
 
-	/* Per-PRN lock time & code-phase tracking for cycle-slip detection */
-	uint8_t prev_valid[RTK_MAX_PRN];
-	uint16_t prev_lock_b[RTK_MAX_PRN];
-	uint16_t prev_lock_r[RTK_MAX_PRN];
-	double prev_tow[RTK_MAX_PRN];
-	double prev_l_minus_p[RTK_MAX_PRN];
+	/* Per-sat_idx lock time & code-phase tracking for cycle-slip detection */
+	uint8_t prev_valid[RTK_MAX_SAT];
+	uint16_t prev_lock_b[RTK_MAX_SAT];
+	uint16_t prev_lock_r[RTK_MAX_SAT];
+	double prev_tow[RTK_MAX_SAT];
+	double prev_l_minus_p[RTK_MAX_SAT];
 
-	/* Pre-epoch EKF snapshot so same-epoch re-evaluation (late 1019) never double-counts covariance */
+	/* Pre-epoch EKF snapshot so same-epoch re-evaluation (late eph) never double-counts covariance */
 	struct rtk_kf_snap pre_snap;
 
 	/* Optional geoid separation (m) from rover NMEA GGA for alt_msl */
@@ -215,6 +240,11 @@ struct rtk_solver {
 void rtk_solver_init(struct rtk_solver *s);
 void rtk_solver_reset_filter(struct rtk_solver *s);
 void rtk_solver_reset_base(struct rtk_solver *s);
+
+/* Unified satellite indexing & ephemeris evaluation helpers */
+int rtk_sat_index(uint8_t sys, uint8_t prn);
+int rtk_eph_pos(const struct rtk_eph *e, double tow_gps_rx, double pr_m,
+		double sat_ecef[3], double *dts_out);
 
 /* Geodetic helpers (also unit-tested directly) */
 void rtk_lla_to_ecef(double lat_deg, double lon_deg, double alt_ellip, double ecef[3]);
@@ -250,7 +280,7 @@ void rtk_solver_tick(struct rtk_solver *s, int link_connected, int solver_enable
 /* Human-readable status string: "IDLE", "CONNECTING", "WAIT_OBS", "DGPS", "FLOAT", "FIXED" */
 const char *rtk_status_name(enum rtk_sol_status st);
 
-/* Count valid cached GPS ephemerides */
+/* Count valid cached ephemerides across GPS + Galileo + BeiDou */
 int rtk_solver_eph_count(const struct rtk_solver *s);
 
 #endif /* W1700K_RTK_SOLVER_H */

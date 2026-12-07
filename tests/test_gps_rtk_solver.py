@@ -27,10 +27,18 @@ PI = math.pi
 D2R = PI / 180.0
 CLIGHT = 299792458.0
 FREQ_L1 = 1575.42e6
+FREQ_E1 = 1575.42e6
+FREQ_B1I = 1561.098e6
 LAMBDA_L1 = CLIGHT / FREQ_L1
+LAMBDA_E1 = CLIGHT / FREQ_E1
+LAMBDA_B1I = CLIGHT / FREQ_B1I
 RANGE_MS = CLIGHT * 0.001
 MU_GPS = 3.986005e14
+MU_GAL = 3.986004418e14
+MU_BDS = 3.986004418e14
 OMGE = 7.2921151467e-5
+OMGE_BDS = 7.2921150e-5
+BDS_TO_GPS_S = 14.0
 WGS84_A = 6378137.0
 WGS84_F = 1.0 / 298.257223563
 WGS84_E2 = WGS84_F * (2.0 - WGS84_F)
@@ -156,18 +164,97 @@ def encode_1019(e: dict) -> bytes:
     return w.wrap_rtcm()
 
 
+def encode_1046(e: dict) -> bytes:
+    w = BitWriter()
+    w.putu(1046, 12)
+    w.putu(e['prn'], 6)
+    w.putu(1200, 12)
+    w.putu(77, 10)
+    w.putu(0, 8)
+    w.puts(0, 14)
+    w.putu(round(e['toe'] / 60.0), 14)
+    w.puts(0, 6)
+    w.puts(0, 21)
+    w.puts(0, 31)
+    w.puts(0, 16)
+    w.puts(0, 16)
+    w.puts(round(e['m0'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(0, 16)
+    w.putu(round(e['e'] / math.ldexp(1.0, -33)), 32)
+    w.puts(0, 16)
+    w.putu(round(e['sqrt_a'] / math.ldexp(1.0, -19)), 32)
+    w.putu(round(e['toe'] / 60.0), 14)
+    w.puts(0, 16)
+    w.puts(round(e['omg0'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(0, 16)
+    w.puts(round(e['i0'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(0, 16)
+    w.puts(round(e['omg'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(round(e['omgd'] / (math.ldexp(1.0, -43) * PI)), 24)
+    w.puts(0, 10)
+    w.puts(0, 10)
+    w.putu(0, 2)
+    w.putu(0, 1)
+    w.putu(0, 2)
+    w.putu(0, 1)
+    w.putu(0, 2)
+    return w.wrap_rtcm()
+
+
+def encode_1042(e: dict) -> bytes:
+    w = BitWriter()
+    w.putu(1042, 12)
+    w.putu(e['prn'], 6)
+    w.putu(1000, 13)
+    w.putu(0, 4)
+    w.puts(0, 14)
+    w.putu(3, 5)
+    w.putu(round(e['toe'] / 8.0), 17)
+    w.puts(0, 11)
+    w.puts(0, 22)
+    w.puts(0, 24)
+    w.putu(3, 5)
+    w.puts(0, 18)
+    w.puts(0, 16)
+    w.puts(round(e['m0'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(0, 18)
+    w.putu(round(e['e'] / math.ldexp(1.0, -33)), 32)
+    w.puts(0, 18)
+    w.putu(round(e['sqrt_a'] / math.ldexp(1.0, -19)), 32)
+    w.putu(round(e['toe'] / 8.0), 17)
+    w.puts(0, 18)
+    w.puts(round(e['omg0'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(0, 18)
+    w.puts(round(e['i0'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(0, 18)
+    w.puts(round(e['omg'] / (math.ldexp(1.0, -31) * PI)), 32)
+    w.puts(round(e['omgd'] / (math.ldexp(1.0, -43) * PI)), 24)
+    w.puts(0, 10)
+    w.puts(0, 10)
+    w.putu(0, 1)
+    return w.wrap_rtcm()
+
+
 def sat_ecef_at(e: dict, t_tx: float):
-    tk = t_tx - e['toe']
+    sys_name = e.get('sys', 'G')
+    mu = MU_GPS if sys_name == 'G' else (MU_GAL if sys_name == 'E' else MU_BDS)
+    omge = OMGE_BDS if sys_name == 'C' else OMGE
+    t_sys = (t_tx - BDS_TO_GPS_S) % 604800.0 if sys_name == 'C' else t_tx % 604800.0
+    tk = t_sys - e['toe']
+    if tk > 302400.0:
+        tk -= 604800.0
+    elif tk < -302400.0:
+        tk += 604800.0
     A = e['sqrt_a'] ** 2
-    n = math.sqrt(MU_GPS / (A ** 3))
+    n = math.sqrt(mu / (A ** 3))
     M = e['m0'] + n * tk
     E = M
-    for _ in range(12):
+    for _ in range(15):
         E -= (E - e['e'] * math.sin(E) - M) / (1.0 - e['e'] * math.cos(E))
     nu = math.atan2(math.sqrt(1.0 - e['e'] ** 2) * math.sin(E), math.cos(E) - e['e'])
     u = nu + e['omg']
     r = A * (1.0 - e['e'] * math.cos(E))
-    omk = e['omg0'] + (e['omgd'] - OMGE) * tk - OMGE * e['toe']
+    omk = e['omg0'] + (e['omgd'] - omge) * tk - omge * e['toe']
     xp, yp = r * math.cos(u), r * math.sin(u)
     return (
         xp * math.cos(omk) - yp * math.cos(e['i0']) * math.sin(omk),
@@ -220,12 +307,20 @@ def build_constellation(base_lat, base_lon, base_ecef, tow0):
     return ephs
 
 
-def encode_msm7(stn_id: int, tow_s: float, prns, pr_m, cp_cyc, locks, include_cp=True) -> bytes:
+def encode_msm7(stn_id: int, tow_s: float, prns, pr_m, cp_cyc, locks, include_cp=True,
+                mtype: int = 1077, sys_name: str = 'G', mmb: int = 0) -> bytes:
+    lam = LAMBDA_B1I if sys_name == 'C' else LAMBDA_L1
+    tow_enc = (tow_s - BDS_TO_GPS_S) % 604800.0 if sys_name == 'C' else tow_s % 604800.0
+    order = sorted(range(len(prns)), key=lambda idx: prns[idx])
+    prns = [prns[i] for i in order]
+    pr_m = [pr_m[i] for i in order]
+    cp_cyc = [cp_cyc[i] for i in order]
+    locks = [locks[i] for i in order]
     w = BitWriter()
-    w.putu(1077, 12)
+    w.putu(mtype, 12)
     w.putu(stn_id, 12)
-    w.putu(round(tow_s * 1000.0), 30)
-    w.putu(0, 1)
+    w.putu(round(tow_enc * 1000.0), 30)
+    w.putu(1 if mmb else 0, 1)
     w.putu(0, 3)
     w.putu(0, 7)
     w.putu(0, 2)
@@ -268,7 +363,7 @@ def encode_msm7(stn_id: int, tow_s: float, prns, pr_m, cp_cyc, locks, include_cp
         w.puts(round((pr - rm) / pr_scale), 20)
     for cp, rm in zip(cp_cyc, rough_m):
         if include_cp:
-            w.puts(round((cp * LAMBDA_L1 - rm) / cp_scale), 24)
+            w.puts(round((cp * lam - rm) / cp_scale), 24)
         else:
             w.puts(-8388608, 24)  # MSM7 invalid phase sentinel
     for lk in locks:
@@ -279,6 +374,16 @@ def encode_msm7(stn_id: int, tow_s: float, prns, pr_m, cp_cyc, locks, include_cp
         w.putu(44 * 16, 10)
     for _ in prns:
         w.puts(0, 15)
+    return w.wrap_rtcm()
+
+
+def encode_msm_stub(mtype: int, stn_id: int, tow_s: float, mmb: int) -> bytes:
+    w = BitWriter()
+    w.putu(mtype, 12)
+    w.putu(stn_id, 12)
+    w.putu(round((tow_s % 604800.0) * 1000.0), 30)
+    w.putu(1 if mmb else 0, 1)
+    w.putu(0, 9)
     return w.wrap_rtcm()
 
 
@@ -971,6 +1076,162 @@ class RtkSolverTests(unittest.TestCase):
         types = {t['type']: t['count'] for t in st['rtcm']['types']}
         self.assertEqual(types.get(1005), 1)
         self.assertEqual(types.get(1019), 1)
+
+    def test_e2e_mixed_gnss_galileo_beidou_fixed_rtk(self):
+        """E2E w1700k-gpsd: 2 GPS + 3 GAL + 2 BDS (1019/1046/1042 + 1077->1087->1097->1127->1117)
+        with inter-system biases -> DGPS < 0.5 m and LAMBDA FIXED < 0.01 m."""
+        gpsd = build_gpsd()
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-rtk-mgnss-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        status_file = tmp / 'status.json'
+
+        base_lat, base_lon, base_alt = 10.0, 20.0, 100.0
+        true_enu = (14.250, -5.500, 1.750)
+        base_ecef = lla_to_ecef(base_lat, base_lon, base_alt)
+        d_ecef = enu_to_ecef_delta(base_lat, base_lon, *true_enu)
+        rover_ecef = tuple(base_ecef[k] + d_ecef[k] for k in range(3))
+        tow0 = 240000.0
+
+        def pick_sats(sys_name, prns, els, azs, sqrt_a, inc_deg):
+            toe = math.floor(((tow0 - BDS_TO_GPS_S) if sys_name == 'C' else tow0) / 8.0) * 8.0
+            if sys_name == 'E':
+                toe = math.floor(tow0 / 60.0) * 60.0
+            out = []
+            for prn, tel, taz in zip(prns, els, azs):
+                best_err, best = 1e9, None
+                for ir in range(36):
+                    for im in range(36):
+                        cand = {
+                            'sys': sys_name, 'prn': prn, 'toe': toe, 'sqrt_a': sqrt_a,
+                            'e': 0.003, 'i0': inc_deg * D2R,
+                            'omg0': (ir * 10.0 - 180.0) * D2R, 'omg': 15.0 * D2R,
+                            'm0': (im * 10.0 - 180.0) * D2R, 'omgd': -8.0e-9,
+                        }
+                        sat = sat_ecef_at(cand, tow0 - 0.08)
+                        d = (sat[0] - base_ecef[0], sat[1] - base_ecef[1], sat[2] - base_ecef[2])
+                        enu = ecef_to_enu(base_lat, base_lon, d)
+                        el = math.atan2(enu[2], math.hypot(enu[0], enu[1]))
+                        if el < 15.0 * D2R or el > 85.0 * D2R:
+                            continue
+                        az = math.atan2(enu[0], enu[1]) % (2.0 * PI)
+                        daz = abs(math.atan2(math.sin(az - taz * D2R), math.cos(az - taz * D2R)))
+                        err = abs(el - tel * D2R) + 0.6 * daz
+                        if err < best_err:
+                            best_err, best = err, cand
+                assert best is not None
+                out.append(best)
+            return out
+
+        g_ephs = pick_sats('G', [7, 22], [74.0, 26.0], [15.0, 195.0], 5153.65, 55.0)
+        e_ephs = pick_sats('E', [4, 23, 31], [68.0, 30.0, 42.0], [65.0, 145.0, 295.0], 5440.6, 56.0)
+        c_ephs = pick_sats('C', [12, 20], [62.0, 28.0], [240.0, 85.0], 5282.6, 55.0)
+        g_ambs, e_ambs, c_ambs = [120, -245], [-88, 317, -163], [409, -72]
+        rng = random.Random(9001)
+
+        class MixedScenario:
+            preamble = (
+                encode_1005(33, base_ecef) +
+                b''.join(encode_1019(e) for e in g_ephs) +
+                b''.join(encode_1046(e) for e in e_ephs) +
+                b''.join(encode_1042(e) for e in c_ephs)
+            )
+
+        def make_sys_obs(ephs, ambs, tow, isb_m, lam):
+            pr_b, cp_b, pr_r, cp_r = [], [], [], []
+            for e, amb in zip(ephs, ambs):
+                sat = sat_ecef_at(e, tow - 0.08)
+                rb0 = geodist(sat, base_ecef)
+                sat = sat_ecef_at(e, tow - rb0 / CLIGHT)
+                rb = geodist(sat, base_ecef)
+                rr = geodist(sat, rover_ecef)
+                pr_b.append(rb + 6.0 + 1200.0 + isb_m + rng.gauss(0.0, 0.08))
+                pr_r.append(rr + 6.0 - 800.0 + rng.gauss(0.0, 0.08))
+                cp_b.append((rb + 6.0 + 1200.0 + isb_m + rng.gauss(0.0, 0.001)) / lam)
+                cp_r.append((rr + 6.0 - 800.0 + rng.gauss(0.0, 0.001)) / lam + amb)
+            return pr_b, cp_b, pr_r, cp_r
+
+        def epoch_frames(ep, include_cp):
+            tow = tow0 + float(ep)
+            lks = [100 + ep] * 3
+            gp_b, gc_b, gp_r, gc_r = make_sys_obs(g_ephs, g_ambs, tow, 0.0, LAMBDA_L1)
+            ep_b, ec_b, ep_r, ec_r = make_sys_obs(e_ephs, e_ambs, tow, 18.5, LAMBDA_E1)
+            cpb, ccb, cpr, ccr = make_sys_obs(c_ephs, c_ambs, tow, -24.0, LAMBDA_B1I)
+            b_chain = (
+                encode_msm7(33, tow, [e['prn'] for e in g_ephs], gp_b, gc_b, lks[:2], include_cp, 1077, 'G', 1) +
+                encode_msm_stub(1087, 33, tow, 1) +
+                encode_msm7(33, tow, [e['prn'] for e in e_ephs], ep_b, ec_b, lks[:3], include_cp, 1097, 'E', 1) +
+                encode_msm7(33, tow, [e['prn'] for e in c_ephs], cpb, ccb, lks[:2], include_cp, 1127, 'C', 1) +
+                encode_msm_stub(1117, 33, tow, 0)
+            )
+            r_chain = (
+                encode_msm7(0, tow, [e['prn'] for e in g_ephs], gp_r, gc_r, lks[:2], include_cp, 1077, 'G', 1) +
+                encode_msm_stub(1087, 0, tow, 1) +
+                encode_msm7(0, tow, [e['prn'] for e in e_ephs], ep_r, ec_r, lks[:3], include_cp, 1097, 'E', 1) +
+                encode_msm7(0, tow, [e['prn'] for e in c_ephs], cpr, ccr, lks[:2], include_cp, 1127, 'C', 1) +
+                encode_msm_stub(1117, 0, tow, 0)
+            )
+            return b_chain, r_chain
+
+        srv = BaseRtcmServer(MixedScenario())
+        self.addCleanup(srv.close)
+        fpty = FakePty()
+        self.addCleanup(fpty.close)
+        http_port = free_port()
+
+        proc = subprocess.Popen(
+            [gpsd, '--listen', '127.0.0.1', '--port', str(http_port), '--raw-port', '0', '--nmea-port', '0',
+             '--device', fpty.slave_name, '--mode', 'rtk_msm7',
+             '--rtk-base', f'127.0.0.1:{srv.port}', '--status', str(status_file)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(stop_proc, proc)
+
+        for _ in range(80):
+            fpty.drain_pair_and_ack()
+            try:
+                code, body = http_req(http_port, 'GET', '/api/status')
+                if code == 200 and json.loads(body)['rtk_solver']['link_state'] == 'CONNECTED':
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        else:
+            self.fail('w1700k-gpsd did not connect to Base RTCM3 server')
+
+        # 1) Code-only epoch -> DGPS < 0.5 m with 2 GPS + 3 GAL + 2 BDS
+        b_m, r_m = epoch_frames(1, include_cp=False)
+        srv.broadcast(b_m)
+        time.sleep(0.03)
+        fpty.write(r_m)
+        fpty.drain_pair_and_ack()
+        time.sleep(0.08)
+        rs = json.loads(http_req(http_port, 'GET', '/api/status')[1])['rtk_solver']
+        self.assertEqual(rs['status'], 'DGPS', rs)
+        self.assertEqual(rs['common_sats'], 7, rs)
+        self.assertEqual(rs['common_gps'], 2, rs)
+        self.assertEqual(rs['common_gal'], 3, rs)
+        self.assertEqual(rs['common_bds'], 2, rs)
+        self.assertEqual(rs['eph_count'], 7, rs)
+        dgps_err = math.sqrt((rs['de_m'] - true_enu[0]) ** 2 + (rs['dn_m'] - true_enu[1]) ** 2 + (rs['du_m'] - true_enu[2]) ** 2)
+        self.assertLess(dgps_err, 0.50, rs)
+
+        # 2) Carrier-phase epochs -> LAMBDA FIXED < 0.01 m
+        for ep in range(2, 13):
+            b_m, r_m = epoch_frames(ep, include_cp=True)
+            srv.broadcast(b_m)
+            time.sleep(0.02)
+            fpty.write(r_m)
+            fpty.drain_pair_and_ack()
+            time.sleep(0.05)
+
+        rs = json.loads(http_req(http_port, 'GET', '/api/status')[1])['rtk_solver']
+        self.assertEqual(rs['status'], 'FIXED', rs)
+        self.assertEqual(rs['fix_quality'], 4)
+        self.assertGreaterEqual(rs['ratio'], 3.0)
+        self.assertEqual(rs['common_sats'], 7)
+        self.assertEqual(rs['phase_sats'], 7)
+        fixed_err = math.sqrt((rs['de_m'] - true_enu[0]) ** 2 + (rs['dn_m'] - true_enu[1]) ** 2 + (rs['du_m'] - true_enu[2]) ** 2)
+        self.assertLess(fixed_err, 0.01, rs)
 
 
 if __name__ == '__main__':

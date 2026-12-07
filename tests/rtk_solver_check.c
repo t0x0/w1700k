@@ -18,14 +18,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PI        3.14159265358979323846
-#define D2R       (PI / 180.0)
-#define CLIGHT    299792458.0
-#define FREQ_L1   1575.42e6
-#define LAMBDA_L1 (CLIGHT / FREQ_L1)
-#define RANGE_MS  (CLIGHT * 0.001)
-#define MU_GPS    3.986005e14
-#define OMGE      7.2921151467e-5
+#define PI           3.14159265358979323846
+#define D2R          (PI / 180.0)
+#define CLIGHT       299792458.0
+#define FREQ_L1      1575.42e6
+#define FREQ_E1      1575.42e6
+#define FREQ_B1I     1561.098e6
+#define LAMBDA_L1    (CLIGHT / FREQ_L1)
+#define LAMBDA_E1    (CLIGHT / FREQ_E1)
+#define LAMBDA_B1I   (CLIGHT / FREQ_B1I)
+#define RANGE_MS     (CLIGHT * 0.001)
+#define MU_GPS       3.986005e14
+#define MU_GAL       3.986004418e14
+#define MU_BDS       3.986004418e14
+#define OMGE         7.2921151467e-5
+#define OMGE_BDS     7.2921150e-5
+#define BDS_TO_GPS_S 14.0
 
 /* ---- RTCM3 Bit Writer ---- */
 
@@ -122,6 +130,7 @@ static size_t encode_1006(uint16_t stn_id, const double ecef[3], double ant_h_m,
 }
 
 struct synth_eph {
+	uint8_t sys;            /* enum rtk_gnss_sys */
 	int prn;
 	double toe;
 	double sqrt_a;
@@ -175,29 +184,185 @@ static size_t encode_1019(const struct synth_eph *e, uint8_t *out, size_t cap)
 	return bw_wrap_rtcm(&w, out, cap);
 }
 
-static void synth_sat_ecef(const struct synth_eph *e, double t_tx, double sat[3], double *dts_out)
+static size_t encode_1046(const struct synth_eph *e, uint8_t e1b_hs, uint8_t e1b_dvs,
+			  uint8_t *out, size_t cap)
 {
-	double dt_clk = t_tx - e->toe;
+	struct bitw w;
+
+	bw_init(&w);
+	bw_putu(&w, 1046u, 12);
+	bw_putu(&w, (uint32_t)e->prn, 6);
+	bw_putu(&w, 1200u, 12);  /* Galileo week */
+	bw_putu(&w, 77u, 10);    /* IODnav */
+	bw_putu(&w, 0u, 8);      /* SISA */
+	bw_puts(&w, 0, 14);      /* IDOT */
+	bw_putu(&w, (uint32_t)llround(e->toe / 60.0), 14); /* toc */
+	bw_puts(&w, 0, 6);       /* af2 */
+	bw_puts(&w, (int64_t)llround(e->af1 / ldexp(1.0, -46)), 21); /* af1 */
+	bw_puts(&w, (int64_t)llround(e->af0 / ldexp(1.0, -34)), 31); /* af0 */
+	bw_puts(&w, 0, 16);      /* Crs */
+	bw_puts(&w, 0, 16);      /* deln */
+	bw_puts(&w, (int64_t)llround(e->m0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 16);      /* Cuc */
+	bw_putu(&w, (uint64_t)llround(e->e / ldexp(1.0, -33)), 32);
+	bw_puts(&w, 0, 16);      /* Cus */
+	bw_putu(&w, (uint64_t)llround(e->sqrt_a / ldexp(1.0, -19)), 32);
+	bw_putu(&w, (uint32_t)llround(e->toe / 60.0), 14); /* toe */
+	bw_puts(&w, 0, 16);      /* Cic */
+	bw_puts(&w, (int64_t)llround(e->omg0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 16);      /* Cis */
+	bw_puts(&w, (int64_t)llround(e->i0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 16);      /* Crc */
+	bw_puts(&w, (int64_t)llround(e->omg / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, (int64_t)llround(e->omgd / (ldexp(1.0, -43) * PI)), 24);
+	bw_puts(&w, 0, 10);      /* BGD E5a/E1 */
+	bw_puts(&w, 0, 10);      /* BGD E5b/E1 */
+	bw_putu(&w, 0u, 2);      /* E5b HS */
+	bw_putu(&w, 0u, 1);      /* E5b DVS */
+	bw_putu(&w, e1b_hs, 2);  /* E1B HS */
+	bw_putu(&w, e1b_dvs, 1); /* E1B DVS */
+	bw_putu(&w, 0u, 2);      /* reserved */
+	assert(w.bit_pos == 504u);
+	return bw_wrap_rtcm(&w, out, cap);
+}
+
+static size_t encode_1045(const struct synth_eph *e, uint8_t e5a_hs, uint8_t e5a_dvs,
+			  uint8_t *out, size_t cap)
+{
+	struct bitw w;
+
+	bw_init(&w);
+	bw_putu(&w, 1045u, 12);
+	bw_putu(&w, (uint32_t)e->prn, 6);
+	bw_putu(&w, 1200u, 12);
+	bw_putu(&w, 78u, 10);
+	bw_putu(&w, 0u, 8);
+	bw_puts(&w, 0, 14);
+	bw_putu(&w, (uint32_t)llround(e->toe / 60.0), 14);
+	bw_puts(&w, 0, 6);
+	bw_puts(&w, (int64_t)llround(e->af1 / ldexp(1.0, -46)), 21);
+	bw_puts(&w, (int64_t)llround(e->af0 / ldexp(1.0, -34)), 31);
+	bw_puts(&w, 0, 16);
+	bw_puts(&w, 0, 16);
+	bw_puts(&w, (int64_t)llround(e->m0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 16);
+	bw_putu(&w, (uint64_t)llround(e->e / ldexp(1.0, -33)), 32);
+	bw_puts(&w, 0, 16);
+	bw_putu(&w, (uint64_t)llround(e->sqrt_a / ldexp(1.0, -19)), 32);
+	bw_putu(&w, (uint32_t)llround(e->toe / 60.0), 14);
+	bw_puts(&w, 0, 16);
+	bw_puts(&w, (int64_t)llround(e->omg0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 16);
+	bw_puts(&w, (int64_t)llround(e->i0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 16);
+	bw_puts(&w, (int64_t)llround(e->omg / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, (int64_t)llround(e->omgd / (ldexp(1.0, -43) * PI)), 24);
+	bw_puts(&w, 0, 10);      /* BGD E5a/E1 */
+	bw_putu(&w, e5a_hs, 2);
+	bw_putu(&w, e5a_dvs, 1);
+	bw_putu(&w, 0u, 7);      /* reserved */
+	assert(w.bit_pos == 496u);
+	return bw_wrap_rtcm(&w, out, cap);
+}
+
+static size_t encode_1042(const struct synth_eph *e, uint8_t svh, uint8_t *out, size_t cap)
+{
+	struct bitw w;
+
+	bw_init(&w);
+	bw_putu(&w, 1042u, 12);
+	bw_putu(&w, (uint32_t)e->prn, 6);
+	bw_putu(&w, 1000u, 13);  /* BDS week */
+	bw_putu(&w, 0u, 4);      /* URAI */
+	bw_puts(&w, 0, 14);      /* IDOT */
+	bw_putu(&w, 3u, 5);      /* AODE */
+	bw_putu(&w, (uint32_t)llround(e->toe / 8.0), 17); /* toc (BDT) */
+	bw_puts(&w, 0, 11);      /* af2 */
+	bw_puts(&w, (int64_t)llround(e->af1 / ldexp(1.0, -50)), 22); /* af1 */
+	bw_puts(&w, (int64_t)llround(e->af0 / ldexp(1.0, -33)), 24); /* af0 */
+	bw_putu(&w, 3u, 5);      /* AODC */
+	bw_puts(&w, 0, 18);      /* Crs */
+	bw_puts(&w, 0, 16);      /* deln */
+	bw_puts(&w, (int64_t)llround(e->m0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 18);      /* Cuc */
+	bw_putu(&w, (uint64_t)llround(e->e / ldexp(1.0, -33)), 32);
+	bw_puts(&w, 0, 18);      /* Cus */
+	bw_putu(&w, (uint64_t)llround(e->sqrt_a / ldexp(1.0, -19)), 32);
+	bw_putu(&w, (uint32_t)llround(e->toe / 8.0), 17); /* toe (BDT) */
+	bw_puts(&w, 0, 18);      /* Cic */
+	bw_puts(&w, (int64_t)llround(e->omg0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 18);      /* Cis */
+	bw_puts(&w, (int64_t)llround(e->i0 / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, 0, 18);      /* Crc */
+	bw_puts(&w, (int64_t)llround(e->omg / (ldexp(1.0, -31) * PI)), 32);
+	bw_puts(&w, (int64_t)llround(e->omgd / (ldexp(1.0, -43) * PI)), 24);
+	bw_puts(&w, 0, 10);      /* TGD1 */
+	bw_puts(&w, 0, 10);      /* TGD2 */
+	bw_putu(&w, svh & 1u, 1); /* SatH1 */
+	assert(w.bit_pos == 511u);
+	return bw_wrap_rtcm(&w, out, cap);
+}
+
+static double synth_wrap_dt(double dt)
+{
+	if (dt > 302400.0)
+		dt -= 604800.0;
+	else if (dt < -302400.0)
+		dt += 604800.0;
+	return dt;
+}
+
+static double synth_wrap_tow(double t)
+{
+	if (t >= 604800.0)
+		t -= 604800.0;
+	else if (t < 0.0)
+		t += 604800.0;
+	return t;
+}
+
+static void synth_sat_ecef(const struct synth_eph *e, double t_gps_tx, double sat[3], double *dts_out)
+{
+	double mu = (e->sys == RTK_SYS_GPS) ? MU_GPS : ((e->sys == RTK_SYS_GAL) ? MU_GAL : MU_BDS);
+	double omge = (e->sys == RTK_SYS_BDS) ? OMGE_BDS : OMGE;
+	double t_tx = (e->sys == RTK_SYS_BDS) ? synth_wrap_tow(t_gps_tx - BDS_TO_GPS_S) : synth_wrap_tow(t_gps_tx);
+	double dt_clk = synth_wrap_dt(t_tx - e->toe);
 	double dts = e->af0 + e->af1 * dt_clk;
-	double tk = (t_tx - dts) - e->toe;
+	double tk = synth_wrap_dt(synth_wrap_tow(t_tx - dts) - e->toe);
 	double A = e->sqrt_a * e->sqrt_a;
-	double n = sqrt(MU_GPS / (A * A * A));
+	double n = sqrt(mu / (A * A * A));
 	double M = e->m0 + n * tk;
 	double E = M;
 
-	for (int it = 0; it < 12; it++)
+	for (int it = 0; it < 15; it++)
 		E -= (E - e->e * sin(E) - M) / (1.0 - e->e * cos(E));
 	double nu = atan2(sqrt(1.0 - e->e * e->e) * sin(E), cos(E) - e->e);
 	double u = nu + e->omg;
 	double r = A * (1.0 - e->e * cos(E));
-	double omk = e->omg0 + (e->omgd - OMGE) * tk - OMGE * e->toe;
 	double xp = r * cos(u), yp = r * sin(u);
 
-	sat[0] = xp * cos(omk) - yp * cos(e->i0) * sin(omk);
-	sat[1] = xp * sin(omk) + yp * cos(e->i0) * cos(omk);
-	sat[2] = yp * sin(e->i0);
+	if (e->sys == RTK_SYS_BDS && (e->prn <= 5 || e->prn >= 59 || fabs(e->i0) < 15.0 * D2R)) {
+		double omk = e->omg0 + e->omgd * tk - omge * e->toe;
+		double xg = xp * cos(omk) - yp * cos(e->i0) * sin(omk);
+		double yg = xp * sin(omk) + yp * cos(e->i0) * cos(omk);
+		double zg = yp * sin(e->i0);
+		double sin5 = sin(-5.0 * D2R), cos5 = cos(-5.0 * D2R);
+		double sino = sin(omge * tk), coso = cos(omge * tk);
+		double y1 = yg * cos5 + zg * sin5;
+		double z1 = -yg * sin5 + zg * cos5;
+
+		sat[0] =  xg * coso + y1 * sino;
+		sat[1] = -xg * sino + y1 * coso;
+		sat[2] =  z1;
+	} else {
+		double omk = e->omg0 + (e->omgd - omge) * tk - omge * e->toe;
+
+		sat[0] = xp * cos(omk) - yp * cos(e->i0) * sin(omk);
+		sat[1] = xp * sin(omk) + yp * cos(e->i0) * cos(omk);
+		sat[2] = yp * sin(e->i0);
+	}
 	if (dts_out) {
-		double rel = -2.0 * sqrt(MU_GPS * A) * e->e * sin(E) / (CLIGHT * CLIGHT);
+		double rel = -2.0 * sqrt(mu * A) * e->e * sin(E) / (CLIGHT * CLIGHT);
 
 		*dts_out = dts + rel;
 	}
@@ -211,17 +376,21 @@ static double synth_geodist(const double sat[3], const double rcv[3])
 	return r + OMGE * (sat[0] * rcv[1] - sat[1] * rcv[0]) / CLIGHT;
 }
 
-static size_t encode_msm_ex(int mtype, uint16_t stn_id, double tow_s, int mmb,
-			    const int *prns, const double *pr_m, const double *cp_cyc,
-			    const uint16_t *locks, int nsat, uint8_t *out, size_t cap)
+static size_t encode_msm_sys(int mtype, uint8_t sys, uint8_t sig_id, uint16_t stn_id,
+			     double tow_gps_s, int mmb, const int *prns, const double *pr_m,
+			     const double *cp_cyc, const uint16_t *locks, int nsat,
+			     uint8_t *out, size_t cap)
 {
-	int is_msm7 = (mtype == 1077);
+	int is_msm7 = ((mtype % 10) == 7);
+	double lam = (sys == RTK_SYS_BDS) ? LAMBDA_B1I : LAMBDA_L1;
+	double tow_enc = (sys == RTK_SYS_BDS) ? synth_wrap_tow(tow_gps_s - BDS_TO_GPS_S)
+					      : synth_wrap_tow(tow_gps_s);
 	struct bitw w;
 
 	bw_init(&w);
 	bw_putu(&w, (uint32_t)mtype, 12);
 	bw_putu(&w, stn_id, 12);
-	bw_putu(&w, (uint32_t)llround(tow_s * 1000.0), 30);
+	bw_putu(&w, (uint32_t)llround(tow_enc * 1000.0), 30);
 	bw_putu(&w, mmb ? 1u : 0u, 1); /* DF393 sync / multiple message bit */
 	bw_putu(&w, 0u, 3);
 	bw_putu(&w, 0u, 7);
@@ -230,23 +399,40 @@ static size_t encode_msm_ex(int mtype, uint16_t stn_id, double tow_s, int mmb,
 	bw_putu(&w, 0u, 1);
 	bw_putu(&w, 0u, 3);
 
+	/* Sort satellites by ascending PRN so satellite data matches sat_mask bit order */
+	int ord[32];
+
+	assert(nsat > 0 && nsat <= 32);
+	for (int i = 0; i < nsat; i++)
+		ord[i] = i;
+	for (int i = 0; i < nsat; i++) {
+		for (int j = i + 1; j < nsat; j++) {
+			if (prns[ord[j]] < prns[ord[i]]) {
+				int tmp = ord[i];
+
+				ord[i] = ord[j];
+				ord[j] = tmp;
+			}
+		}
+	}
+
 	uint64_t sat_mask = 0;
 
 	for (int i = 0; i < nsat; i++)
-		sat_mask |= 1ull << (64 - prns[i]);
-	uint32_t sig_mask = 1u << (32 - 2); /* GPS L1 C/A = sig ID 2 */
+		sat_mask |= 1ull << (64 - prns[ord[i]]);
+	uint32_t sig_mask = 1u << (32 - sig_id);
 
 	bw_putu(&w, sat_mask, 64);
 	bw_putu(&w, sig_mask, 32);
 	for (int i = 0; i < nsat; i++)
 		bw_putu(&w, 1u, 1); /* cell mask: 1 signal per sat */
 
-	/* Satellite data (ordered by ascending PRN in sat_mask) */
 	double rough_m[32];
 	uint8_t r_int[32];
 	uint16_t r_mod[32];
 
-	for (int i = 0; i < nsat; i++) {
+	for (int k = 0; k < nsat; k++) {
+		int i = ord[k];
 		double r_ms = pr_m[i] / RANGE_MS;
 		int ri = (int)floor(r_ms);
 		int rm = (int)floor((r_ms - (double)ri) * 1024.0 + 0.5);
@@ -255,47 +441,61 @@ static size_t encode_msm_ex(int mtype, uint16_t stn_id, double tow_s, int mmb,
 			rm = 0;
 			ri++;
 		}
-		r_int[i] = (uint8_t)ri;
-		r_mod[i] = (uint16_t)rm;
-		rough_m[i] = ((double)ri + (double)rm * ldexp(1.0, -10)) * RANGE_MS;
+		r_int[k] = (uint8_t)ri;
+		r_mod[k] = (uint16_t)rm;
+		rough_m[k] = ((double)ri + (double)rm * ldexp(1.0, -10)) * RANGE_MS;
 	}
-	for (int i = 0; i < nsat; i++)
-		bw_putu(&w, r_int[i], 8);
+	for (int k = 0; k < nsat; k++)
+		bw_putu(&w, r_int[k], 8);
 	if (is_msm7) {
-		for (int i = 0; i < nsat; i++)
+		for (int k = 0; k < nsat; k++)
 			bw_putu(&w, 0u, 4);
 	}
-	for (int i = 0; i < nsat; i++)
-		bw_putu(&w, r_mod[i], 10);
+	for (int k = 0; k < nsat; k++)
+		bw_putu(&w, r_mod[k], 10);
 	if (is_msm7) {
-		for (int i = 0; i < nsat; i++)
+		for (int k = 0; k < nsat; k++)
 			bw_puts(&w, 0, 14);
 	}
 
 	const double pr_scale = RANGE_MS * (is_msm7 ? ldexp(1.0, -29) : ldexp(1.0, -24));
 	const double cp_scale = RANGE_MS * (is_msm7 ? ldexp(1.0, -31) : ldexp(1.0, -29));
 
-	for (int i = 0; i < nsat; i++) {
-		int64_t fp = (int64_t)llround((pr_m[i] - rough_m[i]) / pr_scale);
+	for (int k = 0; k < nsat; k++) {
+		int i = ord[k];
+		int64_t fp = (int64_t)llround((pr_m[i] - rough_m[k]) / pr_scale);
 
 		bw_puts(&w, fp, is_msm7 ? 20 : 15);
 	}
-	for (int i = 0; i < nsat; i++) {
-		int64_t fc = (int64_t)llround((cp_cyc[i] * LAMBDA_L1 - rough_m[i]) / cp_scale);
+	for (int k = 0; k < nsat; k++) {
+		int i = ord[k];
+		if (!cp_cyc) {
+			bw_puts(&w, is_msm7 ? -8388608 : -2097152, is_msm7 ? 24 : 22);
+		} else {
+			int64_t fc = (int64_t)llround((cp_cyc[i] * lam - rough_m[k]) / cp_scale);
 
-		bw_puts(&w, fc, is_msm7 ? 24 : 22);
+			bw_puts(&w, fc, is_msm7 ? 24 : 22);
+		}
 	}
-	for (int i = 0; i < nsat; i++)
-		bw_putu(&w, locks[i], is_msm7 ? 10 : 4);
-	for (int i = 0; i < nsat; i++)
+	for (int k = 0; k < nsat; k++)
+		bw_putu(&w, locks[ord[k]], is_msm7 ? 10 : 4);
+	for (int k = 0; k < nsat; k++)
 		bw_putu(&w, 0u, 1); /* half-cycle resolved */
-	for (int i = 0; i < nsat; i++)
+	for (int k = 0; k < nsat; k++)
 		bw_putu(&w, is_msm7 ? (42u * 16u) : 42u, is_msm7 ? 10 : 6);
 	if (is_msm7) {
-		for (int i = 0; i < nsat; i++)
+		for (int k = 0; k < nsat; k++)
 			bw_puts(&w, 0, 15);
 	}
 	return bw_wrap_rtcm(&w, out, cap);
+}
+
+static size_t encode_msm_ex(int mtype, uint16_t stn_id, double tow_s, int mmb,
+			    const int *prns, const double *pr_m, const double *cp_cyc,
+			    const uint16_t *locks, int nsat, uint8_t *out, size_t cap)
+{
+	return encode_msm_sys(mtype, RTK_SYS_GPS, 2, stn_id, tow_s, mmb,
+			      prns, pr_m, cp_cyc, locks, nsat, out, cap);
 }
 
 static size_t encode_non_gps_msm_stub(int mtype, uint16_t stn_id, uint32_t epoch_ms,
@@ -737,8 +937,8 @@ static void test_dgps_fixed_rtk_and_cycle_slip(void)
 		printf("  [PASS] Split MMB=1/0 1077 (3+5=8 SVs) & late-1019 single-epoch recovery (epochs=1, err = %.4f m)\n",
 		       split_err);
 
-		/* 3d) Multi-constellation AG3352Q epoch: 1077(MMB=1) -> 1087(MMB=1) -> 1127(MMB=0)
-		 * Clears GPS mmb immediately upon 1087(MMB=1) since transmitter moved past GPS! */
+		/* 3d) Multi-constellation AG3352Q epoch: 1077(MMB=1) -> 1087(MMB=1) -> 1117(MMB=0)
+		 * Must NOT flush early on 1087(MMB=1) so 1097/1127 can merge; flushes on final MMB=0 (1117). */
 		double tow_mc = tow0 + 70.0;
 		uint64_t t_mc = 95000;
 
@@ -761,23 +961,25 @@ static void test_dgps_fixed_rtk_and_cycle_slip(void)
 		uint64_t prev_ep = ms.sol.epochs_solved;
 		size_t lb_gps = encode_msm_ex(1077, 42, tow_mc, 1, prns, pr_b, cp_b, locks, nsat, f1, sizeof(f1));
 		size_t lb_glo = encode_non_gps_msm_stub(1087, 42, (uint32_t)llround(tow_mc * 1000.0), 1, f2, sizeof(f2));
-		size_t lb_bds = encode_non_gps_msm_stub(1127, 42, (uint32_t)llround(tow_mc * 1000.0), 0, rf, sizeof(rf));
+		size_t lb_qzs = encode_non_gps_msm_stub(1117, 42, (uint32_t)llround(tow_mc * 1000.0), 0, rf, sizeof(rf));
 
 		assert(rtk_solver_feed_base_bytes(&ms, f1, lb_gps, t_mc) == 1);
 		assert(ms.base_obs.mmb == 1);
 		assert(rtk_solver_feed_base_bytes(&ms, f2, lb_glo, t_mc) == 1);
-		assert(ms.base_obs.mmb == 0); /* flushed on first non-GPS MSM! */
-		assert(rtk_solver_feed_base_bytes(&ms, rf, lb_bds, t_mc) == 1);
+		assert(ms.base_obs.mmb == 1); /* must NOT clear on intermediate MMB=1! */
+		assert(rtk_solver_feed_base_bytes(&ms, rf, lb_qzs, t_mc) == 1);
+		assert(ms.base_obs.mmb == 0); /* flushed on final MMB=0! */
 
 		size_t lr_gps = encode_msm_ex(1077, 0, tow_mc, 1, prns, pr_r, cp_r, locks, nsat, f1, sizeof(f1));
 		size_t lr_glo = encode_non_gps_msm_stub(1087, 0, (uint32_t)llround(tow_mc * 1000.0), 1, f2, sizeof(f2));
-		size_t lr_bds = encode_non_gps_msm_stub(1127, 0, (uint32_t)llround(tow_mc * 1000.0), 0, rf, sizeof(rf));
+		size_t lr_qzs = encode_non_gps_msm_stub(1117, 0, (uint32_t)llround(tow_mc * 1000.0), 0, rf, sizeof(rf));
 
 		assert(rtk_solver_feed_rover_frame(&ms, f1, lr_gps, t_mc) == 0);
 		assert(ms.rover_obs.mmb == 1);
-		assert(rtk_solver_feed_rover_frame(&ms, f2, lr_glo, t_mc) == 1);
+		assert(rtk_solver_feed_rover_frame(&ms, f2, lr_glo, t_mc) == 0);
+		assert(ms.rover_obs.mmb == 1);
+		assert(rtk_solver_feed_rover_frame(&ms, rf, lr_qzs, t_mc) == 1);
 		assert(ms.rover_obs.mmb == 0);
-		assert(rtk_solver_feed_rover_frame(&ms, rf, lr_bds, t_mc) == 0);
 		assert(ms.sol.epochs_solved == prev_ep + 1);
 		assert(ms.sol.common_sats == 8);
 		double mc_err = sqrt((ms.sol.de_m - true_enu[0]) * (ms.sol.de_m - true_enu[0]) +
@@ -785,7 +987,7 @@ static void test_dgps_fixed_rtk_and_cycle_slip(void)
 				     (ms.sol.du_m - true_enu[2]) * (ms.sol.du_m - true_enu[2]));
 
 		assert(mc_err < 0.05);
-		printf("  [PASS] Multi-constellation AG3352Q MMB=1->0 (1077->1087->1127) solved (3D err = %.4f m)\n", mc_err);
+		printf("  [PASS] Multi-constellation AG3352Q MMB=1->1->0 (1077->1087->1117) solved (3D err = %.4f m)\n", mc_err);
 
 		/* 3e) Filtered GPS-only NTRIP relay: 1077(MMB=1) with NO trailing non-GPS MSM -> 50 ms tick flush */
 		double tow_f = tow0 + 71.0;
@@ -832,6 +1034,540 @@ static void test_dgps_fixed_rtk_and_cycle_slip(void)
 	printf("  [PASS] Stale base data (> 10 s) expires cleanly to WAIT_OBS\n");
 }
 
+static int build_constellation_sys(const double base_ecef[3], uint8_t sys, double tow_gps0,
+				   const int *prns, const double *target_el_deg,
+				   const double *target_az_deg, int nsat,
+				   double sqrt_a, double inc_deg, struct synth_eph *ephs)
+{
+	double toe_sys = (sys == RTK_SYS_BDS) ? synth_wrap_tow(tow_gps0 - BDS_TO_GPS_S) : tow_gps0;
+
+	for (int i = 0; i < nsat; i++) {
+		double best_err = 1e9;
+		struct synth_eph best;
+		double target_az = target_az_deg[i] * D2R;
+		double target_el = target_el_deg[i] * D2R;
+
+		memset(&best, 0, sizeof(best));
+		for (int ir = 0; ir < 36; ir++) {
+			for (int im = 0; im < 36; im++) {
+				struct synth_eph cand;
+
+				memset(&cand, 0, sizeof(cand));
+				cand.sys = sys;
+				cand.prn = prns[i];
+				cand.toe = toe_sys;
+				cand.sqrt_a = sqrt_a;
+				cand.e = 0.003;
+				cand.i0 = inc_deg * D2R;
+				cand.omg0 = ((double)ir * 10.0 - 180.0) * D2R;
+				cand.omg = 15.0 * D2R;
+				cand.m0 = ((double)im * 10.0 - 180.0) * D2R;
+				cand.omgd = (inc_deg < 15.0) ? 0.0 : -8.0e-9;
+				cand.af0 = ((double)(i - 2) * 1.2e-5);
+				cand.af1 = ((double)(i - 2) * 1.5e-11);
+				double sat[3], az = 0.0, el = 0.0;
+
+				synth_sat_ecef(&cand, tow_gps0 - 0.08, sat, NULL);
+				rtk_sat_azel(base_ecef, sat, &az, &el);
+				if (el < 15.0 * D2R || el > 85.0 * D2R)
+					continue;
+				double daz = fabs(atan2(sin(az - target_az), cos(az - target_az)));
+				double del = fabs(el - target_el);
+				double err = del + 0.6 * daz;
+
+				if (err < best_err) {
+					best_err = err;
+					best = cand;
+				}
+			}
+		}
+		assert(best_err < 1.2);
+		ephs[i] = best;
+	}
+	return nsat;
+}
+
+static void test_galileo_1046_1045_and_1097(void)
+{
+	const double base_lat = 10.0, base_lon = 20.0, base_alt = 100.0;
+	const double true_enu[3] = { -8.250, 14.125, -2.350 };
+	double base_ecef[3], d_ecef[3], rover_ecef[3];
+
+	rtk_lla_to_ecef(base_lat, base_lon, base_alt, base_ecef);
+	enu_to_ecef_delta(base_lat, base_lon, true_enu, d_ecef);
+	for (int k = 0; k < 3; k++)
+		rover_ecef[k] = base_ecef[k] + d_ecef[k];
+
+	const int prns[6] = { 4, 6, 11, 23, 28, 31 };
+	const double els[6] = { 75.0, 28.0, 50.0, 25.0, 48.0, 32.0 };
+	const double azs[6] = { 20.0, 80.0, 140.0, 200.0, 260.0, 320.0 };
+	const int ambs[6] = { -152, 88, 341, -74, 219, -405 };
+	double tow0 = 210000.0; /* multiple of 60 s for exact 1046 toe */
+	struct synth_eph ephs[6];
+
+	build_constellation_sys(base_ecef, RTK_SYS_GAL, tow0, prns, els, azs, 6, 5440.6, 56.0, ephs);
+
+	struct rtk_solver s;
+	uint8_t frame[1024];
+	uint64_t t_ms = 20000;
+
+	rtk_solver_init(&s);
+	size_t flen = encode_1005(11, base_ecef, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+
+	/* Verify unhealthy/invalid E1B flags in 1046 mark ephemeris invalid */
+	flen = encode_1046(&ephs[0], 1, 0, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1046);
+	assert(rtk_solver_eph_count(&s) == 0);
+	flen = encode_1046(&ephs[0], 0, 1, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1046);
+	assert(rtk_solver_eph_count(&s) == 0);
+
+	/* Verify 1045 F/NAV decodes cleanly, then feed healthy 1046 I/NAV for all 6 SVs */
+	flen = encode_1045(&ephs[0], 0, 0, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1045);
+	assert(rtk_solver_eph_count(&s) == 1);
+
+	for (int i = 0; i < 6; i++) {
+		flen = encode_1046(&ephs[i], 0, 0, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+	}
+	assert(rtk_solver_eph_count(&s) == 6);
+
+	/* Code-only 1097 -> pure Galileo DGPS (< 0.5 m) */
+	double pr_b[6], pr_r[6], cp_b[6], cp_r[6];
+	uint16_t locks[6] = { 50, 50, 50, 50, 50, 50 };
+
+	for (int i = 0; i < 6; i++) {
+		double sat[3], dts = 0.0;
+
+		synth_sat_ecef(&ephs[i], tow0 - 0.08, sat, &dts);
+		double rb0 = synth_geodist(sat, base_ecef);
+
+		synth_sat_ecef(&ephs[i], tow0 - rb0 / CLIGHT, sat, &dts);
+		double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+		double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+		pr_b[i] = rb + 5.2 + 800.0 + rand_gauss(0.10);
+		pr_r[i] = rr + 5.2 - 600.0 + rand_gauss(0.10);
+	}
+	size_t bl = encode_msm_sys(1097, RTK_SYS_GAL, 2, 11, tow0, 0, prns, pr_b, NULL, locks, 6, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_base_bytes(&s, frame, bl, t_ms) == 1);
+	size_t rl = encode_msm_sys(1097, RTK_SYS_GAL, 2, 0, tow0, 0, prns, pr_r, NULL, locks, 6, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_rover_frame(&s, frame, rl, t_ms) == 1);
+	assert(s.sol.status == RTK_SOL_DGPS && s.sol.common_gal == 6 && s.sol.common_gps == 0);
+	double dgps_err = sqrt((s.sol.de_m - true_enu[0]) * (s.sol.de_m - true_enu[0]) +
+			       (s.sol.dn_m - true_enu[1]) * (s.sol.dn_m - true_enu[1]) +
+			       (s.sol.du_m - true_enu[2]) * (s.sol.du_m - true_enu[2]));
+
+	assert(dgps_err < 0.50);
+
+	/* 10 carrier-phase 1097 epochs -> pure Galileo LAMBDA FIXED (< 0.01 m) */
+	for (int ep = 1; ep <= 10; ep++) {
+		double tow = tow0 + (double)ep;
+
+		t_ms += 1000;
+		for (int i = 0; i < 6; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&ephs[i], tow - 0.08, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&ephs[i], tow - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+			pr_b[i] = rb + 5.2 + 800.0 + rand_gauss(0.08);
+			pr_r[i] = rr + 5.2 - 600.0 + rand_gauss(0.08);
+			cp_b[i] = (rb + 5.2 + 800.0 + rand_gauss(0.001)) / LAMBDA_E1;
+			cp_r[i] = (rr + 5.2 - 600.0 + rand_gauss(0.001)) / LAMBDA_E1 + (double)ambs[i];
+			locks[i] = (uint16_t)(100 + ep);
+		}
+		bl = encode_msm_sys(1097, RTK_SYS_GAL, 2, 11, tow, 0, prns, pr_b, cp_b, locks, 6, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, bl, t_ms) == 1);
+		rl = encode_msm_sys(1097, RTK_SYS_GAL, 2, 0, tow, 0, prns, pr_r, cp_r, locks, 6, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, rl, t_ms) == 1);
+	}
+	double fix_err = sqrt((s.sol.de_m - true_enu[0]) * (s.sol.de_m - true_enu[0]) +
+			      (s.sol.dn_m - true_enu[1]) * (s.sol.dn_m - true_enu[1]) +
+			      (s.sol.du_m - true_enu[2]) * (s.sol.du_m - true_enu[2]));
+
+	assert(s.sol.status == RTK_SOL_FIXED && s.sol.ratio >= RTK_RATIO_THRESH);
+	assert(fix_err < 0.01);
+	printf("  [PASS] Galileo 1046/1045 + 1097 pure-GAL DGPS (%.3f m) & FIXED (%.4f m, ratio=%.2f)\n",
+	       dgps_err, fix_err, s.sol.ratio);
+}
+
+static void test_beidou_1042_meo_geo_and_1127(void)
+{
+	/* Place synthetic base at (10.0, 20.0, 100.0) with 4 BDS MEO + 2 BDS GEO (PRN 1 & 2, i0=5 deg) */
+	const double base_lat = 10.0, base_lon = 20.0, base_alt = 100.0;
+	const double true_enu[3] = { 6.750, -9.125, 1.850 };
+	double base_ecef[3], d_ecef[3], rover_ecef[3];
+
+	rtk_lla_to_ecef(base_lat, base_lon, base_alt, base_ecef);
+	enu_to_ecef_delta(base_lat, base_lon, true_enu, d_ecef);
+	for (int k = 0; k < 3; k++)
+		rover_ecef[k] = base_ecef[k] + d_ecef[k];
+
+	/* Test across GPST week rollover boundary: tow_gps = 5.0 s -> tow_bdt = 604791.0 s! */
+	double tow0 = 1800.0; /* BDT toe = 1786 -> round to multiple of 8: let tow0 = 1806.0 -> BDT = 1792.0 (224*8) */
+	const int meo_prns[4] = { 12, 19, 20, 36 };
+	const double meo_els[4] = { 72.0, 32.0, 48.0, 28.0 };
+	const double meo_azs[4] = { 30.0, 120.0, 210.0, 300.0 };
+	const int geo_prns[2] = { 1, 2 };
+	const double geo_els[2] = { 42.0, 38.0 };
+	const double geo_azs[2] = { 150.0, 240.0 };
+	struct synth_eph ephs[6];
+
+	tow0 = 1806.0; /* BDT = 1792.0 = 224 * 8 s exact */
+	build_constellation_sys(base_ecef, RTK_SYS_BDS, tow0, meo_prns, meo_els, meo_azs, 4, 5282.6, 55.0, ephs);
+	build_constellation_sys(base_ecef, RTK_SYS_BDS, tow0, geo_prns, geo_els, geo_azs, 2, 6493.4, 5.0, ephs + 4);
+
+	struct rtk_solver s;
+	uint8_t frame[1024];
+	uint64_t t_ms = 30000;
+
+	rtk_solver_init(&s);
+	size_t flen = encode_1005(22, base_ecef, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+
+	/* Verify SatH1=1 unhealthy BDS 1042 is rejected */
+	flen = encode_1042(&ephs[0], 1, frame, sizeof(frame));
+	assert(rtk_solver_feed_frame(&s, frame, flen, 1, t_ms) == 1042);
+	assert(rtk_solver_eph_count(&s) == 0);
+
+	for (int i = 0; i < 6; i++) {
+		flen = encode_1042(&ephs[i], 0, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+	}
+	assert(rtk_solver_eph_count(&s) == 6);
+
+	/* Directly verify BeiDou GEO -5 deg rotation at tk = +1800 s against BDS-SIS-ICD reference */
+	{
+		int si_geo = rtk_sat_index(RTK_SYS_BDS, (uint8_t)ephs[4].prn);
+		double t_eval = tow0 + 1800.0;
+		double pr_approx = 3.8e7;
+		double ref_sat[3], ref_dts = 0.0, got_sat[3], got_dts = 0.0;
+
+		synth_sat_ecef(&ephs[4], t_eval - pr_approx / CLIGHT, ref_sat, &ref_dts);
+		assert(rtk_eph_pos(&s.eph[si_geo], t_eval, pr_approx, got_sat, &got_dts) == 0);
+		double pos_diff = sqrt((ref_sat[0] - got_sat[0]) * (ref_sat[0] - got_sat[0]) +
+				       (ref_sat[1] - got_sat[1]) * (ref_sat[1] - got_sat[1]) +
+				       (ref_sat[2] - got_sat[2]) * (ref_sat[2] - got_sat[2]));
+
+		/* RTCM3 1042 quantization on a 42,164 km GEO orbit is ~0.05 m (vs >1,000 km without -5 deg rot) */
+		assert(pos_diff < 0.20);
+		/* Compare against naive MEO formula (omitting Rx(-5 deg)) -> must differ by > 1,000 km! */
+		double tk_g = 1800.0;
+		double A_g = s.eph[si_geo].sqrt_a * s.eph[si_geo].sqrt_a;
+		double M_g = s.eph[si_geo].m0 + sqrt(MU_BDS / (A_g * A_g * A_g)) * tk_g;
+		double u_g = M_g + s.eph[si_geo].omg;
+		double omk_naive = s.eph[si_geo].omg0 - OMGE_BDS * (tk_g + s.eph[si_geo].toe);
+		double naive_sat[3] = {
+			A_g * cos(u_g) * cos(omk_naive) - A_g * sin(u_g) * cos(s.eph[si_geo].i0) * sin(omk_naive),
+			A_g * cos(u_g) * sin(omk_naive) + A_g * sin(u_g) * cos(s.eph[si_geo].i0) * cos(omk_naive),
+			A_g * sin(u_g) * sin(s.eph[si_geo].i0),
+		};
+		double naive_diff = sqrt((naive_sat[0] - got_sat[0]) * (naive_sat[0] - got_sat[0]) +
+					 (naive_sat[1] - got_sat[1]) * (naive_sat[1] - got_sat[1]) +
+					 (naive_sat[2] - got_sat[2]) * (naive_sat[2] - got_sat[2]));
+
+		assert(naive_diff > 1.0e6);
+	}
+
+	/* Verify BDT <-> GPST +14.0 s week-rollover alignment on 1127 ingest (tow_gps = 5.0 s -> BDT = 604791.0 s) */
+	{
+		struct rtk_solver wr;
+
+		rtk_solver_init(&wr);
+		int p1[1] = { 12 };
+		double pr1[1] = { 2.25e7 };
+		uint16_t lk1[1] = { 10 };
+		size_t l_wr = encode_msm_sys(1127, RTK_SYS_BDS, 2, 22, 5.0, 0, p1, pr1, NULL, lk1, 1, frame, sizeof(frame));
+
+		assert(rtk_solver_feed_frame(&wr, frame, l_wr, 1, t_ms) == 1127);
+		assert(fabs(wr.base_obs.tow_s - 5.0) < 1e-3);
+	}
+
+	/* Run 10 epochs of pure BeiDou (4 MEO + 2 GEO) 1127 B1I -> DGPS (< 0.5 m) & FIXED (< 0.01 m) */
+	const int all_prns[6] = { 12, 19, 20, 36, 1, 2 };
+	const int ambs[6] = { 215, -310, 64, -128, 402, -95 };
+	double pr_b[6], pr_r[6], cp_b[6], cp_r[6];
+	uint16_t locks[6] = { 50, 50, 50, 50, 50, 50 };
+
+	for (int i = 0; i < 6; i++) {
+		double sat[3], dts = 0.0;
+
+		synth_sat_ecef(&ephs[i], tow0 - 0.10, sat, &dts);
+		double rb0 = synth_geodist(sat, base_ecef);
+
+		synth_sat_ecef(&ephs[i], tow0 - rb0 / CLIGHT, sat, &dts);
+		double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+		double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+		pr_b[i] = rb + 7.0 + 1100.0 + rand_gauss(0.06);
+		pr_r[i] = rr + 7.0 - 700.0 + rand_gauss(0.06);
+	}
+	size_t bl = encode_msm_sys(1127, RTK_SYS_BDS, 2, 22, tow0, 0, all_prns, pr_b, NULL, locks, 6, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_base_bytes(&s, frame, bl, t_ms) == 1);
+	size_t rl = encode_msm_sys(1127, RTK_SYS_BDS, 2, 0, tow0, 0, all_prns, pr_r, NULL, locks, 6, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_rover_frame(&s, frame, rl, t_ms) == 1);
+	assert(s.sol.status == RTK_SOL_DGPS && s.sol.common_bds == 6);
+	double dgps_err = sqrt((s.sol.de_m - true_enu[0]) * (s.sol.de_m - true_enu[0]) +
+			       (s.sol.dn_m - true_enu[1]) * (s.sol.dn_m - true_enu[1]) +
+			       (s.sol.du_m - true_enu[2]) * (s.sol.du_m - true_enu[2]));
+
+	assert(dgps_err < 0.50);
+
+	for (int ep = 1; ep <= 10; ep++) {
+		double tow = tow0 + (double)ep;
+
+		t_ms += 1000;
+		for (int i = 0; i < 6; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&ephs[i], tow - 0.10, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&ephs[i], tow - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+			pr_b[i] = rb + 7.0 + 1100.0 + rand_gauss(0.08);
+			pr_r[i] = rr + 7.0 - 700.0 + rand_gauss(0.08);
+			cp_b[i] = (rb + 7.0 + 1100.0 + rand_gauss(0.001)) / LAMBDA_B1I;
+			cp_r[i] = (rr + 7.0 - 700.0 + rand_gauss(0.001)) / LAMBDA_B1I + (double)ambs[i];
+			locks[i] = (uint16_t)(100 + ep);
+		}
+		bl = encode_msm_sys(1127, RTK_SYS_BDS, 2, 22, tow, 0, all_prns, pr_b, cp_b, locks, 6, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, bl, t_ms) == 1);
+		rl = encode_msm_sys(1127, RTK_SYS_BDS, 2, 0, tow, 0, all_prns, pr_r, cp_r, locks, 6, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, rl, t_ms) == 1);
+	}
+	double fix_err = sqrt((s.sol.de_m - true_enu[0]) * (s.sol.de_m - true_enu[0]) +
+			      (s.sol.dn_m - true_enu[1]) * (s.sol.dn_m - true_enu[1]) +
+			      (s.sol.du_m - true_enu[2]) * (s.sol.du_m - true_enu[2]));
+
+	assert(s.sol.status == RTK_SOL_FIXED && s.sol.ratio >= RTK_RATIO_THRESH);
+	assert(fix_err < 0.01);
+	printf("  [PASS] BeiDou 1042 (4 MEO + 2 GEO -5deg) + 1127 (+14s BDT) DGPS (%.3f m) & FIXED (%.4f m, ratio=%.2f)\n",
+	       dgps_err, fix_err, s.sol.ratio);
+}
+
+static void test_mixed_constellation_2gps_3gal_2bds(void)
+{
+	/* 2 GPS + 3 GAL + 2 BDS -> 1 + 2 + 1 = 4 DD (GPS-only has only 1 DD and CANNOT solve!)
+	 * Includes distinct inter-system biases (GAL +18.5 m, BDS -24.0 m) & full AG3352Q MMB chain. */
+	const double base_lat = 10.0, base_lon = 20.0, base_alt = 100.0;
+	const double true_enu[3] = { 15.625, -4.375, 2.125 };
+	double base_ecef[3], d_ecef[3], rover_ecef[3];
+
+	rtk_lla_to_ecef(base_lat, base_lon, base_alt, base_ecef);
+	enu_to_ecef_delta(base_lat, base_lon, true_enu, d_ecef);
+	for (int k = 0; k < 3; k++)
+		rover_ecef[k] = base_ecef[k] + d_ecef[k];
+
+	double tow0 = 240000.0; /* multiple of 16, 60, and (240000-14)=239986 -> use 240126? Let's use 240000:
+				 * GPS toe = 240000 (div 16), GAL toe = 240000 (div 60), BDS toe = 239986 ->
+				 * 240240-14=240226; lcm(16,60)=240; 240000+14 = 240014 not div 16.
+				 * Simply set each eph.toe to nearest exact grid multiple! */
+	const int g_prns[2] = { 7, 22 };
+	const double g_els[2] = { 74.0, 26.0 };
+	const double g_azs[2] = { 15.0, 195.0 };
+	const int e_prns[3] = { 4, 23, 31 };
+	const double e_els[3] = { 68.0, 30.0, 42.0 };
+	const double e_azs[3] = { 65.0, 145.0, 295.0 };
+	const int c_prns[2] = { 12, 20 };
+	const double c_els[2] = { 62.0, 28.0 };
+	const double c_azs[2] = { 240.0, 85.0 };
+
+	struct synth_eph g_eph[2], e_eph[3], c_eph[2];
+
+	build_constellation_sys(base_ecef, RTK_SYS_GPS, tow0, g_prns, g_els, g_azs, 2, 5153.65, 55.0, g_eph);
+	build_constellation_sys(base_ecef, RTK_SYS_GAL, tow0, e_prns, e_els, e_azs, 3, 5440.6, 56.0, e_eph);
+	build_constellation_sys(base_ecef, RTK_SYS_BDS, tow0, c_prns, c_els, c_azs, 2, 5282.6, 55.0, c_eph);
+	/* Snap BDS toe to exact multiple of 8 s so 1042 encodes without quantization drift */
+	for (int i = 0; i < 2; i++)
+		c_eph[i].toe = floor(c_eph[i].toe / 8.0) * 8.0;
+
+	const int g_amb[2] = { 120, -245 };
+	const int e_amb[3] = { -88, 317, -163 };
+	const int c_amb[2] = { 409, -72 };
+
+	struct rtk_solver s;
+	uint8_t frame[1024];
+	uint64_t t_ms = 40000;
+
+	rtk_solver_init(&s);
+	size_t flen = encode_1005(33, base_ecef, frame, sizeof(frame));
+
+	assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+	for (int i = 0; i < 2; i++) {
+		flen = encode_1019(&g_eph[i], frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+	}
+	for (int i = 0; i < 3; i++) {
+		flen = encode_1046(&e_eph[i], 0, 0, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+	}
+	for (int i = 0; i < 2; i++) {
+		flen = encode_1042(&c_eph[i], 0, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+	}
+	assert(rtk_solver_eph_count(&s) == 7);
+
+	/* First prove GPS-only (2 SVs -> 1 DD) + 1 GAL singleton + 1 BDS singleton CANNOT solve! */
+	{
+		double pr_gb[2], pr_gr[2], pr_eb[1], pr_er[1], pr_cb[1], pr_cr[1];
+		uint16_t lk[3] = { 10, 10, 10 };
+
+		for (int i = 0; i < 2; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&g_eph[i], tow0 - 0.075, sat, &dts);
+			pr_gb[i] = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			pr_gr[i] = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+		}
+		{
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&e_eph[0], tow0 - 0.08, sat, &dts);
+			pr_eb[0] = synth_geodist(sat, base_ecef) - CLIGHT * dts + 18.5;
+			pr_er[0] = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+			synth_sat_ecef(&c_eph[0], tow0 - 0.08, sat, &dts);
+			pr_cb[0] = synth_geodist(sat, base_ecef) - CLIGHT * dts - 24.0;
+			pr_cr[0] = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+		}
+		flen = encode_msm_sys(1077, RTK_SYS_GPS, 2, 33, tow0, 1, g_prns, pr_gb, NULL, lk, 2, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		flen = encode_msm_sys(1097, RTK_SYS_GAL, 2, 33, tow0, 1, e_prns, pr_eb, NULL, lk, 1, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		flen = encode_msm_sys(1127, RTK_SYS_BDS, 2, 33, tow0, 0, c_prns, pr_cb, NULL, lk, 1, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+
+		flen = encode_msm_sys(1077, RTK_SYS_GPS, 2, 0, tow0, 1, g_prns, pr_gr, NULL, lk, 2, frame, sizeof(frame));
+		(void)rtk_solver_feed_rover_frame(&s, frame, flen, t_ms);
+		flen = encode_msm_sys(1097, RTK_SYS_GAL, 2, 0, tow0, 1, e_prns, pr_er, NULL, lk, 1, frame, sizeof(frame));
+		(void)rtk_solver_feed_rover_frame(&s, frame, flen, t_ms);
+		flen = encode_msm_sys(1127, RTK_SYS_BDS, 2, 0, tow0, 0, c_prns, pr_cr, NULL, lk, 1, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, flen, t_ms) == 0);
+		assert(s.sol.epochs_solved == 0 && s.sol.common_sats == 4);
+	}
+
+	/* Now run full 2 GPS + 3 GAL + 2 BDS (4 DD) with ISBs and AG3352Q MMB chain:
+	 * 1077(MMB=1) -> 1087(MMB=1) -> 1097(MMB=1) -> 1127(MMB=1) -> 1117(MMB=0) */
+	double dgps_err = 999.0;
+
+	for (int ep = 1; ep <= 12; ep++) {
+		double tow = tow0 + (double)ep;
+		int code_only = (ep == 1);
+
+		t_ms += 1000;
+		double pr_gb[2], pr_gr[2], cp_gb[2], cp_gr[2];
+		double pr_eb[3], pr_er[3], cp_eb[3], cp_er[3];
+		double pr_cb[2], pr_cr[2], cp_cb[2], cp_cr[2];
+		uint16_t lk[3] = { (uint16_t)(100 + ep), (uint16_t)(100 + ep), (uint16_t)(100 + ep) };
+
+		for (int i = 0; i < 2; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&g_eph[i], tow - 0.075, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&g_eph[i], tow - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+			pr_gb[i] = rb + 6.0 + 1200.0 + rand_gauss(0.08);
+			pr_gr[i] = rr + 6.0 - 800.0 + rand_gauss(0.08);
+			cp_gb[i] = (rb + 6.0 + 1200.0 + rand_gauss(0.001)) / LAMBDA_L1;
+			cp_gr[i] = (rr + 6.0 - 800.0 + rand_gauss(0.001)) / LAMBDA_L1 + (double)g_amb[i];
+		}
+		for (int i = 0; i < 3; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&e_eph[i], tow - 0.08, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&e_eph[i], tow - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+			/* +18.5 m Galileo inter-system bias between Base and Rover! */
+			pr_eb[i] = rb + 6.0 + 1200.0 + 18.5 + rand_gauss(0.08);
+			pr_er[i] = rr + 6.0 - 800.0 + rand_gauss(0.08);
+			cp_eb[i] = (rb + 6.0 + 1200.0 + 18.5 + rand_gauss(0.001)) / LAMBDA_E1;
+			cp_er[i] = (rr + 6.0 - 800.0 + rand_gauss(0.001)) / LAMBDA_E1 + (double)e_amb[i];
+		}
+		for (int i = 0; i < 2; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&c_eph[i], tow - 0.08, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&c_eph[i], tow - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+			/* -24.0 m BeiDou inter-system bias between Base and Rover! */
+			pr_cb[i] = rb + 6.0 + 1200.0 - 24.0 + rand_gauss(0.08);
+			pr_cr[i] = rr + 6.0 - 800.0 + rand_gauss(0.08);
+			cp_cb[i] = (rb + 6.0 + 1200.0 - 24.0 + rand_gauss(0.001)) / LAMBDA_B1I;
+			cp_cr[i] = (rr + 6.0 - 800.0 + rand_gauss(0.001)) / LAMBDA_B1I + (double)c_amb[i];
+		}
+
+		/* Base stream: 1077(1) -> 1087(1) -> 1097(1) -> 1127(1) -> 1117(0) */
+		flen = encode_msm_sys(1077, RTK_SYS_GPS, 2, 33, tow, 1, g_prns, pr_gb, code_only ? NULL : cp_gb, lk, 2, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		flen = encode_non_gps_msm_stub(1087, 33, (uint32_t)llround(tow * 1000.0), 1, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		assert(s.base_obs.mmb == 1);
+		flen = encode_msm_sys(1097, RTK_SYS_GAL, 2, 33, tow, 1, e_prns, pr_eb, code_only ? NULL : cp_eb, lk, 3, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		flen = encode_msm_sys(1127, RTK_SYS_BDS, 2, 33, tow, 1, c_prns, pr_cb, code_only ? NULL : cp_cb, lk, 2, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		flen = encode_non_gps_msm_stub(1117, 33, (uint32_t)llround(tow * 1000.0), 0, frame, sizeof(frame));
+		assert(rtk_solver_feed_base_bytes(&s, frame, flen, t_ms) == 1);
+		assert(s.base_obs.mmb == 0 && s.base_obs.count == 7);
+
+		/* Rover stream: 1077(1) -> 1087(1) -> 1097(1) -> 1127(1) -> 1117(0) */
+		flen = encode_msm_sys(1077, RTK_SYS_GPS, 2, 0, tow, 1, g_prns, pr_gr, code_only ? NULL : cp_gr, lk, 2, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, flen, t_ms) == 0);
+		flen = encode_non_gps_msm_stub(1087, 0, (uint32_t)llround(tow * 1000.0), 1, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, flen, t_ms) == 0);
+		flen = encode_msm_sys(1097, RTK_SYS_GAL, 2, 0, tow, 1, e_prns, pr_er, code_only ? NULL : cp_er, lk, 3, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, flen, t_ms) == 0);
+		flen = encode_msm_sys(1127, RTK_SYS_BDS, 2, 0, tow, 1, c_prns, pr_cr, code_only ? NULL : cp_cr, lk, 2, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, flen, t_ms) == 0);
+		flen = encode_non_gps_msm_stub(1117, 0, (uint32_t)llround(tow * 1000.0), 0, frame, sizeof(frame));
+		assert(rtk_solver_feed_rover_frame(&s, frame, flen, t_ms) == 1);
+
+		assert(s.sol.common_sats == 7);
+		assert(s.sol.common_gps == 2 && s.sol.common_gal == 3 && s.sol.common_bds == 2);
+		if (code_only) {
+			assert(s.sol.status == RTK_SOL_DGPS);
+			dgps_err = sqrt((s.sol.de_m - true_enu[0]) * (s.sol.de_m - true_enu[0]) +
+					(s.sol.dn_m - true_enu[1]) * (s.sol.dn_m - true_enu[1]) +
+					(s.sol.du_m - true_enu[2]) * (s.sol.du_m - true_enu[2]));
+			assert(dgps_err < 0.50);
+		}
+	}
+
+	double fix_err = sqrt((s.sol.de_m - true_enu[0]) * (s.sol.de_m - true_enu[0]) +
+			      (s.sol.dn_m - true_enu[1]) * (s.sol.dn_m - true_enu[1]) +
+			      (s.sol.du_m - true_enu[2]) * (s.sol.du_m - true_enu[2]));
+
+	assert(s.sol.status == RTK_SOL_FIXED && s.sol.ratio >= RTK_RATIO_THRESH);
+	assert(fix_err < 0.01);
+	printf("  [PASS] Mixed 2 GPS + 3 GAL + 2 BDS (with ISB & 1077->1087->1097->1127->1117) DGPS (%.3f m) & FIXED (%.4f m, ratio=%.2f)\n",
+	       dgps_err, fix_err, s.sol.ratio);
+}
+
 static void test_fuzz_malformed_rtcm3(void)
 {
 	struct rtk_solver s;
@@ -846,10 +1582,12 @@ static void test_fuzz_malformed_rtcm3(void)
 			g_rng = g_rng * 6364136223846793005ull + 1442695040888963407ull;
 			fuzz[i] = (uint8_t)(g_rng >> 56);
 		}
-		/* Occasionally craft a valid-CRC frame with random payload for 1005/1019/1074/1077 */
+		/* Occasionally craft a valid-CRC frame with random payload for all supported RTCM3 types */
 		if ((trial % 5) == 0 && n >= 10) {
-			static const uint16_t types[4] = { 1005, 1019, 1074, 1077 };
-			uint16_t mt = types[(trial / 5) % 4];
+			static const uint16_t types[11] = {
+				1005, 1019, 1042, 1045, 1046, 1074, 1077, 1094, 1097, 1124, 1127
+			};
+			uint16_t mt = types[(trial / 5) % 11];
 			size_t plen = n - 6;
 
 			fuzz[0] = 0xd3u;
@@ -914,9 +1652,12 @@ static void test_fuzz_malformed_rtcm3(void)
 
 int main(void)
 {
-	printf("Running On-Device L1 RTK/DGPS Solver C unit + fuzz checks...\n");
+	printf("Running On-Device Multi-GNSS L1/E1/B1I RTK/DGPS Solver C unit + fuzz checks...\n");
 	test_geodetics();
 	test_dgps_fixed_rtk_and_cycle_slip();
+	test_galileo_1046_1045_and_1097();
+	test_beidou_1042_meo_geo_and_1127();
+	test_mixed_constellation_2gps_3gal_2bds();
 	test_fuzz_malformed_rtcm3();
 	printf("ALL RTK SOLVER C CHECKS PASSED!\n");
 	return 0;
