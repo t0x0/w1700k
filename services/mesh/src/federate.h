@@ -39,7 +39,13 @@ struct mesh_esb_pkt {
 	uint8_t rate_code;	/* 0=250k, 1=1M, 2=2M (default 2) */
 	uint8_t payload_len;
 	uint8_t payload[MESH_ESB_PAYLOAD_MAX];
+	uint32_t payload_hash;
 	uint64_t ts_ms;
+};
+
+struct mesh_esb_node_counter {
+	char node_id[MESH_NODE_ID_MAX];
+	uint64_t pkts;
 };
 
 struct mesh_esb_node_stat {
@@ -124,8 +130,13 @@ struct mesh_spec_slice {
 struct mesh_federate {
 	/* ESB merge & dedup */
 	uint64_t esb_total_rx;
+	uint64_t esb_local_rx;
+	uint64_t esb_peer_rx;
 	uint64_t esb_unique_pkts;
 	uint64_t esb_dedup_dropped;
+	uint64_t esb_relayed_out;
+	int esb_node_counter_n;
+	struct mesh_esb_node_counter esb_node_counters[MESH_FED_NODE_OBS_MAX];
 	struct mesh_esb_pkt esb_ring[MESH_ESB_RING_MAX];
 	int esb_ring_head;
 	int esb_ring_count;
@@ -148,6 +159,8 @@ void mesh_fed_init(struct mesh_federate *f);
  * If best_out != NULL and rc >= 0, copies the winning packet record into *best_out. */
 int mesh_fed_ingest_esb(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
 			struct mesh_esb_pkt *best_out);
+int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
+			   int is_local, struct mesh_esb_pkt *best_out);
 
 /* Build standard 24-byte DLT_USER0 (147) PCAP global header for /tmp/esb-mesh.sock clients. */
 void mesh_fed_esb_pcap_global_hdr(uint8_t out[24]);

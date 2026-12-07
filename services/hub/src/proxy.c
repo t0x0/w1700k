@@ -346,7 +346,8 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 		"esb", "tracks", "spectrum", "events",
 		"cue", "policy", "telemetry",
 		"geoloc", "aoa", "tdoa", "rtk", "ota",
-		"ingest/esb", "ingest/track", "ingest/spectrum"
+		"radar", "radar/mode",
+		"ingest/esb", "ingest/track", "ingest/spectrum", "ingest/radar"
 	};
 
 	if (!sub || !sub[0])

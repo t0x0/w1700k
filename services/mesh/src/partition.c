@@ -22,7 +22,12 @@ static int role_is_partitionable(const char *r)
 	       strcmp(r, "spectrum") == 0 ||
 	       strcmp(r, "sniffer") == 0 ||
 	       strcmp(r, "sigwatch") == 0 ||
-	       strcmp(r, "droneid") == 0;
+	       strcmp(r, "droneid") == 0 ||
+	       strcmp(r, "fpv") == 0 ||
+	       strcmp(r, "elrs") == 0 ||
+	       strcmp(r, "auracast") == 0 ||
+	       strcmp(r, "ism") == 0 ||
+	       strcmp(r, "radar") == 0;
 }
 
 static int normalize_single_role(const char *r, char *out, size_t cap)
@@ -47,6 +52,26 @@ static int normalize_single_role(const char *r, char *out, size_t cap)
 	}
 	if (strcmp(r, "droneid") == 0) {
 		snprintf(out, cap, "droneid");
+		return 1;
+	}
+	if (strcmp(r, "fpv") == 0) {
+		snprintf(out, cap, "fpv");
+		return 1;
+	}
+	if (strcmp(r, "elrs") == 0) {
+		snprintf(out, cap, "elrs");
+		return 1;
+	}
+	if (strcmp(r, "auracast") == 0) {
+		snprintf(out, cap, "auracast");
+		return 1;
+	}
+	if (strcmp(r, "ism") == 0) {
+		snprintf(out, cap, "ism");
+		return 1;
+	}
+	if (strcmp(r, "radar") == 0) {
+		snprintf(out, cap, "radar");
 		return 1;
 	}
 	return 0;
@@ -318,14 +343,302 @@ static void fill_droneid_slot(struct mesh_band_partition *p, int slot, int count
 	}
 }
 
-int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
-			   const char *role_filter,
-			   struct mesh_partition_plan *out)
+static void fill_fpv_slot(struct mesh_band_partition *p, int slot, int count)
+{
+	p->band_mask = MESH_BAND_5G;
+	p->band_id = 1;
+	p->chan_start = -1;
+	p->chan_end = -1;
+	p->filter_mhz = 40;
+
+	if (count <= 1) {
+		p->freq_start_mhz = 5333;
+		p->freq_end_mhz = 5945;
+		p->lo_mhz = 5769; /* R4 */
+		p->overlap_mhz = 0;
+		snprintf(p->band_mode, sizeof(p->band_mode), "5.8g-all");
+		snprintf(p->label, sizeof(p->label), "5.8 GHz 5333-5945 MHz");
+		return;
+	}
+
+	if (count == 2) {
+		p->overlap_mhz = 37;
+		if (slot == 0) {
+			p->freq_start_mhz = 5333;
+			p->freq_end_mhz = 5695;
+			p->lo_mhz = 5510; /* L5 */
+			snprintf(p->band_mode, sizeof(p->band_mode), "5.8g-low");
+			snprintf(p->label, sizeof(p->label), "5.8G low 5333-5695 MHz");
+		} else {
+			p->freq_start_mhz = 5658;
+			p->freq_end_mhz = 5945;
+			p->lo_mhz = 5806; /* R5 */
+			snprintf(p->band_mode, sizeof(p->band_mode), "5.8g-high");
+			snprintf(p->label, sizeof(p->label), "5.8G high 5658-5945 MHz");
+		}
+		return;
+	}
+
+	int total_span = 5945 - 5333;
+	int s = 5333 + (total_span * slot) / count;
+	int e = 5333 + (total_span * (slot + 1)) / count;
+
+	if (slot > 0)
+		s -= 15;
+	if (slot < count - 1)
+		e += 15;
+	if (s < 5333)
+		s = 5333;
+	if (e > 5945)
+		e = 5945;
+	p->freq_start_mhz = s;
+	p->freq_end_mhz = e;
+	p->lo_mhz = (s + e) / 2;
+	p->overlap_mhz = 30;
+	snprintf(p->band_mode, sizeof(p->band_mode), "5.8g-sub");
+	snprintf(p->label, sizeof(p->label), "5.8G %d-%d MHz", s, e);
+}
+
+static void fill_elrs_slot(struct mesh_band_partition *p, int slot, int count)
+{
+	p->band_mask = MESH_BAND_2G4;
+	p->band_id = 0;
+	p->chan_start = -1;
+	p->chan_end = -1;
+
+	if (count <= 1) {
+		p->freq_start_mhz = 2400;
+		p->freq_end_mhz = 2484;
+		p->lo_mhz = 2438;
+		p->filter_mhz = 320;
+		p->overlap_mhz = 0;
+		snprintf(p->band_mode, sizeof(p->band_mode), "wide");
+		snprintf(p->label, sizeof(p->label), "2.4 GHz 2400-2483.5 MHz");
+		return;
+	}
+
+	if (count == 2) {
+		p->overlap_mhz = 4;
+		p->filter_mhz = 80;
+		if (slot == 0) {
+			p->freq_start_mhz = 2400;
+			p->freq_end_mhz = 2442;
+			p->lo_mhz = 2421;
+			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-low");
+			snprintf(p->label, sizeof(p->label), "2.4G low 2400-2442 MHz");
+		} else {
+			p->freq_start_mhz = 2438;
+			p->freq_end_mhz = 2484;
+			p->lo_mhz = 2461;
+			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-high");
+			snprintf(p->label, sizeof(p->label), "2.4G high 2438-2483.5 MHz");
+		}
+		return;
+	}
+
+	int total_span = 84;
+	int s = 2400 + (total_span * slot) / count;
+	int e = 2400 + (total_span * (slot + 1)) / count;
+
+	if (slot > 0)
+		s -= 2;
+	if (slot < count - 1)
+		e += 2;
+	if (s < 2400)
+		s = 2400;
+	if (e > 2484)
+		e = 2484;
+	int span = e - s;
+
+	p->freq_start_mhz = s;
+	p->freq_end_mhz = e;
+	p->lo_mhz = (s + e + 1) / 2;
+	p->filter_mhz = (span <= 40) ? 40 : 80;
+	p->overlap_mhz = 4;
+	snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-sub");
+	snprintf(p->label, sizeof(p->label), "2.4G %d-%d MHz", s, e);
+}
+
+static void fill_auracast_ism_slot(struct mesh_band_partition *p, int slot, int count, int is_auracast)
+{
+	p->band_mask = MESH_BAND_2G4;
+	p->band_id = 0;
+
+	if (count <= 1) {
+		p->freq_start_mhz = 2400;
+		p->freq_end_mhz = 2484;
+		p->lo_mhz = is_auracast ? 2426 : 2440;
+		p->filter_mhz = 160;
+		p->chan_start = is_auracast ? 0 : -1;
+		p->chan_end = is_auracast ? 39 : -1;
+		p->overlap_mhz = 0;
+		snprintf(p->band_mode, sizeof(p->band_mode), "wide");
+		snprintf(p->label, sizeof(p->label), "%s 2400-2483.5 MHz",
+			 is_auracast ? "BLE" : "ISM");
+		return;
+	}
+
+	if (count == 2) {
+		p->overlap_mhz = 6;
+		p->filter_mhz = 80;
+		if (slot == 0) {
+			p->freq_start_mhz = 2400;
+			p->freq_end_mhz = 2444;
+			p->lo_mhz = 2422;
+			p->chan_start = is_auracast ? 0 : -1;
+			p->chan_end = is_auracast ? 19 : -1;
+			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-low");
+			snprintf(p->label, sizeof(p->label), "%s low 2400-2444 MHz",
+				 is_auracast ? "BLE" : "ISM");
+		} else {
+			p->freq_start_mhz = 2438;
+			p->freq_end_mhz = 2484;
+			p->lo_mhz = 2461;
+			p->chan_start = is_auracast ? 17 : -1;
+			p->chan_end = is_auracast ? 39 : -1;
+			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-high");
+			snprintf(p->label, sizeof(p->label), "%s high 2438-2483.5 MHz",
+				 is_auracast ? "BLE" : "ISM");
+		}
+		return;
+	}
+
+	int total_span = 84;
+	int s = 2400 + (total_span * slot) / count;
+	int e = 2400 + (total_span * (slot + 1)) / count;
+
+	if (slot > 0)
+		s -= 3;
+	if (slot < count - 1)
+		e += 3;
+	if (s < 2400)
+		s = 2400;
+	if (e > 2484)
+		e = 2484;
+	int span = e - s;
+
+	p->freq_start_mhz = s;
+	p->freq_end_mhz = e;
+	p->lo_mhz = (s + e + 1) / 2;
+	p->filter_mhz = (span <= 40) ? 40 : 80;
+	p->overlap_mhz = 6;
+	if (is_auracast) {
+		p->chan_start = (39 * slot) / count;
+		p->chan_end = (39 * (slot + 1)) / count;
+		if (p->chan_end > 39)
+			p->chan_end = 39;
+	} else {
+		p->chan_start = -1;
+		p->chan_end = -1;
+	}
+	snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-sub");
+	snprintf(p->label, sizeof(p->label), "%s %d-%d MHz",
+		 is_auracast ? "BLE" : "ISM", s, e);
+}
+
+static int radar_band_default_ch(int band)
+{
+	if (band == 0)
+		return 6;
+	if (band == 2)
+		return 37;
+	return 36;
+}
+
+static int radar_chan_freq_mhz(int band, int ch)
+{
+	if (band == 0)
+		return (ch == 14) ? 2484 : (2407 + ch * 5);
+	if (band == 2)
+		return 5950 + ch * 5;
+	return 5000 + ch * 5;
+}
+
+static void fill_radar_slot(struct mesh_band_partition *p, int slot, int count,
+			    const struct mesh_radar_part_cfg *rcfg)
+{
+	enum mesh_radar_part_mode mode = rcfg ? rcfg->mode : MESH_RADAR_MODE_DUAL_BAND;
+	int t_band = (rcfg && rcfg->band >= 0 && rcfg->band <= 2) ? rcfg->band : 1;
+	int t_ch = (rcfg && rcfg->channel > 0 && rcfg->channel <= 233)
+		   ? rcfg->channel
+		   : radar_band_default_ch(t_band);
+
+	p->filter_mhz = 20;
+
+	if (count <= 1) {
+		int freq = radar_chan_freq_mhz(1, 36);
+
+		p->band_mask = MESH_BAND_5G;
+		p->band_id = 1;
+		p->freq_start_mhz = freq - 10;
+		p->freq_end_mhz = freq + 10;
+		p->lo_mhz = freq;
+		p->chan_start = 36;
+		p->chan_end = 36;
+		p->overlap_mhz = 0;
+		snprintf(p->band_mode, sizeof(p->band_mode), "5g");
+		snprintf(p->label, sizeof(p->label), "5 GHz ch 36");
+		return;
+	}
+
+	if (mode == MESH_RADAR_MODE_MULTISTATIC) {
+		int freq = radar_chan_freq_mhz(t_band, t_ch);
+		const char *bname = (t_band == 0) ? "2.4G" : (t_band == 2 ? "6G" : "5G");
+
+		p->band_mask = (1 << t_band);
+		p->band_id = t_band;
+		p->freq_start_mhz = freq - 10;
+		p->freq_end_mhz = freq + 10;
+		p->lo_mhz = freq;
+		p->chan_start = t_ch;
+		p->chan_end = t_ch;
+		p->overlap_mhz = 20;
+		snprintf(p->band_mode, sizeof(p->band_mode), "multistatic");
+		snprintf(p->label, sizeof(p->label), "multistatic %s ch %d", bname, t_ch);
+		return;
+	}
+
+	/* dual_band (default): Slot 0 = 5 GHz Band 1, Slot 1 = 2.4 GHz Band 0, Slot 2 = 6 GHz Band 2 */
+	int b = 1;
+	int ch = 36;
+	const char *bmode = "5g";
+	const char *bstr = "5 GHz";
+
+	if ((slot % 3) == 1) {
+		b = 0;
+		ch = 6;
+		bmode = "2.4g";
+		bstr = "2.4 GHz";
+	} else if ((slot % 3) == 2) {
+		b = 2;
+		ch = 37;
+		bmode = "6g";
+		bstr = "6 GHz";
+	}
+	int freq = radar_chan_freq_mhz(b, ch);
+
+	p->band_mask = (1 << b);
+	p->band_id = b;
+	p->freq_start_mhz = freq - 10;
+	p->freq_end_mhz = freq + 10;
+	p->lo_mhz = freq;
+	p->chan_start = ch;
+	p->chan_end = ch;
+	p->overlap_mhz = 0;
+	snprintf(p->band_mode, sizeof(p->band_mode), "%s", bmode);
+	snprintf(p->label, sizeof(p->label), "%s ch %d (dual-band)", bstr, ch);
+}
+
+int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
+			      const char *role_filter,
+			      const struct mesh_radar_part_cfg *radar_cfg,
+			      struct mesh_partition_plan *out)
 {
 	if (!c || !out)
 		return -1;
 	memset(out, 0, sizeof(*out));
 	out->enabled = enabled ? 1 : 0;
+	out->radar_mode = radar_cfg ? radar_cfg->mode : MESH_RADAR_MODE_DUAL_BAND;
 
 	char canon_filter[MESH_ROLE_MAX] = "";
 
@@ -380,7 +693,8 @@ int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
 	}
 
 	static const char *const role_groups[] = {
-		"esb", "spectrum", "sniffer", "sigwatch", "droneid"
+		"esb", "spectrum", "sniffer", "sigwatch", "droneid",
+		"fpv", "elrs", "auracast", "ism", "radar"
 	};
 
 	for (size_t g = 0; g < sizeof(role_groups) / sizeof(role_groups[0]); g++) {
@@ -416,11 +730,28 @@ int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
 				fill_triband_slot(bp, eff_slot, eff_count, 0);
 			else if (strcmp(grp, "droneid") == 0)
 				fill_droneid_slot(bp, eff_slot, eff_count);
+			else if (strcmp(grp, "fpv") == 0)
+				fill_fpv_slot(bp, eff_slot, eff_count);
+			else if (strcmp(grp, "elrs") == 0)
+				fill_elrs_slot(bp, eff_slot, eff_count);
+			else if (strcmp(grp, "auracast") == 0)
+				fill_auracast_ism_slot(bp, eff_slot, eff_count, 1);
+			else if (strcmp(grp, "ism") == 0)
+				fill_auracast_ism_slot(bp, eff_slot, eff_count, 0);
+			else if (strcmp(grp, "radar") == 0)
+				fill_radar_slot(bp, eff_slot, eff_count, radar_cfg);
 		}
 	}
 
 	(void)role_is_partitionable;
 	return out->count;
+}
+
+int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
+			   const char *role_filter,
+			   struct mesh_partition_plan *out)
+{
+	return mesh_partition_compute_ex(c, enabled, role_filter, NULL, out);
 }
 
 const struct mesh_band_partition *mesh_partition_find_node(const struct mesh_partition_plan *plan,
@@ -515,9 +846,11 @@ int mesh_partition_format_json(const struct mesh_partition_plan *plan,
 	struct psb s;
 
 	psb_init(&s, buf, cap);
-	psb_printf(&s, "{\"ok\":true,\"enabled\":%s,\"role\":\"%s\",\"count\":%d,\"partitions\":",
+	psb_printf(&s, "{\"ok\":true,\"enabled\":%s,\"role\":\"%s\",\"radar_mode\":\"%s\",\"count\":%d,\"partitions\":",
 		   plan->enabled ? "true" : "false",
-		   plan->role_filter, plan->count);
+		   plan->role_filter,
+		   plan->radar_mode == MESH_RADAR_MODE_MULTISTATIC ? "multistatic" : "dual_band",
+		   plan->count);
 	if (s.trunc || s.len + 4 >= s.cap)
 		return -1;
 	int alen = mesh_partition_format_array_json(plan, s.buf + s.len, s.cap - s.len - 2);

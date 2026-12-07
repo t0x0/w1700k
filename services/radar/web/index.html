@@ -59,6 +59,16 @@ tr.src-row.active{background:#0f2942}
 .st-MICRO{background:#172554;color:#93c5fd}
 .st-MOTION{background:#451a03;color:#fcd34d}
 .st-ACTIVE{background:#450a0a;color:#fca5a5}
+.mesh-bar{display:none;margin:0 16px 12px;padding:10px 14px;background:var(--panel);border:1px solid #1e3a5f;border-radius:8px}
+.mesh-bar.show{display:block}
+.mesh-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.mesh-title{font-size:12px;font-weight:700;color:#38bdf8;letter-spacing:.3px}
+.mesh-banner{display:none;padding:6px 10px;border-radius:6px;background:#451a03;border:1px solid #f59e0b;color:#fde68a;font-size:12px;font-weight:700;margin-bottom:8px}
+.mesh-banner.show{display:block}
+.mesh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px}
+.mesh-card{background:#0b1322;border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-size:12px}
+.mesh-badge{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;background:#1e3a5f;color:#7dd3fc;margin-right:6px}
+.mesh-tgt{margin-top:8px;padding:6px 10px;border-radius:6px;background:#0f2922;border:1px solid #10b981;color:#a7f3d0;font-size:12px}
 </style>
 </head>
 <body>
@@ -105,6 +115,22 @@ tr.src-row.active{background:#0f2942}
     <button id="btnReset">Reset Floor</button>
   </div>
 </header>
+
+<section id="meshRadarPanel" class="mesh-bar" aria-label="Mesh Radar">
+  <div class="mesh-hd">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="mesh-title">MESH RADAR CLUSTER</span>
+      <span id="meshRadarSlices" class="mono" style="font-size:11px;color:var(--muted)"></span>
+    </div>
+    <div class="seg" title="Dual-Band: simultaneous 5 GHz + 2.4 GHz sensing. Multistatic: all units locked to same channel for dual-vantage AoA triangulation.">
+      <button id="btnMeshDualBand" class="on">Dual-Band</button>
+      <button id="btnMeshMultistatic">Multistatic</button>
+    </div>
+  </div>
+  <div id="meshCorrBanner" class="mesh-banner"></div>
+  <div id="meshRadarNodes" class="mesh-grid"></div>
+  <div id="meshRadarTarget" class="mesh-tgt mono" style="display:none"></div>
+</section>
 
 <section class="kpis">
   <div class="card">
@@ -616,6 +642,117 @@ function connectSSE(){
   es.onerror = ()=>{ const cp=document.getElementById('connPill'); cp.textContent='Reconnecting...'; cp.className='pill warn'; };
 }
 connectSSE();
+
+/* ---- Multi-Device Mesh Micro-Doppler Radar Panel (XSS-safe DOM) ---- */
+(function(){
+  const panel = document.getElementById('meshRadarPanel');
+  const slicesEl = document.getElementById('meshRadarSlices');
+  const corrEl = document.getElementById('meshCorrBanner');
+  const nodesEl = document.getElementById('meshRadarNodes');
+  const tgtEl = document.getElementById('meshRadarTarget');
+  const btnDual = document.getElementById('btnMeshDualBand');
+  const btnMulti = document.getElementById('btnMeshMultistatic');
+  if (!panel) return;
+  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+
+  async function setMeshRadarMode(mode){
+    try {
+      const band = Number(document.getElementById('bandSel')?.value ?? 1);
+      const ch = Number(document.getElementById('chSel')?.value ?? 36);
+      await fetch(HUB_BASE + 'api/mesh/radar/mode', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mode, band, channel: ch})
+      });
+      await pollMeshRadar();
+    } catch(_){}
+  }
+  btnDual?.addEventListener('click', ()=>setMeshRadarMode('dual_band'));
+  btnMulti?.addEventListener('click', ()=>setMeshRadarMode('multistatic'));
+
+  function renderMeshRadar(state, radar){
+    const csize = Number(state?.cluster_size || 1);
+    if (csize < 2) { panel.classList.remove('show'); return; }
+    panel.classList.add('show');
+
+    const mode = radar?.mode || 'dual_band';
+    btnDual?.classList.toggle('on', mode === 'dual_band');
+    btnMulti?.classList.toggle('on', mode === 'multistatic');
+
+    const parts = (state?.partitions || []).filter(p => p.role === 'radar');
+    slicesEl.textContent = parts.length
+      ? parts.map(p => `${p.node_id}: ${p.label || p.band_mode}`).join(' · ')
+      : `${csize} paired units`;
+
+    if (radar?.correlated_motion) {
+      const bands = (radar.bands_active || []).join(' + ') || 'multi-band';
+      corrEl.textContent = `CORRELATED MOTION (${radar.corroborating_nodes} nodes · ${bands}) · peak score ${Number(radar.peak_score||0).toFixed(1)} · ${Number(radar.peak_vel_mps||0).toFixed(2)} m/s`;
+      corrEl.classList.add('show');
+    } else {
+      corrEl.classList.remove('show');
+      corrEl.textContent = '';
+    }
+
+    nodesEl.textContent = '';
+    const rnodes = radar?.nodes || [];
+    if (!rnodes.length) {
+      const empty = document.createElement('div');
+      empty.className = 'mesh-card';
+      empty.textContent = 'Waiting for peer radar telemetry...';
+      nodesEl.appendChild(empty);
+    } else {
+      for (const n of rnodes) {
+        const card = document.createElement('div');
+        card.className = 'mesh-card';
+        const top = document.createElement('div');
+        const b = document.createElement('span');
+        b.className = 'mesh-badge mono';
+        b.textContent = String(n.node_id || '?');
+        top.appendChild(b);
+        const bandTxt = document.createElement('span');
+        bandTxt.className = 'mono';
+        bandTxt.textContent = `${n.band_name || '5g'} ch ${n.channel ?? '--'} · ${String(n.state || 'quiet').toUpperCase()}`;
+        top.appendChild(bandTxt);
+        card.appendChild(top);
+
+        const metrics = document.createElement('div');
+        metrics.className = 'mono';
+        metrics.style.marginTop = '4px';
+        metrics.style.color = '#94a3b8';
+        const dopp = Number(n.doppler_hz || 0);
+        const vel = Number(n.vel_mps || 0);
+        const sc = Number(n.score || 0);
+        const br = n.aoa_valid ? ` · AoA ${Number(n.bearing_deg||0).toFixed(1)}°` : '';
+        metrics.textContent = `score ${sc.toFixed(1)} · ${dopp>=0?'+':''}${dopp.toFixed(1)} Hz · ${vel.toFixed(2)} m/s${br}`;
+        card.appendChild(metrics);
+        nodesEl.appendChild(card);
+      }
+    }
+
+    if (radar?.target && radar.target.valid) {
+      const t = radar.target;
+      tgtEl.style.display = 'block';
+      tgtEl.textContent = `TRIANGULATED TARGET (${t.nodes_used} nodes · ${t.method || 'aoa'}): ${Number(t.lat).toFixed(6)}, ${Number(t.lon).toFixed(6)} (±${Number(t.err_m||0).toFixed(1)} m)`;
+    } else {
+      tgtEl.style.display = 'none';
+      tgtEl.textContent = '';
+    }
+  }
+
+  async function pollMeshRadar(){
+    try {
+      const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
+      if (!sr.ok) { panel.classList.remove('show'); return; }
+      const st = await sr.json();
+      if (Number(st?.cluster_size || 1) < 2) { panel.classList.remove('show'); return; }
+      const rr = await fetch(HUB_BASE + 'api/mesh/radar', {cache:'no-store'});
+      const rd = rr.ok ? await rr.json() : null;
+      renderMeshRadar(st, rd);
+    } catch(_){ panel.classList.remove('show'); }
+  }
+  pollMeshRadar();
+  setInterval(pollMeshRadar, 2000);
+})();
 </script>
 </body>
 </html>

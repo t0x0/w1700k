@@ -267,6 +267,12 @@ html, body {
 }
 .vt-controls, .vt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .vt-label { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.mesh-bar { display: none; margin: 10px 16px 0; padding: 8px 12px; background: #101723; border: 1px solid #1e3a5f; border-radius: 8px; font-size: 12px; }
+.mesh-bar.show { display: block; }
+.mesh-bar-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mesh-chip { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-family: monospace; background: #172554; color: #93c5fd; margin-right: 6px; }
+.mesh-merged { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+.mesh-item { padding: 3px 7px; border-radius: 4px; background: #0b111a; border: 1px solid #1f2937; font-size: 11px; font-family: monospace; color: #cbd5e1; }
 </style>
 </head>
 <body>
@@ -294,6 +300,14 @@ html, body {
       <button class="btn btn-danger" id="btnReset">Reset Stats</button>
     </div>
   </header>
+
+  <section id="meshClusterBar" class="mesh-bar" aria-label="Mesh Cluster">
+    <div class="mesh-bar-hd">
+      <div id="meshClusterSlices"></div>
+      <div id="meshClusterStats" style="font-family:monospace;font-size:11px;color:#94a3b8"></div>
+    </div>
+    <div id="meshClusterMerged" class="mesh-merged"></div>
+  </section>
 
   <section class="kpi-grid">
     <div class="kpi-card kpi-emerald">
@@ -1066,6 +1080,70 @@ html, body {
   });
 
   connectSSE();
+})();
+(function(){
+  const bar = document.getElementById('meshClusterBar');
+  const slicesEl = document.getElementById('meshClusterSlices');
+  const statsEl = document.getElementById('meshClusterStats');
+  const mergedEl = document.getElementById('meshClusterMerged');
+  const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  async function pollMesh(){
+    try {
+      const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
+      if (!sr.ok) { bar.classList.remove('show'); return; }
+      const st = await sr.json();
+      if (Number(st?.cluster_size || 1) < 2) { bar.classList.remove('show'); return; }
+      bar.classList.add('show');
+      slicesEl.textContent = '';
+      const lbl = document.createElement('span');
+      lbl.style.fontWeight = '700'; lbl.style.color = '#38bdf8'; lbl.style.marginRight = '8px';
+      lbl.textContent = 'MESH ESB-VIDEO';
+      slicesEl.appendChild(lbl);
+      const parts = (st.partitions || []).filter(p => p.role === 'esb');
+      for (const p of parts) {
+        const ch = document.createElement('span');
+        ch.className = 'mesh-chip';
+        ch.textContent = `${p.node_id}: ${p.label || p.band_mode}`;
+        slicesEl.appendChild(ch);
+      }
+      const er = await fetch(HUB_BASE + 'api/mesh/esb', {cache:'no-store'});
+      const esb = er.ok ? await er.json() : null;
+      if (esb) {
+        statsEl.textContent = `relay=${esb.relay_sock || 'none'} · local=${esb.local_rx ?? 0} peer=${esb.peer_rx ?? 0} dedup=${esb.dedup_dropped ?? 0} out=${esb.relayed_out ?? 0}`;
+      }
+      const byAddr = new Map();
+      const upsert = (addr, nodeId, ch, rssi) => {
+        if (!addr) return;
+        const prev = byAddr.get(addr);
+        if (!prev || Number(rssi) > prev.rssi) byAddr.set(addr, {addr, nodeId, ch, rssi: Number(rssi)});
+      };
+      for (const tr of (esb?.tracks || [])) upsert(tr.addr, tr.best_node_id || 'mesh', tr.last_channel, tr.best_rssi_dbm);
+      const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
+      await Promise.all(peers.map(async p => {
+        try {
+          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/esb-video/api/status', {cache:'no-store'});
+          if (!r.ok) return;
+          const d = await r.json();
+          for (const tx of (d.transmitters || d.streams || [])) {
+            upsert(tx.addr || tx.address || tx.id, p.node_id, tx.channel ?? '--', tx.rssi_dbm ?? tx.rssi ?? -100);
+          }
+        } catch(_){}
+      }));
+      mergedEl.textContent = '';
+      for (const item of Array.from(byAddr.values()).slice(0, 12)) {
+        const el = document.createElement('span');
+        el.className = 'mesh-item';
+        const b = document.createElement('span');
+        b.className = 'mesh-chip'; b.textContent = item.nodeId;
+        el.appendChild(b);
+        el.appendChild(document.createTextNode(`${item.addr} ch${item.ch} ${item.rssi} dBm`));
+        mergedEl.appendChild(el);
+      }
+    } catch(_){ bar.classList.remove('show'); }
+  }
+  pollMesh();
+  setInterval(pollMesh, 2500);
 })();
 </script>
 </body>

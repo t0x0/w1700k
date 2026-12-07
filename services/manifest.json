@@ -490,6 +490,7 @@
       ],
       "overlay_files": [
         "usr/sbin/w1700k-mesh",
+        "usr/sbin/w1700k-mesh-slice",
         "etc/w1700k/mesh.conf"
       ],
       "inittab_entries": [

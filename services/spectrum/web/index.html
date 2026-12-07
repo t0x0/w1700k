@@ -231,6 +231,12 @@ input[type="number"].thr-in {
   width: 52px; background: #141d2e; color: var(--text); border: 1px solid #2b384e;
   border-radius: 5px; padding: 3px 5px; font-family: var(--mono); font-size: 11px;
 }
+.mesh-bar { display: none; margin: 8px 14px 0; padding: 8px 12px; background: #101723; border: 1px solid #1e3a5f; border-radius: 6px; font-size: 12px; }
+.mesh-bar.show { display: block; }
+.mesh-bar-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mesh-chip { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-family: var(--mono); background: #172554; color: #93c5fd; margin-right: 6px; }
+.mesh-merged { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+.mesh-item { padding: 3px 7px; border-radius: 4px; background: #0b111a; border: 1px solid #1f2937; font-size: 11px; font-family: var(--mono); color: #cbd5e1; }
 </style>
 </head>
 <body>
@@ -249,6 +255,13 @@ input[type="number"].thr-in {
   <span class="pill"><span id="stDot" class="dot"></span><span id="stText">Connecting…</span></span>
   <span id="sweepPill" class="pill">-- ms</span>
 </header>
+<section id="meshClusterBar" class="mesh-bar" aria-label="Mesh Cluster">
+  <div class="mesh-bar-hd">
+    <div id="meshClusterSlices"></div>
+    <div id="meshClusterStats" style="font-family:var(--mono);font-size:11px;color:#94a3b8"></div>
+  </div>
+  <div id="meshClusterMerged" class="mesh-merged"></div>
+</section>
 <div id="errBanner" class="err-banner"></div>
 
 <div class="toolbar">
@@ -1792,6 +1805,67 @@ input[type="number"].thr-in {
     };
   }
   connectSse();
+})();
+(function(){
+  const bar = document.getElementById('meshClusterBar');
+  const slicesEl = document.getElementById('meshClusterSlices');
+  const statsEl = document.getElementById('meshClusterStats');
+  const mergedEl = document.getElementById('meshClusterMerged');
+  const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  async function pollMesh(){
+    try {
+      const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
+      if (!sr.ok) { bar.classList.remove('show'); return; }
+      const st = await sr.json();
+      if (Number(st?.cluster_size || 1) < 2) { bar.classList.remove('show'); return; }
+      bar.classList.add('show');
+      slicesEl.textContent = '';
+      const lbl = document.createElement('span');
+      lbl.style.fontWeight = '700'; lbl.style.color = '#38bdf8'; lbl.style.marginRight = '8px';
+      lbl.textContent = 'MESH SPECTRUM';
+      slicesEl.appendChild(lbl);
+      const parts = (st.partitions || []).filter(p => p.role === 'spectrum');
+      for (const p of parts) {
+        const ch = document.createElement('span');
+        ch.className = 'mesh-chip';
+        ch.textContent = `${p.node_id}: ${p.label || p.band_mode}`;
+        slicesEl.appendChild(ch);
+      }
+      const spRes = await fetch(HUB_BASE + 'api/mesh/spectrum', {cache:'no-store'});
+      const sp = spRes.ok ? await spRes.json() : null;
+      const peerRows = [];
+      const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
+      await Promise.all(peers.map(async p => {
+        try {
+          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/spectrum/api/status', {cache:'no-store'});
+          if (!r.ok) return;
+          const d = await r.json();
+          const bmask = Number(d.bands_mask ?? d.config?.bands_mask ?? 0);
+          const bands = [bmask&1?'2.4G':'', bmask&2?'5G':'', bmask&4?'6G':''].filter(Boolean).join('+') || 'active';
+          peerRows.push({nodeId: p.node_id, text: `${bands} · ${d.state || 'sweeping'}`});
+        } catch(_){}
+      }));
+      const stitched = [];
+      for (const bk of ['2.4g','5g','6g']) {
+        const b = sp?.bands?.[bk];
+        if (b && b.contributors > 0) stitched.push(`${bk}(${b.contributors}n)`);
+      }
+      statsEl.textContent = stitched.length ? `stitched: ${stitched.join(' · ')}` : `${st.cluster_size} units paired`;
+      mergedEl.textContent = '';
+      for (const row of peerRows) {
+        const el = document.createElement('span');
+        el.className = 'mesh-item';
+        const b = document.createElement('span');
+        b.className = 'mesh-chip'; b.textContent = row.nodeId;
+        el.appendChild(b);
+        el.appendChild(document.createTextNode(row.text));
+        mergedEl.appendChild(el);
+      }
+    } catch(_){ bar.classList.remove('show'); }
+  }
+  pollMesh();
+  setInterval(pollMesh, 3000);
 })();
 </script>
 </body>

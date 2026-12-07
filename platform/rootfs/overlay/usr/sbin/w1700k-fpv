@@ -25,6 +25,7 @@ SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
+MESH_SLICE=${W1700K_MESH_SLICE:-/usr/sbin/w1700k-mesh-slice}
 HOLD=$RUN/hold
 DAEMON=w1700k-fpvd
 
@@ -40,9 +41,46 @@ settings() {
 
 arguments() {
 	settings
+	fpv_channel=${FPV_CHANNEL:-R4}
+	fpv_mesh_band=""
+	fpv_mesh_freq=""
+	if [ "${FPV_MESH_PARTITION:-1}" != 0 ] && [ -x "$MESH_SLICE" ] &&
+	   [ "$fpv_channel" = "R4" ] && [ -z "${FPV_FREQ:-}" ] && [ -z "${FPV_BAND:-}" ]; then
+		ms_out=$("$MESH_SLICE" fpv 2>/dev/null) || ms_out=""
+		if [ -n "$ms_out" ]; then
+			ms_bid="" ms_lo=""
+			while IFS='=' read -r k v; do
+				case "$k" in
+				MESH_SLICE_BAND_ID) ms_bid=$v ;;
+				MESH_SLICE_LO_MHZ) ms_lo=$v ;;
+				esac
+			done <<EOF
+$ms_out
+EOF
+			case "$ms_lo" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$ms_lo" -gt 0 ]; then
+					case "$ms_bid" in
+					0|1) fpv_mesh_band="$ms_bid" ;;
+					*) fpv_mesh_band="1" ;;
+					esac
+					fpv_mesh_freq="$ms_lo"
+				fi
+				;;
+			esac
+		fi
+	fi
 	printf '%s\n' --device "$DEV" --listen "$listen" \
-		--port "${FPV_PORT:-57030}" \
-		--channel "${FPV_CHANNEL:-R4}" \
+		--port "${FPV_PORT:-57030}"
+	if [ -n "$fpv_mesh_freq" ]; then
+		printf '%s\n' --band "$fpv_mesh_band" --freq "$fpv_mesh_freq"
+	else
+		printf '%s\n' --channel "$fpv_channel"
+		[ -z "${FPV_BAND:-}" ] || printf '%s\n' --band "$FPV_BAND"
+		[ -z "${FPV_FREQ:-}" ] || printf '%s\n' --freq "$FPV_FREQ"
+	fi
+	printf '%s\n' \
 		--standard "${FPV_STANDARD:-auto}" \
 		--quality "${FPV_QUALITY:-78}" \
 		--pump-cpu "${FPV_PUMP_CPU:-1}" \

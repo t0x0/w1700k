@@ -1,0 +1,621 @@
+# SPDX-License-Identifier: MIT
+"""Batch 8 tests: End-to-end Mesh RX Partitioning across all 9 RX wrappers
+and live 2-node ESB local+peer PCAP relay, dedup & strongest-RSSI filtering.
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+MESH_SRC = ROOT / 'services/mesh/src'
+MESH_BIN = ROOT / 'services/mesh/build/host/w1700k-meshd'
+HUB_BIN = ROOT / 'services/hub/build/host/w1700k-hubd'
+SBIN_DIR = ROOT / 'platform/rootfs/overlay/usr/sbin'
+SLICE_BIN = SBIN_DIR / 'w1700k-mesh-slice'
+
+
+def _free_udp_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _wait_for_port_file(path: Path, timeout=5.0):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        if path.exists():
+            txt = path.read_text(encoding='utf-8').strip()
+            if txt.isdigit() and int(txt) > 0:
+                return int(txt)
+        time.sleep(0.05)
+    raise TimeoutError(f'Timed out waiting for port file {path}')
+
+
+def _http_req(port, method, path, body=None, timeout=4.0):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        headers = {}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode('utf-8') if isinstance(body, (dict, list)) else body
+            headers['Content-Type'] = 'application/json'
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, dict(resp.getheaders()), raw
+    finally:
+        conn.close()
+
+
+def _wait_until(fn, timeout=6.0, step=0.05):
+    t0 = time.monotonic()
+    last = None
+    while time.monotonic() - t0 < timeout:
+        last = fn()
+        if last:
+            return last
+        time.sleep(step)
+    raise AssertionError(f'Condition not met within {timeout}s (last={last!r})')
+
+
+def _pcap_global_hdr():
+    return struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147)
+
+
+def _pcap_esb_record(channel, addr_bytes, pid, crc, rssi_dbm, payload=b'\xaa\xbb\xcc\xdd'):
+    incl = 18 + len(payload)
+    ts_s = int(time.time())
+    rec_hdr = struct.pack('<IIII', ts_s, 1000, incl, incl)
+    esb_hdr = bytearray(18)
+    esb_hdr[0] = 1
+    esb_hdr[1] = channel
+    esb_hdr[2] = len(addr_bytes)
+    esb_hdr[3] = 0x13
+    esb_hdr[4] = pid & 0x03
+    esb_hdr[5] = rssi_dbm & 0xff
+    esb_hdr[6] = (-95) & 0xff
+    esb_hdr[7] = 2
+    struct.pack_into('<HH', esb_hdr, 8, crc & 0xffff, len(payload))
+    esb_hdr[12:12 + len(addr_bytes)] = addr_bytes
+    return rec_hdr + bytes(esb_hdr) + payload
+
+
+class PartitionCUnitTests(unittest.TestCase):
+    def test_partition_all_rx_services_c_strict_and_asan(self):
+        c_code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "mesh.h"
+#include "partition.h"
+
+static void add_peer(struct mesh_cluster *c, int idx, const char *id, uint8_t mac_last, const char *svc)
+{
+	struct mesh_peer *p = &c->peers[idx];
+	memset(p, 0, sizeof(*p));
+	p->in_use = 1;
+	p->paired = 1;
+	p->online = 1;
+	snprintf(p->node_id, sizeof(p->node_id), "%s", id);
+	p->mac[0] = 0x02;
+	p->mac[5] = mac_last;
+	snprintf(p->active_svc, sizeof(p->active_svc), "%s", svc);
+	snprintf(p->assigned_role, sizeof(p->assigned_role), "%s", svc);
+}
+
+int main(void)
+{
+	struct mesh_cluster c;
+	uint8_t mac1[6] = { 0x02, 0, 0, 0, 0, 1 };
+	struct mesh_partition_plan plan;
+
+	/* 1. ESB 2-node split: ism (0..75, lo=2438, flt=80) vs oob (65..125, lo=2495, flt=80) */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "esb");
+	add_peer(&c, 0, "n02", 2, "esb");
+	assert(mesh_partition_compute(&c, 1, "esb", &plan) == 2);
+	assert(strcmp(plan.items[0].band_mode, "ism") == 0);
+	assert(plan.items[0].lo_mhz == 2438 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 75);
+	assert(strcmp(plan.items[1].band_mode, "oob") == 0);
+	assert(plan.items[1].lo_mhz == 2495 && plan.items[1].filter_mhz == 80);
+	assert(plan.items[1].chan_start == 65 && plan.items[1].chan_end == 125);
+
+	/* 2. DroneID 2-node split: band 0 vs band 1 */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "droneid");
+	add_peer(&c, 0, "n02", 2, "droneid");
+	assert(mesh_partition_compute(&c, 1, "droneid", &plan) == 2);
+	assert(plan.items[0].band_id == 0 && plan.items[1].band_id == 1);
+
+	/* 3. FPV 2-node split: 5333-5695 vs 5658-5945 */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "fpv");
+	add_peer(&c, 0, "n02", 2, "fpv");
+	assert(mesh_partition_compute(&c, 1, "fpv", &plan) == 2);
+	assert(plan.items[0].freq_start_mhz == 5333 && plan.items[0].freq_end_mhz == 5695);
+	assert(plan.items[1].freq_start_mhz == 5658 && plan.items[1].freq_end_mhz == 5945);
+	assert(plan.items[0].lo_mhz == 5510 && plan.items[1].lo_mhz == 5806);
+
+	/* 4. ELRS 2-node split: 2400-2442 vs 2438-2484 */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "elrs");
+	add_peer(&c, 0, "n02", 2, "elrs");
+	assert(mesh_partition_compute(&c, 1, "elrs", &plan) == 2);
+	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2442);
+	assert(plan.items[1].freq_start_mhz == 2438 && plan.items[1].freq_end_mhz == 2484);
+
+	/* 5. Auracast & ISM 2-node split: 2400-2444 vs 2438-2484 */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "auracast");
+	add_peer(&c, 0, "n02", 2, "auracast");
+	assert(mesh_partition_compute(&c, 1, "auracast", &plan) == 2);
+	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2444);
+	assert(plan.items[1].freq_start_mhz == 2438 && plan.items[1].freq_end_mhz == 2484);
+
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "ism");
+	add_peer(&c, 0, "n02", 2, "ism");
+	assert(mesh_partition_compute(&c, 1, "ism", &plan) == 2);
+	assert(plan.items[0].lo_mhz == 2422 && plan.items[1].lo_mhz == 2461);
+
+	/* 6. Radar dual_band vs multistatic */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "radar");
+	add_peer(&c, 0, "n02", 2, "radar");
+	assert(mesh_partition_compute(&c, 1, "radar", &plan) == 2);
+	assert(plan.items[0].band_id == 1 && plan.items[0].chan_start == 36);
+	assert(plan.items[1].band_id == 0 && plan.items[1].chan_start == 6);
+
+	struct mesh_radar_part_cfg mcfg = { MESH_RADAR_MODE_MULTISTATIC, 1, 149 };
+	assert(mesh_partition_compute_ex(&c, 1, "radar", &mcfg, &plan) == 2);
+	assert(plan.items[0].band_id == 1 && plan.items[0].chan_start == 149);
+	assert(plan.items[1].band_id == 1 && plan.items[1].chan_start == 149);
+	assert(strcmp(plan.items[0].band_mode, "multistatic") == 0);
+	assert(strcmp(plan.items[1].band_mode, "multistatic") == 0);
+
+	/* 7. Standalone single-node always gets full-band defaults */
+	mesh_cluster_init(&c, "n01", mac1, "w1700k");
+	snprintf(c.active_svc, sizeof(c.active_svc), "esb");
+	assert(mesh_partition_compute(&c, 1, "esb", &plan) == 1);
+	assert(plan.items[0].slot_count == 1 && plan.items[0].filter_mhz == 320);
+
+	puts("ALL_PARTITION_C_OK");
+	return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / 'test_part.c'
+            exe = Path(td) / 'test_part'
+            src.write_text(c_code, encoding='utf-8')
+            cmd = [
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-I', str(MESH_SRC),
+                str(src),
+                str(MESH_SRC / 'partition.c'),
+                str(MESH_SRC / 'cluster.c'),
+                str(MESH_SRC / 'proto.c'),
+                str(MESH_SRC / 'crypto.c'),
+                '-o', str(exe),
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f'compile failed:\n{r.stderr}')
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, f'run failed:\n{rr.stderr}')
+            self.assertIn('ALL_PARTITION_C_OK', rr.stdout)
+
+
+class WrapperSliceArgsTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _write_state(self, self_id, cluster_size, auto_partition, partitions, tag=''):
+        st = {
+            'version': 1,
+            'cluster_size': cluster_size,
+            'leader': {'node_id': 'aa01'},
+            'self': {'node_id': self_id},
+            'auto_partition': auto_partition,
+            'partitions': partitions,
+        }
+        p = self.tmp / f'state-{self_id}-{cluster_size}-{tag}.json'
+        p.write_text(json.dumps(st) + '\n', encoding='utf-8')
+        return p
+
+    def _run_args(self, wrapper, state_path, conf_path=None, extra_env=None):
+        env = os.environ.copy()
+        env['W1700K_MESH_SLICE'] = str(SLICE_BIN)
+        env['W1700K_MESH_STATE'] = str(state_path)
+        env['W1700K_NETWORK_CONF'] = str(self.tmp / 'nonexistent-net.conf')
+        env['W1700K_GPS'] = '/bin/false'
+        conf_key = f'W1700K_{wrapper.replace("w1700k-", "").upper().replace("-", "_")}_CONF'
+        env[conf_key] = str(conf_path if conf_path else (self.tmp / f'none-{wrapper}.conf'))
+        if extra_env:
+            env.update(extra_env)
+        r = subprocess.run([str(SBIN_DIR / wrapper), 'args'], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, f'{wrapper} args failed: {r.stderr}')
+        return [line for line in r.stdout.splitlines() if line != '']
+
+    @staticmethod
+    def _arg_val(args, flag):
+        idx = args.index(flag)
+        return args[idx + 1]
+
+    def test_all_9_wrappers_partitioned_and_standalone_and_overrides(self):
+        # 1. ESB
+        parts_esb = [
+            {'node_id': 'aa01', 'role': 'esb', 'slot': 0, 'slots': 2, 'band_mode': 'ism',
+             'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2400, 'freq_end_mhz': 2475,
+             'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 0, 'chan_end': 75, 'overlap_mhz': 10},
+            {'node_id': 'aa02', 'role': 'esb', 'slot': 1, 'slots': 2, 'band_mode': 'oob',
+             'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2465, 'freq_end_mhz': 2525,
+             'lo_mhz': 2495, 'filter_mhz': 80, 'chan_start': 65, 'chan_end': 125, 'overlap_mhz': 10},
+        ]
+        s1 = self._write_state('aa01', 2, True, parts_esb)
+        s2 = self._write_state('aa02', 2, True, parts_esb)
+        s_alone = self._write_state('aa01', 1, True, [parts_esb[0]])
+        a0 = self._run_args('w1700k-esb', s1)
+        a1 = self._run_args('w1700k-esb', s2)
+        aa = self._run_args('w1700k-esb', s_alone)
+        self.assertEqual(self._arg_val(a0, '--lo'), '2438e6')
+        self.assertEqual(self._arg_val(a0, '--filter'), '80')
+        self.assertEqual(self._arg_val(a0, '--channels'), '0-75')
+        self.assertEqual(self._arg_val(a1, '--lo'), '2495e6')
+        self.assertEqual(self._arg_val(a1, '--filter'), '80')
+        self.assertEqual(self._arg_val(a1, '--channels'), '65-125')
+        self.assertEqual(self._arg_val(aa, '--lo'), '2462.5e6')
+        self.assertEqual(self._arg_val(aa, '--filter'), '320')
+        self.assertEqual(self._arg_val(aa, '--channels'), 'all')
+        # User override in esb.conf MUST be preserved
+        custom_esb = self.tmp / 'esb-custom.conf'
+        custom_esb.write_text('ESB_LO=2450e6\nESB_CHANNELS=10-20\n', encoding='utf-8')
+        ao = self._run_args('w1700k-esb', s1, conf_path=custom_esb)
+        self.assertEqual(self._arg_val(ao, '--lo'), '2450e6')
+        self.assertEqual(self._arg_val(ao, '--channels'), '10-20')
+
+        # 2. DroneID
+        parts_did = [
+            {'node_id': 'aa01', 'role': 'droneid', 'slot': 0, 'slots': 2, 'band_mode': '2.4g',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2442, 'filter_mhz': 0, 'overlap_mhz': 0},
+            {'node_id': 'aa02', 'role': 'droneid', 'slot': 1, 'slots': 2, 'band_mode': '5.8g',
+             'band_mask': 2, 'band_id': 1, 'lo_mhz': 5788, 'filter_mhz': 0, 'overlap_mhz': 0},
+        ]
+        a0 = self._run_args('w1700k-droneid', self._write_state('aa01', 2, True, parts_did))
+        a1 = self._run_args('w1700k-droneid', self._write_state('aa02', 2, True, parts_did))
+        aa = self._run_args('w1700k-droneid', self._write_state('aa01', 1, True, []))
+        self.assertEqual(self._arg_val(a0, '--band'), '0')
+        self.assertEqual(self._arg_val(a1, '--band'), '1')
+        self.assertEqual(self._arg_val(aa, '--band'), 'auto')
+
+        # 3. FPV
+        parts_fpv = [
+            {'node_id': 'aa01', 'role': 'fpv', 'slot': 0, 'slots': 2, 'band_mode': '5.8g-low',
+             'band_mask': 2, 'band_id': 1, 'freq_start_mhz': 5333, 'freq_end_mhz': 5695, 'lo_mhz': 5510},
+            {'node_id': 'aa02', 'role': 'fpv', 'slot': 1, 'slots': 2, 'band_mode': '5.8g-high',
+             'band_mask': 2, 'band_id': 1, 'freq_start_mhz': 5658, 'freq_end_mhz': 5945, 'lo_mhz': 5806},
+        ]
+        a0 = self._run_args('w1700k-fpv', self._write_state('aa01', 2, True, parts_fpv))
+        a1 = self._run_args('w1700k-fpv', self._write_state('aa02', 2, True, parts_fpv))
+        aa = self._run_args('w1700k-fpv', self._write_state('aa01', 1, True, []))
+        self.assertEqual(self._arg_val(a0, '--band'), '1')
+        self.assertEqual(self._arg_val(a0, '--freq'), '5510')
+        self.assertEqual(self._arg_val(a1, '--freq'), '5806')
+        self.assertEqual(self._arg_val(aa, '--channel'), 'R4')
+
+        # 4. Sniffer
+        parts_sn = [
+            {'node_id': 'aa01', 'role': 'sniffer', 'slot': 0, 'slots': 2, 'band_mode': '2.4g', 'band_mask': 1, 'band_id': 0},
+            {'node_id': 'aa02', 'role': 'sniffer', 'slot': 1, 'slots': 2, 'band_mode': '5+6g', 'band_mask': 6, 'band_id': 1},
+        ]
+        a0 = self._run_args('w1700k-sniffer', self._write_state('aa01', 2, True, parts_sn))
+        a1 = self._run_args('w1700k-sniffer', self._write_state('aa02', 2, True, parts_sn))
+        self.assertNotIn('--triband', a0)
+        self.assertIn('--triband', a1)
+
+        # 5. Spectrum
+        parts_sp = [
+            {'node_id': 'aa01', 'role': 'spectrum', 'slot': 0, 'slots': 2, 'band_mode': '2.4g', 'band_mask': 1, 'band_id': 0},
+            {'node_id': 'aa02', 'role': 'spectrum', 'slot': 1, 'slots': 2, 'band_mode': '5+6g', 'band_mask': 6, 'band_id': 1},
+        ]
+        a0 = self._run_args('w1700k-spectrum', self._write_state('aa01', 2, True, parts_sp))
+        a1 = self._run_args('w1700k-spectrum', self._write_state('aa02', 2, True, parts_sp))
+        self.assertEqual(self._arg_val(a0, '--bands'), '2g4')
+        self.assertEqual(self._arg_val(a1, '--bands'), '5g,6g')
+
+        # 6. ELRS
+        parts_el = [
+            {'node_id': 'aa01', 'role': 'elrs', 'slot': 0, 'slots': 2, 'band_mode': '2.4g-low',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2421, 'filter_mhz': 80},
+            {'node_id': 'aa02', 'role': 'elrs', 'slot': 1, 'slots': 2, 'band_mode': '2.4g-high',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2461, 'filter_mhz': 80},
+        ]
+        a0 = self._run_args('w1700k-elrs', self._write_state('aa01', 2, True, parts_el))
+        a1 = self._run_args('w1700k-elrs', self._write_state('aa02', 2, True, parts_el))
+        self.assertEqual(self._arg_val(a0, '--lo'), '2421e6')
+        self.assertEqual(self._arg_val(a0, '--filter'), '80')
+        self.assertEqual(self._arg_val(a1, '--lo'), '2461e6')
+
+        # 7. Radar (dual_band + multistatic)
+        parts_rd = [
+            {'node_id': 'aa01', 'role': 'radar', 'slot': 0, 'slots': 2, 'band_mode': '5g',
+             'band_mask': 2, 'band_id': 1, 'chan_start': 36, 'chan_end': 36},
+            {'node_id': 'aa02', 'role': 'radar', 'slot': 1, 'slots': 2, 'band_mode': '2.4g',
+             'band_mask': 1, 'band_id': 0, 'chan_start': 6, 'chan_end': 6},
+        ]
+        a0 = self._run_args('w1700k-radar', self._write_state('aa01', 2, True, parts_rd))
+        a1 = self._run_args('w1700k-radar', self._write_state('aa02', 2, True, parts_rd))
+        self.assertEqual(self._arg_val(a0, '--band'), '5g')
+        self.assertEqual(self._arg_val(a0, '--channel'), '36')
+        self.assertEqual(self._arg_val(a1, '--band'), '2g4')
+        self.assertEqual(self._arg_val(a1, '--channel'), '6')
+
+        # 8. Auracast
+        parts_ac = [
+            {'node_id': 'aa01', 'role': 'auracast', 'slot': 0, 'slots': 2, 'band_mode': '2.4g-low',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2422, 'chan_start': 0, 'chan_end': 19},
+            {'node_id': 'aa02', 'role': 'auracast', 'slot': 1, 'slots': 2, 'band_mode': '2.4g-high',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2461, 'chan_start': 17, 'chan_end': 39},
+        ]
+        a0 = self._run_args('w1700k-auracast', self._write_state('aa01', 2, True, parts_ac))
+        a1 = self._run_args('w1700k-auracast', self._write_state('aa02', 2, True, parts_ac))
+        self.assertEqual(self._arg_val(a0, '--freq'), '2422')
+        self.assertEqual(self._arg_val(a0, '--channel'), '38')
+        self.assertEqual(self._arg_val(a1, '--freq'), '2461')
+        self.assertEqual(self._arg_val(a1, '--channel'), '39')
+
+        # 9. ISM
+        parts_ism = [
+            {'node_id': 'aa01', 'role': 'ism', 'slot': 0, 'slots': 2, 'band_mode': '2.4g-low',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2422, 'filter_mhz': 80},
+            {'node_id': 'aa02', 'role': 'ism', 'slot': 1, 'slots': 2, 'band_mode': '2.4g-high',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2461, 'filter_mhz': 80},
+        ]
+        a0 = self._run_args('w1700k-ism', self._write_state('aa01', 2, True, parts_ism))
+        a1 = self._run_args('w1700k-ism', self._write_state('aa02', 2, True, parts_ism))
+        self.assertEqual(self._arg_val(a0, '--lo-mhz'), '2422')
+        self.assertEqual(self._arg_val(a0, '--filter-mhz'), '80')
+        self.assertEqual(self._arg_val(a1, '--lo-mhz'), '2461')
+        self.assertEqual(self._arg_val(a1, '--filter-mhz'), '80')
+
+    def test_adversarial_mesh_json_injection_and_negative_values_safe(self):
+        # Untrusted/corrupted state.json with shell metacharacters, negative ints, and malformed ints
+        # must NEVER execute commands, split args, or emit invalid/negative flags.
+        sentinel = self.tmp / 'pwned'
+        bad_parts = [
+            {
+                'node_id': 'aa01',
+                'role': 'esb',
+                'slot': -1,
+                'slots': 2,
+                'band_mode': f'$(touch {sentinel});`id`--evil',
+                'band_mask': -1,
+                'band_id': -1,
+                'lo_mhz': -5,
+                'filter_mhz': 80,
+                'chan_start': -1,
+                'chan_end': 999,
+            },
+        ]
+        s_bad = self._write_state('aa01', 2, True, bad_parts, tag='adv')
+        # Also test malformed int token "123-456" via raw JSON
+        raw_bad = self.tmp / 'state-malformed.json'
+        raw_bad.write_text(
+            '{"cluster_size":2,"auto_partition":true,"self":{"node_id":"aa01"},'
+            '"partitions":[{"node_id":"aa01","role":"esb","slot":0,"slots":2,'
+            '"band_mode":"-evil","lo_mhz":2438-999,"filter_mhz":80,"chan_start":0,"chan_end":75}]}\n',
+            encoding='utf-8',
+        )
+        a_bad = self._run_args('w1700k-esb', s_bad)
+        self.assertFalse(sentinel.exists(), 'shell injection executed!')
+        self.assertEqual(self._arg_val(a_bad, '--lo'), '2462.5e6')
+        self.assertEqual(self._arg_val(a_bad, '--channels'), 'all')
+        a_mal = self._run_args('w1700k-esb', raw_bad)
+        self.assertEqual(self._arg_val(a_mal, '--lo'), '2438e6')
+        # Verify user explicit SNIFFER_TRIBAND=0 override is respected even when mesh assigns 5+6g
+        sn_conf = self.tmp / 'sniffer-override.conf'
+        sn_conf.write_text('SNIFFER_TRIBAND=0\n', encoding='utf-8')
+        parts_sn = [
+            {'node_id': 'aa02', 'role': 'sniffer', 'slot': 1, 'slots': 2, 'band_mode': '5+6g', 'band_mask': 6, 'band_id': 1},
+        ]
+        a_sn = self._run_args('w1700k-sniffer', self._write_state('aa02', 2, True, parts_sn, tag='sn-ov'), conf_path=sn_conf)
+        self.assertNotIn('--triband', a_sn)
+
+
+class LiveEsbMeshRelayE2ETest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.procs = []
+        self.servers = []
+
+    def tearDown(self):
+        for s in self.servers:
+            try:
+                s.close()
+            except Exception:
+                pass
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        self._td.cleanup()
+
+    def _spawn_mesh(self, nid, mac, udp_port, peer_ports, esb_in_sock, esb_mesh_sock=None):
+        ndir = self.tmp / nid
+        ndir.mkdir(parents=True, exist_ok=True)
+        port_file = ndir / 'http.port'
+        peers_csv = ','.join(f'127.0.0.1:{p}' for p in peer_ports)
+        cmd = [
+            str(MESH_BIN),
+            '--run-dir', str(ndir),
+            '--node-id', nid,
+            '--mac', mac,
+            '--advertise-ip', '127.0.0.1',
+            '--udp-bind', '127.0.0.1',
+            '--udp-port', str(udp_port),
+            '--no-mcast', '--no-bcast',
+            '--peers', peers_csv,
+            '--http-listen', '127.0.0.1',
+            '--http-port', '0',
+            '--http-port-file', str(port_file),
+            '--active-svc', 'esb',
+            '--esb-in-sock', str(esb_in_sock),
+            '--beacon-ms', '150',
+            '--lease-ms', '800',
+            '--allow-open-loopback',
+        ]
+        if esb_mesh_sock:
+            cmd += ['--esb-mesh-sock', str(esb_mesh_sock)]
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        http_port = _wait_for_port_file(port_file)
+        return {'proc': p, 'dir': ndir, 'http_port': http_port, 'udp_port': udp_port}
+
+    def test_two_node_esb_sock_relay_dedup_and_strongest_rssi(self):
+        # Start two mock local /tmp/esb.sock PCAP servers (one per node)
+        in1_path = self.tmp / 'esb1.sock'
+        in2_path = self.tmp / 'esb2.sock'
+        out_mesh_sock = self.tmp / 'esb-mesh.sock'
+
+        srv1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv1.bind(str(in1_path))
+        srv1.listen(2)
+        srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv2.bind(str(in2_path))
+        srv2.listen(2)
+        self.servers.extend([srv1, srv2])
+
+        conn1 = []
+        conn2 = []
+        ev1 = threading.Event()
+        ev2 = threading.Event()
+
+        def accept_one(srv, out_list, ev):
+            srv.settimeout(6.0)
+            c, _ = srv.accept()
+            c.sendall(_pcap_global_hdr())
+            out_list.append(c)
+            ev.set()
+
+        t1 = threading.Thread(target=accept_one, args=(srv1, conn1, ev1), daemon=True)
+        t2 = threading.Thread(target=accept_one, args=(srv2, conn2, ev2), daemon=True)
+        t1.start()
+        t2.start()
+
+        p1, p2 = _free_udp_port(), _free_udp_port()
+        n1 = self._spawn_mesh('aa01', '02:00:00:00:00:01', p1, [p2], in1_path, esb_mesh_sock=out_mesh_sock)
+        n2 = self._spawn_mesh('aa02', '02:00:00:00:00:02', p2, [p1], in2_path)
+
+        # Wait until leader aa01 & follower aa02 pair and connect to their local esb.sock servers
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        self.assertTrue(ev1.wait(timeout=4.0), 'Leader did not connect to local esb_in_sock')
+        self.assertTrue(ev2.wait(timeout=4.0), 'Follower did not connect to local esb_in_sock')
+
+        # Connect a mock esb-videod consumer to leader's merged /tmp/esb-mesh.sock
+        relay_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        relay_cli.settimeout(3.0)
+        relay_cli.connect(str(out_mesh_sock))
+        self.addCleanup(relay_cli.close)
+        gh = relay_cli.recv(24)
+        self.assertEqual(len(gh), 24)
+        magic, _, _, _, _, _, dlt = struct.unpack('<IHHiIII', gh)
+        self.assertEqual(magic, 0xa1b2c3d4)
+        self.assertEqual(dlt, 147)
+
+        # Leader sees ch 20 (unique) + ch 70 overlap (-75 dBm)
+        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68, b'\x01\x02\x03\x04'))
+        conn1[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75, b'\xde\xad\xbe\xef'))
+        time.sleep(0.03)
+        # Follower sees SAME ch 70 overlap with STRONGER RSSI (-55 dBm) + ch 100 (unique OOB)
+        conn2[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55, b'\xde\xad\xbe\xef'))
+        conn2[0].sendall(_pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62, b'\xca\xfe\xba\xbe'))
+
+        # Wait until leader reports all 4 rx (2 local, 2 peer, 1 dedup_dropped, 3 unique)
+        def esb_merged_ready():
+            st, _, raw = _http_req(n1['http_port'], 'GET', '/api/esb')
+            if st != 200:
+                return None
+            d = json.loads(raw)
+            return d if d.get('total_rx', 0) >= 4 else None
+
+        esb_data = _wait_until(esb_merged_ready, timeout=4.0)
+        self.assertEqual(esb_data['local_rx'], 2)
+        self.assertEqual(esb_data['peer_rx'], 2)
+        self.assertEqual(esb_data['dedup_dropped'], 1)
+        self.assertEqual(esb_data['unique_packets'], 3)
+        self.assertEqual(esb_data['relayed_out'], 3)
+        self.assertEqual(esb_data['per_node_counts'].get('aa01'), 2)
+        self.assertEqual(esb_data['per_node_counts'].get('aa02'), 2)
+
+        # Overlap track AABBCCDDEE must keep strongest RSSI (-55 dBm from aa02)
+        ov_tracks = [t for t in esb_data['tracks'] if t['addr'] == 'AABBCCDDEE']
+        self.assertEqual(len(ov_tracks), 1)
+        self.assertEqual(ov_tracks[0]['best_rssi_dbm'], -55)
+        self.assertEqual(ov_tracks[0]['best_node_id'], 'aa02')
+        self.assertEqual(ov_tracks[0]['dedup_pkts'], 1)
+
+        # Read merged PCAP stream from /tmp/esb-mesh.sock: MUST have exactly 3 records (ch 20, 70, 100)
+        got_channels = []
+        buf = b''
+        deadline = time.monotonic() + 2.0
+        while len(got_channels) < 3 and time.monotonic() < deadline:
+            chunk = relay_cli.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 16:
+                _, _, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                if len(buf) < 16 + incl:
+                    break
+                ch = buf[16 + 1]
+                got_channels.append(ch)
+                buf = buf[16 + incl:]
+        self.assertEqual(sorted(got_channels), [20, 70, 100])
+        # Verify no 4th duplicate record arrives
+        relay_cli.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            extra = relay_cli.recv(256)
+            if extra:
+                raise AssertionError(f'Unexpected extra duplicate PCAP bytes: {len(extra)}')
+
+        # Verify spoofed W17E UDP packet from unknown node_id is strictly rejected
+        spoof_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(spoof_sock.close)
+        spoof = bytearray(100)
+        spoof[0:4] = b'W17E'
+        spoof[4] = 1
+        spoof[6] = 42
+        spoof[8:13] = b'evil9'
+        spoof[16:21] = b'\x99\x99\x99\x99\x99'
+        spoof[21] = 5
+        spoof[22] = (-50) & 0xff
+        spoof_sock.sendto(bytes(spoof), ('127.0.0.1', p1))
+        time.sleep(0.15)
+        st, _, raw = _http_req(n1['http_port'], 'GET', '/api/esb')
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['total_rx'], 4)
+
+        for c in conn1 + conn2:
+            c.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

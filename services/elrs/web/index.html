@@ -51,6 +51,12 @@ th{color:var(--soft);font-size:11px;text-transform:uppercase;border-top:none}
 .map-bar button{font-size:12px;padding:3px 8px}
 #meshMapCanvas{display:block;width:100%;height:320px;background:#090c10}
 .status-msg{font-size:12px;color:var(--soft)}
+.mesh-bar{display:none;margin:8px 16px 0;padding:8px 12px;background:#101723;border:1px solid #1e3a5f;border-radius:6px;font-size:12px}
+.mesh-bar.show{display:block}
+.mesh-bar-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.mesh-chip{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-family:monospace;background:#172554;color:#93c5fd;margin-right:6px}
+.mesh-merged{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px}
+.mesh-item{padding:3px 7px;border-radius:4px;background:#0b111a;border:1px solid #1f2937;font-size:11px;font-family:monospace;color:#cbd5e1}
 </style>
 </head>
 <body>
@@ -65,6 +71,13 @@ th{color:var(--soft);font-size:11px;text-transform:uppercase;border-top:none}
     <span id="gpsBadge" class="pill">GPS --</span>
   </div>
 </header>
+<section id="meshClusterBar" class="mesh-bar" aria-label="Mesh Cluster">
+  <div class="mesh-bar-hd">
+    <div id="meshClusterSlices"></div>
+    <div id="meshClusterStats" style="font-family:monospace;font-size:11px;color:#94a3b8"></div>
+  </div>
+  <div id="meshClusterMerged" class="mesh-merged"></div>
+</section>
 
 <div class="tabs">
   <button id="tabElrs" class="tab active" type="button">ExpressLRS 2.4G</button>
@@ -737,6 +750,66 @@ connectSse();
 pollStatus();
 pollRcLinks();
 setInterval(() => { pollStatus(); pollRcLinks(); if(activeTab === 'mesh') pollMeshtastic(); }, 1000);
+(function(){
+  const bar = document.getElementById('meshClusterBar');
+  const slicesEl = document.getElementById('meshClusterSlices');
+  const statsEl = document.getElementById('meshClusterStats');
+  const mergedEl = document.getElementById('meshClusterMerged');
+  const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  async function pollMesh(){
+    try {
+      const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
+      if (!sr.ok) { bar.classList.remove('show'); return; }
+      const st = await sr.json();
+      if (Number(st?.cluster_size || 1) < 2) { bar.classList.remove('show'); return; }
+      bar.classList.add('show');
+      slicesEl.textContent = '';
+      const lbl = document.createElement('span');
+      lbl.style.fontWeight = '700'; lbl.style.color = '#38bdf8'; lbl.style.marginRight = '8px';
+      lbl.textContent = 'MESH ELRS';
+      slicesEl.appendChild(lbl);
+      const parts = (st.partitions || []).filter(p => p.role === 'elrs');
+      for (const p of parts) {
+        const ch = document.createElement('span');
+        ch.className = 'mesh-chip';
+        ch.textContent = `${p.node_id}: ${p.label || p.band_mode}`;
+        slicesEl.appendChild(ch);
+      }
+      const byId = new Map();
+      const upsert = (key, nodeId, rate, rssi) => {
+        if (!key) return;
+        const prev = byId.get(key);
+        if (!prev || Number(rssi) > prev.rssi) byId.set(key, {key, nodeId, rate: rate || '', rssi: Number(rssi)});
+      };
+      const ingestLinks = (d, nid) => {
+        for (const l of (d.links || [])) upsert(l.uid || l.id || l.bind_uid, nid, l.rate || l.preset || '', l.rssi_dbm ?? l.rssi ?? -100);
+      };
+      const selfId = st.self?.node_id || 'local';
+      try { const r = await fetch('./api/links', {cache:'no-store'}); if (r.ok) ingestLinks(await r.json(), selfId); } catch(_){}
+      const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
+      await Promise.all(peers.map(async p => {
+        try {
+          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/elrs/api/links', {cache:'no-store'});
+          if (r.ok) ingestLinks(await r.json(), p.node_id);
+        } catch(_){}
+      }));
+      statsEl.textContent = `${byId.size} merged link(s) across ${st.cluster_size} units`;
+      mergedEl.textContent = '';
+      for (const item of Array.from(byId.values()).slice(0, 12)) {
+        const el = document.createElement('span');
+        el.className = 'mesh-item';
+        const b = document.createElement('span');
+        b.className = 'mesh-chip'; b.textContent = item.nodeId;
+        el.appendChild(b);
+        el.appendChild(document.createTextNode(`${item.key} ${item.rate ? item.rate + ' ' : ''}${item.rssi} dBm`));
+        mergedEl.appendChild(el);
+      }
+    } catch(_){ bar.classList.remove('show'); }
+  }
+  pollMesh();
+  setInterval(pollMesh, 2500);
+})();
 </script>
 </body>
 </html>

@@ -402,7 +402,7 @@ FALLBACK_MANIFEST: dict[str, Any] = {
             'ports': [57030, 57024],
             'binaries': ['usr/sbin/w1700k-meshd'],
             'built_artifacts': ['services/mesh/build/unit/w1700k-meshd'],
-            'overlay_files': ['usr/sbin/w1700k-mesh', 'etc/w1700k/mesh.conf'],
+            'overlay_files': ['usr/sbin/w1700k-mesh', 'usr/sbin/w1700k-mesh-slice', 'etc/w1700k/mesh.conf'],
             'build_target': 'mesh',
             'depends_on': ['base', 'hub', 'netd'],
             'recommends': ['gps'],

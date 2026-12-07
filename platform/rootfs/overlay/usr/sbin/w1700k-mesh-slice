@@ -1,0 +1,160 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Zero-dependency POSIX helper that extracts this node's active RF partition
+# slice for a given RX service from /run/w1700k-mesh/state.json.
+#
+# Usage: w1700k-mesh-slice <service>
+# Env:   W1700K_MESH_STATE (default /run/w1700k-mesh/state.json)
+#
+# Exits 0 and emits sanitized KEY=VALUE lines on stdout ONLY when:
+#   - state.json is readable
+#   - auto_partition is true
+#   - cluster_size >= 2
+#   - partitions[] assigns this node_id a slice for <service> with slots >= 2
+# Otherwise exits 1 with no output (standalone / unpartitioned fallback).
+set -u
+
+svc=${1:-}
+[ -n "$svc" ] || exit 1
+
+case "$svc" in
+esb|esb-video) role=esb ;;
+sniffer|sniffer+sigwatch) role=sniffer ;;
+sigwatch|droneid|fpv|spectrum|elrs|radar|auracast|ism) role=$svc ;;
+*) exit 1 ;;
+esac
+
+state_file=${W1700K_MESH_STATE:-/run/w1700k-mesh/state.json}
+[ -r "$state_file" ] || exit 1
+
+awk -v want_role="$role" '
+function json_str(obj, key,    pat, i, rest, j, val) {
+	pat = "\"" key "\""
+	i = index(obj, pat)
+	if (i == 0) return ""
+	rest = substr(obj, i + length(pat))
+	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
+	if (substr(rest, 1, 1) != "\"") return ""
+	rest = substr(rest, 2)
+	j = index(rest, "\"")
+	if (j == 0) return ""
+	val = substr(rest, 1, j - 1)
+	gsub(/[^A-Za-z0-9._+-]/, "", val)
+	return val
+}
+function json_int(obj, key,    pat, i, rest, val) {
+	pat = "\"" key "\""
+	i = index(obj, pat)
+	if (i == 0) return ""
+	rest = substr(obj, i + length(pat))
+	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
+	if (!match(rest, /^-?[0-9]+/)) return ""
+	val = substr(rest, RSTART, RLENGTH)
+	return val
+}
+function is_uint(v) {
+	return (v ~ /^[0-9]+$/)
+}
+function json_bool(obj, key,    pat, i, rest) {
+	pat = "\"" key "\""
+	i = index(obj, pat)
+	if (i == 0) return ""
+	rest = substr(obj, i + length(pat))
+	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
+	if (index(rest, "true") == 1) return "true"
+	if (index(rest, "false") == 1) return "false"
+	return ""
+}
+BEGIN { buf = "" }
+{ buf = buf $0 }
+END {
+	if (json_bool(buf, "auto_partition") != "true") exit 1
+	cs = json_int(buf, "cluster_size")
+	if (cs == "" || (cs + 0) < 2) exit 1
+	self_id = ""
+	si = index(buf, "\"self\"")
+	if (si > 0) {
+		srest = substr(buf, si + 6)
+		sub(/^[[:space:]]*:[[:space:]]*/, "", srest)
+		if (substr(srest, 1, 1) == "{") {
+			self_id = json_str(srest, "node_id")
+		}
+	}
+	if (self_id == "") self_id = json_str(buf, "node_id")
+	if (self_id == "") exit 1
+
+	pi = index(buf, "\"partitions\"")
+	if (pi == 0) exit 1
+	rest = substr(buf, pi + 12)
+	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
+	if (substr(rest, 1, 1) != "[") exit 1
+	rest = substr(rest, 2)
+	# Scan top-level objects inside partitions[] up to closing "]"
+	depth = 0
+	in_str = 0
+	esc = 0
+	obj = ""
+	n = length(rest)
+	for (k = 1; k <= n; k++) {
+		ch = substr(rest, k, 1)
+		if (in_str) {
+			if (depth > 0) obj = obj ch
+			if (esc) { esc = 0 }
+			else if (ch == "\\") { esc = 1 }
+			else if (ch == "\"") { in_str = 0 }
+			continue
+		}
+		if (ch == "\"") {
+			in_str = 1
+			if (depth > 0) obj = obj ch
+		} else if (ch == "{") {
+			depth++
+			obj = obj ch
+		} else if (ch == "}") {
+			obj = obj ch
+			depth--
+			if (depth == 0) {
+				nid = json_str(obj, "node_id")
+				r = json_str(obj, "role")
+				slots = json_int(obj, "slots")
+				if (nid == self_id && nid ~ /^[A-Za-z0-9_-]{1,16}$/ && r == want_role && is_uint(slots) && (slots + 0) >= 2) {
+					slot = json_int(obj, "slot")
+					bm = json_str(obj, "band_mode")
+					if (bm !~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/) bm = ""
+					bmask = json_int(obj, "band_mask")
+					bid = json_int(obj, "band_id")
+					fs = json_int(obj, "freq_start_mhz")
+					fe = json_int(obj, "freq_end_mhz")
+					lo = json_int(obj, "lo_mhz")
+					flt = json_int(obj, "filter_mhz")
+					cs0 = json_int(obj, "chan_start")
+					ce0 = json_int(obj, "chan_end")
+					ov = json_int(obj, "overlap_mhz")
+					printf "MESH_SLICE_ACTIVE=1\n"
+					printf "MESH_SLICE_NODE_ID=%s\n", nid
+					printf "MESH_SLICE_ROLE=%s\n", r
+					if (is_uint(slot)) printf "MESH_SLICE_SLOT=%s\n", slot
+					printf "MESH_SLICE_SLOTS=%s\n", slots
+					if (bm != "") printf "MESH_SLICE_BAND_MODE=%s\n", bm
+					if (is_uint(bmask)) printf "MESH_SLICE_BAND_MASK=%s\n", bmask
+					if (is_uint(bid)) printf "MESH_SLICE_BAND_ID=%s\n", bid
+					if (is_uint(fs)) printf "MESH_SLICE_FREQ_START=%s\n", fs
+					if (is_uint(fe)) printf "MESH_SLICE_FREQ_END=%s\n", fe
+					if (is_uint(lo) && (lo + 0) > 0) printf "MESH_SLICE_LO_MHZ=%s\n", lo
+					if (is_uint(flt)) printf "MESH_SLICE_FILTER_MHZ=%s\n", flt
+					if (is_uint(cs0)) printf "MESH_SLICE_CHAN_START=%s\n", cs0
+					if (is_uint(ce0)) printf "MESH_SLICE_CHAN_END=%s\n", ce0
+					if (is_uint(ov)) printf "MESH_SLICE_OVERLAP_MHZ=%s\n", ov
+					exit 0
+				}
+				obj = ""
+			}
+		} else if (ch == "]" && depth == 0) {
+			break
+		} else if (depth > 0) {
+			obj = obj ch
+		}
+	}
+	exit 1
+}
+' "$state_file"
