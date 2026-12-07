@@ -667,6 +667,108 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
         self.assertIn('✅'.encode('utf-8'), raw)
         self.assertNotIn(b'\r\n', raw)
 
+    def test_windows_and_macos_docker_forwarding_profile_packages_tx(self):
+        from unittest import mock
+
+        # 1. container_command forwards --profile, --packages, --exclude-packages, --with-tx, --jobs
+        cmd = build.container_command(
+            'docker', ['sdr', 'rootfs', 'images'], 6, False,
+            with_tx=True, profile='full', packages=['base,hub'], exclude_packages=['radar'],
+        )
+        at = cmd.index(build.image_tag())
+        self.assertEqual(
+            cmd[at + 1:],
+            [
+                'python3', '/src/build.py', '--inside',
+                '--jobs', '6', '--with-tx',
+                '--profile', 'full',
+                '--packages', 'base,hub',
+                '--exclude-packages', 'radar',
+                'sdr', 'rootfs', 'images',
+            ],
+        )
+
+        # 2. All 21 packages/profiles resolve cleanly in build.py and SERVICE_TARGETS covers 'ism'
+        self.assertIn('ism', build.SERVICE_TARGETS)
+        minimal_order = build.order(['all'], selected_service_targets=('hub', 'netd'))
+        self.assertNotIn('ism', minimal_order)
+        self.assertNotIn('sniffer', minimal_order)
+        self.assertIn('hub', minimal_order)
+        self.assertIn('netd', minimal_order)
+
+        # 3. ARTIFACTS covers every built unit artifact declared in services/manifest.json
+        pm = build._load_pkg_manager()
+        mf = pm.load_manifest()
+        exported = {
+            f'{d}/{n}' for d, names in build.ARTIFACTS if names is not None for n in names
+        }
+        for pkg in mf.packages.values():
+            for art in pkg.built_artifacts:
+                self.assertIn(art, exported, f'build.py ARTIFACTS missing {art} for package {pkg.id}')
+
+        # 4. On mocked Windows & macOS, build.main forwards profile/packages/with_tx to in_container
+        for host_os in ('Windows', 'Darwin'):
+            with mock.patch.object(build.platform, 'system', return_value=host_os), \
+                 mock.patch.object(build, 'in_container') as m_cont, \
+                 mock.patch.object(build, 'build') as m_local:
+                rc = build.main(['--profile', 'counter-uas', '--without-tx', '--jobs', '4', 'images'])
+            self.assertEqual(rc, 0)
+            m_local.assert_not_called()
+            m_cont.assert_called_once_with(
+                ['images'], 4, with_tx=False,
+                packages=None, exclude_packages=None, profile='counter-uas',
+            )
+
+            with mock.patch.object(build.platform, 'system', return_value=host_os), \
+                 mock.patch.object(build, 'in_container') as m_cont, \
+                 mock.patch.object(build, 'build') as m_local:
+                rc = build.main(['--packages', 'base,hub,ism', '--without-tx', 'all'])
+            self.assertEqual(rc, 0)
+            m_local.assert_not_called()
+            m_cont.assert_called_once_with(
+                ['all'], None, with_tx=False,
+                packages=['base,hub,ism'], exclude_packages=None, profile=None,
+            )
+
+    def test_non_linux_firmware_runs_locally_with_toolchain_and_falls_back_to_docker_without(self):
+        from unittest import mock
+
+        # Local clang/zig present on Windows -> runs firmware locally (using firmware/aes.py fallback)
+        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
+             mock.patch.object(build, '_has_local_firmware_toolchain', return_value=True), \
+             mock.patch.object(build, '_find_engine', return_value='docker'), \
+             mock.patch.object(build, 'in_container') as m_cont, \
+             mock.patch.object(build, 'build') as m_local:
+            rc = build.main(['firmware'])
+        self.assertEqual(rc, 0)
+        m_cont.assert_not_called()
+        m_local.assert_called_once()
+
+        # No local clang/zig on Windows, Docker available -> auto-routes firmware into Docker container
+        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
+             mock.patch.object(build, '_has_local_firmware_toolchain', return_value=False), \
+             mock.patch.object(build, '_find_engine', return_value='docker'), \
+             mock.patch.object(build, 'in_container') as m_cont, \
+             mock.patch.object(build, 'build') as m_local:
+            rc = build.main(['--with-tx', 'firmware'])
+        self.assertEqual(rc, 0)
+        m_local.assert_not_called()
+        m_cont.assert_called_once_with(
+            ['firmware'], None, with_tx=True,
+            packages=None, exclude_packages=None, profile=None,
+        )
+
+        # --native forces local execution even without toolchain
+        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
+             mock.patch.object(build, '_has_local_firmware_toolchain', return_value=False), \
+             mock.patch.object(build, '_find_engine', return_value='docker'), \
+             mock.patch.object(build, 'in_container') as m_cont, \
+             mock.patch.object(build, 'build') as m_local:
+            rc = build.main(['--native', 'firmware'])
+        self.assertEqual(rc, 0)
+        m_cont.assert_not_called()
+        m_local.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

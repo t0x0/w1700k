@@ -154,7 +154,7 @@ class Failed(RuntimeError):
     pass
 
 
-SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'hub', 'netd', 'mesh', 'tx')
+SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'hub', 'netd', 'mesh', 'tx')
 
 
 def _load_pkg_manager():
@@ -379,6 +379,19 @@ def _find_engine():
     return None
 
 
+def _has_local_firmware_toolchain():
+    """True when local clang+ld.lld+llvm-objcopy or zig/ziglang can compile the RISC-V firmware."""
+    fw_dir = str(ROOT / 'firmware')
+    if fw_dir not in sys.path:
+        sys.path.insert(0, fw_dir)
+    try:
+        import toolchain as fw_toolchain
+        fw_toolchain.find_tools(('clang', 'ld.lld', 'llvm-objcopy'))
+        return True
+    except BaseException:
+        return False
+
+
 def engine():
     """The container program: W1700K_CONTAINER_ENGINE, else docker, else podman."""
     found = _find_engine()
@@ -570,10 +583,13 @@ def main(argv=None):
                    packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
             return 0
         # Where each target given runs: in the container when asked to, or when this is not
-        # Linux and the target or something it needs builds on Linux only.
+        # Linux and the target or something it needs builds on Linux only (or `firmware` when
+        # no local RISC-V clang/zig toolchain is installed and a container engine is present).
         elsewhere = not args.native and (args.docker or platform.system() != 'Linux')
         contained = [t for t in targets if elsewhere and (
-            args.docker or set(order([t], with_tx=effective_with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
+            args.docker
+            or set(order([t], with_tx=effective_with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
+            or (t == 'firmware' and _find_engine() is not None and not _has_local_firmware_toolchain())
         )]
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:

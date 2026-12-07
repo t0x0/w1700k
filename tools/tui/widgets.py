@@ -780,19 +780,22 @@ class SafetyGateList(Static):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._gates: list[SafetyGateStatus] = []
+        self._header: str = 'Pre-Flash Safety Gates (enforced by sandbox_deploy.py):'
 
     def on_resize(self, _event: events.Resize) -> None:
         if self._gates:
             self._render_gates()
 
-    def update_gates(self, gates: list[SafetyGateStatus]) -> None:
+    def update_gates(self, gates: list[SafetyGateStatus], *, header: str | None = None) -> None:
         self._gates = list(gates)
+        if header is not None:
+            self._header = header
         self._render_gates()
 
     def _render_gates(self) -> None:
         avail_w = max(60, self.content_size.width or 74)
         out = Text()
-        hdr = _clip_col('Pre-Flash Safety Gates (enforced by sandbox_deploy.py):', avail_w).rstrip()
+        hdr = _clip_col(self._header, avail_w).rstrip()
         out.append(hdr, style='bold')
         for gate in self._gates:
             badge_str, badge_style = self._BADGE_MAP.get(gate.status, ('[INFO]', 'bold cyan'))
@@ -952,15 +955,13 @@ class HelpModal(ModalScreen[None]):
             '\n'
             'Guided Workflow\n'
             '  1. Packages      Pick a profile or toggle services (required core locked)\n'
-            '  2. Build         Cross-compile selected AArch64 unit binaries via zig cc\n'
-            '  3. OTA Deploy    Verify all 4 safety gates, Pack SquashFS, then Push OTA\n'
+            '  2. Build         Standard cross-platform build via build.py (Docker/Podman auto)\n'
+            '  3. OTA Deploy    Standard SSH OTA via init/flash.py --rootfs --ssh (or Dev Sandbox)\n'
             '  4. Serial Flash  First-time NAND install, recovery, or per-unit provision\n'
             '\n'
-            'Pre-Flash OTA Safety Gates (enforced by tools/sandbox_deploy.py)\n'
-            '  1. Ownership     -all-root SquashFS, 100% root/root (unsquashfs -ll)\n'
-            '  2. Provisioned   authorized_keys & network.conf match backups byte-for-byte\n'
-            '  3. Size Cap      <= 7.27 MiB (7,618,560 B) UBI cap; <= 5.25 MiB rollback-safe\n'
-            '  4. SHA-256       Remote SHA-256 verified before system-update stage'
+            'Pre-Flash OTA Safety Gates\n'
+            '  • Standard SSH OTA (init/flash.py): built image check, <= 7.27 MiB cap, atomic rollback\n'
+            '  • Dev Sandbox Repack (Linux): -all-root ownership, provisioned backups, cap & SHA-256'
         )
         with Vertical(id='help-dialog'):
             yield Static(Text('W1700K TUI — Keyboard & Workflow Help'), id='help-title')

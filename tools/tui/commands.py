@@ -36,6 +36,7 @@ _USB_SERIAL_TOKENS = (
 DEFAULT_OTA_HOST = '10.77.0.1'
 DEFAULT_HOST_IP = '192.168.1.10'
 DEFAULT_DEVICE_IP = '192.168.1.1'
+DEFAULT_FLASH_BUNDLE = 'platform/build/images/w1700k-update.tar'
 DEFAULT_SCRATCH = Path(
     os.environ.get('W1700K_SANDBOX_SCRATCH')
     or (Path(tempfile.gettempdir()) / 'w1700k-sandbox-scratch')
@@ -483,6 +484,132 @@ def inspect_ota_safety_gates(
     return gates
 
 
+def inspect_flash_ota_gates(
+    root: Path,
+    projected_bytes: int,
+    *,
+    action: str = 'rootfs',
+    bundle_path: str | None = None,
+    unit: str | None = None,
+    authorized_key: str | None = None,
+    no_rollback: bool = False,
+    hard_limit: int = ROOTFS_HARD_CAP,
+    rollback_threshold: int = ROLLBACK_SAFE_THRESHOLD,
+) -> list[SafetyGateStatus]:
+    """Read-only pre-flight inspection for Standard SSH OTA (init/flash.py --rootfs --ssh / --bundle)."""
+    root = Path(root)
+    gates: list[SafetyGateStatus] = []
+
+    if action == 'bundle':
+        rel_or_abs = (bundle_path or DEFAULT_FLASH_BUNDLE).strip() or DEFAULT_FLASH_BUNDLE
+        img_path = Path(rel_or_abs).expanduser()
+        if not img_path.is_absolute():
+            img_path = root / img_path
+        img_label = img_path.name
+    else:
+        img_path = root / 'platform/build/images/rootfs.squashfs'
+        img_label = 'platform/build/images/rootfs.squashfs'
+
+    img_size: int | None = None
+    if img_path.is_file():
+        raw = img_path.read_bytes()
+        img_size = len(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        gates.append(SafetyGateStatus(
+            id='image',
+            label='1. Built Image',
+            status='pass',
+            detail=f'{img_label} ready ({format_bytes(img_size)}, sha256 {digest[:16]}...)',
+        ))
+    else:
+        gates.append(SafetyGateStatus(
+            id='image',
+            label='1. Built Image',
+            status='pending',
+            detail=f'{img_label} not built yet — run Standard Build on Tab 2 first',
+        ))
+
+    effective = (
+        max(projected_bytes, img_size)
+        if (img_size is not None and action != 'bundle')
+        else projected_bytes
+    )
+    cap_str = format_bytes(hard_limit)
+    rb_str = format_bytes(rollback_threshold)
+    rb_mb = f'{rollback_threshold / 1_000_000:.2f} MB'
+    if effective > hard_limit:
+        gates.append(SafetyGateStatus(
+            id='size',
+            label=f'2. Size <= {cap_str}',
+            status='fail',
+            detail=f'{format_bytes(effective)} OVER cap by {format_bytes(effective - hard_limit)} (OTA blocked)',
+        ))
+    elif effective > rollback_threshold:
+        gates.append(SafetyGateStatus(
+            id='size',
+            label=f'2. Size <= {cap_str}',
+            status='warn',
+            detail=(
+                f'{format_bytes(effective)} fits cap, above {rb_str} ({rb_mb}) rollback margin '
+                f'(+{format_bytes(hard_limit - effective)} UBI)'
+            ),
+        ))
+    else:
+        detail = f'Projected {format_bytes(projected_bytes)} <= {cap_str} (rollback-safe)'
+        if img_size is not None and action != 'bundle':
+            detail = f'Built {format_bytes(img_size)} / Projected {format_bytes(projected_bytes)} (rollback-safe)'
+        gates.append(SafetyGateStatus(
+            id='size',
+            label=f'2. Size <= {cap_str}',
+            status='pass',
+            detail=detail,
+        ))
+
+    auth_str = (authorized_key or '').strip()
+    unit_str = (unit or '').strip()
+    if auth_str:
+        auth_p = Path(auth_str).expanduser()
+        if auth_p.is_file():
+            gates.append(SafetyGateStatus(
+                id='provisioning',
+                label='3. Provisioning',
+                status='pass',
+                detail=f'Authorized key ready ({auth_p.name})' + (f' · unit {unit_str}' if unit_str else ''),
+            ))
+        else:
+            gates.append(SafetyGateStatus(
+                id='provisioning',
+                label='3. Provisioning',
+                status='warn',
+                detail=f'Authorized key not found at {auth_str}',
+            ))
+    else:
+        unit_note = f'unit {unit_str}' if unit_str else 'auto-detect single known unit'
+        gates.append(SafetyGateStatus(
+            id='provisioning',
+            label='3. Provisioning',
+            status='pending',
+            detail=f'init/flash.py embeds per-unit SSH keys ({unit_note})',
+        ))
+
+    if no_rollback:
+        gates.append(SafetyGateStatus(
+            id='rollback',
+            label='4. Rollback',
+            status='warn',
+            detail='--no-rollback enabled (skips rootfs.old backup for W25N04LV 256 KiB NAND)',
+        ))
+    else:
+        gates.append(SafetyGateStatus(
+            id='rollback',
+            label='4. Rollback',
+            status='pass',
+            detail='Atomic stage, reboot, verify-storage & auto-confirm with rootfs.old rollback',
+        ))
+
+    return gates
+
+
 def build_command(
     mode: str,
     *,
@@ -522,9 +649,9 @@ def build_command(
         return CommandSpec(
             argv=tuple(argv),
             cwd=root,
-            label='Unit Cross-Build (sandbox_deploy.py)',
+            label='Dev Sandbox Cross-Build (sandbox_deploy.py)',
             dangerous=False,
-            summary='Cross-compile selected AArch64 unit binaries via zig cc',
+            summary='Dev sandbox: cross-compile AArch64 unit binaries via Linux/zig',
         )
 
     if mode == 'host':
@@ -545,9 +672,9 @@ def build_command(
         return CommandSpec(
             argv=tuple(argv),
             cwd=root,
-            label='Host Tools & Service Decoders Build',
+            label='Host Tools & Decoders (build.py)',
             dangerous=False,
-            summary='Compile host IQ tools and selected host-side protocol decoders',
+            summary='Compile host IQ tools and selected host-side protocol decoders via build.py',
         )
 
     if mode == 'full':
@@ -577,12 +704,64 @@ def build_command(
         return CommandSpec(
             argv=tuple(argv),
             cwd=root,
-            label='Full Buildroot / Kernel / Rootfs Build',
+            label='Standard Build (build.py)',
             dangerous=False,
-            summary='Run build.py for full firmware, kernel, rootfs, and image targets',
+            summary='Run build.py for firmware, kernel, rootfs, services, and images (Docker/Podman auto on non-Linux)',
         )
 
     raise ValueError(f'Unknown build mode: {mode!r}')
+
+
+def ota_flash_command(
+    action: str = 'rootfs',  # 'rootfs' | 'bundle' | 'joint'
+    *,
+    device_ip: str = DEFAULT_OTA_HOST,
+    unit: str | None = None,
+    authorized_key: str | None = None,
+    no_rollback: bool = False,
+    bundle_path: str | None = None,
+    root: Path = ROOT,
+) -> CommandSpec:
+    """Build a safe argv list for cross-platform SSH OTA updates via init/flash.py."""
+    host = validate_host(device_ip, 'Target host')
+    clean_unit = validate_unit_serial(unit or '')
+    clean_auth = validate_optional_path(authorized_key or '', 'Authorized key path')
+
+    argv: list[str] = ['uv', 'run', 'init/flash.py']
+    if action == 'rootfs':
+        argv += ['--rootfs', '--ssh']
+        label = f'Standard SSH OTA Rootfs ({host})'
+        summary = f'Provision and flash platform/build/images/rootfs.squashfs to {host} via init/flash.py --rootfs --ssh'
+    elif action == 'joint':
+        argv.append('--ssh')
+        label = f'Standard SSH OTA Loader+Rootfs ({host})'
+        summary = f'Flash loader + rootfs to {host} in one reboot via init/flash.py --ssh'
+    elif action == 'bundle':
+        clean_bundle = validate_optional_path(bundle_path or '', 'Bundle path')
+        if not clean_bundle:
+            raise ValueError('Bundle file path (--bundle) is required for bundle OTA')
+        argv += ['--bundle', clean_bundle]
+        label = f'Standard SSH OTA Bundle ({host})'
+        summary = f'Flash update archive {clean_bundle} to {host} via init/flash.py --bundle'
+    else:
+        raise ValueError(f'Unsupported SSH OTA action: {action!r}')
+
+    argv += ['--device-ip', host]
+    if clean_unit:
+        argv += ['--unit', clean_unit]
+    if clean_auth:
+        argv += ['--authorized-key', clean_auth]
+    if no_rollback:
+        argv.append('--no-rollback')
+        summary += ' (without rootfs.old rollback copy)'
+
+    return CommandSpec(
+        argv=tuple(argv),
+        cwd=root,
+        label=label,
+        dangerous=True,
+        summary=summary,
+    )
 
 
 def ota_command(

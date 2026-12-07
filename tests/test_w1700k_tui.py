@@ -30,9 +30,11 @@ from tools.tui.commands import (  # noqa: E402
     default_serial_placeholder,
     default_stock_transport,
     discover_serial_ports,
+    inspect_flash_ota_gates,
     inspect_ota_safety_gates,
     normalize_serial_port_name,
     ota_command,
+    ota_flash_command,
     ota_verify_command,
     serial_command,
     serial_port_sort_key,
@@ -472,7 +474,7 @@ class TuiCoreLogicTest(unittest.TestCase):
             ('uv', 'run', 'build.py', '--jobs', '8', '--with-tx', '--docker', 'clean', 'host', 'hub', 'spectrum', 'tx'),
         )
 
-        # Full build with custom packages
+        # Full build with custom packages (auto container mode lets build.py pick native Linux vs Docker/Podman)
         c_full = build_command(
             'full',
             selected_packages=['base', 'hub', 'sdr'],
@@ -484,6 +486,48 @@ class TuiCoreLogicTest(unittest.TestCase):
         self.assertEqual(
             c_full.argv,
             ('uv', 'run', 'build.py', '--without-tx', '--packages', 'base,hub,sdr', 'sdr', 'rootfs', 'images'),
+        )
+        self.assertNotIn('--native', c_full.argv)
+        self.assertNotIn('--docker', c_full.argv)
+
+        # User-facing Standard SSH OTA via init/flash.py (rootfs, bundle, joint)
+        c_flash_ota = ota_flash_command(
+            'rootfs',
+            device_ip='10.77.0.1',
+            unit='SN0042',
+            authorized_key='/tmp/id_ed25519.pub',
+            no_rollback=True,
+        )
+        self.assertEqual(
+            c_flash_ota.argv,
+            (
+                'uv', 'run', 'init/flash.py', '--rootfs', '--ssh',
+                '--device-ip', '10.77.0.1',
+                '--unit', 'SN0042',
+                '--authorized-key', '/tmp/id_ed25519.pub',
+                '--no-rollback',
+            ),
+        )
+        self.assertTrue(c_flash_ota.dangerous)
+
+        c_bundle_ota = ota_flash_command(
+            'bundle',
+            device_ip='10.77.0.1',
+            bundle_path='platform/build/images/w1700k-update.tar',
+        )
+        self.assertEqual(
+            c_bundle_ota.argv,
+            (
+                'uv', 'run', 'init/flash.py',
+                '--bundle', 'platform/build/images/w1700k-update.tar',
+                '--device-ip', '10.77.0.1',
+            ),
+        )
+
+        c_joint_ota = ota_flash_command('joint', device_ip='10.77.0.1')
+        self.assertEqual(
+            c_joint_ota.argv,
+            ('uv', 'run', 'init/flash.py', '--ssh', '--device-ip', '10.77.0.1'),
         )
 
         # OTA pack & push strictly delegate to tools/sandbox_deploy.py
@@ -584,6 +628,10 @@ class TuiCoreLogicTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ota_command('push', key_path=bad_path)
             with self.assertRaises(ValueError):
+                ota_flash_command('rootfs', authorized_key=bad_path)
+            with self.assertRaises(ValueError):
+                ota_flash_command('bundle', bundle_path=bad_path)
+            with self.assertRaises(ValueError):
                 serial_command('flash', flash_action='bundle', bundle_path=bad_path)
 
         # Static AST audit: ensure ZERO shell=True or os.system calls across all TUI code
@@ -625,6 +673,29 @@ class TuiCoreLogicTest(unittest.TestCase):
         gates_bad = {g.id: g for g in inspect_ota_safety_gates(tmp, ROOTFS_HARD_CAP + 50)}
         self.assertEqual(gates_bad['provisioned'].status, 'fail')
         self.assertEqual(gates_bad['size'].status, 'fail')
+
+        # Standard SSH OTA (init/flash.py) pre-flight gates
+        fake_root = Path(tempfile.mkdtemp(prefix='w1700k-flash-gates-'))
+        self.addCleanup(shutil.rmtree, fake_root, True)
+        f_pending = {g.id: g for g in inspect_flash_ota_gates(fake_root, 4_500_000)}
+        self.assertEqual(f_pending['image'].status, 'pending')
+        self.assertEqual(f_pending['size'].status, 'pass')
+        self.assertEqual(f_pending['rollback'].status, 'pass')
+
+        img_dir = fake_root / 'platform/build/images'
+        img_dir.mkdir(parents=True)
+        (img_dir / 'rootfs.squashfs').write_bytes(b'hsqsBUILT')
+        auth_pub = fake_root / 'id_ed25519.pub'
+        auth_pub.write_text('ssh-ed25519 AAAA test@example\n', encoding='utf-8')
+        f_ready = {
+            g.id: g for g in inspect_flash_ota_gates(
+                fake_root, 4_500_000, authorized_key=str(auth_pub), no_rollback=True,
+            )
+        }
+        self.assertEqual(f_ready['image'].status, 'pass')
+        self.assertIn(hashlib.sha256(b'hsqsBUILT').hexdigest()[:16], f_ready['image'].detail)
+        self.assertEqual(f_ready['provisioning'].status, 'pass')
+        self.assertEqual(f_ready['rollback'].status, 'warn')
 
     def test_live_repo_pkg_manager_integration(self):
         cat = CatalogAdapter(root=ROOT)
@@ -686,8 +757,19 @@ class TuiCoreLogicTest(unittest.TestCase):
         self.assertIn(str(ROOT / 'tools/w1700k_tui.py'), called_argv)
         self.assertIn('--tab', called_argv)
         self.assertIn('ota', called_argv)
+        self.assertIn('--ota-method', called_argv)
+        self.assertIn('sandbox', called_argv)
         self.assertIn('10.77.0.99', called_argv)
         self.assertIn('--with-tx', called_argv)
+
+        # w1700k_tui.py parser defaults to user-facing full build + flash SSH OTA, keeps --mode/--build-mode unit
+        tui_mod = _load_script('tui_cli_test', 'tools/w1700k_tui.py')
+        parsed_def = tui_mod.build_parser().parse_args([])
+        self.assertEqual(parsed_def.mode, 'full')
+        self.assertEqual(parsed_def.ota_method, 'flash')
+        parsed_dev = tui_mod.build_parser().parse_args(['--build-mode', 'unit', '--ota-method', 'sandbox'])
+        self.assertEqual(parsed_dev.mode, 'unit')
+        self.assertEqual(parsed_dev.ota_method, 'sandbox')
 
     def test_cross_platform_clipboard_backends_copy_and_paste(self):
         """Verify cross-platform clipboard detection, OSC 52 + OS copy, paste, and single-line sanitization (zero shell=True)."""
@@ -905,8 +987,9 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
         app = W1700KTuiApp(root=ROOT, catalog=cat, runner_override=fake_runner, serial_ports_override=[])
         async with app.run_test(size=(140, 45)) as pilot:
             self.assertTrue(app.selection_result.conflicts)
+            self.assertTrue(app.query_one('#btn-ota-flash', Button).disabled)
             self.assertTrue(app.query_one('#btn-ota-pack', Button).disabled)
-            await app._trigger_ota('pack')
+            await app._trigger_ota('flash')
             await pilot.pause()
             self.assertEqual(executed, [])
             self.assertTrue(app.query_one('#ota-banner', StatusBanner).has_class('status-fail'))
@@ -945,30 +1028,34 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(140, 45)) as pilot:
             bar = app.query_one('#pkg-budget-bar', BudgetBar)
             self.assertTrue(bar.has_class('budget-ok'))
+            self.assertFalse(app.query_one('#btn-ota-flash', Button).disabled)
             self.assertFalse(app.query_one('#btn-ota-pack', Button).disabled)
             self.assertFalse(app.query_one('#btn-ota-push', Button).disabled)
             self.assertFalse(app.query_one('#btn-ota-all', Button).disabled)
 
-            # Toggle 'medium' -> 5,900,000 B (amber rollback_warn, Pack/OTA still enabled)
+            # Toggle 'medium' -> 5,900,000 B (amber rollback_warn, Flash/Pack/OTA still enabled)
             app.toggle_package('medium')
             await pilot.pause()
             self.assertEqual(app.budget_report.status, 'rollback_warn')
             self.assertTrue(bar.has_class('budget-warn'))
+            self.assertFalse(app.query_one('#btn-ota-flash', Button).disabled)
             self.assertFalse(app.query_one('#btn-ota-pack', Button).disabled)
 
-            # Toggle 'giant' -> 9,600,000 B (red exceeds_cap, Pack/OTA MUST be disabled!)
+            # Toggle 'giant' -> 9,600,000 B (red exceeds_cap, Flash/Pack/OTA MUST be disabled!)
             app.toggle_package('giant')
             await pilot.pause()
             self.assertTrue(app.budget_report.exceeds_cap)
             self.assertTrue(bar.has_class('budget-fail'))
+            self.assertTrue(app.query_one('#btn-ota-flash', Button).disabled)
             self.assertTrue(app.query_one('#btn-ota-pack', Button).disabled)
             self.assertTrue(app.query_one('#btn-ota-push', Button).disabled)
             self.assertTrue(app.query_one('#btn-ota-all', Button).disabled)
 
-            # Deselecting 'giant' restores under-cap state and re-enables Pack/OTA
+            # Deselecting 'giant' restores under-cap state and re-enables Flash/Pack/OTA
             app.toggle_package('giant')
             await pilot.pause()
             self.assertFalse(app.budget_report.exceeds_cap)
+            self.assertFalse(app.query_one('#btn-ota-flash', Button).disabled)
             self.assertFalse(app.query_one('#btn-ota-pack', Button).disabled)
             self.assertFalse(app.query_one('#btn-ota-push', Button).disabled)
 
@@ -987,43 +1074,70 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             serial_ports_override=[('/dev/ttyUSB0', 'FT232R USB UART', True)],
         )
         async with app.run_test(size=(140, 45)) as pilot:
-            # 1. Build tab: Unit build via sandbox_deploy.py
+            # 1. Build tab: DEFAULT mode is 'full' calling uv run build.py (NOT sandbox_deploy.py!)
             await pilot.press('2')
             await pilot.pause()
+            self.assertEqual(app.query_one('#build-mode-select', Select).value, 'full')
             await app._trigger_build()
             await app.workers.wait_for_complete()
             self.assertEqual(len(executed), 1)
-            self.assertEqual(executed[0].argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
-            self.assertIn('build', executed[0].argv)
+            self.assertEqual(executed[0].argv[:3], ('uv', 'run', 'build.py'))
+            self.assertNotIn('tools/sandbox_deploy.py', executed[0].argv)
+            self.assertIn('--profile', executed[0].argv)
+            self.assertIn('all', executed[0].argv)
             self.assertTrue(app.query_one('#build-banner', StatusBanner).has_class('status-ok'))
 
-            # 2. OTA tab: Push MUST open ConfirmCommandModal first!
+            # Explicit Dev Sandbox ('unit') mode still calls tools/sandbox_deploy.py build
+            app.query_one('#build-mode-select', Select).value = 'unit'
+            await pilot.pause()
+            await app._trigger_build()
+            await app.workers.wait_for_complete()
+            self.assertEqual(len(executed), 2)
+            self.assertEqual(executed[1].argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
+            self.assertIn('build', executed[1].argv)
+
+            # 2. OTA tab: DEFAULT method is 'flash' (init/flash.py --rootfs --ssh), NOT sandbox_deploy.py!
             await pilot.press('3')
             await pilot.pause()
+            self.assertEqual(app.query_one('#ota-method-select', Select).value, 'flash')
             app.query_one('#ota-dry-run', Checkbox).value = False
-            await app._trigger_ota('push')
+            await app._trigger_ota('flash')
             await pilot.pause()
             self.assertIsInstance(app.screen, ConfirmCommandModal)
-            self.assertEqual(len(executed), 1)  # NOT executed before confirmation
+            self.assertEqual(len(executed), 2)  # NOT executed before confirmation
 
             # Cancel modal -> still not executed
             await pilot.click('#btn-modal-cancel')
             await pilot.pause()
             self.assertNotIsInstance(app.screen, ConfirmCommandModal)
-            self.assertEqual(len(executed), 1)
+            self.assertEqual(len(executed), 2)
             self.assertTrue(app.query_one('#ota-banner', StatusBanner).has_class('status-warn'))
 
-            # Re-open Push modal and Confirm -> executes sandbox_deploy.py push
+            # Re-open Flash OTA modal and Confirm -> executes init/flash.py --rootfs --ssh
+            await app._trigger_ota('flash')
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ConfirmCommandModal)
+            await pilot.click('#btn-modal-confirm')
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            self.assertEqual(len(executed), 3)
+            self.assertEqual(executed[2].argv[:5], ('uv', 'run', 'init/flash.py', '--rootfs', '--ssh'))
+            self.assertIn('--device-ip', executed[2].argv)
+            self.assertNotIn('tools/sandbox_deploy.py', executed[2].argv)
+
+            # Switching OTA method to 'sandbox' still invokes sandbox_deploy.py push with modal guard
+            app.query_one('#ota-method-select', Select).value = 'sandbox'
+            await pilot.pause()
             await app._trigger_ota('push')
             await pilot.pause()
             self.assertIsInstance(app.screen, ConfirmCommandModal)
             await pilot.click('#btn-modal-confirm')
             await pilot.pause()
             await app.workers.wait_for_complete()
-            self.assertEqual(len(executed), 2)
-            self.assertEqual(executed[1].argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
-            self.assertIn('push', executed[1].argv)
-            self.assertIn('--no-reboot', executed[1].argv)
+            self.assertEqual(len(executed), 4)
+            self.assertEqual(executed[3].argv[:3], ('uv', 'run', 'tools/sandbox_deploy.py'))
+            self.assertIn('push', executed[3].argv)
+            self.assertIn('--no-reboot', executed[3].argv)
 
             # 3. Serial tab: Dry-run runs without modal and does NOT invoke runner_override
             await pilot.press('4')
@@ -1034,7 +1148,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one('#serial-dry-run', Checkbox).value)
             await app._trigger_serial()
             await app.workers.wait_for_complete()
-            self.assertEqual(len(executed), 2)  # dry-run did not call fake_runner
+            self.assertEqual(len(executed), 4)  # dry-run did not call fake_runner
             self.assertTrue(app.query_one('#serial-banner', StatusBanner).has_class('status-warn'))
 
             # Turn off Dry-run -> MUST show ConfirmCommandModal before running init/flash.py
@@ -1045,10 +1159,10 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.click('#btn-modal-confirm')
             await pilot.pause()
             await app.workers.wait_for_complete()
-            self.assertEqual(len(executed), 3)
-            self.assertEqual(executed[2].argv[:3], ('uv', 'run', 'init/flash.py'))
-            self.assertIn('/dev/ttyUSB0', executed[2].argv)
-            self.assertIn('--system', executed[2].argv)
+            self.assertEqual(len(executed), 5)
+            self.assertEqual(executed[4].argv[:3], ('uv', 'run', 'init/flash.py'))
+            self.assertIn('/dev/ttyUSB0', executed[4].argv)
+            self.assertIn('--system', executed[4].argv)
 
     async def test_build_and_serial_mode_previews_and_error_banner(self):
         async def failing_runner(spec: CommandSpec, on_line):
@@ -1476,7 +1590,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                     await pilot.press('3')
                     await pilot.pause()
                     app.query_one('#ota-dry-run', Checkbox).value = True
-                    await app._trigger_ota('pack')
+                    await app._trigger_ota('flash')
                     await app.workers.wait_for_complete()
                     await pilot.pause()
                     self.assertLess(app.query_one('#ota-banner', StatusBanner).region.y, 23)
@@ -1524,19 +1638,20 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('(req)', base_row)
 
     async def test_p0_4_progressive_disclosure_build_and_serial_modes(self):
-        """Regression for TUI-UX-01 P0-4: dead controls hidden per mode; friendly amber hint on missing required serial fields."""
+        """Regression for TUI-UX-01 P0-4: dead controls hidden per mode; friendly amber hint on missing required fields & Windows sandbox hint."""
         app = W1700KTuiApp(root=ROOT, serial_ports_override=[])
         async with app.run_test(size=(100, 30)) as pilot:
-            # Build tab: default unit mode hides target, container, jobs, clean
+            # Build tab: default 'full' mode shows target, container, jobs, clean with build.py note
             await pilot.press('2')
             await pilot.pause()
-            self.assertFalse(app.query_one('#build-target-select', Select).display)
-            self.assertFalse(app.query_one('#build-container-select', Select).display)
-            self.assertFalse(app.query_one('#build-jobs', Input).display)
-            self.assertFalse(app.query_one('#build-clean', Checkbox).display)
-            self.assertIn('zig cc', app.query_one('#build-mode-note', Static).render_line(0).text)
+            self.assertEqual(app.query_one('#build-mode-select', Select).value, 'full')
+            self.assertTrue(app.query_one('#build-target-select', Select).display)
+            self.assertTrue(app.query_one('#build-container-select', Select).display)
+            self.assertTrue(app.query_one('#build-jobs', Input).display)
+            self.assertTrue(app.query_one('#build-clean', Checkbox).display)
+            self.assertIn('build.py', app.query_one('#build-mode-note', Static).render_line(0).text)
 
-            # Host mode reveals container/jobs/clean, keeps full target hidden
+            # Host mode reveals container/jobs/clean, hides full target
             app.query_one('#build-mode-select', Select).value = 'host'
             await pilot.pause()
             self.assertFalse(app.query_one('#build-target-select', Select).display)
@@ -1544,10 +1659,60 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one('#build-jobs', Input).display)
             self.assertTrue(app.query_one('#build-clean', Checkbox).display)
 
-            # Full mode reveals all build controls
-            app.query_one('#build-mode-select', Select).value = 'full'
+            # Dev Sandbox ('unit') mode hides target, container, jobs, clean
+            app.query_one('#build-mode-select', Select).value = 'unit'
             await pilot.pause()
-            self.assertTrue(app.query_one('#build-target-select', Select).display)
+            self.assertFalse(app.query_one('#build-target-select', Select).display)
+            self.assertFalse(app.query_one('#build-container-select', Select).display)
+            self.assertFalse(app.query_one('#build-jobs', Input).display)
+            self.assertFalse(app.query_one('#build-clean', Checkbox).display)
+            self.assertIn('sandbox_deploy.py', app.query_one('#build-mode-note', Static).render_line(0).text)
+
+            # OTA tab: default 'flash' mode hides sandbox-only Scratch/Key/Pack controls
+            await pilot.press('3')
+            await pilot.pause()
+            self.assertEqual(app.query_one('#ota-method-select', Select).value, 'flash')
+            self.assertTrue(app.query_one('#ota-flash-action-select', Select).display)
+            self.assertTrue(app.query_one('#ota-unit', Input).display)
+            self.assertTrue(app.query_one('#ota-auth-key', Input).display)
+            self.assertTrue(app.query_one('#ota-no-rollback', Checkbox).display)
+            self.assertTrue(app.query_one('#btn-ota-flash', Button).display)
+            self.assertFalse(app.query_one('#ota-scratch', Input).display)
+            self.assertFalse(app.query_one('#ota-key', Input).display)
+            self.assertFalse(app.query_one('#ota-prune', Checkbox).display)
+            self.assertFalse(app.query_one('#ota-no-reboot', Checkbox).display)
+            self.assertFalse(app.query_one('#ota-with-tx', Checkbox).display)
+            self.assertFalse(app.query_one('#btn-ota-pack', Button).display)
+            self.assertFalse(app.query_one('#ota-bundle', Input).display)
+
+            # Switching Flash OTA action to 'bundle' shows #ota-bundle and validates non-empty
+            app.query_one('#ota-flash-action-select', Select).value = 'bundle'
+            await pilot.pause()
+            self.assertTrue(app.query_one('#ota-bundle', Input).display)
+            app.query_one('#ota-bundle', Input).value = ''
+            await pilot.pause()
+            self.assertTrue(app.query_one('#ota-bundle', Input).has_class('field-required-missing'))
+            self.assertIn('Enter Bundle path', app.query_one('#ota-cmd-preview', Static).render_line(0).text)
+
+            # Switching OTA method to 'sandbox' reveals sandbox controls and hides flash controls
+            app.query_one('#ota-method-select', Select).value = 'sandbox'
+            await pilot.pause()
+            self.assertFalse(app.query_one('#ota-flash-action-select', Select).display)
+            self.assertFalse(app.query_one('#btn-ota-flash', Button).display)
+            self.assertTrue(app.query_one('#ota-scratch', Input).display)
+            self.assertTrue(app.query_one('#ota-key', Input).display)
+            self.assertTrue(app.query_one('#ota-prune', Checkbox).display)
+            self.assertTrue(app.query_one('#btn-ota-pack', Button).display)
+
+            # On mocked Windows, switching to Dev Sandbox Repack displays non-fatal mksquashfs hint
+            with mock.patch.object(sys, 'platform', 'win32'):
+                app._update_ota_disclosure()
+                await pilot.pause()
+                plat_hint = app.query_one('#ota-platform-hint', Static)
+                self.assertTrue(plat_hint.display)
+                hint_txt = ' '.join(plat_hint.render_line(i).text for i in range(max(1, plat_hint.size.height)))
+                self.assertIn('mksquashfs', hint_txt)
+                self.assertIn('init/flash.py', hint_txt)
 
             # Serial tab: provision hides flash/network/install controls & highlights required #serial-unit
             await pilot.press('4')
@@ -1610,9 +1775,14 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one('#build-with-tx', Checkbox).value)
             self.assertEqual(app.budget_report.projected_bytes, base_projected)
 
-            # Switching to minimal profile auto-enables #ota-prune; turning it off displays #ota-prune-warn on Tab 3
+            # Switching to minimal profile auto-enables #ota-prune; in sandbox mode turning it off displays #ota-prune-warn
             app.apply_profile('minimal')
             await pilot.press('3')
+            await pilot.pause()
+            # In default flash mode, sandbox prune warning stays hidden
+            self.assertFalse(app.query_one('#ota-prune-warn', Static).display)
+
+            app.query_one('#ota-method-select', Select).value = 'sandbox'
             await pilot.pause()
             self.assertTrue(app.query_one('#ota-prune', Checkbox).value)
             self.assertFalse(app.query_one('#ota-prune-warn', Static).display)
@@ -1781,23 +1951,29 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.query_one('#main-tabs', TabbedContent).active, 'tab-ota')
 
-            # P1-4: Missing SSH key & missing scratch bootstrap hints displayed inline
+            # P1-4 & P1-5: Default Flash OTA preview & preflight hint, plus sandbox preflight & Push/Verify previews
+            prev_w = app.query_one('#ota-cmd-preview', Static)
+            flash_prev = ' '.join(prev_w.render_line(i).text for i in range(max(1, prev_w.size.height)))
+            self.assertIn('Flash OTA preview:', flash_prev)
+            self.assertIn('init/flash.py', flash_prev)
+            app.query_one('#btn-ota-verify', Button).focus()
+            await pilot.pause()
+            verify_prev = ' '.join(prev_w.render_line(i).text for i in range(max(1, prev_w.size.height)))
+            self.assertIn('--ota-verify', verify_prev)
+
+            # Switch to Dev Sandbox Repack -> missing SSH key & missing scratch bootstrap hints + Push preview
+            app.query_one('#ota-method-select', Select).value = 'sandbox'
+            await pilot.pause()
             ota_hint_w = app.query_one('#ota-preflight-hint', Static)
             ota_hint = ' '.join(ota_hint_w.render_line(i).text for i in range(max(1, ota_hint_w.size.height)))
             self.assertIn('SSH key missing', ota_hint)
             self.assertIn('bootstrap', ota_hint)
 
-            # P1-5: Context-aware single OTA preview updates when focusing Push / Verify buttons
-            prev_w = app.query_one('#ota-cmd-preview', Static)
             app.query_one('#btn-ota-push', Button).focus()
             await pilot.pause()
             push_prev = ' '.join(prev_w.render_line(i).text for i in range(max(1, prev_w.size.height)))
             self.assertIn('Push preview:', push_prev)
             self.assertIn('push', push_prev)
-            app.query_one('#btn-ota-verify', Button).focus()
-            await pilot.pause()
-            verify_prev = ' '.join(prev_w.render_line(i).text for i in range(max(1, prev_w.size.height)))
-            self.assertIn('--ota-verify', verify_prev)
 
             # P1-4: Zero USB UARTs hint on Tab 4
             await pilot.press('4')
@@ -1830,16 +2006,25 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                     _assert_onscreen(app.query_one(bid, Button), *size, f'{size} build {bid}')
                 self.assertEqual(app.query_one('#build-banner', StatusBanner).region.height, 1)
 
-                # OTA: focused #btn-ota-pack + all 7 OTA action buttons visibly on-screen & 1-row StatusBanner
+                # OTA: focused #btn-ota-flash + all visible Flash OTA buttons on-screen, and sandbox buttons on-screen
                 await pilot.press('3')
                 await pilot.pause()
-                pack_btn = app.query_one('#btn-ota-pack', Button)
-                self.assertIs(app.focused, pack_btn)
+                flash_btn = app.query_one('#btn-ota-flash', Button)
+                self.assertIs(app.focused, flash_btn)
+                for bid in (
+                    '#btn-ota-flash', '#btn-ota-cancel',
+                    '#btn-ota-verify', '#btn-ota-confirm', '#btn-ota-refresh',
+                ):
+                    _assert_onscreen(app.query_one(bid, Button), *size, f'{size} ota/flash {bid}')
+                self.assertEqual(app.query_one('#ota-banner', StatusBanner).region.height, 1)
+
+                app.query_one('#ota-method-select', Select).value = 'sandbox'
+                await pilot.pause()
                 for bid in (
                     '#btn-ota-pack', '#btn-ota-push', '#btn-ota-all', '#btn-ota-cancel',
                     '#btn-ota-verify', '#btn-ota-confirm', '#btn-ota-refresh',
                 ):
-                    _assert_onscreen(app.query_one(bid, Button), *size, f'{size} ota {bid}')
+                    _assert_onscreen(app.query_one(bid, Button), *size, f'{size} ota/sandbox {bid}')
                 self.assertEqual(app.query_one('#ota-banner', StatusBanner).region.height, 1)
 
                 # Serial (flash & install): pinned action buttons & 1-row StatusBanner
@@ -1877,8 +2062,8 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=size) as pilot:
                 await pilot.pause()
                 for key, tab_id, modes in (
-                    ('2', 'tab-build', ('unit', 'host', 'full')),
-                    ('3', 'tab-ota', ('default',)),
+                    ('2', 'tab-build', ('full', 'host', 'unit')),
+                    ('3', 'tab-ota', ('flash', 'sandbox')),
                     ('4', 'tab-serial', ('flash:system', 'flash:rootfs', 'flash:bundle', 'install', 'provision')),
                 ):
                     await pilot.press(key)
@@ -1889,6 +2074,8 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                     for mode in modes:
                         if tab_id == 'tab-build':
                             app.query_one('#build-mode-select', Select).value = mode
+                        elif tab_id == 'tab-ota':
+                            app.query_one('#ota-method-select', Select).value = mode
                         elif tab_id == 'tab-serial':
                             if mode.startswith('flash:'):
                                 app.query_one('#serial-tool-select', Select).value = 'flash'
@@ -1978,8 +2165,20 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertFalse(cb_build.value)
 
-            # Tab 3: OTA (#ota-no-reboot click on label & Space)
+            # Tab 3: OTA (#ota-no-rollback in default flash mode, plus #ota-no-reboot in sandbox mode)
             await pilot.press('3')
+            await pilot.pause()
+            cb_rb = app.query_one('#ota-no-rollback', FlagCheckbox)
+            self.assertFalse(cb_rb.value)
+            await pilot.click('#ota-no-rollback', offset=(12, 0))
+            await pilot.pause()
+            self.assertTrue(cb_rb.value)
+            cb_rb.focus()
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertFalse(cb_rb.value)
+
+            app.query_one('#ota-method-select', Select).value = 'sandbox'
             await pilot.pause()
             cb_ota = app.query_one('#ota-no-reboot', FlagCheckbox)
             self.assertTrue(cb_ota.value)
@@ -2006,7 +2205,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
 
         # 3. Contrast verification across textual-dark, textual-light, ansi-dark, ansi-light
         for theme in ('textual-dark', 'textual-light', 'ansi-dark', 'ansi-light'):
-            app = W1700KTuiApp(root=ROOT, initial_tab='ota', serial_ports_override=[])
+            app = W1700KTuiApp(root=ROOT, initial_tab='ota', initial_ota_method='sandbox', serial_ports_override=[])
             app.theme = theme
             if theme.startswith('ansi'):
                 app.ansi_color = True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import time
 from typing import Iterable
 
@@ -32,6 +33,7 @@ from .catalog import BudgetReport, CatalogAdapter, PackageInfo, ROOT, SelectionR
 from .commands import (
     CommandSpec,
     DEFAULT_DEVICE_IP,
+    DEFAULT_FLASH_BUNDLE,
     DEFAULT_HOST_IP,
     DEFAULT_OTA_HOST,
     DEFAULT_SCRATCH,
@@ -40,9 +42,11 @@ from .commands import (
     default_ssh_key_path,
     default_stock_transport,
     discover_serial_ports,
+    inspect_flash_ota_gates,
     inspect_ota_safety_gates,
     normalize_serial_port_name,
     ota_command,
+    ota_flash_command,
     ota_verify_command,
     serial_command,
     validate_optional_int,
@@ -77,12 +81,15 @@ BUILD_TARGET_OPTIONS = (
     ('firmware — MT7996 firmware', 'firmware'),
     ('linux — Kernel & Device Tree', 'linux'),
     ('loader — U-Boot bootloader', 'loader'),
+    ('sdr — Kernel module & unit daemons', 'sdr'),
+    ('host — Host IQ tools only', 'host'),
     ('check — Full test suite', 'check'),
     ('clean — Clean build outputs', 'clean'),
     ('distclean — Clean all + downloads', 'distclean'),
 )
 
 OTA_BUTTON_ACTION_MAP = {
+    'btn-ota-flash': 'flash',
     'btn-ota-pack': 'pack',
     'btn-ota-push': 'push',
     'btn-ota-all': 'all',
@@ -349,7 +356,8 @@ class W1700KTuiApp(App[None]):
         initial_profile: str | None = None,
         initial_packages: Iterable[str] | None = None,
         initial_with_tx: bool = False,
-        initial_build_mode: str = 'unit',
+        initial_build_mode: str = 'full',
+        initial_ota_method: str = 'flash',
         initial_ota_host: str = DEFAULT_OTA_HOST,
         initial_scratch: Path | None = None,
         initial_ssh_key: Path | None = None,
@@ -362,7 +370,8 @@ class W1700KTuiApp(App[None]):
         self.root = Path(root)
         self.catalog = catalog if catalog is not None else CatalogAdapter(root=self.root)
         self.initial_tab = TAB_IDS.get(initial_tab, initial_tab if initial_tab.startswith('tab-') else 'tab-packages')
-        self.initial_build_mode = initial_build_mode if initial_build_mode in ('unit', 'host', 'full') else 'unit'
+        self.initial_build_mode = initial_build_mode if initial_build_mode in ('full', 'host', 'unit') else 'full'
+        self.initial_ota_method = initial_ota_method if initial_ota_method in ('flash', 'sandbox') else 'flash'
         self.initial_ota_host = initial_ota_host or DEFAULT_OTA_HOST
         self.initial_scratch = Path(initial_scratch) if initial_scratch is not None else DEFAULT_SCRATCH
         self.initial_ssh_key = Path(initial_ssh_key) if initial_ssh_key is not None else default_ssh_key_path(self.root)
@@ -396,7 +405,7 @@ class W1700KTuiApp(App[None]):
         self._pkg_row_width: int = 120
         self._visible_pkg_ids: list[str] = []
         self._prune_user_overridden: bool = False
-        self._ota_preview_action: str = 'pack'
+        self._ota_preview_action: str = 'flash' if self.initial_ota_method == 'flash' else 'pack'
         self._channel_timers: dict[str, Timer] = {}
 
     @property
@@ -463,9 +472,9 @@ class W1700KTuiApp(App[None]):
                             yield Label('Mode:', classes='field-label')
                             yield Select(
                                 [
-                                    ('Unit Cross-Build (zig cc)', 'unit'),
-                                    ('Host Tools & Decoders', 'host'),
-                                    ('Full Image / Kernel', 'full'),
+                                    ('Standard Build (build.py)', 'full'),
+                                    ('Host Tools & Decoders (build.py)', 'host'),
+                                    ('Dev Sandbox Fast Cross-Build (Linux/zig)', 'unit'),
                                 ],
                                 value=self.initial_build_mode,
                                 allow_blank=False,
@@ -531,7 +540,21 @@ class W1700KTuiApp(App[None]):
             # 3. OTA DEPLOY TAB
             with TabPane('3. OTA Deploy', id='tab-ota'):
                 with VerticalScroll(id='ota-controls', classes='tab-controls'):
-                    with Grid(classes='form-grid-3'):
+                    with Grid(classes='form-grid-2'):
+                        with Horizontal(classes='field-pair'):
+                            yield Label('Method:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('Standard SSH OTA (init/flash.py --rootfs --ssh)', 'flash'),
+                                    ('Dev Sandbox Repack (sandbox_deploy.py)', 'sandbox'),
+                                ],
+                                value=self.initial_ota_method,
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='ota-method-select',
+                                classes='field-select',
+                            )
                         with Horizontal(classes='field-pair'):
                             yield Label('Host:', classes='field-label')
                             yield ClipboardInput(
@@ -540,7 +563,51 @@ class W1700KTuiApp(App[None]):
                                 id='ota-host',
                                 classes='field-input',
                             )
-                        with Horizontal(classes='field-pair'):
+                    with Grid(id='ota-flash-row', classes='form-grid-3'):
+                        with Horizontal(id='ota-flash-action-field', classes='field-pair'):
+                            yield Label('Action:', classes='field-label')
+                            yield Select(
+                                [
+                                    ('Flash Rootfs via SSH (--rootfs --ssh)', 'rootfs'),
+                                    ('Flash Bundle via SSH (--bundle)', 'bundle'),
+                                    ('Flash Loader + Rootfs (--ssh)', 'joint'),
+                                ],
+                                value='rootfs',
+                                allow_blank=False,
+                                type_to_search=False,
+                                compact=True,
+                                id='ota-flash-action-select',
+                                classes='field-select',
+                            )
+                        with Horizontal(id='ota-unit-field', classes='field-pair'):
+                            yield Label('Unit:', classes='field-label')
+                            yield ClipboardInput(
+                                value='',
+                                placeholder='optional (--unit)',
+                                compact=True,
+                                id='ota-unit',
+                                classes='field-input',
+                            )
+                        with Horizontal(id='ota-auth-key-field', classes='field-pair'):
+                            yield Label('Auth Key:', classes='field-label')
+                            yield ClipboardInput(
+                                value='',
+                                placeholder='optional (.pub)',
+                                compact=True,
+                                id='ota-auth-key',
+                                classes='field-input',
+                            )
+                    with Horizontal(id='ota-flash-bundle-row', classes='field-pair'):
+                        yield Label('Bundle:', classes='field-label')
+                        yield ClipboardInput(
+                            value=DEFAULT_FLASH_BUNDLE,
+                            placeholder=DEFAULT_FLASH_BUNDLE,
+                            compact=True,
+                            id='ota-bundle',
+                            classes='field-input',
+                        )
+                    with Grid(id='ota-sandbox-row', classes='form-grid-2'):
+                        with Horizontal(id='ota-key-field', classes='field-pair'):
                             yield Label('SSH Key:', classes='field-label')
                             yield ClipboardInput(
                                 value=str(self.initial_ssh_key),
@@ -548,7 +615,7 @@ class W1700KTuiApp(App[None]):
                                 id='ota-key',
                                 classes='field-input',
                             )
-                        with Horizontal(classes='field-pair'):
+                        with Horizontal(id='ota-scratch-field', classes='field-pair'):
                             yield Label('Scratch:', classes='field-label')
                             yield ClipboardInput(
                                 value=str(self.initial_scratch),
@@ -556,8 +623,10 @@ class W1700KTuiApp(App[None]):
                                 id='ota-scratch',
                                 classes='field-input',
                             )
+                    yield Static('', id='ota-platform-hint', classes='prune-warn')
                     yield Static('', id='ota-preflight-hint', classes='inline-hint')
                     with Grid(id='ota-flags', classes='flag-grid'):
+                        yield FlagCheckbox('No rollback (--no-rollback)', value=False, id='ota-no-rollback')
                         yield FlagCheckbox('Prune (--prune-unselected)', value=initial_prune, id='ota-prune')
                         yield FlagCheckbox('Safe stage (--no-reboot)', value=True, id='ota-no-reboot')
                         yield FlagCheckbox('Include TX (--with-tx)', value=initial_tx, id='ota-with-tx')
@@ -568,6 +637,7 @@ class W1700KTuiApp(App[None]):
                     yield BudgetBar(id='ota-budget-bar')
                 with Vertical(id='ota-actions', classes='pinned-actions'):
                     with Horizontal(classes='action-bar'):
+                        yield Button('Flash OTA via SSH', variant='warning', compact=True, id='btn-ota-flash')
                         yield Button('Pack SquashFS', variant='primary', compact=True, id='btn-ota-pack')
                         yield Button('Push OTA', variant='warning', compact=True, id='btn-ota-push')
                         yield Button('Build+Pack+Push', variant='warning', compact=True, id='btn-ota-all')
@@ -579,7 +649,11 @@ class W1700KTuiApp(App[None]):
                 with Vertical(id='ota-output', classes='tab-output'):
                     with Horizontal(classes='log-header-bar'):
                         yield StatusBanner(
-                            'Ready — delegates to uv run tools/sandbox_deploy.py.',
+                            (
+                                'Ready — Standard SSH OTA via uv run init/flash.py --rootfs --ssh.'
+                                if self.initial_ota_method == 'flash'
+                                else 'Ready — Dev Sandbox Repack via uv run tools/sandbox_deploy.py.'
+                            ),
                             id='ota-banner',
                         )
                         yield Button('Copy Log', variant='default', compact=True, id='btn-ota-copy-log', classes='log-tool-btn')
@@ -728,6 +802,7 @@ class W1700KTuiApp(App[None]):
         self._populate_package_list()
         self._refresh_serial_ports()
         self._update_build_disclosure()
+        self._update_ota_disclosure()
         self._update_serial_disclosure()
         self._sync_all_views()
         self.screen.scroll_y = 0
@@ -780,8 +855,13 @@ class W1700KTuiApp(App[None]):
             elif tab_id == 'tab-build':
                 target = self.query_one('#build-mode-select', Select)
             elif tab_id == 'tab-ota':
-                pack_btn = self.query_one('#btn-ota-pack', Button)
-                target = pack_btn if not pack_btn.disabled else self.query_one('#ota-host', Input)
+                method = str(self.query_one('#ota-method-select', Select).value)
+                primary_btn = (
+                    self.query_one('#btn-ota-flash', Button)
+                    if method == 'flash'
+                    else self.query_one('#btn-ota-pack', Button)
+                )
+                target = primary_btn if not primary_btn.disabled else self.query_one('#ota-host', Input)
             elif tab_id == 'tab-serial':
                 target = self.query_one('#serial-tool-select', Select)
             if target is not None:
@@ -1097,12 +1177,71 @@ class W1700KTuiApp(App[None]):
 
         self.query_one('#build-clean', Checkbox).display = not is_unit
 
+        unit_note = (
+            'Dev sandbox fast AArch64 cross-build via sandbox_deploy.py '
+            '(requires Linux/zig — use Standard Build on Windows).'
+            if sys.platform == 'win32'
+            else 'Dev sandbox fast AArch64 cross-build via sandbox_deploy.py (Linux/zig).'
+        )
         notes = {
-            'unit': 'Cross-compiling AArch64 unit binaries via zig cc (uses selected packages from Tab 1).',
-            'host': 'Compiling native host IQ tools & protocol decoders via build.py host.',
-            'full': 'Running full Buildroot / Linux kernel / SquashFS / image pipeline via build.py.',
+            'full': 'Standard cross-platform build via build.py (auto Docker/Podman on Windows/macOS, native on Linux).',
+            'host': 'Host IQ tools & protocol decoders via build.py host (auto Docker/Podman on non-Linux).',
+            'unit': unit_note,
         }
         self.query_one('#build-mode-note', Static).update(Text(notes.get(mode, '')))
+
+    def _update_ota_disclosure(self) -> None:
+        method = str(self.query_one('#ota-method-select', Select).value)
+        flash_action = str(self.query_one('#ota-flash-action-select', Select).value)
+        is_flash = method == 'flash'
+        is_sandbox = method == 'sandbox'
+        show_bundle = is_flash and flash_action == 'bundle'
+
+        # Flash-only rows & inputs
+        self.query_one('#ota-flash-row').display = is_flash
+        self.query_one('#ota-flash-action-field').display = is_flash
+        self.query_one('#ota-flash-action-select', Select).display = is_flash
+        self.query_one('#ota-unit-field').display = is_flash
+        self.query_one('#ota-unit', Input).display = is_flash
+        self.query_one('#ota-auth-key-field').display = is_flash
+        self.query_one('#ota-auth-key', Input).display = is_flash
+
+        self.query_one('#ota-flash-bundle-row').display = show_bundle
+        self.query_one('#ota-bundle', Input).display = show_bundle
+
+        # Sandbox-only rows & inputs
+        self.query_one('#ota-sandbox-row').display = is_sandbox
+        self.query_one('#ota-key-field').display = is_sandbox
+        self.query_one('#ota-key', Input).display = is_sandbox
+        self.query_one('#ota-scratch-field').display = is_sandbox
+        self.query_one('#ota-scratch', Input).display = is_sandbox
+
+        # Mode-specific flags
+        self.query_one('#ota-no-rollback', Checkbox).display = is_flash
+        self.query_one('#ota-prune', Checkbox).display = is_sandbox
+        self.query_one('#ota-no-reboot', Checkbox).display = is_sandbox
+        self.query_one('#ota-with-tx', Checkbox).display = is_sandbox
+        self.query_one('#ota-dry-run', Checkbox).display = True
+
+        # Mode-specific action buttons
+        self.query_one('#btn-ota-flash', Button).display = is_flash
+        self.query_one('#btn-ota-pack', Button).display = is_sandbox
+        self.query_one('#btn-ota-push', Button).display = is_sandbox
+        self.query_one('#btn-ota-all', Button).display = is_sandbox
+
+        # Non-fatal Windows platform hint when explicitly switching to Dev Sandbox Repack
+        plat_hint = self.query_one('#ota-platform-hint', Static)
+        if is_sandbox and sys.platform == 'win32':
+            plat_hint.update(
+                Text(
+                    '⚠ Dev Sandbox Repack (sandbox_deploy.py pack) requires Linux mksquashfs (WSL/Linux). '
+                    'On Windows, use Standard SSH OTA (init/flash.py) instead.',
+                    style='bold yellow',
+                )
+            )
+            plat_hint.display = True
+        else:
+            plat_hint.display = False
 
     def _update_serial_disclosure(self) -> None:
         tool = str(self.query_one('#serial-tool-select', Select).value)
@@ -1159,13 +1298,48 @@ class W1700KTuiApp(App[None]):
     # ---- View synchronization ---------------------------------------------------------------
 
     def _refresh_ota_preflight_hints(self) -> None:
+        method = str(self.query_one('#ota-method-select', Select).value)
+        warn_widget = self.query_one('#ota-prune-warn', Static)
+        hint = Text()
+
+        if method == 'flash':
+            flash_action = str(self.query_one('#ota-flash-action-select', Select).value)
+            if flash_action == 'bundle':
+                raw_bundle = self.query_one('#ota-bundle', Input).value.strip() or DEFAULT_FLASH_BUNDLE
+                img_path = Path(raw_bundle).expanduser()
+                if not img_path.is_absolute():
+                    img_path = self.root / img_path
+                img_label = img_path.name
+            else:
+                img_path = self.root / 'platform/build/images/rootfs.squashfs'
+                img_label = 'platform/build/images/rootfs.squashfs'
+            if img_path.is_file():
+                hint.append(
+                    f'✓ {img_label} ready ({format_bytes(img_path.stat().st_size)})',
+                    style='green',
+                )
+            else:
+                hint.append(
+                    f'⚠ {img_label} not built yet — run Standard Build (Tab 2) first',
+                    style='bold yellow',
+                )
+            auth_raw = self.query_one('#ota-auth-key', Input).value.strip()
+            if auth_raw:
+                hint.append('  |  ', style='dim')
+                if Path(auth_raw).expanduser().is_file():
+                    hint.append('✓ Auth key found', style='green')
+                else:
+                    hint.append('⚠ Auth key missing', style='bold yellow')
+            self.query_one('#ota-preflight-hint', Static).update(hint)
+            warn_widget.display = False
+            return
+
         key_raw = self.query_one('#ota-key', Input).value.strip()
         scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
         scratch_path = Path(scratch_raw).expanduser() if scratch_raw else self.initial_scratch
         key_ok = bool(key_raw) and Path(key_raw).expanduser().is_file()
         unit_ok = (scratch_path / 'rootfs_new_unit').is_dir()
 
-        hint = Text()
         if key_ok:
             hint.append('✓ SSH key found', style='green')
         else:
@@ -1182,7 +1356,6 @@ class W1700KTuiApp(App[None]):
 
         unselected = self._unselected_optional_rx()
         prune_on = self.query_one('#ota-prune', Checkbox).value
-        warn_widget = self.query_one('#ota-prune-warn', Static)
         if unselected and not prune_on:
             sample = ', '.join(unselected[:4]) + ('…' if len(unselected) > 4 else '')
             warn_widget.update(
@@ -1206,9 +1379,10 @@ class W1700KTuiApp(App[None]):
         pkg_list = self.query_one('#pkg-list', PackageSelectionList)
         self._update_package_detail(pkg_list.highlighted_package_id)
 
-        # Enforce hard 7,618,560 B NAND UBI cap: disable Pack/OTA buttons when over cap!
+        # Enforce hard 7,618,560 B NAND UBI cap: disable Flash/Pack/OTA buttons when over cap!
         over_cap = self.budget_report.exceeds_cap or bool(self.selection_result.conflicts)
         ota_busy = self._ota_runner.running
+        self.query_one('#btn-ota-flash', Button).disabled = over_cap or ota_busy
         self.query_one('#btn-ota-pack', Button).disabled = over_cap or ota_busy
         self.query_one('#btn-ota-push', Button).disabled = over_cap or ota_busy
         self.query_one('#btn-ota-all', Button).disabled = over_cap or ota_busy
@@ -1224,15 +1398,36 @@ class W1700KTuiApp(App[None]):
         )
 
         # Refresh OTA safety gates & pre-flight prerequisite hints
-        scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
-        scratch_path = Path(scratch_raw) if scratch_raw else self.initial_scratch
-        gates = inspect_ota_safety_gates(
-            scratch_path,
-            self.budget_report.projected_bytes,
-            hard_limit=self.budget_report.hard_limit,
-            rollback_threshold=self.budget_report.rollback_threshold,
-        )
-        self.query_one('#ota-gates', SafetyGateList).update_gates(gates)
+        ota_method = str(self.query_one('#ota-method-select', Select).value)
+        if ota_method == 'flash':
+            gates = inspect_flash_ota_gates(
+                self.root,
+                self.budget_report.projected_bytes,
+                action=str(self.query_one('#ota-flash-action-select', Select).value),
+                bundle_path=self.query_one('#ota-bundle', Input).value,
+                unit=self.query_one('#ota-unit', Input).value,
+                authorized_key=self.query_one('#ota-auth-key', Input).value,
+                no_rollback=self.query_one('#ota-no-rollback', Checkbox).value,
+                hard_limit=self.budget_report.hard_limit,
+                rollback_threshold=self.budget_report.rollback_threshold,
+            )
+            self.query_one('#ota-gates', SafetyGateList).update_gates(
+                gates,
+                header='Pre-Flash Checks (Standard SSH OTA via init/flash.py):',
+            )
+        else:
+            scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
+            scratch_path = Path(scratch_raw) if scratch_raw else self.initial_scratch
+            gates = inspect_ota_safety_gates(
+                scratch_path,
+                self.budget_report.projected_bytes,
+                hard_limit=self.budget_report.hard_limit,
+                rollback_threshold=self.budget_report.rollback_threshold,
+            )
+            self.query_one('#ota-gates', SafetyGateList).update_gates(
+                gates,
+                header='Pre-Flash Safety Gates (enforced by sandbox_deploy.py):',
+            )
         self._refresh_ota_preflight_hints()
 
         # Update all three live command previews
@@ -1265,15 +1460,37 @@ class W1700KTuiApp(App[None]):
             root=self.root,
         )
 
-    def current_ota_spec(self, action: str = 'pack') -> CommandSpec:
+    def _ota_verify_key_path(self) -> str | None:
+        method = str(self.query_one('#ota-method-select', Select).value)
+        if method == 'flash':
+            auth_raw = self.query_one('#ota-auth-key', Input).value.strip()
+            return auth_raw or None
+        return self.query_one('#ota-key', Input).value
+
+    def current_ota_spec(self, action: str | None = None) -> CommandSpec:
+        method = str(self.query_one('#ota-method-select', Select).value)
         host = self.query_one('#ota-host', Input).value
+        effective_action = action if action is not None else ('flash' if method == 'flash' else 'pack')
+
+        if effective_action == 'flash':
+            flash_action = str(self.query_one('#ota-flash-action-select', Select).value)
+            return ota_flash_command(
+                flash_action,
+                device_ip=host,
+                unit=self.query_one('#ota-unit', Input).value,
+                authorized_key=self.query_one('#ota-auth-key', Input).value,
+                no_rollback=self.query_one('#ota-no-rollback', Checkbox).value,
+                bundle_path=self.query_one('#ota-bundle', Input).value,
+                root=self.root,
+            )
+
         key = self.query_one('#ota-key', Input).value
         scratch = self.query_one('#ota-scratch', Input).value
         with_tx = self.query_one('#ota-with-tx', Checkbox).value
         no_reboot = self.query_one('#ota-no-reboot', Checkbox).value
         prune = self.query_one('#ota-prune', Checkbox).value
         return ota_command(
-            action,
+            effective_action,
             target_ip=host,
             key_path=key,
             scratch=scratch,
@@ -1323,18 +1540,38 @@ class W1700KTuiApp(App[None]):
 
     def _refresh_ota_preview(self) -> None:
         preview = self.query_one('#ota-cmd-preview', Static)
+        bundle_in = self.query_one('#ota-bundle', Input)
+        bundle_in.remove_class('field-required-missing')
+
+        method = str(self.query_one('#ota-method-select', Select).value)
         action = self._ota_preview_action
+        if action not in ('verify', 'confirm'):
+            if method == 'flash' and action != 'flash':
+                action = 'flash'
+            elif method == 'sandbox' and action == 'flash':
+                action = 'pack'
+
+        if action == 'flash':
+            flash_action = str(self.query_one('#ota-flash-action-select', Select).value)
+            if flash_action == 'bundle' and not bundle_in.value.strip():
+                bundle_in.add_class('field-required-missing')
+                preview.update(
+                    Text('Enter Bundle path above to enable bundle OTA.', style='bold yellow')
+                )
+                return
+
         try:
             if action in ('verify', 'confirm'):
                 spec = ota_verify_command(
                     target_ip=self.query_one('#ota-host', Input).value,
-                    key_path=self.query_one('#ota-key', Input).value,
+                    key_path=self._ota_verify_key_path(),
                     confirm=(action == 'confirm'),
                     root=self.root,
                 )
             else:
                 spec = self.current_ota_spec(action)
             label_map = {
+                'flash': 'Flash OTA',
                 'pack': 'Pack',
                 'push': 'Push',
                 'all': 'Build+Pack+Push',
@@ -1531,6 +1768,25 @@ class W1700KTuiApp(App[None]):
             self._refresh_build_preview()
         elif sid in ('build-target-select', 'build-container-select'):
             self._refresh_build_preview()
+        elif sid == 'ota-method-select':
+            method = str(event.value)
+            if self._ota_preview_action not in ('verify', 'confirm'):
+                self._ota_preview_action = 'flash' if method == 'flash' else 'pack'
+            self._update_ota_disclosure()
+            self._sync_all_views()
+            if not self._ota_runner.running:
+                self.query_one('#ota-banner', StatusBanner).set_state(
+                    'idle',
+                    (
+                        'Ready — Standard SSH OTA via uv run init/flash.py --rootfs --ssh.'
+                        if method == 'flash'
+                        else 'Ready — Dev Sandbox Repack via uv run tools/sandbox_deploy.py.'
+                    ),
+                )
+        elif sid == 'ota-flash-action-select':
+            self._ota_preview_action = 'flash'
+            self._update_ota_disclosure()
+            self._sync_all_views()
         elif sid in ('serial-tool-select', 'serial-flash-action'):
             self._update_serial_disclosure()
             self._refresh_serial_preview()
@@ -1554,6 +1810,9 @@ class W1700KTuiApp(App[None]):
             self._refresh_ota_preflight_hints()
             self._refresh_ota_preview()
             return
+        if cb_id == 'ota-no-rollback':
+            self._sync_all_views()
+            return
         if cb_id.startswith('build-'):
             self._refresh_build_preview()
         elif cb_id.startswith('ota-'):
@@ -1575,7 +1834,7 @@ class W1700KTuiApp(App[None]):
         elif in_id.startswith('ota-'):
             self._refresh_ota_preflight_hints()
             self._refresh_ota_preview()
-            if in_id == 'ota-scratch':
+            if in_id in ('ota-scratch', 'ota-bundle', 'ota-unit', 'ota-auth-key'):
                 self._sync_all_views()
         elif in_id.startswith('serial-'):
             self._refresh_serial_preview()
@@ -1619,6 +1878,9 @@ class W1700KTuiApp(App[None]):
             self._refresh_ota_preview()
         if bid == 'btn-ota-refresh':
             self._sync_all_views()
+            return
+        if bid == 'btn-ota-flash':
+            await self._trigger_ota('flash')
             return
         if bid == 'btn-ota-pack':
             await self._trigger_ota('pack')
@@ -1709,10 +1971,15 @@ class W1700KTuiApp(App[None]):
 
         dry_run = self.query_one('#ota-dry-run', Checkbox).value
         if spec.dangerous and not dry_run:
+            gate_note = (
+                'Standard SSH OTA via init/flash.py: stages rootfs, reboots, verifies storage, and confirms.'
+                if action == 'flash'
+                else 'All 4 pre-flash safety gates are enforced by tools/sandbox_deploy.py.'
+            )
             notes = (
                 f'Projected SquashFS: {format_bytes(self.budget_report.projected_bytes)} '
                 f'({self.budget_report.projected_bytes:,} / {self.budget_report.hard_limit:,} B)\n'
-                'All 4 pre-flash safety gates are enforced by tools/sandbox_deploy.py.'
+                f'{gate_note}'
             )
             self.push_screen(
                 ConfirmCommandModal(spec, notes=notes),
@@ -1726,7 +1993,7 @@ class W1700KTuiApp(App[None]):
         try:
             spec = ota_verify_command(
                 target_ip=self.query_one('#ota-host', Input).value,
-                key_path=self.query_one('#ota-key', Input).value,
+                key_path=self._ota_verify_key_path(),
                 confirm=confirm,
                 root=self.root,
             )
@@ -1836,6 +2103,7 @@ class W1700KTuiApp(App[None]):
             self.query_one('#btn-build-run', Button).disabled = busy
         elif channel == 'ota':
             over_cap = self.budget_report.exceeds_cap or bool(self.selection_result.conflicts)
+            self.query_one('#btn-ota-flash', Button).disabled = busy or over_cap
             self.query_one('#btn-ota-pack', Button).disabled = busy or over_cap
             self.query_one('#btn-ota-push', Button).disabled = busy or over_cap
             self.query_one('#btn-ota-all', Button).disabled = busy or over_cap

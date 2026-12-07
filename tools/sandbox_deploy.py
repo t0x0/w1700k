@@ -799,7 +799,15 @@ def main(argv=None):
     if args.tui:
         tui_script = str(ROOT / 'tools/w1700k_tui.py')
         tab = 'build' if args.cmd == 'build' else 'ota'
-        tui_args = ['--tab', tab, '--ip', args.ip, '--scratch', str(args.scratch), '--key', str(args.key)]
+        tui_args = [
+            '--tab', tab,
+            '--ota-method', 'sandbox',
+            '--ip', args.ip,
+            '--scratch', str(args.scratch),
+            '--key', str(args.key),
+        ]
+        if args.cmd == 'build':
+            tui_args += ['--mode', 'unit']
         if with_tx:
             tui_args.append('--with-tx')
         if args.profile:

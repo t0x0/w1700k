@@ -61,7 +61,12 @@ def _run_ota_verify(ip: str, key_path: Path, confirm: bool) -> int:
         print(f'ERROR: failed to load {sd_path}: {exc}', file=sys.stderr)
         return 1
     try:
-        client = sd.ssh_connect(host, key_path)
+        resolved_key = key_path
+        if resolved_key.suffix == '.pub':
+            cand = resolved_key.with_suffix('')
+            if cand.is_file():
+                resolved_key = cand
+        client = sd.ssh_connect(host, resolved_key)
     except BaseException as exc:
         print(f'OTA verify failed connecting to {host}: {exc}', file=sys.stderr)
         return 1
@@ -106,10 +111,17 @@ def build_parser() -> argparse.ArgumentParser:
         help='Preselect opt-in --with-tx mode',
     )
     p.add_argument(
-        '--mode',
-        choices=('unit', 'host', 'full'),
-        default='unit',
-        help='Initial Build tab mode (default: unit)',
+        '--mode', '--build-mode',
+        dest='mode',
+        choices=('full', 'host', 'unit'),
+        default='full',
+        help='Initial Build tab mode: full (build.py), host (build.py host), or unit (dev sandbox) (default: full)',
+    )
+    p.add_argument(
+        '--ota-method',
+        choices=('flash', 'sandbox'),
+        default='flash',
+        help='Initial OTA Deploy tab method: flash (init/flash.py --rootfs --ssh) or sandbox (dev repack) (default: flash)',
     )
     p.add_argument(
         '--ip',
@@ -183,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         initial_packages=_parse_packages(args.packages),
         initial_with_tx=args.with_tx,
         initial_build_mode=args.mode,
+        initial_ota_method=args.ota_method,
         initial_ota_host=args.ip,
         initial_scratch=args.scratch,
         initial_ssh_key=args.key,
