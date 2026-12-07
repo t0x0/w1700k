@@ -554,6 +554,17 @@ static int radar_band_default_ch(int band)
 	return 36;
 }
 
+static int radar_band_chan_valid(int band, int ch)
+{
+	if (band == 0)
+		return ch >= 1 && ch <= 14;
+	if (band == 1)
+		return ch >= 32 && ch <= 177;
+	if (band == 2)
+		return ch >= 1 && ch <= 233;
+	return 0;
+}
+
 static int radar_chan_freq_mhz(int band, int ch)
 {
 	if (band == 0)
@@ -568,7 +579,7 @@ static void fill_radar_slot(struct mesh_band_partition *p, int slot, int count,
 {
 	enum mesh_radar_part_mode mode = rcfg ? rcfg->mode : MESH_RADAR_MODE_DUAL_BAND;
 	int t_band = (rcfg && rcfg->band >= 0 && rcfg->band <= 2) ? rcfg->band : 1;
-	int t_ch = (rcfg && rcfg->channel > 0 && rcfg->channel <= 233)
+	int t_ch = (rcfg && radar_band_chan_valid(t_band, rcfg->channel))
 		   ? rcfg->channel
 		   : radar_band_default_ch(t_band);
 

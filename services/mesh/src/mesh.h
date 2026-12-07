@@ -133,6 +133,9 @@ struct mesh_peer {
 	uint64_t desired_role_sent_ms;
 	uint64_t last_seen_ms;
 	struct mesh_replay_win replay;
+	struct mesh_replay_win esb_replay;
+	struct mesh_replay_win radar_replay;
+	struct mesh_replay_win rmode_replay;
 };
 
 struct mesh_local_subnet {

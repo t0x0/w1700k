@@ -141,6 +141,23 @@ int main(void)
 	assert(strstr(buf, "\"correlated_motion\":false") != NULL);
 	assert(strstr(buf, "\"active_motion\":true") == NULL);
 
+	/* Invalid per-band (band, channel) pair must be rejected */
+	assert(mesh_geoloc_set_radar_mode(&g, MESH_RADAR_MODE_MULTISTATIC, 0, 36) != 0);
+	assert(mesh_geoloc_set_radar_mode(&g, MESH_RADAR_MODE_MULTISTATIC, 1, 6) != 0);
+	assert(mesh_geoloc_set_radar_mode(&g, MESH_RADAR_MODE_MULTISTATIC, 0, 0) == 0);
+	assert(g.radar_target_band == 0 && g.radar_target_channel == 6);
+
+	/* Future wall-clock ts_ms must NOT poison now_ms and drop real monotonic nodes */
+	struct mesh_radar_obs o_future = o1;
+	snprintf(o_future.node_id, sizeof(o_future.node_id), "r99");
+	o_future.ts_ms = 1760000000000ULL;
+	assert(mesh_geoloc_ingest_radar(&g, &cl, &o_future) >= 0);
+	n = mesh_geoloc_format_radar_json(&g, &cl, 55300, buf, sizeof(buf));
+	assert(n > 0);
+	assert(strstr(buf, "\"r01\"") != NULL);
+	assert(strstr(buf, "\"r02\"") != NULL);
+	assert(strstr(buf, "\"r99\"") == NULL);
+
 	puts("ALL_RADAR_C_OK");
 	return 0;
 }
@@ -340,11 +357,33 @@ class MeshRadarE2ETest(unittest.TestCase):
 
         _wait_until(follower_dual_band, timeout=4.0)
 
-        # Test explicit POST /api/mesh/radar ingestion validation
+        # Test invalid per-band (band, channel) rejection (prevents radard crash loop)
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/radar/mode', {
+            'mode': 'multistatic', 'band': 0, 'channel': 36,
+        })
+        self.assertEqual(st, 400)
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/partition', {
+            'radar_mode': 'multistatic', 'radar_band': 0, 'radar_channel': 36,
+        })
+        self.assertEqual(st, 400)
+
+        # Test explicit POST /api/mesh/radar ingestion validation & float-overflow guard & monotonic stamp
         st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/radar', {
             'node_id': 'bad id!', 'band': 1, 'channel': 36,
         })
         self.assertEqual(st, 400)
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/radar', {
+            'node_id': 'r01', 'band': 1, 'channel': 36, 'doppler_hz': 1e300,
+        })
+        self.assertEqual(st, 400)
+        st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/radar', {
+            'node_id': 'r03', 'band': 1, 'channel': 36, 'state': 'STILL', 'ts_ms': 1760000000000,
+        })
+        self.assertEqual(st, 200)
+        # Real monotonic nodes r01 & r02 MUST still be present (no clock-domain poisoning!)
+        nodes_after = [x['node_id'] for x in json.loads(raw).get('nodes', [])]
+        self.assertIn('r01', nodes_after)
+        self.assertIn('r02', nodes_after)
 
     def test_spas_zero_cdn_and_valid_js_syntax(self):
         spas = ('radar', 'esb', 'esb-video', 'droneid', 'fpv', 'elrs', 'spectrum', 'sigwatch')

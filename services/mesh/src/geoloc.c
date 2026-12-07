@@ -1067,6 +1067,26 @@ static int radar_is_motion_state(const char *st, float score, float thresh)
 	return 1;
 }
 
+static int radar_chan_valid_for_band(int band, int ch)
+{
+	if (band == 0)
+		return ch >= 1 && ch <= 14;
+	if (band == 1)
+		return ch >= 32 && ch <= 177;
+	if (band == 2)
+		return ch >= 1 && ch <= 233;
+	return 0;
+}
+
+static int radar_default_chan_for_band(int band)
+{
+	if (band == 0)
+		return 6;
+	if (band == 2)
+		return 37;
+	return 36;
+}
+
 int mesh_geoloc_set_radar_mode(struct mesh_geoloc_mgr *g, enum mesh_radar_part_mode mode,
 			       int band, int channel)
 {
@@ -1074,18 +1094,24 @@ int mesh_geoloc_set_radar_mode(struct mesh_geoloc_mgr *g, enum mesh_radar_part_m
 		return -1;
 	if (mode != MESH_RADAR_MODE_DUAL_BAND && mode != MESH_RADAR_MODE_MULTISTATIC)
 		return -1;
+	int eff_band = g->radar_target_band;
+
 	if (band >= 0) {
 		if (band > 2)
 			return -1;
-		g->radar_target_band = band;
-		if (channel <= 0)
-			g->radar_target_channel = (band == 0) ? 6 : (band == 2 ? 37 : 36);
+		eff_band = band;
 	}
+	int eff_ch = g->radar_target_channel;
+
 	if (channel > 0) {
-		if (channel > 233)
+		if (!radar_chan_valid_for_band(eff_band, channel))
 			return -1;
-		g->radar_target_channel = channel;
+		eff_ch = channel;
+	} else if (!radar_chan_valid_for_band(eff_band, eff_ch)) {
+		eff_ch = radar_default_chan_for_band(eff_band);
 	}
+	g->radar_target_band = eff_band;
+	g->radar_target_channel = eff_ch;
 	g->radar_mode = mode;
 	return 0;
 }
@@ -1156,23 +1182,34 @@ int mesh_geoloc_format_radar_json(const struct mesh_geoloc_mgr *g, const struct 
 	if (!g || !buf || cap < 128)
 		return -1;
 
-	/* Collect active observations sorted by node_id */
+	/* Collect active observations sorted by node_id using now_ms directly as reference
+	 * (prevents clock-domain poisoning by future timestamps) and skip offline/unpaired peers. */
 	const struct mesh_radar_obs *list[MESH_PARTITION_MAX];
 	int n = 0;
-	uint64_t max_ts = now_ms;
-
-	for (int i = 0; i < MESH_PARTITION_MAX; i++) {
-		if (g->radar_nodes[i].in_use && g->radar_nodes[i].ts_ms > max_ts)
-			max_ts = g->radar_nodes[i].ts_ms;
-	}
 
 	for (int i = 0; i < MESH_PARTITION_MAX; i++) {
 		const struct mesh_radar_obs *ro = &g->radar_nodes[i];
 
 		if (!ro->in_use)
 			continue;
-		if (max_ts > ro->ts_ms && (max_ts - ro->ts_ms) > MESH_RADAR_STALE_MS)
+		if (now_ms > ro->ts_ms && (now_ms - ro->ts_ms) > MESH_RADAR_STALE_MS)
 			continue;
+		if (ro->ts_ms > now_ms && (ro->ts_ms - now_ms) > MESH_RADAR_STALE_MS)
+			continue;
+		if (c && strcmp(ro->node_id, c->node_id) != 0) {
+			int peer_offline = 0;
+
+			for (int p = 0; p < MESH_MAX_PEERS; p++) {
+				if (c->peers[p].in_use &&
+				    strcmp(c->peers[p].node_id, ro->node_id) == 0) {
+					if (!c->peers[p].paired || !c->peers[p].online)
+						peer_offline = 1;
+					break;
+				}
+			}
+			if (peer_offline)
+				continue;
+		}
 		list[n++] = ro;
 	}
 

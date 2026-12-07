@@ -756,7 +756,7 @@ setInterval(() => { pollStatus(); pollRcLinks(); if(activeTab === 'mesh') pollMe
   const statsEl = document.getElementById('meshClusterStats');
   const mergedEl = document.getElementById('meshClusterMerged');
   const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
-  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  const HUB_BASE = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? '../../../../' : (location.pathname.indexOf('/svc/') >= 0 ? '../../' : './');
   async function pollMesh(){
     try {
       const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
@@ -784,19 +784,34 @@ setInterval(() => { pollStatus(); pollRcLinks(); if(activeTab === 'mesh') pollMe
       };
       const ingestLinks = (d, nid) => {
         for (const l of (d.links || [])) {
-          const key = l.uid || l.bind_uid || (l.id !== undefined ? `${l.family || 'RC'}#${l.id}` : '');
+          const uid = l.uid || l.bind_uid;
+          const key = uid ? String(uid) : (l.id !== undefined ? `${nid}:${l.family || 'RC'}#${l.id}` : '');
           const rate = l.label || l.rate || l.preset || (l.hop_hz ? `${Number(l.hop_hz).toFixed(0)}Hz` : (l.family || ''));
           const rssi = l.rssi_db ?? l.rssi_dbm ?? l.rssi ?? -100;
           upsert(key, nid, rate, rssi);
         }
       };
+      const ingestMesh = (d, nid) => {
+        for (const mn of (d.nodes || [])) {
+          const key = mn.node_id || mn.id || mn.long_name || mn.short_name;
+          if (!key) continue;
+          const lbl = mn.short_name || mn.long_name || 'Meshtastic';
+          const rssi = mn.rssi_dbm ?? mn.rssi_db ?? mn.rssi ?? -100;
+          upsert('MT:' + String(key), nid, lbl, rssi);
+        }
+      };
       const selfId = st.self?.node_id || 'local';
       try { const r = await fetch('./api/links', {cache:'no-store'}); if (r.ok) ingestLinks(await r.json(), selfId); } catch(_){}
+      try { const r = await fetch('./api/meshtastic', {cache:'no-store'}); if (r.ok) ingestMesh(await r.json(), selfId); } catch(_){}
       const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
       await Promise.all(peers.map(async p => {
         try {
           const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/elrs/api/links', {cache:'no-store'});
           if (r.ok) ingestLinks(await r.json(), p.node_id);
+        } catch(_){}
+        try {
+          const r = await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/elrs/api/meshtastic', {cache:'no-store'});
+          if (r.ok) ingestMesh(await r.json(), p.node_id);
         } catch(_){}
       }));
       statsEl.textContent = `${byId.size} merged link(s) across ${st.cluster_size} units`;

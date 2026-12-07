@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <ifaddrs.h>
 #include <math.h>
 #include <net/if.h>
@@ -53,8 +54,8 @@
 #define SSE_STALL_TIMEOUT_MS 15000u
 #define ESB_RELAY_STALL_MS 15000u
 #define MESH_ESB_UDP_SIZE 100u
-#define MESH_RADAR_UDP_SIZE 96u
-#define MESH_RADAR_MODE_UDP_SIZE 56u
+#define MESH_RADAR_UDP_SIZE 104u
+#define MESH_RADAR_MODE_UDP_SIZE 64u
 #define ESB_ACTIVE_WINDOW_MS 10000u
 
 struct mesh_lan_iface {
@@ -161,6 +162,8 @@ struct mesh_daemon {
 	uint64_t esb_in_next_conn_ms;
 	uint64_t esb_last_activity_ms;
 	uint64_t esb_udp_seq;
+	uint64_t radar_udp_seq;
+	uint64_t rmode_udp_seq;
 
 	uint64_t last_radar_tx_ms;
 
@@ -2275,20 +2278,28 @@ static void send_udp_raw(struct mesh_daemon *d, uint32_t ip, uint16_t port,
 		     (const struct sockaddr *)&dst, sizeof(dst));
 }
 
-static const struct mesh_peer *verify_peer_udp_auth(const struct mesh_daemon *d,
-						    const char *node_id,
-						    uint32_t src_ip,
-						    uint8_t flags,
-						    const uint8_t *raw,
-						    size_t auth_len,
-						    const uint8_t *hmac_ptr)
+static int f64_to_f32_safe(double v, float *out)
+{
+	if (!out || !isfinite(v) || fabs(v) > (double)FLT_MAX)
+		return 0;
+	*out = (float)v;
+	return 1;
+}
+
+static struct mesh_peer *verify_peer_udp_auth(struct mesh_daemon *d,
+					      const char *node_id,
+					      uint32_t src_ip,
+					      uint8_t flags,
+					      const uint8_t *raw,
+					      size_t auth_len,
+					      const uint8_t *hmac_ptr)
 {
 	if (!d || !node_id || !mesh_node_id_valid(node_id))
 		return NULL;
-	const struct mesh_peer *peer = NULL;
+	struct mesh_peer *peer = NULL;
 
 	for (int i = 0; i < MESH_MAX_PEERS; i++) {
-		const struct mesh_peer *p = &d->cl.peers[i];
+		struct mesh_peer *p = &d->cl.peers[i];
 
 		if (p->in_use && p->paired && p->online &&
 		    strcmp(p->node_id, node_id) == 0) {
@@ -2298,7 +2309,7 @@ static const struct mesh_peer *verify_peer_udp_auth(const struct mesh_daemon *d,
 	}
 	if (!peer)
 		return NULL;
-	if (peer->ip != 0 && peer->ip != src_ip)
+	if (peer->ip == 0 || peer->ip != src_ip)
 		return NULL;
 
 	int need_hmac = (d->cl.trust_mode == MESH_TRUST_PAIRED || peer->hmac_authed);
@@ -2313,6 +2324,9 @@ static const struct mesh_peer *verify_peer_udp_auth(const struct mesh_daemon *d,
 
 		mesh_secure_zero(exp, sizeof(exp));
 		if (diff != 0)
+			return NULL;
+	} else {
+		if (!(flags & MESH_FLAG_OPEN_TRUST))
 			return NULL;
 	}
 	return peer;
@@ -2375,7 +2389,7 @@ static void send_esb_udp_to_leader(struct mesh_daemon *d, const struct mesh_esb_
 	memcpy(frame + 16, addr_b, alen);
 	frame[21] = (uint8_t)alen;
 	frame[22] = (uint8_t)pkt->rssi_dbm;
-	frame[23] = pkt->flags ? pkt->flags : 0x13u;
+	frame[23] = pkt->flags;
 	frame[24] = pkt->rate_code <= 2u ? pkt->rate_code : 2u;
 	uint8_t plen = pkt->payload_len <= MESH_ESB_PAYLOAD_MAX ? pkt->payload_len : MESH_ESB_PAYLOAD_MAX;
 
@@ -2412,7 +2426,14 @@ static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t 
 	}
 	nid[n] = '\0';
 
-	if (!verify_peer_udp_auth(d, nid, src_ip, buf[5], buf, 68u, buf + 68u))
+	struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5], buf, 68u, buf + 68u);
+
+	if (!peer)
+		return;
+	uint64_t seq = ((uint64_t)mesh_get_be32_u(buf + 28) << 32) |
+		       (uint64_t)mesh_get_be32_u(buf + 32);
+
+	if (mesh_replay_check(&peer->esb_replay, seq) != 0)
 		return;
 
 	uint8_t channel = buf[6];
@@ -2614,11 +2635,15 @@ static void broadcast_radar_obs_udp(struct mesh_daemon *d, const struct mesh_rad
 
 	if (d->cl.has_key)
 		fl |= MESH_FLAG_AUTH;
+	int valid_pos = obs->has_pos && isfinite(obs->lat) && isfinite(obs->lon) &&
+			obs->lat >= -90.0 && obs->lat <= 90.0 &&
+			obs->lon >= -180.0 && obs->lon <= 180.0;
+
 	if (obs->aoa_valid)
 		fl |= (1u << 4);
 	if (obs->mirror_ambiguous)
 		fl |= (1u << 5);
-	if (obs->has_pos)
+	if (valid_pos)
 		fl |= (1u << 6);
 	frame[5] = fl;
 	frame[6] = (uint8_t)(obs->band & 0xff);
@@ -2635,13 +2660,17 @@ static void broadcast_radar_obs_udp(struct mesh_daemon *d, const struct mesh_rad
 	mesh_put_f32_be(frame + 44, obs->range_m);
 	mesh_put_f32_be(frame + 48, obs->bearing_deg);
 	mesh_put_f32_be(frame + 52, obs->aoa_conf);
-	int32_t lat_e6 = obs->has_pos ? (int32_t)(obs->lat * 1e6 + (obs->lat >= 0.0 ? 0.5 : -0.5)) : 0;
-	int32_t lon_e6 = obs->has_pos ? (int32_t)(obs->lon * 1e6 + (obs->lon >= 0.0 ? 0.5 : -0.5)) : 0;
+	int32_t lat_e6 = valid_pos ? (int32_t)(obs->lat * 1e6 + (obs->lat >= 0.0 ? 0.5 : -0.5)) : 0;
+	int32_t lon_e6 = valid_pos ? (int32_t)(obs->lon * 1e6 + (obs->lon >= 0.0 ? 0.5 : -0.5)) : 0;
 
 	mesh_put_be32_u(frame + 56, (uint32_t)lat_e6);
 	mesh_put_be32_u(frame + 60, (uint32_t)lon_e6);
+	uint64_t seq = ++d->radar_udp_seq;
+
+	mesh_put_be32_u(frame + 64, (uint32_t)(seq >> 32));
+	mesh_put_be32_u(frame + 68, (uint32_t)(seq & 0xffffffffu));
 	if (d->cl.has_key)
-		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 64u, frame + 64u);
+		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 72u, frame + 72u);
 
 	for (int i = 0; i < MESH_MAX_PEERS; i++) {
 		const struct mesh_peer *p = &d->cl.peers[i];
@@ -2667,7 +2696,14 @@ static void handle_radar_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_
 	}
 	nid[n] = '\0';
 
-	if (!verify_peer_udp_auth(d, nid, src_ip, buf[5], buf, 64u, buf + 64u))
+	struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5], buf, 72u, buf + 72u);
+
+	if (!peer)
+		return;
+	uint64_t seq = ((uint64_t)mesh_get_be32_u(buf + 64) << 32) |
+		       (uint64_t)mesh_get_be32_u(buf + 68);
+
+	if (mesh_replay_check(&peer->radar_replay, seq) != 0)
 		return;
 
 	struct mesh_radar_obs obs;
@@ -2724,8 +2760,12 @@ static void broadcast_radar_mode_udp(struct mesh_daemon *d)
 	memcpy(frame + 8, d->cl.node_id, nlen);
 	frame[16] = (uint8_t)(d->geoloc.radar_target_channel & 0xff);
 	mesh_put_be32_u(frame + 20, (uint32_t)(d->cl.epoch & 0xffffffffu));
+	uint64_t seq = ++d->rmode_udp_seq;
+
+	mesh_put_be32_u(frame + 24, (uint32_t)(seq >> 32));
+	mesh_put_be32_u(frame + 28, (uint32_t)(seq & 0xffffffffu));
 	if (d->cl.has_key)
-		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 24u, frame + 24u);
+		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 32u, frame + 32u);
 
 	for (int i = 0; i < MESH_MAX_PEERS; i++) {
 		const struct mesh_peer *p = &d->cl.peers[i];
@@ -2753,10 +2793,19 @@ static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, 
 	}
 	nid[n] = '\0';
 
-	const struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5],
-							    buf, 24u, buf + 24u);
+	struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5],
+						      buf, 32u, buf + 32u);
 
 	if (!peer || !d->cl.leader_id[0] || strcmp(peer->node_id, d->cl.leader_id) != 0)
+		return;
+	uint32_t pkt_epoch = mesh_get_be32_u(buf + 20);
+
+	if (pkt_epoch != (uint32_t)(d->cl.epoch & 0xffffffffu))
+		return;
+	uint64_t seq = ((uint64_t)mesh_get_be32_u(buf + 24) << 32) |
+		       (uint64_t)mesh_get_be32_u(buf + 28);
+
+	if (mesh_replay_check(&peer->rmode_replay, seq) != 0)
 		return;
 	if (buf[6] > 1u || buf[7] > 2u || buf[16] < 1u || buf[16] > 233u)
 		return;
@@ -2779,7 +2828,7 @@ static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, 
 
 static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 {
-	if (!d || !d->radar_status_file[0])
+	if (!d || !d->radar_status_file[0] || strcmp(d->cl.active_svc, "radar") != 0)
 		return;
 	FILE *f = fopen(d->radar_status_file, "rb");
 
@@ -2845,21 +2894,21 @@ static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 			obs.channel = (int)iv;
 		(void)json_get_str(frame_obj, "state", obs.state, sizeof(obs.state));
 		if (json_get_f64(frame_obj, "peak_doppler_hz", &fv))
-			obs.doppler_hz = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.doppler_hz);
 		if (json_get_f64(frame_obj, "peak_vel_ms", &fv))
-			obs.vel_mps = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.vel_mps);
 		if (json_get_f64(frame_obj, "motion_score", &fv))
-			obs.score = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.score);
 		if (json_get_f64(frame_obj, "range_m", &fv))
-			obs.range_m = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.range_m);
 		if (json_get_bool(frame_obj, "aoa_valid", &bv))
 			obs.aoa_valid = bv;
 		if (json_get_bool(frame_obj, "mirror_ambiguous", &bv))
 			obs.mirror_ambiguous = bv;
 		if (json_get_f64(frame_obj, "bearing_deg", &fv))
-			obs.bearing_deg = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.bearing_deg);
 		if (json_get_f64(frame_obj, "coherence", &fv) && fv >= 0.0 && fv <= 1.0)
-			obs.aoa_conf = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.aoa_conf);
 	}
 	if (aoa_obj && *aoa_obj == '{') {
 		if (!obs.aoa_valid && json_get_bool(aoa_obj, "valid", &bv))
@@ -2867,10 +2916,10 @@ static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 		if (json_get_bool(aoa_obj, "mirror_ambiguous", &bv))
 			obs.mirror_ambiguous = bv;
 		if (obs.bearing_deg == 0.0f && json_get_f64(aoa_obj, "bearing_deg", &fv))
-			obs.bearing_deg = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.bearing_deg);
 		if (obs.aoa_conf == 0.0f && json_get_f64(aoa_obj, "coherence", &fv) &&
 		    fv >= 0.0 && fv <= 1.0)
-			obs.aoa_conf = (float)fv;
+			(void)f64_to_f32_safe(fv, &obs.aoa_conf);
 	}
 	if (d->cl.has_gps) {
 		obs.has_pos = 1;
@@ -3569,10 +3618,15 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			rssi = -128;
 		if (rssi > 127)
 			rssi = 127;
+		int64_t fl_v = 0x13;
+
+		if (json_find_val(body, "flags") != NULL)
+			(void)json_get_i64(body, "flags", &fl_v);
 		pkt.channel = (uint8_t)ch;
 		pkt.pid = (uint8_t)(pid & 0xff);
 		pkt.crc = (uint16_t)(crc & 0xffff);
 		pkt.rssi_dbm = (int8_t)rssi;
+		pkt.flags = (uint8_t)(fl_v & 0xff);
 		pkt.ts_ms = ts >= 0 ? (uint64_t)ts : now;
 		pkt.rate_code = 2;
 		if (json_find_val(body, "payload_hex") != NULL) {
@@ -3948,16 +4002,22 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		}
 		obs.band = (int)band;
 		obs.channel = (int)ch;
-		obs.doppler_hz = (float)dopp;
-		obs.vel_mps = (float)vel;
-		obs.score = (float)score;
-		obs.range_m = (float)range_m;
+		if (!f64_to_f32_safe(dopp, &obs.doppler_hz) ||
+		    !f64_to_f32_safe(vel, &obs.vel_mps) ||
+		    !f64_to_f32_safe(score, &obs.score) ||
+		    !f64_to_f32_safe(range_m, &obs.range_m) ||
+		    !f64_to_f32_safe(bearing, &obs.bearing_deg) ||
+		    !f64_to_f32_safe(heading, &obs.heading_deg) ||
+		    !f64_to_f32_safe(conf, &obs.aoa_conf)) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"numeric field out of range\"}\n");
+			return;
+		}
 		obs.aoa_valid = aoa_v ? 1 : 0;
 		obs.mirror_ambiguous = mirror ? 1 : 0;
-		obs.bearing_deg = (float)bearing;
-		obs.heading_deg = (float)heading;
-		obs.aoa_conf = (float)conf;
-		obs.ts_ms = (uint64_t)ts;
+		/* Always stamp monotonic clock on ingest to prevent wall-clock vs monotonic poisoning */
+		(void)ts;
+		obs.ts_ms = now;
 
 		if (mesh_geoloc_ingest_radar(&d->geoloc, &d->cl, &obs) < 0) {
 			send_http_json_str(c, 400, "Bad Request",
@@ -4665,7 +4725,11 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 							   "{\"ok\":false,\"error\":\"invalid radar_channel\"}\n");
 					return;
 				}
-				(void)mesh_geoloc_set_radar_mode(&d->geoloc, rm, (int)rband, (int)rch);
+				if (mesh_geoloc_set_radar_mode(&d->geoloc, rm, (int)rband, (int)rch) != 0) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid radar band/channel combination\"}\n");
+					return;
+				}
 			}
 			if (has_enabled)
 				d->coord.policy.auto_partition = enabled_v;
@@ -5051,6 +5115,11 @@ int main(int argc, char **argv)
 	mesh_fed_init(&d->fed);
 	mesh_coord_init(&d->coord);
 	mesh_geoloc_init(&d->geoloc);
+	uint64_t seq_seed = ((uint64_t)(time(NULL) > 0 ? time(NULL) : 1) << 16) | 1ull;
+
+	d->esb_udp_seq = seq_seed;
+	d->radar_udp_seq = seq_seed;
+	d->rmode_udp_seq = seq_seed;
 
 	snprintf(d->conf_path, sizeof(d->conf_path), "/etc/w1700k/mesh.conf");
 	snprintf(d->run_dir, sizeof(d->run_dir), "/run/w1700k-mesh");

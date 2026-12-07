@@ -57,6 +57,24 @@ static void copy_fixed_str(uint8_t *dst, size_t dst_len, const char *src)
 		memcpy(dst, src, n);
 }
 
+static void sanitize_hostname(const char *src, char *dst, size_t dst_cap)
+{
+	if (!dst || dst_cap == 0)
+		return;
+	size_t o = 0;
+
+	if (src) {
+		for (size_t i = 0; src[i] != '\0' && o + 1 < dst_cap; i++) {
+			unsigned char c = (unsigned char)src[i];
+
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+				dst[o++] = (char)c;
+		}
+	}
+	dst[o] = '\0';
+}
+
 static void read_fixed_str(const uint8_t *src, size_t src_len, char *dst, size_t dst_cap)
 {
 	if (!dst || dst_cap == 0)
@@ -330,7 +348,10 @@ int mesh_packet_decode(const uint8_t *in, size_t len,
 	read_fixed_str(in + 56, 16, out->active_svc, sizeof(out->active_svc));
 	read_fixed_str(in + 72, 16, out->assigned_role, sizeof(out->assigned_role));
 	read_fixed_str(in + 88, 16, out->target_node_id, sizeof(out->target_node_id));
-	read_fixed_str(in + 104, 24, out->perm_host, sizeof(out->perm_host));
+	char raw_host[MESH_HOST_MAX];
+
+	read_fixed_str(in + 104, 24, raw_host, sizeof(raw_host));
+	sanitize_hostname(raw_host, out->perm_host, sizeof(out->perm_host));
 	if (len == MESH_PACKET_SIZE) {
 		char raw_serial[MESH_SERIAL_MAX];
 

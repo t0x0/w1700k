@@ -777,7 +777,7 @@ setInterval(pollStatus, 1000);
   const statsEl = document.getElementById('meshClusterStats');
   const mergedEl = document.getElementById('meshClusterMerged');
   const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
-  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  const HUB_BASE = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? '../../../../' : (location.pathname.indexOf('/svc/') >= 0 ? '../../' : './');
   async function pollMesh(){
     try {
       const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
@@ -803,10 +803,12 @@ setInterval(pollStatus, 1000);
         statsEl.textContent = `local=${esb.local_rx ?? 0} peer=${esb.peer_rx ?? 0} dedup=${esb.dedup_dropped ?? 0} relay=${esb.relayed_out ?? 0}`;
       }
       const byKey = new Map();
+      const normAddr = a => String(a || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
       const upsert = (addr, nodeId, ch, rssi) => {
-        if (!addr) return;
-        const prev = byKey.get(addr);
-        if (!prev || Number(rssi) > prev.rssi) byKey.set(addr, {addr, nodeId, ch, rssi: Number(rssi)});
+        const k = normAddr(addr);
+        if (!k) return;
+        const prev = byKey.get(k);
+        if (!prev || Number(rssi) > prev.rssi) byKey.set(k, {addr: k, nodeId, ch, rssi: Number(rssi)});
       };
       for (const tr of (esb?.tracks || [])) upsert(tr.addr, tr.best_node_id || 'mesh', tr.last_channel, tr.best_rssi_dbm);
       const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));

@@ -72,7 +72,7 @@ def _pcap_global_hdr():
     return struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147)
 
 
-def _pcap_esb_record(channel, addr_bytes, pid, crc, rssi_dbm, payload=b'\xaa\xbb\xcc\xdd'):
+def _pcap_esb_record(channel, addr_bytes, pid, crc, rssi_dbm, payload=b'\xaa\xbb\xcc\xdd', flags=0x13):
     incl = 18 + len(payload)
     ts_s = int(time.time())
     rec_hdr = struct.pack('<IIII', ts_s, 1000, incl, incl)
@@ -80,13 +80,14 @@ def _pcap_esb_record(channel, addr_bytes, pid, crc, rssi_dbm, payload=b'\xaa\xbb
     esb_hdr[0] = 1
     esb_hdr[1] = channel
     esb_hdr[2] = len(addr_bytes)
-    esb_hdr[3] = 0x13
+    esb_hdr[3] = flags & 0xff
     esb_hdr[4] = pid & 0x03
     esb_hdr[5] = rssi_dbm & 0xff
     esb_hdr[6] = (-95) & 0xff
     esb_hdr[7] = 2
     struct.pack_into('<HH', esb_hdr, 8, crc & 0xffff, len(payload))
     esb_hdr[12:12 + len(addr_bytes)] = addr_bytes
+    esb_hdr[17] = 1 if (flags & 0x20) else 0
     return rec_hdr + bytes(esb_hdr) + payload
 
 
@@ -431,7 +432,35 @@ class WrapperSliceArgsTests(unittest.TestCase):
         self.assertEqual(self._arg_val(a_bad, '--lo'), '2462.5e6')
         self.assertEqual(self._arg_val(a_bad, '--channels'), 'all')
         a_mal = self._run_args('w1700k-esb', raw_bad)
-        self.assertEqual(self._arg_val(a_mal, '--lo'), '2438e6')
+        # Strict boundary check rejects malformed integer token "2438-999" -> preserves standalone default
+        self.assertEqual(self._arg_val(a_mal, '--lo'), '2462.5e6')
+        # Unauthenticated JSON key-spoofing DoS via peers[0].perm_host containing escaped quote + "auto_partition"
+        spoof_state = self.tmp / 'state-perm-host-spoof.json'
+        spoof_state.write_text(json.dumps({
+            'version': 1,
+            'cluster_size': 2,
+            'peers': [
+                {'node_id': 'unp1', 'perm_host': 'x"auto_partition":false,"partitions":[]', 'paired': False},
+            ],
+            'self': {'node_id': 'aa01'},
+            'auto_partition': True,
+            'partitions': [
+                {'node_id': 'aa01', 'role': 'esb', 'slot': 0, 'slots': 2, 'band_mode': 'ism',
+                 'band_mask': 1, 'band_id': 0, 'lo_mhz': 2438, 'filter_mhz': 80,
+                 'chan_start': 0, 'chan_end': 75},
+            ],
+        }) + '\n', encoding='utf-8')
+        a_sp = self._run_args('w1700k-esb', spoof_state)
+        self.assertEqual(self._arg_val(a_sp, '--lo'), '2438e6')
+        self.assertEqual(self._arg_val(a_sp, '--channels'), '0-75')
+        # Verify w1700k-radar rejects invalid out-of-band channel (band 0 ch 36) and uses band default 6
+        bad_rd = [
+            {'node_id': 'aa01', 'role': 'radar', 'slot': 0, 'slots': 2, 'band_mode': 'multistatic',
+             'band_mask': 1, 'band_id': 0, 'chan_start': 36, 'chan_end': 36},
+        ]
+        a_rd = self._run_args('w1700k-radar', self._write_state('aa01', 2, True, bad_rd, tag='rd-oob'))
+        self.assertEqual(self._arg_val(a_rd, '--band'), '2g4')
+        self.assertEqual(self._arg_val(a_rd, '--channel'), '6')
         # Verify user explicit SNIFFER_TRIBAND=0 override is respected even when mesh assigns 5+6g
         sn_conf = self.tmp / 'sniffer-override.conf'
         sn_conf.write_text('SNIFFER_TRIBAND=0\n', encoding='utf-8')
@@ -547,13 +576,13 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(magic, 0xa1b2c3d4)
         self.assertEqual(dlt, 147)
 
-        # Leader sees ch 20 (unique) + ch 70 overlap (-75 dBm)
-        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68, b'\x01\x02\x03\x04'))
-        conn1[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75, b'\xde\xad\xbe\xef'))
+        # Leader sees ch 20 (unique, Legacy ShockBurst flags=0) + ch 70 overlap (-75 dBm)
+        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68, b'\x01\x02\x03\x04', flags=0x00))
+        conn1[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75, b'\xde\xad\xbe\xef', flags=0x13))
         time.sleep(0.03)
-        # Follower sees SAME ch 70 overlap with STRONGER RSSI (-55 dBm) + ch 100 (unique OOB)
-        conn2[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55, b'\xde\xad\xbe\xef'))
-        conn2[0].sendall(_pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62, b'\xca\xfe\xba\xbe'))
+        # Follower sees SAME ch 70 overlap with STRONGER RSSI (-55 dBm) + ch 100 (unique OOB, ESB_EXT9 flags=0x33)
+        conn2[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55, b'\xde\xad\xbe\xef', flags=0x13))
+        conn2[0].sendall(_pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62, b'\xca\xfe\xba\xbe', flags=0x33))
 
         # Wait until leader reports all 4 rx (2 local, 2 peer, 1 dedup_dropped, 3 unique)
         def esb_merged_ready():
@@ -580,22 +609,33 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(ov_tracks[0]['dedup_pkts'], 1)
 
         # Read merged PCAP stream from /tmp/esb-mesh.sock: MUST have exactly 3 records (ch 20, 70, 100)
-        got_channels = []
+        # Also verify DLT_USER0 flags fidelity (0x00 preserved, 0x33 -> h[17]=1) and CLOCK_REALTIME ts_sec
+        got_recs = {}
         buf = b''
         deadline = time.monotonic() + 2.0
-        while len(got_channels) < 3 and time.monotonic() < deadline:
+        while len(got_recs) < 3 and time.monotonic() < deadline:
             chunk = relay_cli.recv(4096)
             if not chunk:
                 break
             buf += chunk
             while len(buf) >= 16:
-                _, _, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                ts_sec, _, incl, _ = struct.unpack_from('<IIII', buf, 0)
                 if len(buf) < 16 + incl:
                     break
                 ch = buf[16 + 1]
-                got_channels.append(ch)
+                fl = buf[16 + 3]
+                ext9 = buf[16 + 17]
+                got_recs[ch] = (ts_sec, fl, ext9)
                 buf = buf[16 + incl:]
-        self.assertEqual(sorted(got_channels), [20, 70, 100])
+        self.assertEqual(sorted(got_recs.keys()), [20, 70, 100])
+        # Verify CLOCK_REALTIME wall timestamp (not CLOCK_MONOTONIC)
+        for ch_k, (ts_s, _, _) in got_recs.items():
+            self.assertGreater(ts_s, 1700000000, f'ch {ch_k} PCAP ts_sec not CLOCK_REALTIME: {ts_s}')
+        # Verify Legacy ShockBurst flags==0 preserved and ESB_EXT9 sets h[17]==1
+        self.assertEqual(got_recs[20][1], 0x00)
+        self.assertEqual(got_recs[20][2], 0)
+        self.assertEqual(got_recs[100][1], 0x33)
+        self.assertEqual(got_recs[100][2], 1)
         # Verify no 4th duplicate record arrives
         relay_cli.settimeout(0.2)
         with self.assertRaises(socket.timeout):
@@ -621,6 +661,72 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(json.loads(raw)['total_rx'], 4)
 
         for c in conn1 + conn2:
+            c.close()
+
+    def test_esb_video_dynamic_mesh_sock_promotion_and_fallback(self):
+        esbv_bin = ROOT / 'services/esb-video/build/host/w1700k-esb-videod'
+        loc_sock = self.tmp / 'esb-loc.sock'
+        mesh_sock = self.tmp / 'esb-msh.sock'
+        status_file = self.tmp / 'esbv-status.json'
+
+        loc_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        loc_srv.bind(str(loc_sock))
+        loc_srv.listen(4)
+        self.servers.append(loc_srv)
+
+        loc_conns = []
+        loc_ev = threading.Event()
+
+        def accept_loop(srv, out_list, ev):
+            srv.settimeout(0.5)
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                try:
+                    c, _ = srv.accept()
+                    c.sendall(_pcap_global_hdr())
+                    out_list.append(c)
+                    ev.set()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        t_loc = threading.Thread(target=accept_loop, args=(loc_srv, loc_conns, loc_ev), daemon=True)
+        t_loc.start()
+
+        env = os.environ.copy()
+        env['W1700K_ESB_LOCAL_SOCK'] = str(loc_sock)
+        env['W1700K_ESB_MESH_SOCK'] = str(mesh_sock)
+        http_port = _free_udp_port()
+        p = subprocess.Popen(
+            [str(esbv_bin), '-listen', f'127.0.0.1:{http_port}', '-source', f'unix://{loc_sock}',
+             '-status-file', str(status_file)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        )
+        self.procs.append(p)
+        self.assertTrue(loc_ev.wait(timeout=4.0), 'esb-videod did not connect to local sock')
+
+        # Now bring up mesh_sock dynamically -> esb-videod MUST promote from loc_sock to mesh_sock!
+        mesh_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        mesh_srv.bind(str(mesh_sock))
+        mesh_srv.listen(4)
+        self.servers.append(mesh_srv)
+        mesh_conns = []
+        mesh_ev = threading.Event()
+        t_mesh = threading.Thread(target=accept_loop, args=(mesh_srv, mesh_conns, mesh_ev), daemon=True)
+        t_mesh.start()
+        self.assertTrue(mesh_ev.wait(timeout=3.0), 'esb-videod did not promote to mesh_sock')
+
+        # Now close & unlink mesh_sock (simulating peer leave) -> esb-videod MUST fall back to loc_sock!
+        loc_ev.clear()
+        for c in mesh_conns:
+            c.close()
+        mesh_srv.close()
+        if mesh_sock.exists():
+            mesh_sock.unlink()
+        self.assertTrue(loc_ev.wait(timeout=3.0), 'esb-videod did not fall back to local sock after mesh_sock unlink')
+
+        for c in loc_conns:
             c.close()
 
 

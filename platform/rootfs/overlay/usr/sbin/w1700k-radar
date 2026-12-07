@@ -58,13 +58,19 @@ arguments() {
 $ms_out
 EOF
 			case "$ms_bid" in
-			0) radar_band="2g4" ;;
-			1) radar_band="5g" ;;
-			2) radar_band="6g" ;;
+			0) radar_band="2g4"; radar_channel="6" ;;
+			1) radar_band="5g"; radar_channel="36" ;;
+			2) radar_band="6g"; radar_channel="37" ;;
 			esac
 			case "$ms_cs" in
 			''|*[!0-9]*) ;;
-			*) [ "$ms_cs" -ge 1 ] && [ "$ms_cs" -le 233 ] && radar_channel="$ms_cs" ;;
+			*)
+				case "$radar_band" in
+				2g4) [ "$ms_cs" -ge 1 ] && [ "$ms_cs" -le 14 ] && radar_channel="$ms_cs" ;;
+				5g) [ "$ms_cs" -ge 32 ] && [ "$ms_cs" -le 177 ] && radar_channel="$ms_cs" ;;
+				6g) [ "$ms_cs" -ge 1 ] && [ "$ms_cs" -le 233 ] && radar_channel="$ms_cs" ;;
+				esac
+				;;
 			esac
 		fi
 	fi

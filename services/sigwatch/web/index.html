@@ -1827,7 +1827,7 @@ $('f-q').oninput = refreshSightings;
   const statsEl = document.getElementById('meshClusterStats');
   const mergedEl = document.getElementById('meshClusterMerged');
   const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
-  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  const HUB_BASE = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? '../../../../' : (location.pathname.indexOf('/svc/') >= 0 ? '../../' : './');
   async function pollMesh(){
     try {
       const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});

@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 struct fsb {
 	char *buf;
@@ -293,8 +294,6 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 	*dst = *pkt;
 	dst->payload_hash = phash;
 	snprintf(dst->addr_hex, sizeof(dst->addr_hex), "%s", norm_addr);
-	if (dst->flags == 0)
-		dst->flags = 0x13u; /* CRC16 | ESB | HAVE_DBM */
 	if (dst->rate_code > 2)
 		dst->rate_code = 2; /* 2M */
 	f->esb_ring_head = (f->esb_ring_head + 1) % MESH_ESB_RING_MAX;
@@ -344,8 +343,17 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 	if (cap < total)
 		return -1;
 
-	uint32_t ts_sec = (uint32_t)(pkt->ts_ms / 1000ull);
-	uint32_t ts_usec = (uint32_t)((pkt->ts_ms % 1000ull) * 1000ull);
+	struct timespec rt;
+	uint32_t ts_sec = 0;
+	uint32_t ts_usec = 0;
+
+	if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && rt.tv_sec >= 0) {
+		ts_sec = (uint32_t)rt.tv_sec;
+		ts_usec = (uint32_t)(rt.tv_nsec / 1000L);
+	} else {
+		ts_sec = (uint32_t)(pkt->ts_ms / 1000ull);
+		ts_usec = (uint32_t)((pkt->ts_ms % 1000ull) * 1000ull);
+	}
 
 	/* 16-byte PCAP record header */
 	put_le32(out + 0, ts_sec);
@@ -364,7 +372,7 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 	if (alen > 5u)
 		alen = 5u;
 	h[2] = (uint8_t)alen;
-	h[3] = pkt->flags ? pkt->flags : 0x13u;
+	h[3] = pkt->flags;
 	h[4] = pkt->pid;
 	h[5] = (uint8_t)pkt->rssi_dbm;
 	h[6] = (uint8_t)(-95); /* nominal noise floor */
@@ -379,6 +387,7 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 			return -1;
 		h[12 + i] = (uint8_t)((hi << 4) | lo);
 	}
+	h[17] = (pkt->flags & 0x20u) ? 1u : 0u; /* ESB_EXT9 / VIDEO257 */
 	if (pkt->payload_len > 0)
 		memcpy(out + 16 + 18, pkt->payload, pkt->payload_len);
 	return (int)total;

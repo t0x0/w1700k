@@ -653,17 +653,44 @@ connectSSE();
   const btnDual = document.getElementById('btnMeshDualBand');
   const btnMulti = document.getElementById('btnMeshMultistatic');
   if (!panel) return;
-  const HUB_BASE = location.pathname.indexOf('/svc/') >= 0 ? '../../' : './';
+  const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+  const HUB_BASE = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? '../../../../' : (location.pathname.indexOf('/svc/') >= 0 ? '../../' : './');
 
   async function setMeshRadarMode(mode){
     try {
       const band = Number(document.getElementById('bandSel')?.value ?? 1);
       const ch = Number(document.getElementById('chSel')?.value ?? 36);
-      await fetch(HUB_BASE + 'api/mesh/radar/mode', {
+      const mr = await fetch(HUB_BASE + 'api/mesh/radar/mode', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({mode, band, channel: ch})
       });
+      if (mr.ok) {
+        const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
+        if (sr.ok) {
+          const st = await sr.json();
+          const selfId = st.self?.node_id || '';
+          const parts = (st.partitions || []).filter(p => p.role === 'radar');
+          const byNode = new Map(parts.map(p => [p.node_id, p]));
+          const myPart = byNode.get(selfId);
+          const myBand = (mode === 'multistatic') ? band : (myPart?.band_id ?? band);
+          const myCh = (mode === 'multistatic') ? ch : (myPart?.chan_start ?? ch);
+          try { await fetch('./api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({band: myBand, channel: myCh})}); } catch(_){}
+          const peers = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
+          await Promise.all(peers.map(async p => {
+            const pp = byNode.get(p.node_id);
+            const pb = (mode === 'multistatic') ? band : (pp?.band_id ?? 0);
+            const pc = (mode === 'multistatic') ? ch : (pp?.chan_start ?? (pb === 0 ? 6 : (pb === 2 ? 37 : 36)));
+            try {
+              await fetch(HUB_BASE + 'peer/' + encodeURIComponent(p.node_id) + '/svc/radar/api/control', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({band: pb, channel: pc})
+              });
+            } catch(_){}
+          }));
+        }
+      }
       await pollMeshRadar();
     } catch(_){}
   }

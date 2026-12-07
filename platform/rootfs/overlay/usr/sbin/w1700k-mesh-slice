@@ -8,9 +8,9 @@
 #
 # Exits 0 and emits sanitized KEY=VALUE lines on stdout ONLY when:
 #   - state.json is readable
-#   - auto_partition is true
-#   - cluster_size >= 2
-#   - partitions[] assigns this node_id a slice for <service> with slots >= 2
+#   - top-level auto_partition is true
+#   - top-level cluster_size >= 2
+#   - top-level partitions[] assigns this node_id a slice for <service> with slots >= 2
 # Otherwise exits 1 with no output (standalone / unpartitioned fallback).
 set -u
 
@@ -28,68 +28,130 @@ state_file=${W1700K_MESH_STATE:-/run/w1700k-mesh/state.json}
 [ -r "$state_file" ] || exit 1
 
 awk -v want_role="$role" '
-function json_str(obj, key,    pat, i, rest, j, val) {
-	pat = "\"" key "\""
-	i = index(obj, pat)
-	if (i == 0) return ""
-	rest = substr(obj, i + length(pat))
-	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
-	if (substr(rest, 1, 1) != "\"") return ""
-	rest = substr(rest, 2)
-	j = index(rest, "\"")
-	if (j == 0) return ""
-	val = substr(rest, 1, j - 1)
+# String/escape-aware, brace/bracket-depth-aware lookup of immediate key inside
+# a JSON object "{ ... }". Returns raw value starting at first non-ws char after ":",
+# or "" if not found at depth == 1.
+function find_key_val(obj, want_key,    n, i, ch, depth, in_str, esc, kstart, key, j, c2, vstart, vdepth, vin, vesc, vc) {
+	n = length(obj)
+	depth = 0
+	in_str = 0
+	esc = 0
+	kstart = 0
+	for (i = 1; i <= n; i++) {
+		ch = substr(obj, i, 1)
+		if (in_str) {
+			if (esc) {
+				esc = 0
+			} else if (ch == "\\") {
+				esc = 1
+			} else if (ch == "\"") {
+				in_str = 0
+				if (depth == 1 && kstart > 0) {
+					key = substr(obj, kstart, i - kstart)
+					# Skip whitespace after closing quote; must see ":"
+					j = i + 1
+					while (j <= n && substr(obj, j, 1) ~ /[ \t\r\n]/) j++
+					if (j <= n && substr(obj, j, 1) == ":") {
+						if (key == want_key) {
+							j++
+							while (j <= n && substr(obj, j, 1) ~ /[ \t\r\n]/) j++
+							if (j > n) return ""
+							vstart = j
+							c2 = substr(obj, j, 1)
+							if (c2 == "\"") {
+								vin = 1; vesc = 0
+								for (j = vstart + 1; j <= n; j++) {
+									vc = substr(obj, j, 1)
+									if (vesc) { vesc = 0 }
+									else if (vc == "\\") { vesc = 1 }
+									else if (vc == "\"") { return substr(obj, vstart, j - vstart + 1) }
+								}
+								return ""
+							} else if (c2 == "{" || c2 == "[") {
+								vdepth = 0; vin = 0; vesc = 0
+								for (j = vstart; j <= n; j++) {
+									vc = substr(obj, j, 1)
+									if (vin) {
+										if (vesc) { vesc = 0 }
+										else if (vc == "\\") { vesc = 1 }
+										else if (vc == "\"") { vin = 0 }
+										continue
+									}
+									if (vc == "\"") { vin = 1 }
+									else if (vc == "{" || vc == "[") { vdepth++ }
+									else if (vc == "}" || vc == "]") {
+										vdepth--
+										if (vdepth == 0) return substr(obj, vstart, j - vstart + 1)
+									}
+								}
+								return ""
+							} else {
+								# Primitive token up to comma, closing brace/bracket, or whitespace
+								for (j = vstart; j <= n; j++) {
+									vc = substr(obj, j, 1)
+									if (vc == "," || vc == "}" || vc == "]" || vc ~ /[ \t\r\n]/) break
+								}
+								return substr(obj, vstart, j - vstart)
+							}
+						}
+					}
+				}
+				kstart = 0
+			}
+			continue
+		}
+		if (ch == "\"") {
+			in_str = 1
+			if (depth == 1) kstart = i + 1
+		} else if (ch == "{" || ch == "[") {
+			depth++
+		} else if (ch == "}" || ch == "]") {
+			depth--
+			if (depth <= 0) break
+		}
+	}
+	return ""
+}
+function json_str(obj, key,    raw, val) {
+	raw = find_key_val(obj, key)
+	if (length(raw) < 2 || substr(raw, 1, 1) != "\"" || substr(raw, length(raw), 1) != "\"") return ""
+	val = substr(raw, 2, length(raw) - 2)
 	gsub(/[^A-Za-z0-9._+-]/, "", val)
 	return val
 }
-function json_int(obj, key,    pat, i, rest, val) {
-	pat = "\"" key "\""
-	i = index(obj, pat)
-	if (i == 0) return ""
-	rest = substr(obj, i + length(pat))
-	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
-	if (!match(rest, /^-?[0-9]+/)) return ""
-	val = substr(rest, RSTART, RLENGTH)
-	return val
+function json_int(obj, key,    raw) {
+	raw = find_key_val(obj, key)
+	if (raw ~ /^-?[0-9]+$/) return raw
+	return ""
+}
+function json_bool(obj, key,    raw) {
+	raw = find_key_val(obj, key)
+	if (raw == "true" || raw == "false") return raw
+	return ""
 }
 function is_uint(v) {
 	return (v ~ /^[0-9]+$/)
 }
-function json_bool(obj, key,    pat, i, rest) {
-	pat = "\"" key "\""
-	i = index(obj, pat)
-	if (i == 0) return ""
-	rest = substr(obj, i + length(pat))
-	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
-	if (index(rest, "true") == 1) return "true"
-	if (index(rest, "false") == 1) return "false"
-	return ""
-}
 BEGIN { buf = "" }
-{ buf = buf $0 }
+{ buf = buf $0 "\n" }
 END {
 	if (json_bool(buf, "auto_partition") != "true") exit 1
 	cs = json_int(buf, "cluster_size")
-	if (cs == "" || (cs + 0) < 2) exit 1
+	if (!is_uint(cs) || (cs + 0) < 2) exit 1
+
 	self_id = ""
-	si = index(buf, "\"self\"")
-	if (si > 0) {
-		srest = substr(buf, si + 6)
-		sub(/^[[:space:]]*:[[:space:]]*/, "", srest)
-		if (substr(srest, 1, 1) == "{") {
-			self_id = json_str(srest, "node_id")
-		}
+	self_obj = find_key_val(buf, "self")
+	if (substr(self_obj, 1, 1) == "{") {
+		self_id = json_str(self_obj, "node_id")
 	}
 	if (self_id == "") self_id = json_str(buf, "node_id")
-	if (self_id == "") exit 1
+	if (self_id !~ /^[A-Za-z0-9_-]{1,16}$/) exit 1
 
-	pi = index(buf, "\"partitions\"")
-	if (pi == 0) exit 1
-	rest = substr(buf, pi + 12)
-	sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
-	if (substr(rest, 1, 1) != "[") exit 1
-	rest = substr(rest, 2)
-	# Scan top-level objects inside partitions[] up to closing "]"
+	parr = find_key_val(buf, "partitions")
+	if (substr(parr, 1, 1) != "[") exit 1
+	rest = substr(parr, 2, length(parr) - 2)
+
+	# Scan top-level objects inside partitions[]
 	depth = 0
 	in_str = 0
 	esc = 0
@@ -149,8 +211,6 @@ END {
 				}
 				obj = ""
 			}
-		} else if (ch == "]" && depth == 0) {
-			break
 		} else if (depth > 0) {
 			obj = obj ch
 		}
