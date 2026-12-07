@@ -242,32 +242,44 @@ static void drain_hw_ring(struct sw_engine *e, int fd, uint32_t *rd_idx, uint32_
 }
 
 /*
- * Check /tmp/w1700k-state.json (or $W1700K_STATE) for the active radio session.
+ * Check /tmp/w1700k-state.json (or $W1700K_STATE / explicit path) for the active radio session.
+ * Real w1700k-sniffd / w1700k-sdrd / host controller state files are ~850-1200 B with "session"
+ * near the end, so read up to 4096 B and fail closed (-1) on truncation.
  * Returns:
  *   1 if "session":"sniffer" (safe to share Band-0 WF4 RDD ring alongside w1700k-sniffd)
  *   0 if no state file or no active session
- *  -1 if another radio service owns /dev/w1700k-sdr (must NOT open or touch RDD regs)
+ *  -1 if another radio service owns /dev/w1700k-sdr or state file was truncated/unparseable
  */
-static int radio_session_state(void)
+int sw_dfs_radio_session_state(const char *state_path)
 {
-	const char *path = getenv("W1700K_STATE");
+	const char *path = state_path;
 
+	if (!path || !path[0])
+		path = getenv("W1700K_STATE");
 	if (!path || !path[0])
 		path = "/tmp/w1700k-state.json";
 	FILE *f = fopen(path, "r");
 
 	if (!f)
 		return 0;
-	char buf[512];
+	char buf[4096];
 	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	int hit_eof = feof(f);
 
 	fclose(f);
+	if (!hit_eof)
+		return -1; /* Truncated read: fail closed so we never open SDR or clobber RDD regs */
 	buf[n] = '\0';
 	char sess[32] = "";
 
 	if (!sw_json_get_str(buf, "session", sess, sizeof(sess)) || !sess[0])
 		return 0;
 	return strcmp(sess, "sniffer") == 0 ? 1 : -1;
+}
+
+static int radio_session_state(void)
+{
+	return sw_dfs_radio_session_state(NULL);
 }
 
 static void *dfs_thread_main(void *arg)

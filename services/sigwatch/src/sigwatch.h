@@ -646,6 +646,7 @@ void sw_ble_stop(struct sw_ble_thread *bt);
 /* Band-0 WF4 DFS / RDD background radar ingest (dfs_ingest.c) */
 int sw_dfs_decode_raw(uint32_t w0, uint32_t w1, uint32_t meta, uint32_t seq,
 		      uint64_t ts_ms, uint64_t wall_ms, struct sw_dfs_pulse *out);
+int sw_dfs_radio_session_state(const char *state_path);
 
 struct sw_dfs_thread {
 	struct sw_engine *engine;

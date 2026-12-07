@@ -250,11 +250,35 @@ static int read_state_file_json(const char *path, char *out, size_t cap)
 	return in_str ? 0 : 1;
 }
 
-/* Extract top-level "session" from state_file JSON; returns 1 if another radio daemon owns the radio. */
-static int radio_owned_by_service(const struct ctld_server *s, char *owner, size_t owner_cap,
+static const char *match_autonomous_radio_session(const char *sess, int block_sdr)
+{
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum",
+		"radar", "tx", "ddc", "fpv", "auracast", "ism",
+	};
+
+	if (!sess || !sess[0])
+		return NULL;
+	for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+		if (strcmp(sess, busy_sessions[i]) == 0)
+			return busy_sessions[i];
+	}
+	if (block_sdr && strcmp(sess, "sdr") == 0)
+		return "sdr";
+	return NULL;
+}
+
+/*
+ * Extract top-level "session" from state_file JSON; returns 1 if an autonomous on-unit
+ * radio daemon owns /dev/w1700k-sdr (and writes its sanitized allowlisted name into owner).
+ * Allows "sdr" (w1700k-sdrd idle stream control plane, except rate mutations) and host
+ * Controller sessions (8-hex-char session tokens) so w1700k-ctld remains operational.
+ */
+static int radio_owned_by_service(const struct ctld_server *s, int block_sdr,
+				  char *owner, size_t owner_cap,
 				  char *st_buf, size_t st_cap, int *have_state_out)
 {
-	char local_buf[1536];
+	char local_buf[4096];
 	char *buf = st_buf ? st_buf : local_buf;
 	size_t bcap = st_buf ? st_cap : sizeof(local_buf);
 	int have = read_state_file_json(s->state_file, buf, bcap);
@@ -266,7 +290,7 @@ static int radio_owned_by_service(const struct ctld_server *s, char *owner, size
 	if (!have)
 		return 0;
 
-	/* Simple flat-object key lookup for "session": "..." */
+	/* Flat top-level object key lookup for "session": "..." */
 	const char *p = buf;
 	int depth = 0;
 
@@ -311,12 +335,11 @@ static int radio_owned_by_service(const struct ctld_server *s, char *owner, size
 							sess[o++] = *after++;
 						}
 						sess[o] = '\0';
-						if (sess[0] &&
-						    strcmp(sess, "controller") != 0 &&
-						    strcmp(sess, "ctld") != 0 &&
-						    strcmp(sess, "idle") != 0) {
+						const char *matched = match_autonomous_radio_session(sess, block_sdr);
+
+						if (matched) {
 							if (owner && owner_cap > 0)
-								snprintf(owner, owner_cap, "%s", sess);
+								snprintf(owner, owner_cap, "%s", matched);
 							return 1;
 						}
 					}
@@ -334,12 +357,12 @@ static int radio_owned_by_service(const struct ctld_server *s, char *owner, size
 static int hw_backend_status(void *ctx, int band, char *out, size_t cap)
 {
 	struct ctld_server *s = (struct ctld_server *)ctx;
-	char st_buf[1536];
+	char st_buf[4096];
 	char owner[32] = "";
 	int have_state = 0;
 
-	if (radio_owned_by_service(s, owner, sizeof(owner), st_buf, sizeof(st_buf), &have_state)) {
-		/* Another radio daemon owns /dev/w1700k-sdr: serve cached state without poking CTL mailbox. */
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), st_buf, sizeof(st_buf), &have_state)) {
+		/* An autonomous radio daemon owns /dev/w1700k-sdr: serve cached state without poking CTL mailbox. */
 		snprintf(out, cap, "\"radio_available\":false,\"busy\":true,\"owner\":\"%s\",\"state\":%s",
 			 owner, have_state ? st_buf : "null");
 		return 0;
@@ -402,7 +425,7 @@ static int hw_backend_tune(void *ctx, int band, uint64_t freq_hz, uint64_t *actu
 	struct ctld_server *s = (struct ctld_server *)ctx;
 	char owner[32] = "";
 
-	if (radio_owned_by_service(s, owner, sizeof(owner), NULL, 0, NULL)) {
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), NULL, 0, NULL)) {
 		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
 		return -1;
 	}
@@ -442,7 +465,7 @@ static int hw_backend_gain(void *ctx, int band, int agc, int lna, int lpf, int c
 		snprintf(err, err_cap, "per-chain gain is not supported by hardware RF_GAIN (omit chain)");
 		return -1;
 	}
-	if (radio_owned_by_service(s, owner, sizeof(owner), NULL, 0, NULL)) {
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), NULL, 0, NULL)) {
 		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
 		return -1;
 	}
@@ -470,7 +493,7 @@ static int hw_backend_filter(void *ctx, int band, int mhz, char *err, size_t err
 	struct ctld_server *s = (struct ctld_server *)ctx;
 	char owner[32] = "";
 
-	if (radio_owned_by_service(s, owner, sizeof(owner), NULL, 0, NULL)) {
+	if (radio_owned_by_service(s, 0, owner, sizeof(owner), NULL, 0, NULL)) {
 		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
 		return -1;
 	}
@@ -497,7 +520,7 @@ static int hw_backend_rate(void *ctx, int band, int msps, int bw, char *err, siz
 	char owner[32] = "";
 
 	(void)msps;
-	if (radio_owned_by_service(s, owner, sizeof(owner), NULL, 0, NULL)) {
+	if (radio_owned_by_service(s, 1, owner, sizeof(owner), NULL, 0, NULL)) {
 		snprintf(err, err_cap, "radio busy (owned by %s)", owner);
 		return -1;
 	}

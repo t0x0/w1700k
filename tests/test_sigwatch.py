@@ -644,6 +644,56 @@ class SigWatchTest(unittest.TestCase):
         self.assertEqual(clr['radar_events'], 0)
         self.assertEqual(clr['events'], [])
 
+    def test_dfs_radio_session_state_handles_full_length_state_json(self):
+        """Real ~900-1200 B w1700k-state.json files place 'session' past byte 750;
+        verify sw_dfs_radio_session_state() reads full files and fails closed on >4095 B truncation."""
+        import shutil
+        if not shutil.which('gcc'):
+            self.skipTest('gcc not available')
+        sig_src = ROOT / 'services' / 'sigwatch' / 'src'
+        harness = r"""
+#include <assert.h>
+#include <stdio.h>
+#include "sigwatch.h"
+int main(int argc, char **argv) {
+    assert(argc == 5);
+    assert(sw_dfs_radio_session_state(argv[1]) == 1);   /* ~950 B sniffer */
+    assert(sw_dfs_radio_session_state(argv[2]) == -1);  /* ~950 B sdr */
+    assert(sw_dfs_radio_session_state(argv[3]) == -1);  /* >4096 B truncated -> fail closed */
+    assert(sw_dfs_radio_session_state(argv[4]) == 0);   /* missing file -> idle */
+    printf("DFS_SESSION_STATE_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            pad_bands = {str(b): {'freq_hz': 2442000000 + b * 1000, 'rate_msps': 160,
+                                  'notes': 'x' * 180} for b in range(3)}
+            f_snif = td / 'sniffer.json'
+            f_sdr = td / 'sdr.json'
+            f_big = td / 'big.json'
+            f_miss = td / 'missing.json'
+            s_snif = json.dumps({'bands': pad_bands, 'rf': {'locked': [True, True, True]}, 'session': 'sniffer'})
+            s_sdr = json.dumps({'bands': pad_bands, 'rf': {'locked': [True, True, True]}, 'session': 'sdr'})
+            self.assertGreater(len(s_snif), 750)
+            f_snif.write_text(s_snif + '\n', encoding='utf-8')
+            f_sdr.write_text(s_sdr + '\n', encoding='utf-8')
+            f_big.write_text('{"pad":"' + ('a' * 5000) + '","session":"sniffer"}\n', encoding='utf-8')
+            src = td / 'chk.c'
+            exe = td / 'chk'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run([
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ROOT / "include"}', f'-I{ROOT / "include/uapi"}', f'-I{sig_src}',
+                str(src), str(sig_src / 'dfs_ingest.c'), str(sig_src / 'engine.c'),
+                str(sig_src / 'audit.c'), str(sig_src / 'airspace.c'), str(sig_src / 'ble_sensors.c'),
+                '-lpthread', '-lm', '-o', str(exe),
+            ], check=True)
+            res = subprocess.run([str(exe), str(f_snif), str(f_sdr), str(f_big), str(f_miss)],
+                                 capture_output=True, text=True, check=True, timeout=15)
+            self.assertIn('DFS_SESSION_STATE_OK', res.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -53,6 +53,7 @@ struct http_client {
 	size_t audio_len;
 	uint64_t last_tx_ms;
 	uint64_t last_act_ms;
+	uint64_t stall_since_ms;
 };
 
 struct spec_http {
@@ -635,10 +636,13 @@ static void handle_request(struct spec_http *s, int idx)
 		c->sse_buf = sse_buf;
 		c->sse_len = 0;
 		c->sse_partial = 0;
+		c->stall_since_ms = 0;
 		c->use_b64 = strstr(query, "fmt=b64") != NULL;
 		c->last_tx_ms = mono_ms();
 		c->last_act_ms = c->last_tx_ms;
 		sse_append_locked(c, sse_hdr, sizeof(sse_hdr) - 1, c->last_tx_ms);
+		/* Protect queued HTTP 200 OK header from being dropped by an early frame burst. */
+		c->sse_partial = 1;
 		c->is_sse = 1;
 		__atomic_add_fetch(&s->sse_count, 1, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&s->lock);
@@ -709,10 +713,13 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 			close_client_locked(s, i);
 			continue;
 		}
-		if (c->is_sse && c->sse_len > 0 && c->last_act_ms && now - c->last_act_ms > 15000u) {
+		if ((c->is_sse || c->is_audio) && c->stall_since_ms && now - c->stall_since_ms > 15000u) {
 			close_client_locked(s, i);
 			continue;
 		}
+		if ((c->is_sse && c->sse_len == 0) ||
+		    (c->is_audio && c->out_sent >= c->out_len && c->audio_len == 0))
+			c->stall_since_ms = 0;
 		if (c->is_sse && c->sse_len == 0 && now - c->last_tx_ms >= HTTP_PING_MS)
 			sse_append_locked(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
@@ -833,6 +840,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 
 				if (n > 0) {
 					c->last_act_ms = mono_ms();
+					c->stall_since_ms = 0;
 					if ((size_t)n < c->sse_len) {
 						memmove(c->sse_buf, c->sse_buf + n, c->sse_len - (size_t)n);
 						c->sse_len -= (size_t)n;
@@ -841,7 +849,10 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 						c->sse_len = 0;
 						c->sse_partial = 0;
 					}
-				} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+					if (!c->stall_since_ms)
+						c->stall_since_ms = mono_ms();
+				} else if (n < 0 && errno != EINTR) {
 					close_client_locked(s, idx);
 				}
 			} else if (c->is_audio) {
@@ -849,10 +860,15 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 					ssize_t n = send(c->fd, c->static_ptr + c->out_sent,
 							 c->out_len - c->out_sent, MSG_NOSIGNAL);
 
-					if (n > 0)
+					if (n > 0) {
 						c->out_sent += (size_t)n;
-					else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+						c->stall_since_ms = 0;
+					} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+						if (!c->stall_since_ms)
+							c->stall_since_ms = mono_ms();
+					} else if (n < 0 && errno != EINTR) {
 						close_client_locked(s, idx);
+					}
 				}
 				if (c->fd >= 0 && c->out_sent >= c->out_len && c->audio_len > 0) {
 					size_t chunk = HTTP_AUDIO_RING_CAP - c->audio_head;
@@ -865,7 +881,11 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 					if (n > 0) {
 						c->audio_head = (c->audio_head + (size_t)n) % HTTP_AUDIO_RING_CAP;
 						c->audio_len -= (size_t)n;
-					} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+						c->stall_since_ms = 0;
+					} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+						if (!c->stall_since_ms)
+							c->stall_since_ms = mono_ms();
+					} else if (n < 0 && errno != EINTR) {
 						close_client_locked(s, idx);
 					}
 				}
@@ -874,10 +894,11 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 						 c->out_len - c->out_sent, MSG_NOSIGNAL);
 
 				if (n > 0) {
+					c->last_act_ms = mono_ms();
 					c->out_sent += (size_t)n;
 					if (c->out_sent >= c->out_len)
 						close_client_locked(s, idx);
-				} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
 					close_client_locked(s, idx);
 				}
 			}

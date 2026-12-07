@@ -3676,11 +3676,11 @@ static void handle_patrol_stop(struct hub_server *h, struct http_client *c, cons
 
 	char prev_svc[16] = "";
 
-	if (h->patrol.active_radio_svc[0]) {
-		snprintf(prev_svc, sizeof(prev_svc), "%s", h->patrol.active_radio_svc);
-	} else if (h->job.active && h->job.is_patrol && h->job.svc_idx >= 0 &&
-		   h->job.svc_idx < NUM_SERVICES && strcmp(h->job.cmd, "start") == 0) {
+	if (h->job.active && h->job.is_patrol && h->job.svc_idx >= 0 &&
+	    h->job.svc_idx < NUM_SERVICES && strcmp(h->job.cmd, "start") == 0) {
 		snprintf(prev_svc, sizeof(prev_svc), "%s", h->cfg.svcs[h->job.svc_idx].id);
+	} else if (h->patrol.active_radio_svc[0]) {
+		snprintf(prev_svc, sizeof(prev_svc), "%s", h->patrol.active_radio_svc);
 	} else if (h->patrol.slot_idx >= 0 && h->patrol.slot_idx < h->patrol.active_mission.slot_count) {
 		snprintf(prev_svc, sizeof(prev_svc), "%s", h->patrol.active_mission.slots[h->patrol.slot_idx].service);
 	}
