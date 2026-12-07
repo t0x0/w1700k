@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: MIT
+/*
+ * ASAN + UBSAN verification harness for w1700k-auracastd (T2-19):
+ *   - BLE channel map, whitening (Core Spec ch37 0x8D vector), CRC-24, BIS AA derivation
+ *   - FIPS-197 AES-128, RFC 4493 AES-CMAC, BLE h8/s1 GSK derivation, RFC 3610 AES-128-CCM
+ *   - Pure-C LC3 encoder/decoder (16/24/32/48 kHz, 7.5/10 ms, mono/stereo) + PLC
+ *   - Full GFSK mod -> demod -> ExtAdv/BIGInfo/BAAS/BASE -> AES-CCM -> LC3 -> PCM pipeline
+ *   - Malformed / truncated PDU + LC3 fuzzing
+ */
+#include "auracast.h"
+#include "auracast_ble.h"
+#include "auracast_lc3.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static void test_ble_phy_primitives(void)
+{
+	assert(ble_channel_freq_mhz(37) == 2402u);
+	assert(ble_channel_freq_mhz(38) == 2426u);
+	assert(ble_channel_freq_mhz(39) == 2480u);
+	assert(ble_channel_freq_mhz(0) == 2404u);
+	assert(ble_channel_freq_mhz(11) == 2428u);
+	assert(ble_freq_to_channel(2402u) == 37);
+	assert(ble_freq_to_channel(2426u) == 38);
+	assert(ble_freq_to_channel(2480u) == 39);
+	assert(ble_freq_to_channel(2428u) == 11);
+	assert(ble_freq_to_channel(2403u) == -1);
+
+	/* Bluetooth Core Spec Vol 6 Part C §3.1: Channel 37 first whitening byte is 0x8D */
+	uint8_t z[16] = { 0 };
+
+	ble_whiten(z, sizeof(z), 37u);
+	assert(z[0] == 0x8du);
+	/* Whitening is an involution */
+	ble_whiten(z, sizeof(z), 37u);
+	for (size_t i = 0; i < sizeof(z); i++)
+		assert(z[i] == 0);
+
+	/* CRC-24 determinism & error sensitivity */
+	const uint8_t msg[8] = { 0x07, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+	uint32_t c1 = ble_crc24(msg, sizeof(msg), BLE_ADV_CRC_INIT);
+	uint8_t msg2[8];
+
+	memcpy(msg2, msg, sizeof(msg));
+	msg2[4] ^= 0x01u;
+	uint32_t c2 = ble_crc24(msg2, sizeof(msg2), BLE_ADV_CRC_INIT);
+	assert(c1 != c2);
+
+	/* BIS AA derivation yields unique valid AAs per BIS index */
+	uint32_t saa = 0x51a2b3c4u;
+	uint32_t aa1 = ble_derive_bis_aa(saa, 1u);
+	uint32_t aa2 = ble_derive_bis_aa(saa, 2u);
+	uint32_t aa3 = ble_derive_bis_aa(saa, 3u);
+	assert(aa1 != saa && aa1 != aa2 && aa2 != aa3 && aa1 != aa3);
+	assert((aa1 & 0xffffu) == (saa & 0xffffu));
+}
+
+static void test_aes_cmac_ccm_crypto(void)
+{
+	/* 1. FIPS-197 Appendix B AES-128 exact vector */
+	const uint8_t k_fips[16] = {
+		0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+		0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f
+	};
+	const uint8_t pt_fips[16] = {
+		0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+		0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+	};
+	const uint8_t exp_fips[16] = {
+		0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
+		0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a
+	};
+	uint8_t ct_fips[16];
+
+	auracast_aes128_encrypt(k_fips, pt_fips, ct_fips);
+	assert(memcmp(ct_fips, exp_fips, 16) == 0);
+
+	/* 2. RFC 4493 §4 AES-CMAC exact vectors (len = 0, 16, 40) */
+	const uint8_t k_cmac[16] = {
+		0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
+		0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c
+	};
+	const uint8_t m_cmac[40] = {
+		0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,
+		0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+		0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,
+		0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
+		0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11
+	};
+	const uint8_t exp_cmac0[16] = {
+		0xbb,0x1d,0x69,0x29,0xe9,0x59,0x37,0x28,
+		0x7f,0xa3,0x7d,0x12,0x9b,0x75,0x67,0x46
+	};
+	const uint8_t exp_cmac16[16] = {
+		0x07,0x0a,0x16,0xb4,0x6b,0x4d,0x41,0x44,
+		0xf7,0x9b,0xdd,0x9d,0xd0,0x4a,0x28,0x7c
+	};
+	const uint8_t exp_cmac40[16] = {
+		0xdf,0xa6,0x67,0x47,0xde,0x9a,0xe6,0x30,
+		0x30,0xca,0x32,0x61,0x14,0x97,0xc8,0x27
+	};
+	uint8_t mac[16];
+
+	auracast_aes_cmac(k_cmac, m_cmac, 0, mac);
+	assert(memcmp(mac, exp_cmac0, 16) == 0);
+	auracast_aes_cmac(k_cmac, m_cmac, 16, mac);
+	assert(memcmp(mac, exp_cmac16, 16) == 0);
+	auracast_aes_cmac(k_cmac, m_cmac, 40, mac);
+	assert(memcmp(mac, exp_cmac40, 16) == 0);
+
+	/* 3. BLE Broadcast_Code -> GSK + AES-128-CCM round-trip & tamper rejection */
+	uint8_t code[16] = "AURACAST-TEST01";
+	uint8_t wrong_code[16] = "WRONG-KEY-00000";
+	uint8_t gskd[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+	uint8_t giv[8] = { 0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80 };
+	uint8_t gsk[16], wrong_gsk[16], nonce[13];
+
+	auracast_derive_gsk(code, gskd, gsk);
+	auracast_derive_gsk(wrong_code, gskd, wrong_gsk);
+	assert(memcmp(gsk, wrong_gsk, 16) != 0);
+
+	auracast_make_bis_nonce(12345ull, 1u, giv, nonce);
+	uint8_t aad = 0x00u;
+	const uint8_t pt[48] = "LC3 Auracast BIS audio frame payload test 12345";
+	uint8_t ct[48], dec[48], mic[4];
+
+	assert(auracast_aes128_ccm_encrypt(gsk, nonce, &aad, 1u, pt, sizeof(pt), ct, mic) == 0);
+	assert(memcmp(ct, pt, sizeof(pt)) != 0);
+	assert(auracast_aes128_ccm_decrypt(gsk, nonce, &aad, 1u, ct, sizeof(ct), mic, dec) == 0);
+	assert(memcmp(dec, pt, sizeof(pt)) == 0);
+
+	/* Wrong key must fail and zero output */
+	assert(auracast_aes128_ccm_decrypt(wrong_gsk, nonce, &aad, 1u, ct, sizeof(ct), mic, dec) != 0);
+	for (size_t i = 0; i < sizeof(dec); i++)
+		assert(dec[i] == 0);
+
+	/* Tampered MIC must fail */
+	mic[0] ^= 0x01u;
+	assert(auracast_aes128_ccm_decrypt(gsk, nonce, &aad, 1u, ct, sizeof(ct), mic, dec) != 0);
+	mic[0] ^= 0x01u;
+
+	/* Tampered AAD must fail */
+	uint8_t bad_aad = 0x20u;
+	assert(auracast_aes128_ccm_decrypt(gsk, nonce, &bad_aad, 1u, ct, sizeof(ct), mic, dec) != 0);
+}
+
+static void test_lc3_roundtrip_and_plc(void)
+{
+	const uint32_t srs[4] = { 16000u, 24000u, 32000u, 48000u };
+	const uint16_t durs[4] = { 10000u, 10000u, 7500u, 10000u };
+	const uint8_t chs[4] = { 1u, 1u, 1u, 2u };
+	const size_t octs[4] = { 48u, 64u, 64u, 160u };
+
+	struct auracast_lc3_dec *dec = calloc(1u, sizeof(*dec));
+
+	assert(dec != NULL);
+
+	for (int t = 0; t < 4; t++) {
+		assert(auracast_lc3_init(dec, srs[t], durs[t], chs[t]) == 0);
+		size_t n = dec->frame_samples;
+		int16_t in_pcm[AURACAST_MAX_SAMPLES * 2];
+		int16_t out_pcm[AURACAST_MAX_SAMPLES * 2];
+		uint8_t frame[AURACAST_MAX_FRAME_BYTES];
+
+		for (size_t i = 0; i < n; i++) {
+			double ph = 2.0 * M_PI * 1000.0 * (double)i / (double)srs[t];
+
+			in_pcm[i * chs[t]] = (int16_t)(sin(ph) * 18000.0);
+			if (chs[t] == 2u)
+				in_pcm[i * chs[t] + 1u] = (int16_t)(cos(ph * 0.5) * 16000.0);
+		}
+		int enc_len = auracast_lc3_encode(srs[t], durs[t], chs[t],
+						  in_pcm, n, frame, octs[t]);
+		assert(enc_len == (int)octs[t]);
+
+		int got = auracast_lc3_decode(dec, frame, (size_t)enc_len,
+					      out_pcm, AURACAST_MAX_SAMPLES);
+		assert(got == (int)n);
+
+		/* Verify positive SNR on reconstructed sine wave */
+		double sig = 0.0, err = 0.0;
+
+		for (size_t i = 0; i < n * chs[t]; i++) {
+			double a = (double)in_pcm[i];
+			double b = (double)out_pcm[i];
+
+			sig += a * a;
+			err += (a - b) * (a - b);
+		}
+		double snr_db = 10.0 * log10(sig / (err + 1.0));
+
+		assert(snr_db > 12.0);
+
+		/* Verify PLC on dropped frame produces smooth non-zero decayed audio */
+		int plc_got = auracast_lc3_decode(dec, NULL, 0, out_pcm, AURACAST_MAX_SAMPLES);
+
+		assert(plc_got == (int)n);
+		double plc_e = 0.0;
+
+		for (size_t i = 0; i < n * chs[t]; i++)
+			plc_e += (double)out_pcm[i] * (double)out_pcm[i];
+		assert(plc_e > 1e5);
+	}
+	free(dec);
+}
+
+struct cb_capture {
+	int      calls;
+	uint32_t last_bid;
+	uint32_t last_sr;
+	uint8_t  last_ch;
+	double   total_energy;
+};
+
+static void on_pcm(void *ctx, uint32_t bid, uint32_t sr, uint8_t ch,
+		   const int16_t *pcm, size_t frames)
+{
+	struct cb_capture *cap = (struct cb_capture *)ctx;
+
+	cap->calls++;
+	cap->last_bid = bid;
+	cap->last_sr = sr;
+	cap->last_ch = ch;
+	for (size_t i = 0; i < frames * ch; i++)
+		cap->total_energy += (double)pcm[i] * (double)pcm[i];
+}
+
+static void test_full_gfsk_auracast_pipeline(void)
+{
+	struct auracast_ble_engine *eng = calloc(1u, sizeof(*eng));
+
+	assert(eng != NULL);
+	struct cb_capture cap;
+
+	memset(&cap, 0, sizeof(cap));
+	auracast_ble_init(eng, on_pcm, &cap);
+
+	struct auracast_biginfo big_enc;
+
+	memset(&big_enc, 0, sizeof(big_enc));
+	big_enc.valid = 1;
+	big_enc.seed_aa = 0x62b4c5d6u;
+	big_enc.num_bis = 1u;
+	big_enc.nse = 2u;
+	big_enc.bn = 1u;
+	big_enc.iso_interval = 8u;
+	big_enc.sdu_interval_us = 10000u;
+	big_enc.max_sdu = 80u;
+	big_enc.base_crc_init = 0x55aa;
+	big_enc.phy = 1u;
+	big_enc.encrypted = 1;
+	for (int i = 0; i < 8; i++)
+		big_enc.giv[i] = (uint8_t)(0x21 + i);
+	for (int i = 0; i < 16; i++)
+		big_enc.gskd[i] = (uint8_t)(0x80 + i);
+	big_enc.bis_aa[0] = ble_derive_bis_aa(big_enc.seed_aa, 1u);
+
+	uint8_t code[16] = { 0 };
+	uint8_t gsk[16];
+
+	memcpy(code, "SECRET-CAST", 11);
+	auracast_derive_gsk(code, big_enc.gskd, gsk);
+
+	/* 1. Modulate & demodulate ExtAdv + encrypted BIGInfo over GFSK */
+	uint8_t pdu[BLE_MAX_PDU_LEN];
+	uint8_t pkt[BLE_MAX_PKT_BYTES];
+	int8_t *iq = malloc(16384u * 2u);
+
+	assert(iq != NULL);
+	size_t plen = auracast_build_ext_adv_pdu(0xabcdefu, "Gate 7 Encrypted",
+						 24000u, 10000u, 1u, 64u,
+						 &big_enc, pdu, sizeof(pdu));
+	assert(plen > 0);
+	size_t klen = auracast_ble_frame_packet(BLE_ADV_ACCESS_ADDR, 38u, BLE_ADV_CRC_INIT,
+						pdu, plen, pkt, sizeof(pkt));
+	assert(klen > 0);
+	size_t np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
+
+	assert(np > 0);
+	assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2426u, 38u, 1000u) == 1);
+	assert(eng->stats.ext_adv_ok == 1u);
+	assert(eng->stats.biginfo_ok == 1u);
+	assert(eng->streams[0].in_use == 1);
+	assert(eng->streams[0].broadcast_id == 0xabcdefu);
+	assert(strcmp(eng->streams[0].name, "Gate 7 Encrypted") == 0);
+	assert(eng->streams[0].encrypted == 1);
+	assert(eng->streams[0].unlocked == 0);
+
+	/* 2. Prepare LC3 frame */
+	int16_t src_pcm[240];
+	uint8_t lc3_buf[64];
+
+	for (size_t i = 0; i < 240; i++)
+		src_pcm[i] = (int16_t)(sin(2.0 * M_PI * 660.0 * (double)i / 24000.0) * 20000.0);
+	assert(auracast_lc3_encode(24000u, 10000u, 1u, src_pcm, 240u, lc3_buf, 64u) == 64);
+
+	/* 3. Wrong code rejects decrypt */
+	auracast_ble_set_code(eng, (const uint8_t *)"WRONG", 5);
+	size_t bplen = auracast_build_bis_pdu(&big_enc, 1u, 0u, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+	uint32_t crc_init = ((uint32_t)big_enc.base_crc_init << 8) | 1u;
+
+	klen = auracast_ble_frame_packet(big_enc.bis_aa[0], 12u, crc_init, pdu, bplen, pkt, sizeof(pkt));
+	np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
+	assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1010u) == 1);
+	assert(eng->stats.decrypt_err == 1u);
+	assert(eng->streams[0].unlocked == 0);
+	assert(cap.calls == 0);
+
+	/* 4. Correct code unlocks, decrypts, and decodes LC3 -> PCM (plus drop seq 1 -> PLC on seq 2!) */
+	auracast_ble_set_code(eng, (const uint8_t *)"SECRET-CAST", 11);
+	for (uint64_t seq = 0; seq < 3; seq++) {
+		if (seq == 1)
+			continue; /* simulate dropped BIS subevent to trigger PLC! */
+		bplen = auracast_build_bis_pdu(&big_enc, 1u, seq, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+		klen = auracast_ble_frame_packet(big_enc.bis_aa[0], 12u, crc_init, pdu, bplen, pkt, sizeof(pkt));
+		np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
+		assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1020u + seq * 10u) == 1);
+	}
+	assert(eng->streams[0].unlocked == 1);
+	assert(eng->stats.decrypt_ok == 2u);
+	assert(eng->stats.bis_lost == 1u);
+	assert(eng->stats.plc_frames == 1u);
+	assert(eng->stats.lc3_frames == 2u);
+	assert(cap.calls == 3); /* seq 0 + PLC(1) + seq 2 */
+	assert(cap.last_bid == 0xabcdefu);
+	assert(cap.last_sr == 24000u);
+	assert(cap.total_energy > 1e8);
+
+	auracast_ble_destroy(eng);
+	free(iq);
+	free(eng);
+}
+
+static void test_fuzz_malformed_inputs(void)
+{
+	struct auracast_ble_engine *eng = calloc(1u, sizeof(*eng));
+	struct auracast_lc3_dec *dec = calloc(1u, sizeof(*dec));
+
+	assert(eng && dec);
+	auracast_ble_init(eng, NULL, NULL);
+	assert(auracast_lc3_init(dec, 48000u, 10000u, 1u) == 0);
+
+	uint32_t rng = 0x12345678u;
+	uint8_t buf[300];
+	int16_t pcm[AURACAST_MAX_SAMPLES * 2];
+	struct auracast_biginfo bi;
+
+	for (int iter = 0; iter < 500; iter++) {
+		size_t len = (size_t)(rng % sizeof(buf));
+
+		for (size_t i = 0; i < len; i++) {
+			rng ^= rng << 13;
+			rng ^= rng >> 17;
+			rng ^= rng << 5;
+			buf[i] = (uint8_t)(rng & 0xffu);
+		}
+		(void)auracast_ble_parse_biginfo(buf, len, &bi);
+		(void)auracast_ble_ingest_ext_adv(eng, buf, len, -80.0f, (uint64_t)iter);
+		(void)auracast_ble_ingest_bis(eng, rng, buf, len, -80.0f, (uint64_t)iter);
+		(void)auracast_lc3_decode(dec, buf, len, pcm, AURACAST_MAX_SAMPLES);
+	}
+
+	auracast_ble_destroy(eng);
+	free(dec);
+	free(eng);
+}
+
+int main(void)
+{
+	test_ble_phy_primitives();
+	test_aes_cmac_ccm_crypto();
+	test_lc3_roundtrip_and_plc();
+	test_full_gfsk_auracast_pipeline();
+	test_fuzz_malformed_inputs();
+	puts("auracast_check: ALL PASS");
+	return 0;
+}

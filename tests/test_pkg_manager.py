@@ -39,9 +39,9 @@ class ManifestValidationTest(unittest.TestCase):
 
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
-            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'tx',
+            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'auracast', 'tx',
         }
-        expected_planned = {'auracastd', 'tapd'}
+        expected_planned = {'tapd'}
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
         all_ids = {p.id for p in pm.list_packages(mf, include_planned=True)}
         self.assertEqual(impl_ids, expected_impl)
@@ -51,7 +51,7 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertEqual(mf.packages['esb-video'].est_squashfs_bytes, 95_000)
         self.assertEqual(
             set(mf.profiles),
-            {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'fpv', 'full'},
+            {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'fpv', 'audio', 'full'},
         )
 
     def test_manifest_sync_with_overlay_inittab_build_and_sandbox_deploy(self):
@@ -134,7 +134,8 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertFalse(res.requires_tx)
         self.assertNotIn('tx', res.resolved)
-        self.assertNotIn('auracastd', res.resolved)
+        self.assertNotIn('auracast', res.resolved)
+        self.assertNotIn('tapd', res.resolved)
         self.assertIn('fpvd', res.resolved)
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
@@ -165,7 +166,11 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertIn('sniffer', res_wfb.auto_added)
         self.assertFalse(any('planned' in w for w in res_wfb.warnings))
 
-        res_plan = pm.resolve_selection(['auracastd'])
+        res_aura = pm.resolve_selection(['auracast'])
+        self.assertEqual(res_aura.resolved, ('base', 'hub', 'netd', 'auracast'))
+        self.assertFalse(any('planned' in w for w in res_aura.warnings))
+
+        res_plan = pm.resolve_selection(['tapd'])
         self.assertTrue(any('planned' in w for w in res_plan.warnings))
 
     def test_excluding_required_or_dependency_retains_with_warning(self):
@@ -586,7 +591,7 @@ class CLIIntegrationTest(unittest.TestCase):
 
         # Reject planned package
         r_plan = subprocess.run(
-            [sys.executable, str(ROOT / 'build.py'), '--packages', 'auracastd', 'firmware'],
+            [sys.executable, str(ROOT / 'build.py'), '--packages', 'tapd', 'firmware'],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r_plan.returncode, 1)
@@ -640,7 +645,7 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertEqual(r_list.returncode, 0, r_list.stderr)
         data = json.loads(r_list.stdout)
         self.assertGreaterEqual(len(data['packages']), 14)
-        self.assertEqual(len(data['profiles']), 7)
+        self.assertEqual(len(data['profiles']), 8)
 
         # Ambient W1700K_TX=1 must NOT silently inject tx into --profile minimal
         env_tx = dict(os.environ, W1700K_TX='1')

@@ -23,6 +23,7 @@ SDR_CONF=${W1700K_SDR_CONF:-/etc/w1700k/sdr.conf}
 DDC_CONF=${W1700K_DDC_CONF:-/etc/w1700k/ddc.conf}
 FPV_CONF=${W1700K_FPV_CONF:-/etc/w1700k/fpv.conf}
 WFB_CONF=${W1700K_WFB_CONF:-/etc/w1700k/wfb.conf}
+AURACAST_CONF=${W1700K_AURACAST_CONF:-/etc/w1700k/auracast.conf}
 TX_CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
 MESH_CONF=${W1700K_MESH_CONF:-/etc/w1700k/mesh.conf}
 MISSIONS_CONF=${W1700K_MISSIONS_CONF:-/etc/w1700k/missions.json}
@@ -55,6 +56,8 @@ FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 FPV_RUN=${W1700K_FPV_RUN:-/run/w1700k-fpv}
 WFB=${W1700K_WFB:-/usr/sbin/w1700k-wfb}
 WFB_RUN=${W1700K_WFB_RUN:-/run/w1700k-wfb}
+AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
+AURACAST_RUN=${W1700K_AURACAST_RUN:-/run/w1700k-auracast}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 TX_RUN=${W1700K_TX_RUN:-/run/w1700k-tx}
 HOLD=$RUN/hold
@@ -103,6 +106,7 @@ settings() {
 	ddc_rtltcp_port=$(conf_get "$DDC_CONF" DDC_RTLTCP_PORT 1234)
 	fpv_port=$(conf_get "$FPV_CONF" FPV_PORT 57030)
 	wfb_port=$(conf_get "$WFB_CONF" WFB_PORT 57031)
+	auracast_port=$(conf_get "$AURACAST_CONF" AURACAST_PORT 57032)
 	tx_iq_port=$(conf_get "$TX_CONF" TX_IQ_PORT 7701)
 	tx_ctl_port=$(conf_get "$TX_CONF" TX_CTL_PORT 7702)
 	mesh_port=$(conf_get "$MESH_CONF" MESH_HTTP_PORT 57024)
@@ -128,6 +132,9 @@ arguments() {
 		--sdr-script "$SDR" --sdr-run "$SDR_RUN" --sdr-port "$sdr_port"
 	if [ -x "$WFB" ]; then
 		printf '%s\n' --wfb-script "$WFB" --wfb-run "$WFB_RUN" --wfb-port "$wfb_port"
+	fi
+	if [ -x "$AURACAST" ]; then
+		printf '%s\n' --auracast-script "$AURACAST" --auracast-run "$AURACAST_RUN" --auracast-port "$auracast_port"
 	fi
 	if [ -x "$TX" ]; then
 		printf '%s\n' --tx-script "$TX" --tx-run "$TX_RUN" \

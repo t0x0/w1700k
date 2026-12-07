@@ -62,7 +62,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 14
+#define NUM_SERVICES 15
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -77,8 +77,9 @@ enum svc_idx {
 	SVC_DDC = 9,
 	SVC_FPV = 10,
 	SVC_WFB = 11,
-	SVC_SDR = 12,
-	SVC_TX = 13
+	SVC_AURACAST = 12,
+	SVC_SDR = 13,
+	SVC_TX = 14
 };
 
 struct service_cfg {
@@ -1260,8 +1261,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
-		/* Optional --with-tx and optional wfb services are omitted when their wrapper is absent. */
-		if ((i == SVC_TX || i == SVC_WFB) && (!sc->script || access(sc->script, X_OK) != 0))
+		/* Optional --with-tx, wfb, and auracast services are omitted when their wrapper is absent. */
+		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST) &&
+		    (!sc->script || access(sc->script, X_OK) != 0))
 			continue;
 		char status_path[PATH_MAX];
 		int running = (i == SVC_SDR) ? (sdrd_proc || stream_proc) : prun[i];
@@ -2032,7 +2034,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, auracast, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2045,6 +2047,12 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	}
 	if (idx == SVC_WFB && (!h->cfg.svcs[SVC_WFB].script || access(h->cfg.svcs[SVC_WFB].script, X_OK) != 0)) {
 		const char *err = "{\"ok\":false,\"error\":\"wfb service is not installed (select profile fpv/full or package wfb)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (idx == SVC_AURACAST && (!h->cfg.svcs[SVC_AURACAST].script || access(h->cfg.svcs[SVC_AURACAST].script, X_OK) != 0)) {
+		const char *err = "{\"ok\":false,\"error\":\"auracast service is not installed (select profile audio/full or package auracast)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -3480,6 +3488,7 @@ static int usage(void)
 		"       [--ddc-script PATH] [--ddc-run DIR] [--ddc-port N] [--ddc-rtltcp-port N]\n"
 		"       [--fpv-script PATH] [--fpv-run DIR] [--fpv-port N]\n"
 		"       [--wfb-script PATH] [--wfb-run DIR] [--wfb-port N]\n"
+		"       [--auracast-script PATH] [--auracast-run DIR] [--auracast-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
@@ -3632,6 +3641,13 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_WFB].run_dir = v;
 		} else if (!strcmp(a, "--wfb-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_WFB].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--auracast-script")) {
+			c->svcs[SVC_AURACAST].script = v;
+		} else if (!strcmp(a, "--auracast-run")) {
+			c->svcs[SVC_AURACAST].run_dir = v;
+		} else if (!strcmp(a, "--auracast-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_AURACAST].spa_port))
 				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
@@ -3840,6 +3856,16 @@ int main(int argc, char **argv)
 				.script = "/usr/sbin/w1700k-wfb",
 				.run_dir = "/run/w1700k-wfb",
 				.spa_port = 57031,
+				.pcap_port = 0,
+			},
+			[SVC_AURACAST] = {
+				.id = "auracast",
+				.name = "BLE Audio / Auracast BIS + LC3",
+				.daemon = "w1700k-auracastd",
+				.description = "Live 2.4 GHz BLE 5.x Extended Advertising, BIGInfo/BASE, AES-128-CCM & pure-C LC3 broadcast audio receiver with muted-by-default WebAudio SPA",
+				.script = "/usr/sbin/w1700k-auracast",
+				.run_dir = "/run/w1700k-auracast",
+				.spa_port = 57032,
 				.pcap_port = 0,
 			},
 			[SVC_SDR] = {

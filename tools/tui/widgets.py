@@ -39,15 +39,16 @@ def _clip_col(text: str, width: int) -> str:
 
 def _column_layout(width: int) -> tuple[str, int]:
     """Choose responsive column tier and Name width for a given inner line width."""
-    text_w = max(56, int(width) - 4)
+    # Reserve 4 cols for checkbox prefix + 2 cols for vertical scrollbar when list overflows.
+    text_w = max(54, int(width) - 6)
     if text_w < 84:
         # Compact tier (80x24): ID + Name + Tag + RF + Est. Size (size ALWAYS visible)
         return ('compact', max(14, text_w - 31))
     if text_w < 108:
         # Medium tier (100x30): adds Ports + Depends
         return ('medium', max(18, text_w - 57))
-    # Wide tier (120x36+): adds Category + wider Ports/Depends
-    return ('wide', min(44, max(24, text_w - 72)))
+    # Wide tier (120x36+): adds Category + wider Ports/Depends (73 fixed cols)
+    return ('wide', min(44, max(24, text_w - 73)))
 
 
 def format_package_header(width: int = 120) -> Text:

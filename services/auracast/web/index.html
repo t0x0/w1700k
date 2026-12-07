@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W1700K Auracast LE Audio Receiver</title>
+<style>
+:root{--bg:#0b0f14;--card:#121923;--bd:#223042;--fg:#e5eef7;--mut:#8fa3b8;--acc:#38bdf8;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif;padding:16px}
+.wrap{max-width:1080px;margin:0 auto}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+h1{margin:0;font-size:19px;letter-spacing:.2px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--bd);color:var(--mut)}
+.pill.ok{border-color:var(--ok);color:var(--ok)}
+.pill.warn{border-color:var(--warn);color:var(--warn)}
+.pill.bad{border-color:var(--bad);color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px}
+.k{font-size:11px;text-transform:uppercase;color:var(--mut);letter-spacing:.5px}
+.v{font-size:18px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px}
+button,input{background:#182230;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:7px 11px;font:inherit}
+button{cursor:pointer}
+button:hover{border-color:var(--acc)}
+button.primary{background:#0e3a53;border-color:var(--acc);color:#e0f2fe}
+button.active{background:#0d3b2c;border-color:var(--ok);color:#d1fae5}
+.vu-wrap{width:140px;height:10px;background:#090d12;border:1px solid var(--bd);border-radius:6px;overflow:hidden}
+.vu-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--ok),var(--warn),var(--bad));transition:width 80ms linear}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--bd);font-size:13px}
+th{color:var(--mut);font-weight:600;font-size:12px;text-transform:uppercase}
+tr.sel{background:#152538}
+.empty{color:var(--mut);text-align:center;padding:20px}
+.note{font-size:12px;color:var(--mut);margin-top:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>W1700K Auracast LE Audio Receiver</h1>
+      <div class="note">BLE 5.x Extended Advertising + BIS + Pure-C LC3 Decoder (:57032)</div>
+    </div>
+    <div class="bar" style="margin:0">
+      <span id="connPill" class="pill">Connecting...</span>
+      <span id="modePill" class="pill">mode: --</span>
+      <span id="radioPill" class="pill">radio: --</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="k">Active Stream</div><div id="mStream" class="v">--</div></div>
+    <div class="card"><div class="k">Audio Format</div><div id="mFmt" class="v">--</div></div>
+    <div class="card"><div class="k">RSSI</div><div id="mRssi" class="v">-- dBm</div></div>
+    <div class="card"><div class="k">LC3 Frames</div><div id="mLc3" class="v">0</div></div>
+    <div class="card"><div class="k">BIS Lost / PLC</div><div id="mPlc" class="v">0 / 0</div></div>
+    <div class="card"><div class="k">BLE Pkts / CRC Err</div><div id="mBle" class="v">0 / 0</div></div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <div class="bar" style="margin-bottom:8px">
+      <button id="btnAudio" class="primary" type="button">Unmute Live Audio</button>
+      <label class="note" style="margin:0">Vol <input id="volSlider" type="range" min="0" max="100" value="75" style="width:90px;vertical-align:middle"></label>
+      <div class="vu-wrap" title="Decoded PCM RMS level"><div id="vuFill" class="vu-fill"></div></div>
+      <span id="audioState" class="pill">Muted (default)</span>
+      <span style="flex:1"></span>
+      <button id="btnDemo" type="button">Demo: Off</button>
+      <button id="btnReset" type="button">Reset Stats</button>
+    </div>
+    <form id="codeForm" class="bar" style="margin-bottom:0" autocomplete="off">
+      <label class="note" style="margin:0" for="codeInput">Broadcast Code (AES-CCM):</label>
+      <input id="codeInput" type="password" maxlength="16" placeholder="Optional Broadcast_Code" autocomplete="off">
+      <button type="submit">Apply Code</button>
+      <button id="btnClearCode" type="button">Clear Code</button>
+      <span id="codePill" class="pill">No code set</span>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="k" style="margin-bottom:8px">Discovered Auracast Broadcasts</div>
+    <table>
+      <thead>
+        <tr>
+          <th>Broadcast Name</th>
+          <th>ID</th>
+          <th>LC3 Format</th>
+          <th>Bitrate</th>
+          <th>Security</th>
+          <th>RSSI</th>
+          <th>BIS / PLC</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody id="streamBody">
+        <tr><td colspan="8" class="empty">Scanning for BLE 5.x Auracast broadcasts...</td></tr>
+      </tbody>
+    </table>
+    <div class="note">Audio stays muted until you click Unmute Live Audio. Broadcast codes are kept only in RAM and never returned by the API.</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const els = {
+    connPill: document.getElementById('connPill'),
+    modePill: document.getElementById('modePill'),
+    radioPill: document.getElementById('radioPill'),
+    mStream: document.getElementById('mStream'),
+    mFmt: document.getElementById('mFmt'),
+    mRssi: document.getElementById('mRssi'),
+    mLc3: document.getElementById('mLc3'),
+    mPlc: document.getElementById('mPlc'),
+    mBle: document.getElementById('mBle'),
+    btnAudio: document.getElementById('btnAudio'),
+    volSlider: document.getElementById('volSlider'),
+    vuFill: document.getElementById('vuFill'),
+    audioState: document.getElementById('audioState'),
+    btnDemo: document.getElementById('btnDemo'),
+    btnReset: document.getElementById('btnReset'),
+    codeForm: document.getElementById('codeForm'),
+    codeInput: document.getElementById('codeInput'),
+    btnClearCode: document.getElementById('btnClearCode'),
+    codePill: document.getElementById('codePill'),
+    streamBody: document.getElementById('streamBody')
+  };
+
+  let audioEnabled = false;
+  let audioCtx = null;
+  let gainNode = null;
+  let pcmAbort = null;
+  let nextPlayTime = 0;
+  let activeStreamId = 0;
+  let activeStreamSr = 48000;
+  let activeStreamCh = 1;
+  let currentDemo = false;
+
+  function setPill(el, text, cls) {
+    el.textContent = text;
+    el.className = cls ? ('pill ' + cls) : 'pill';
+  }
+
+  async function postControl(payload) {
+    const res = await fetch('./api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) return null;
+    return res.json();
+  }
+
+  function stopAudio() {
+    audioEnabled = false;
+    if (pcmAbort) {
+      pcmAbort.abort();
+      pcmAbort = null;
+    }
+    if (audioCtx) {
+      audioCtx.close().catch(function () {});
+      audioCtx = null;
+      gainNode = null;
+    }
+    nextPlayTime = 0;
+    els.btnAudio.textContent = 'Unmute Live Audio';
+    els.btnAudio.className = 'primary';
+    setPill(els.audioState, 'Muted', '');
+  }
+
+  async function startAudio(streamId) {
+    stopAudio();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      setPill(els.audioState, 'WebAudio unavailable', 'bad');
+      return;
+    }
+    audioEnabled = true;
+    els.btnAudio.textContent = 'Mute Live Audio';
+    els.btnAudio.className = 'active';
+    setPill(els.audioState, 'Connecting PCM...', 'warn');
+
+    pcmAbort = new AbortController();
+    const q = streamId ? ('?stream=' + encodeURIComponent(String(streamId))) : '';
+    try {
+      const resp = await fetch('./api/audio/pcm' + q, { signal: pcmAbort.signal });
+      if (!resp.ok || !resp.body) {
+        stopAudio();
+        setPill(els.audioState, 'PCM error ' + resp.status, 'bad');
+        return;
+      }
+      const sr = parseInt(resp.headers.get('X-Audio-Sample-Rate') || '48000', 10) || 48000;
+      const ch = parseInt(resp.headers.get('X-Audio-Channels') || '1', 10) || 1;
+      activeStreamSr = sr;
+      activeStreamCh = ch;
+
+      audioCtx = new AudioCtx({ sampleRate: sr });
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      gainNode = audioCtx.createGain();
+      gainNode.gain.value = (parseInt(els.volSlider.value, 10) || 75) / 100;
+      gainNode.connect(audioCtx.destination);
+      nextPlayTime = audioCtx.currentTime + 0.06;
+      setPill(els.audioState, 'Playing ' + (sr / 1000).toFixed(0) + 'k ' + (ch === 2 ? 'stereo' : 'mono'), 'ok');
+
+      const reader = resp.body.getReader();
+      let carry = new Uint8Array(0);
+      const frameBytes = ch * 2;
+
+      while (audioEnabled) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        const val = chunk.value;
+        if (!val || val.length === 0) continue;
+
+        const merged = new Uint8Array(carry.length + val.length);
+        merged.set(carry, 0);
+        merged.set(val, carry.length);
+
+        const usable = merged.length - (merged.length % frameBytes);
+        carry = merged.slice(usable);
+        if (usable === 0) continue;
+
+        const nFrames = usable / frameBytes;
+        const buf = audioCtx.createBuffer(ch, nFrames, sr);
+        const dv = new DataView(merged.buffer, merged.byteOffset, usable);
+        for (let c = 0; c < ch; c++) {
+          const out = buf.getChannelData(c);
+          for (let i = 0; i < nFrames; i++) {
+            out[i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+          }
+        }
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(gainNode);
+        const now = audioCtx.currentTime;
+        if (nextPlayTime < now || nextPlayTime > now + 0.35) {
+          nextPlayTime = now + 0.04;
+        }
+        src.start(nextPlayTime);
+        nextPlayTime += buf.duration;
+      }
+    } catch (err) {
+      if (audioEnabled && (!err || err.name !== 'AbortError')) {
+        setPill(els.audioState, 'Audio stream ended', 'warn');
+      }
+    }
+  }
+
+  function renderStreams(streams) {
+    const tbody = els.streamBody;
+    const rows = [];
+    if (!streams || streams.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 8;
+      td.className = 'empty';
+      td.textContent = 'No Auracast broadcasts discovered yet.';
+      tr.appendChild(td);
+      rows.push(tr);
+      tbody.replaceChildren.apply(tbody, rows);
+      return;
+    }
+
+    for (let i = 0; i < streams.length; i++) {
+      const s = streams[i];
+      const tr = document.createElement('tr');
+      if (s.selected) tr.className = 'sel';
+
+      const tdName = document.createElement('td');
+      tdName.textContent = s.name || 'Auracast Broadcast';
+      tr.appendChild(tdName);
+
+      const tdId = document.createElement('td');
+      tdId.textContent = s.broadcast_id_hex || ('0x' + Number(s.broadcast_id || 0).toString(16));
+      tr.appendChild(tdId);
+
+      const tdFmt = document.createElement('td');
+      const chLbl = s.channels === 2 ? 'Stereo' : 'Mono';
+      tdFmt.textContent = ((s.sample_rate || 0) / 1000).toFixed(0) + ' kHz / ' +
+        ((s.frame_us || 0) / 1000).toFixed(1) + ' ms ' + chLbl;
+      tr.appendChild(tdFmt);
+
+      const tdBr = document.createElement('td');
+      tdBr.textContent = (s.bitrate_kbps || 0) + ' kbps (' + (s.phy || '2M') + ')';
+      tr.appendChild(tdBr);
+
+      const tdSec = document.createElement('td');
+      const badge = document.createElement('span');
+      if (!s.encrypted) {
+        badge.className = 'pill ok';
+        badge.textContent = 'Open';
+      } else if (s.unlocked) {
+        badge.className = 'pill ok';
+        badge.textContent = 'Encrypted (Unlocked)';
+      } else {
+        badge.className = 'pill warn';
+        badge.textContent = 'Encrypted (Locked)';
+      }
+      tdSec.appendChild(badge);
+      tr.appendChild(tdSec);
+
+      const tdRssi = document.createElement('td');
+      tdRssi.textContent = Number(s.rssi_dbm || -90).toFixed(1) + ' dBm';
+      tr.appendChild(tdRssi);
+
+      const tdBis = document.createElement('td');
+      tdBis.textContent = String(s.bis_packets || 0) + ' / ' + String(s.plc_frames || 0);
+      tr.appendChild(tdBis);
+
+      const tdAct = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = s.selected ? 'Selected' : 'Tune';
+      if (s.selected) btn.className = 'active';
+      btn.addEventListener('click', function () {
+        activeStreamId = s.broadcast_id;
+        postControl({ select_stream: s.broadcast_id }).then(function () {
+          if (audioEnabled) startAudio(s.broadcast_id);
+        });
+      });
+      tdAct.appendChild(btn);
+      tr.appendChild(tdAct);
+
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function applyStatus(data) {
+    if (!data) return;
+    currentDemo = Boolean(data.demo);
+    setPill(els.modePill, 'mode: ' + (data.mode || 'radio'), currentDemo ? 'warn' : 'ok');
+    setPill(els.radioPill, 'radio: ' + (data.radio_state || 'idle'), '');
+    els.btnDemo.textContent = currentDemo ? 'Demo: On' : 'Demo: Off';
+    els.btnDemo.className = currentDemo ? 'active' : '';
+
+    const bid = data.selected_broadcast_id || data.active_broadcast_id || 0;
+    els.mStream.textContent = bid ? ('0x' + Number(bid).toString(16).toUpperCase().padStart(6, '0')) : '--';
+    const sr = data.audio_sample_rate || 48000;
+    const ch = data.audio_channels || 1;
+    els.mFmt.textContent = (sr / 1000).toFixed(0) + ' kHz ' + (ch === 2 ? '2ch' : '1ch');
+    els.mRssi.textContent = Number(data.rssi_dbm || -90).toFixed(1) + ' dBm';
+
+    const st = data.stats || {};
+    els.mLc3.textContent = String(st.lc3_frames || 0);
+    els.mPlc.textContent = String(st.bis_lost || 0) + ' / ' + String(st.plc_frames || 0);
+    els.mBle.textContent = String(st.ble_pkts_ok || 0) + ' / ' + String(st.ble_crc_err || 0);
+
+    const rmsPct = Math.min(100, Math.round((data.audio_rms || 0) * 260));
+    els.vuFill.style.width = rmsPct + '%';
+
+    if (data.code_configured) {
+      setPill(els.codePill, 'Broadcast Code set', 'ok');
+    } else {
+      setPill(els.codePill, 'No code set', '');
+    }
+    if (Array.isArray(data.streams)) {
+      renderStreams(data.streams);
+    }
+    if (audioEnabled && (sr !== activeStreamSr || ch !== activeStreamCh)) {
+      startAudio(activeStreamId);
+    }
+  }
+
+  els.btnAudio.addEventListener('click', function () {
+    if (audioEnabled) {
+      stopAudio();
+    } else {
+      startAudio(activeStreamId);
+    }
+  });
+
+  els.volSlider.addEventListener('input', function () {
+    if (gainNode) {
+      gainNode.gain.value = (parseInt(els.volSlider.value, 10) || 0) / 100;
+    }
+  });
+
+  els.btnDemo.addEventListener('click', function () {
+    postControl({ demo: !currentDemo });
+  });
+
+  els.btnReset.addEventListener('click', function () {
+    postControl({ reset_stats: true });
+  });
+
+  els.codeForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    const val = els.codeInput.value;
+    els.codeInput.value = '';
+    postControl({ broadcast_code: val });
+  });
+
+  els.btnClearCode.addEventListener('click', function () {
+    els.codeInput.value = '';
+    postControl({ clear_code: true });
+  });
+
+  function connectSse() {
+    const es = new EventSource('./events');
+    es.addEventListener('open', function () {
+      setPill(els.connPill, 'Live SSE', 'ok');
+    });
+    es.addEventListener('status', function (ev) {
+      try {
+        applyStatus(JSON.parse(ev.data));
+      } catch (e) {}
+    });
+    es.addEventListener('error', function () {
+      setPill(els.connPill, 'Reconnecting...', 'warn');
+    });
+  }
+
+  fetch('./api/status').then(function (r) { return r.json(); }).then(applyStatus).catch(function () {});
+  connectSse();
+})();
+</script>
+</body>
+</html>

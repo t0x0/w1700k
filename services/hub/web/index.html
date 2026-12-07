@@ -411,6 +411,14 @@ function serviceMetrics(s, radio) {
         ['SPA / WS', ':' + (s.spa_port || 57031)],
       ];
     }
+    if (s.id === 'auracast') {
+      return [
+        ['State', s.state],
+        ['Band', '2.4 GHz BLE 5.x (1M / 2M GFSK)'],
+        ['Codec', 'LC3 + PLC · AES-128-CCM'],
+        ['SPA / PCM', ':' + (s.spa_port || 57032)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -554,6 +562,13 @@ function serviceMetrics(s, radio) {
       ['Bitrate / FPS', Number(st.bitrate_kbps || 0).toFixed(0) + ' kbps · ' + Number(st.fps || 0).toFixed(1) + ' fps'],
       ['FEC Recov / Lost', (st.fec_recovered ?? 0) + ' / ' + (st.fec_lost ?? 0) + ' (' + (st.fec_k ?? 0) + '/' + (st.fec_n ?? 0) + ')'],
       ['RSSI / WS Clients', (st.has_rssi ? (st.rssi_dbm + ' dBm') : '—') + ' · ' + (st.ws_clients ?? 0)],
+    ];
+  }
+  if (s.id === 'auracast') {
+    return [
+      ['Mode', st.mode || 'radio'],
+      ['Port', ':' + (st.port || s.spa_port || 57032)],
+      ['Pipeline', 'BLE 5.x BIS · LC3'],
     ];
   }
   if (s.id === 'tx') {

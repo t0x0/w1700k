@@ -599,22 +599,22 @@
       "est_squashfs_bytes": 65000
     },
     {
-      "id": "auracastd",
-      "name": "BLE Audio / Auracast BIS+LC3 Receiver",
-      "description": "Roadmap (T2-19): Live 2.4 GHz Bluetooth LE Audio / Auracast BIS receiver with LC3 decode to browser WebAudio.",
+      "id": "auracast",
+      "name": "BLE Audio / Auracast BIS + LC3 Receiver",
+      "description": "Live 2.4 GHz Bluetooth LE Audio / Auracast BIS receiver with BLE 5.x Extended Advertising (BAAS/BASE/BIGInfo), optional AES-128-CCM Broadcast_Code decryption, pure-C LC3+PLC decoder, and muted-by-default WebAudio SPA on :57032 (T2-19).",
       "category": "audio",
       "required": false,
       "default_selected": false,
       "radio_owner": true,
       "opt_in": false,
-      "status": "planned",
+      "status": "implemented",
       "roadmap_id": "T2-19",
-      "ports": [57026],
+      "ports": [57032],
       "binaries": [
         "usr/sbin/w1700k-auracastd"
       ],
       "built_artifacts": [
-        "services/auracastd/build/unit/w1700k-auracastd"
+        "services/auracast/build/unit/w1700k-auracastd"
       ],
       "overlay_files": [
         "usr/sbin/w1700k-auracast",
@@ -623,12 +623,12 @@
       "inittab_entries": [
         "::respawn:/usr/sbin/w1700k-auracast run"
       ],
-      "build_target": "auracastd",
-      "build_script": "services/auracastd/build.py",
+      "build_target": "auracast",
+      "build_script": "services/auracast/build.py",
       "depends_on": ["base"],
       "recommends": [],
       "conflicts_with": [],
-      "est_squashfs_bytes": 115000
+      "est_squashfs_bytes": 95000
     },
     {
       "id": "tapd",
@@ -761,6 +761,21 @@
       ]
     },
     {
+      "id": "audio",
+      "name": "BLE Audio / Auracast & Wireless Audio Suite",
+      "description": "Live Bluetooth LE Audio / Auracast BIS + LC3 receiver (auracast), Wideband Spectrum Analyzer (with FM/AM audio demod), Enhanced ShockBurst, and GNSS viewer.",
+      "packages": [
+        "base",
+        "hub",
+        "netd",
+        "sdr",
+        "auracast",
+        "spectrum",
+        "esb",
+        "gps"
+      ]
+    },
+    {
       "id": "full",
       "name": "Full Suite (RX + Opt-In TX)",
       "description": "Every implemented receive-only service plus the opt-in 3-band TX SDR daemon (requires --with-tx to build/pack).",
@@ -782,6 +797,7 @@
         "ddcd",
         "fpvd",
         "wfb",
+        "auracast",
         "tx"
       ]
     }
