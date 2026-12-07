@@ -93,7 +93,8 @@ class MeshCoordCTests(unittest.TestCase):
                 ('os', ['-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384']),
                 ('o3', ['-O3', '-Wall', '-Wextra', '-Werror']),
                 ('asan', ['-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                          '-fsanitize=address,undefined', '-fno-omit-frame-pointer']),
+                          '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                          '-fno-omit-frame-pointer']),
             ):
                 exe = td / f'mesh_coord_{tag}'
                 cmd = [
@@ -382,6 +383,47 @@ class MeshCoordE2ETest(unittest.TestCase):
         self.assertEqual(fo['to_node'], 'aa03')
         self.assertEqual(fo['role'], 'esb')
         self.assertEqual(fo['status'], 'executed')
+
+        # Hardening regressions:
+        # 1) Invalid sentry_id (control chars / quote injection) rejected with 400
+        for bad_sid in ('evil\n\revent:x', 'bad"id', 'bad id'):
+            st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/cue', {
+                'kind': 'fpv', 'band': 1, 'freq_mhz': 5800, 'bw_mhz': 20,
+                'rssi_dbm': -60.0, 'sentry_id': bad_sid,
+            })
+            self.assertEqual(st, 400, f'expected 400 for sentry_id={bad_sid!r}')
+
+        # 2) Non-finite float-overflow snr_db (1e40 -> float INF) & invalid GPS lat/lon rejected with 400
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/tracks', {
+            'category': 'sigwatch', 'key': 'BAD-SNR-1', 'node_id': 'aa01',
+            'rssi_dbm': -60.0, 'snr_db': 1e40,
+        })
+        self.assertEqual(st, 400)
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/telemetry', {
+            'node_id': 'aa01', 'lat': 95.0, 'lon': 200.0,
+        })
+        self.assertEqual(st, 400)
+        r_cli = subprocess.run([str(MESH_BIN), '--lat', '999', '--dry-run'],
+                               capture_output=True, text=True)
+        self.assertEqual(r_cli.returncode, 2)
+
+        # 3) SSE client cap (SSE_CLIENTS_MAX=4): 4 open SSE clients allowed (1 already open -> 3 more),
+        #    5th gets 503 Service Unavailable while GET /api/mesh/state still returns 200!
+        extra_sse = []
+        try:
+            for _ in range(3):
+                s = socket.create_connection(('127.0.0.1', n1['http_port']), timeout=2.0)
+                extra_sse.append(s)
+                s.sendall(b'GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                self.assertIn(b'200 OK', s.recv(256))
+            st, _, _ = _http_req(n1['http_port'], 'GET', '/api/events')
+            self.assertEqual(st, 503)
+            st, _, raw = _http_req(hub_port, 'GET', '/api/mesh/state')
+            self.assertEqual(st, 200)
+            self.assertIn('is_leader', json.loads(raw))
+        finally:
+            for s in extra_sse:
+                s.close()
 
     @unittest.skipUnless(NODE, 'no node binary')
     def test_hub_spa_js_syntax_and_relative_urls(self):

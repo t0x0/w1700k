@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #define HTTP_CLIENTS_MAX 16
+#define SSE_CLIENTS_MAX 4
 #define HTTP_REQ_MAX 8192
 #define SSE_BUF_MAX 8192
 #define ESB_RELAY_CLIENTS_MAX 4
@@ -1916,11 +1917,21 @@ static void esb_relay_emit(struct mesh_daemon *d, const struct mesh_esb_pkt *pkt
 			continue;
 		ssize_t w = send(fd, rec, (size_t)rlen, MSG_NOSIGNAL);
 
-		if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-			close(fd);
-			d->esb_cli_fds[i] = -1;
-		}
+		if (w == (ssize_t)rlen)
+			continue;
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			continue;
+		/* Close on EOF, hard error, OR partial write (0 < w < rlen) to avoid PCAP framing desync */
+		close(fd);
+		d->esb_cli_fds[i] = -1;
 	}
+}
+
+static int gps_coord_valid(double lat, double lon)
+{
+	return isfinite(lat) && isfinite(lon) &&
+	       lat >= -90.0 && lat <= 90.0 &&
+	       lon >= -180.0 && lon <= 180.0;
 }
 
 static int format_full_state_json(struct mesh_daemon *d, uint64_t now, char *buf, size_t cap)
@@ -2106,6 +2117,17 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	}
 
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/events") == 0) {
+		int sse_cnt = 0;
+
+		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
+			if (d->clients[i].fd >= 0 && d->clients[i].is_sse)
+				sse_cnt++;
+		}
+		if (sse_cnt >= SSE_CLIENTS_MAX) {
+			send_http_json_str(c, 503, "Service Unavailable",
+					   "{\"ok\":false,\"error\":\"sse client limit reached\"}\n");
+			return;
+		}
 		start_sse_client(c);
 		return;
 	}
@@ -2228,13 +2250,31 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			return;
 		}
 		(void)json_get_f64(body, "snr_db", &snr);
+		if (!isfinite(snr) || snr < -100.0 || snr > 150.0) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"snr_db must be -100..150\"}\n");
+			return;
+		}
+		if (!isfinite(rssi) || rssi < -140.0 || rssi > 20.0) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"rssi_dbm must be -140..20\"}\n");
+			return;
+		}
 		(void)json_get_i64(body, "freq_mhz", &freq);
 		(void)json_get_i64(body, "ts_ms", &ts);
 		obs.freq_mhz = (int)freq;
 		obs.rssi_dbm = (float)rssi;
 		obs.snr_db = (float)snr;
 		obs.ts_ms = ts >= 0 ? (uint64_t)ts : now;
-		if (json_get_f64(body, "lat", &lat) && json_get_f64(body, "lon", &lon)) {
+		int have_lat = json_get_f64(body, "lat", &lat);
+		int have_lon = json_get_f64(body, "lon", &lon);
+
+		if (have_lat || have_lon) {
+			if (!have_lat || !have_lon || !gps_coord_valid(lat, lon)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid lat/lon coordinates\"}\n");
+				return;
+			}
 			obs.has_node_pos = 1;
 			obs.node_lat = lat;
 			obs.node_lon = lon;
@@ -2331,7 +2371,20 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		(void)json_get_i64(body, "band", &band);
 		(void)json_get_i64(body, "bw_mhz", &bw);
 		(void)json_get_f64(body, "rssi_dbm", &rssi);
-		(void)json_get_str(body, "sentry_id", req.sentry_id, sizeof(req.sentry_id));
+		if (json_find_val(body, "sentry_id") != NULL) {
+			if (!json_get_str(body, "sentry_id", req.sentry_id, sizeof(req.sentry_id)) ||
+			    (req.sentry_id[0] && !mesh_node_id_valid(req.sentry_id))) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid sentry_id\"}\n");
+				return;
+			}
+		}
+		if (band < 0 || band > 2 || freq < 2000 || freq > 7200 ||
+		    bw < 1 || bw > 320 || !isfinite(rssi) || rssi < -140.0 || rssi > 20.0) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"cue parameters out of range\"}\n");
+			return;
+		}
 		req.band = (int)band;
 		req.freq_mhz = (int)freq;
 		req.bw_mhz = (int)bw;
@@ -2428,7 +2481,18 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		int64_t temp_v = 0;
 		double lat = 0.0, lon = 0.0;
 		int have_temp = json_get_i64(body, "temp_c", &temp_v);
-		int have_gps = json_get_f64(body, "lat", &lat) && json_get_f64(body, "lon", &lon);
+		int have_lat = json_get_f64(body, "lat", &lat);
+		int have_lon = json_get_f64(body, "lon", &lon);
+		int have_gps = 0;
+
+		if (have_lat || have_lon) {
+			if (!have_lat || !have_lon || !gps_coord_valid(lat, lon)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid lat/lon coordinates\"}\n");
+				return;
+			}
+			have_gps = 1;
+		}
 		int have_svc = json_get_str(body, "active_service", svc, sizeof(svc)) ||
 			       json_get_str(body, "active_svc", svc, sizeof(svc));
 
@@ -3245,10 +3309,26 @@ int main(int argc, char **argv)
 			d->cl.temp_c = (int8_t)tc;
 			d->explicit_temp = 1;
 		} else if (strcmp(a, "--lat") == 0 && i + 1 < argc) {
-			d->cl.lat = strtod(argv[++i], NULL);
+			const char *lv = argv[++i];
+			char *end = NULL;
+			double v = strtod(lv, &end);
+
+			if (end == lv || *end != '\0' || !isfinite(v) || v < -90.0 || v > 90.0) {
+				free(d);
+				return usage();
+			}
+			d->cl.lat = v;
 			d->explicit_gps = 1;
 		} else if (strcmp(a, "--lon") == 0 && i + 1 < argc) {
-			d->cl.lon = strtod(argv[++i], NULL);
+			const char *lv = argv[++i];
+			char *end = NULL;
+			double v = strtod(lv, &end);
+
+			if (end == lv || *end != '\0' || !isfinite(v) || v < -180.0 || v > 180.0) {
+				free(d);
+				return usage();
+			}
+			d->cl.lon = v;
 			d->explicit_gps = 1;
 		} else if (strcmp(a, "--active-svc") == 0 && i + 1 < argc) {
 			const char *sv = argv[++i];

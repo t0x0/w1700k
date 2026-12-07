@@ -328,6 +328,22 @@ static void test_trilat_and_federated_tracks(void)
 	assert(fed->tracks[0].fix.valid);
 	assert(mesh_trilat_dist_m(fed->tracks[0].fix.lat, fed->tracks[0].fix.lon, true_lat, true_lon) < 1.0);
 
+	/* Reject non-finite / out-of-range snr_db and invalid GPS coordinates */
+	struct mesh_track_obs bad_to;
+
+	memset(&bad_to, 0, sizeof(bad_to));
+	snprintf(bad_to.category, sizeof(bad_to.category), "sigwatch");
+	snprintf(bad_to.key, sizeof(bad_to.key), "BAD-SNR");
+	snprintf(bad_to.node_id, sizeof(bad_to.node_id), "n1");
+	bad_to.rssi_dbm = -60.0f;
+	bad_to.snr_db = INFINITY;
+	assert(mesh_fed_ingest_track(fed, NULL, &bad_to) < 0);
+	bad_to.snr_db = 10.0f;
+	bad_to.has_node_pos = 1;
+	bad_to.node_lat = 95.0;
+	bad_to.node_lon = 10.0;
+	assert(mesh_fed_ingest_track(fed, NULL, &bad_to) < 0);
+
 	/* Stitched spectrum merge across 2.4G + 5G + 6G */
 	struct mesh_spec_slice s0, s1;
 
@@ -390,6 +406,12 @@ static void test_cue_and_failover(void)
 	assert(mesh_coord_dispatch_cue(&co, &cl, &req, 1000, chosen, &rec) == 0);
 	assert(strcmp(chosen, "trk-idle") == 0);
 	assert(strcmp(rec.status, "dispatched") == 0);
+
+	/* Reject invalid / injection sentry_id */
+	struct mesh_cue_req bad_cue = req;
+
+	snprintf(bad_cue.sentry_id, sizeof(bad_cue.sentry_id), "bad\n\"id");
+	assert(mesh_coord_dispatch_cue(&co, &cl, &bad_cue, 1001, chosen, &rec) < 0);
 
 	/* Seed healthy baseline at t=1000 */
 	struct mesh_failover_event evs[4];

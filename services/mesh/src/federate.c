@@ -381,6 +381,14 @@ int mesh_fed_ingest_track(struct mesh_federate *f, const struct mesh_cluster *c,
 		return -1;
 	if (!isfinite((double)obs->rssi_dbm) || obs->rssi_dbm < -140.0f || obs->rssi_dbm > 20.0f)
 		return -1;
+	if (!isfinite((double)obs->snr_db) || obs->snr_db < -100.0f || obs->snr_db > 150.0f)
+		return -1;
+	if (obs->has_node_pos) {
+		if (!isfinite(obs->node_lat) || !isfinite(obs->node_lon) ||
+		    obs->node_lat < -90.0 || obs->node_lat > 90.0 ||
+		    obs->node_lon < -180.0 || obs->node_lon > 180.0)
+			return -1;
+	}
 
 	f->track_total_rx++;
 

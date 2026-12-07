@@ -148,6 +148,8 @@ int mesh_coord_dispatch_cue(struct mesh_coord *co, const struct mesh_cluster *c,
 		return -1;
 	if (!isfinite((double)req->rssi_dbm) || req->rssi_dbm < -140.0f || req->rssi_dbm > 20.0f)
 		return -1;
+	if (req->sentry_id[0] && !mesh_node_id_valid(req->sentry_id))
+		return -1;
 
 	const char *sentry = req->sentry_id[0] ? req->sentry_id : c->node_id;
 	struct cand_node cands[MESH_MAX_PEERS + 1];
