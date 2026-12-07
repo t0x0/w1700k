@@ -51,6 +51,38 @@ int npu_ddc_a53_phys_is_safe_read(uint64_t phys_addr)
 	return npu_ddc_a53_phys_is_documented_safe(phys_addr);
 }
 
+int npu_ddc_dram_range_is_safe(uint32_t phys_addr, uint32_t bytes, uint32_t align)
+{
+	return npu_ddc_dram_phys_range_is_safe(phys_addr, bytes, align);
+}
+
+static int npu_ddc_phys_hits_hazard_window(uint32_t phys_addr, uint32_t bytes)
+{
+	uint64_t start = (uint64_t)phys_addr;
+	uint64_t end = start + (uint64_t)(bytes ? bytes : 1u);
+
+	return (start < (uint64_t)NPU_DDC_FORBIDDEN_READ_END &&
+		end > (uint64_t)NPU_DDC_FORBIDDEN_READ_BASE) ? 1 : 0;
+}
+
+static int npu_ddc_validate_dram_window(uint32_t dram_base, uint32_t dram_limit, uint32_t ring_phys)
+{
+	if (npu_ddc_phys_hits_hazard_window(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring)) ||
+	    npu_ddc_phys_hits_hazard_window(dram_base, 4u))
+		return -EACCES;
+	if (dram_base < NPU_DDC_DRAM_SAFE_BASE ||
+	    dram_limit <= dram_base ||
+	    dram_limit > NPU_DDC_DRAM_SAFE_LIMIT)
+		return -EINVAL;
+	if (!npu_ddc_dram_phys_range_is_safe(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
+					     NPU_DDC_PAGE_SIZE))
+		return -EINVAL;
+	if (ring_phys < dram_base || ring_phys >= dram_limit ||
+	    (uint32_t)sizeof(struct npu_ddc_ring) > dram_limit - ring_phys)
+		return -EINVAL;
+	return 0;
+}
+
 int npu_ddc_mmio_read32(const npu_ddc_ctx_t *ctx, uint32_t npu_offset, uint32_t *out_val)
 {
 	if (!out_val)
@@ -94,9 +126,13 @@ int npu_ddc_hw_boot(npu_ddc_ctx_t *ctx, uint32_t fw_phys, size_t fw_bytes,
 		return -ENODEV;
 	if (fw_bytes == 0u || fw_bytes > AN7581_NPU_RV32_IMAGE_MAX)
 		return -EINVAL;
-	if (fw_phys < AN7581_DRAM_BASE || (fw_phys & 3u) != 0u)
+	if (npu_ddc_phys_hits_hazard_window(fw_phys, (uint32_t)fw_bytes) ||
+	    npu_ddc_phys_hits_hazard_window(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring)))
+		return -EACCES;
+	if (!npu_ddc_dram_phys_range_is_safe(fw_phys, (uint32_t)fw_bytes, 4u))
 		return -EINVAL;
-	if (ring_phys < AN7581_DRAM_BASE || (ring_phys & (NPU_DDC_CACHE_LINE - 1u)) != 0u)
+	if (!npu_ddc_dram_phys_range_is_safe(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
+					     NPU_DDC_PAGE_SIZE))
 		return -EINVAL;
 
 	int rc = npu_ddc_mmio_write32(ctx, AN7581_NPU_MIB(AN7581_NPU_MIB_DRAM_SCRATCH), ring_phys);
@@ -161,6 +197,9 @@ static int npu_ddc_env_hw_enabled(void)
 
 static int npu_ddc_try_map_hw(npu_ddc_ctx_t *ctx)
 {
+	/* Defense-in-depth: re-verify DRAM/ring bounds before ever touching /dev/mem. */
+	if (!ctx || npu_ddc_validate_dram_window(ctx->dram_base, ctx->dram_limit, ctx->ring_phys) != 0)
+		return -1;
 	/* Only attempt /dev/mem safe register mapping on AArch64 Linux when opted in. */
 #if defined(__linux__) && defined(__aarch64__)
 	int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
@@ -200,10 +239,24 @@ int npu_ddc_init(npu_ddc_ctx_t *ctx, const npu_ddc_config_t *cfg)
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->mmio_fd = -1;
 	ctx->backend = NPU_DDC_BACKEND_CPU_Q15;
-	ctx->ring_phys = (cfg && cfg->dram_ring_phys) ? cfg->dram_ring_phys : NPU_DDC_DEFAULT_RING_PHYS;
 	ctx->dram_base = (cfg && cfg->dram_base) ? cfg->dram_base : NPU_DDC_DEFAULT_DRAM_BASE;
 	ctx->dram_limit = (cfg && cfg->dram_limit) ? cfg->dram_limit : NPU_DDC_DEFAULT_DRAM_LIMIT;
+	if (cfg && cfg->dram_ring_phys) {
+		ctx->ring_phys = cfg->dram_ring_phys;
+	} else if (ctx->dram_base == NPU_DDC_DEFAULT_DRAM_BASE &&
+		   ctx->dram_limit >= NPU_DDC_DEFAULT_RING_PHYS + sizeof(struct npu_ddc_ring)) {
+		ctx->ring_phys = NPU_DDC_DEFAULT_RING_PHYS;
+	} else {
+		ctx->ring_phys = ctx->dram_base;
+	}
 	ctx->partitioned_mode = cfg ? cfg->partitioned_mode : 1;
+
+	/* Unconditionally validate DRAM & ring physical bounds so a hazardous
+	 * 0x1e900000..0x1ebfffff, BL31 ATF, misaligned, or wrapping address can
+	 * NEVER reach /dev/mem mmap(). */
+	int vrc = npu_ddc_validate_dram_window(ctx->dram_base, ctx->dram_limit, ctx->ring_phys);
+	if (vrc != 0)
+		return vrc;
 
 	ctx->cpu_scratch = npu_ddc_scratch_alloc();
 	if (!ctx->cpu_scratch)
@@ -431,9 +484,11 @@ int npu_ddc_exec_batch(npu_ddc_ctx_t *ctx, const npu_ddc_job_req_t *reqs, size_t
 static int npu_ddc_phys_range_valid(uint32_t addr, uint32_t len,
 				    uint32_t dram_base, uint32_t dram_limit)
 {
-	if ((addr & 3u) != 0u || len == 0u)
+	if (!npu_ddc_dram_phys_range_is_safe(addr, len, 4u))
 		return 0;
-	if (dram_base < AN7581_DRAM_BASE || dram_limit <= dram_base)
+	if (dram_base < NPU_DDC_DRAM_SAFE_BASE ||
+	    dram_limit <= dram_base ||
+	    dram_limit > NPU_DDC_DRAM_SAFE_LIMIT)
 		return 0;
 	if (addr < dram_base || addr >= dram_limit)
 		return 0;

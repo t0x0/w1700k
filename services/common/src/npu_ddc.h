@@ -92,10 +92,11 @@ typedef struct {
 
 typedef void *(*npu_ddc_phys_map_fn)(uint32_t phys_addr, uint32_t bytes, void *user);
 
-/* Safe A53 MMIO hazard-guard checks (reject 0x1e900000..0x1ebfffff unconditionally). */
+/* Safe A53 MMIO & DRAM hazard-guard checks (reject 0x1e900000..0x1ebfffff & BL31 ATF). */
 int npu_ddc_a53_offset_is_safe_read(uint32_t npu_offset);
 int npu_ddc_a53_offset_is_safe_write(uint32_t npu_offset);
 int npu_ddc_a53_phys_is_safe_read(uint64_t phys_addr);
+int npu_ddc_dram_range_is_safe(uint32_t phys_addr, uint32_t bytes, uint32_t align);
 
 /* Safe MMIO accessors (return 0 on success, -EACCES if offset is forbidden, -EINVAL on bad args). */
 int npu_ddc_mmio_read32(const npu_ddc_ctx_t *ctx, uint32_t npu_offset, uint32_t *out_val);

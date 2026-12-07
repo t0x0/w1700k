@@ -44,11 +44,26 @@ _start:
 	la t0, __bss_start
 	la t1, __bss_end
 1:
-	bgeu t0, t1, 2f
+	bgeu t0, t1, 12f
 	sw zero, 0(t0)
 	addi t0, t0, 4
 	j 1b
+12:
+	/* Flush zeroed .bss lines from Hart 0's non-coherent L1 D-cache to DRAM
+	 * before releasing Harts 1..7. */
+	la t0, __bss_start
+	andi t0, t0, -64
+	la t1, __bss_end
+	fence rw, rw
+13:
+	bgeu t0, t1, 2f
+	mv a0, t0
+	.word 0xfc050073        /* CFLUSH.D.L1 a0 */
+	addi t0, t0, 64
+	j 13b
 2:
+	fence rw, rw
+	li a0, 0                /* restore hart_id = 0 in a0 */
 	li t0, POOL_SYNC_BASE
 	sw zero, 0x40(t0)       /* claim_tail = 0 */
 	sw zero, 0x80(t0)       /* mbq8_seq = 0 */

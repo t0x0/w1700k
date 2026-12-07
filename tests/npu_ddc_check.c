@@ -227,13 +227,70 @@ static void test_silicon_hazard_guard(void)
 	CHECK(npu_ddc_mmio_write32(&ctx, AN7581_NPU_PC_DBG(0u), 1u) == -EACCES,
 	      "write to RO PC_DBG not blocked");
 
-	/* Invalid boot params rejected. */
+	/* Invalid boot params rejected (hazard window, BL31 ATF, misalignment, 32-bit wrap). */
 	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 0u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
 	      "0-byte firmware boot not rejected");
-	CHECK(npu_ddc_hw_boot(&ctx, 0x1e900000u, 4096u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
-	      "non-DRAM firmware address not rejected");
-	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4096u, 0x84200004u, 0) == -EINVAL,
-	      "unaligned ring_phys not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, 0x1e900000u, 4096u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EACCES,
+	      "hazard firmware address not rejected with -EACCES");
+	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4096u, 0x1e900000u, 0) == -EACCES,
+	      "hazard ring_phys not rejected with -EACCES");
+	CHECK(npu_ddc_hw_boot(&ctx, AN7581_DRAM_BASE, 4096u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
+	      "BL31 ATF firmware address not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4096u, AN7581_DRAM_BASE, 0) == -EINVAL,
+	      "BL31 ATF ring_phys not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4096u, 0x84200040u, 0) == -EINVAL,
+	      "non-4KiB-aligned ring_phys not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, 0xfffff800u, 4096u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
+	      "wrapping fw_phys + fw_bytes not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4096u, 0xfffff000u, 0) == -EINVAL,
+	      "wrapping ring_phys + sizeof(ring) not rejected");
+
+	/* npu_ddc_init() must also reject hazardous, ATF, unaligned, out-of-window, & wrapping ring_phys. */
+	{
+		npu_ddc_ctx_t bad_ctx;
+		npu_ddc_config_t bad_cfg;
+
+		memset(&bad_cfg, 0, sizeof(bad_cfg));
+		bad_cfg.allow_hw = 1;
+		bad_cfg.dram_ring_phys = 0x1e900000u;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EACCES,
+		      "init with hazard dram_ring_phys=0x1e900000 not blocked with -EACCES");
+
+		bad_cfg.dram_ring_phys = 0x1ebff000u;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EACCES,
+		      "init with hazard dram_ring_phys=0x1ebff000 not blocked with -EACCES");
+
+		bad_cfg.dram_ring_phys = AN7581_DRAM_BASE;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EINVAL,
+		      "init with BL31 ATF dram_ring_phys=0x80000000 not rejected");
+
+		bad_cfg.dram_ring_phys = 0x84200040u;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EINVAL,
+		      "init with non-4KiB-aligned dram_ring_phys not rejected");
+
+		bad_cfg.dram_ring_phys = 0xfffff000u;
+		bad_cfg.dram_limit = 0xffffffc0u;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EINVAL,
+		      "init with wrapping dram_ring_phys=0xfffff000 not rejected");
+
+		bad_cfg.dram_base = 0x84000000u;
+		bad_cfg.dram_limit = 0xffffffe0u;
+		bad_cfg.dram_ring_phys = 0x84200000u;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EINVAL,
+		      "init with dram_limit > 0xffffffc0 not rejected");
+
+		bad_cfg.dram_base = 0x84000000u;
+		bad_cfg.dram_limit = 0x84100000u;
+		bad_cfg.dram_ring_phys = 0x84200000u;
+		CHECK(npu_ddc_init(&bad_ctx, &bad_cfg) == -EINVAL,
+		      "init with ring_phys outside [dram_base, dram_limit) not rejected");
+
+		CHECK(!npu_ddc_dram_range_is_safe(0x1e900000u, 4096u, 4096u), "dram_range_is_safe hazard");
+		CHECK(!npu_ddc_dram_range_is_safe(0x80000000u, 4096u, 4096u), "dram_range_is_safe ATF");
+		CHECK(!npu_ddc_dram_range_is_safe(0xfffff000u, 8192u, 4096u), "dram_range_is_safe wrap");
+		CHECK(npu_ddc_dram_range_is_safe(0x84200000u, (uint32_t)sizeof(struct npu_ddc_ring), 4096u),
+		      "dram_range_is_safe valid ring rejected");
+	}
 
 	/* Valid boot sequence populates MIB(10), BOOT_BASE(0..7), BOOT_CONFIG, BOOT_TRIGGER, L2C_EN. */
 	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4652u, NPU_DDC_DEFAULT_RING_PHYS, 1) == 0,

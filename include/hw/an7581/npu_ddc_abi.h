@@ -66,6 +66,13 @@
 #define NPU_DDC_FORBIDDEN_READ_BASE     AN7581_NPU_SRAM_WINDOW_BASE
 #define NPU_DDC_FORBIDDEN_READ_END      (AN7581_NPU_SRAM_WINDOW_BASE + AN7581_NPU_SRAM_WINDOW_SIZE)
 
+/* Safe DRAM window for NPU code, descriptor ring, and job buffers:
+ * starts strictly above BL31 ATF (0x80000000..0x801fffff) and stops one cache
+ * line below 4 GiB so RV32 32-bit cache-line loops can never wrap around. */
+#define NPU_DDC_DRAM_SAFE_BASE          (AN7581_DRAM_BASE + AN7581_RSV_ATF_SIZE)
+#define NPU_DDC_DRAM_SAFE_LIMIT         0xffffffc0u
+#define NPU_DDC_PAGE_SIZE               4096u
+
 /* Pure constant-expression predicates usable inside _Static_assert(). */
 #define NPU_DDC_A53_OFFSET_IS_SAFE_WINDOW(ofs) \
 	(((uint32_t)(ofs) >= NPU_DDC_SAFE_REGS_OFS_MIN) && \
@@ -156,6 +163,25 @@ static inline int npu_ddc_a53_phys_is_documented_safe(uint64_t phys)
 	return npu_ddc_a53_offset_is_documented_safe((uint32_t)(phys - (uint64_t)AN7581_NPU_BASE));
 }
 
+/* Strict DRAM physical range check for NPU code, ring, and IQ buffers.
+ * Rejects 0x1e900000..0x1ebfffff (A53 hard-lock window), BL31 ATF
+ * (0x80000000..0x801fffff), misaligned addresses, and 32-bit wraparound. */
+static inline int npu_ddc_dram_phys_range_is_safe(uint32_t phys, uint32_t bytes, uint32_t align)
+{
+	if (bytes == 0u || align == 0u || (align & (align - 1u)) != 0u)
+		return 0;
+	if ((phys & (align - 1u)) != 0u)
+		return 0;
+	/* Explicitly reject the entire A53 hard-lock hazard window. */
+	if (phys >= NPU_DDC_FORBIDDEN_READ_BASE && phys < NPU_DDC_FORBIDDEN_READ_END)
+		return 0;
+	if (phys < NPU_DDC_DRAM_SAFE_BASE || phys >= NPU_DDC_DRAM_SAFE_LIMIT)
+		return 0;
+	if (bytes > NPU_DDC_DRAM_SAFE_LIMIT - phys)
+		return 0;
+	return 1;
+}
+
 /* ======================================================================== */
 /* Decimation stages, flags, status & error codes                           */
 /* ======================================================================== */
@@ -233,16 +259,16 @@ static inline uint32_t npu_ddc_stage_decim_factor(uint32_t stage_mask)
 /* Cache-line-aligned shared ring structures (64-byte granularity)          */
 /* ======================================================================== */
 
+/* Strictly A53-written, NPU-read-only control cache line (never flushed by NPU). */
 struct npu_ddc_ctrl {
 	uint32_t magic;            /* +0x00: NPU_DDC_ABI_MAGIC */
 	uint32_t version;          /* +0x04: NPU_DDC_ABI_VERSION */
 	uint32_t ring_size;        /* +0x08: NPU_DDC_MAX_JOBS */
 	uint32_t num_harts;        /* +0x0c: NPU_DDC_NUM_HARTS */
 	uint32_t dram_base;        /* +0x10: lowest permitted DRAM phys for job buffers */
-	uint32_t dram_limit;       /* +0x14: exclusive upper DRAM phys bound */
+	uint32_t dram_limit;       /* +0x14: exclusive upper DRAM phys bound (<= 0xffffffc0) */
 	uint32_t host_flags;       /* +0x18: NPU_DDC_CTRL_* */
-	uint32_t fw_version;       /* +0x1c: written by hart 0 on boot */
-	uint32_t reserved[8];      /* +0x20..0x3f */
+	uint32_t reserved[9];      /* +0x1c..0x3f */
 };
 
 struct npu_ddc_prod_line {
@@ -266,7 +292,8 @@ struct npu_ddc_hart_state {
 	uint32_t trap_mcause;      /* +0x14: RV32 mcause if TRAPPED */
 	uint32_t trap_mepc;        /* +0x18: RV32 mepc if TRAPPED */
 	uint32_t trap_mtval;       /* +0x1c: RV32 mtval if TRAPPED */
-	uint32_t reserved[8];      /* +0x20..0x3f */
+	uint32_t fw_version;       /* +0x20: firmware version published by this hart */
+	uint32_t reserved[7];      /* +0x24..0x3f */
 };
 
 struct npu_ddc_job_desc {

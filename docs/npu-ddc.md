@@ -17,7 +17,7 @@ All hardware constants and hazard rules derive directly from [`include/hw/an7581
 | **No FPU on NPU cores (`misa = RV32IMAC`)** | Any RV32F/RV32D instruction traps with `mcause = 2` (illegal instruction). | Pure integer Q15 C11 kernel compiled with `-march=rv32imac_zicsr -mabi=ilp32`; `firmware/npu/build.py` verifies `EF_RISCV_FLOAT_ABI == 0`, `.riscv.attributes`, and decodes every 16-bit/32-bit `.text` instruction confirming **0 FP opcodes**. |
 | **Non-coherent L1 D-caches** | Neither A53 nor NPU is I/O-coherent (`memmap.h`). | Every ABI control block, producer line, consumer claim line, per-hart telemetry block, and job descriptor is padded to **64 bytes** (`AN7581_CPU_CACHE_LINE`). NPU firmware executes Rocket `CDISCARD.D.L1` (`0xfc200073`) before host reads and `CFLUSH.D.L1` (`0xfc000073`) after output/descriptor writes. |
 | **MT7996 PCIe inbound to `0x1e890000`** | Does not land in NPU RAM and wedges MT7996 host commands until reset. | MT7996 DMA writes exclusively to SoC DRAM (`w1700k_sdr.ko` stream ring); NPU reads IQ slices from DRAM and stages intermediate FIR arrays in banked NPU pool RAM (`0x3e800000`). |
-| **Default boot & SquashFS budget** | Default `&npu` must stay disabled; rollback-safe rootfs cap is `<= 5,500,000 B`. | `platform/linux/dts/an7581-w1700k-sdr.dts` keeps `&npu { status = "disabled"; }` untouched; NPU HW mode is strictly opt-in (`W1700K_NPU_ENABLE=1`), and `w1700k_npu_ddc.bin` is a standalone `< 16 KiB` artifact (`4,604 B` raw) adding `0 B` to the default rootfs. |
+| **Default boot & SquashFS budget** | Default `&npu` must stay disabled; rollback-safe rootfs cap is `<= 5,500,000 B`. | `platform/linux/dts/an7581-w1700k-sdr.dts` keeps `&npu { status = "disabled"; }` untouched; NPU HW mode is strictly opt-in (`W1700K_NPU_ENABLE=1`), and `w1700k_npu_ddc.bin` is a standalone `< 16 KiB` artifact (`4,808 B` raw) adding `0 B` to the default rootfs. |
 
 ---
 
@@ -45,10 +45,10 @@ All structures are checked by compile-time `_Static_assert` on both RV32ILP32 an
 
 | Offset | Size | Structure | Owner / Coherency Role |
 | --- | ---: | --- | --- |
-| `+0x0000` | `64 B` | `struct npu_ddc_ctrl` | Magic (`"NDDC"`), ABI v1, `ring_size = 64`, `num_harts = 8`, `[dram_base, dram_limit)`, `host_flags` (`RUN`, `STOP`, `PARTITIONED`), `fw_version` |
+| `+0x0000` | `64 B` | `struct npu_ddc_ctrl` | Strictly A53-written / NPU-read-only: magic (`"NDDC"`), ABI v1, `ring_size = 64`, `num_harts = 8`, `[dram_base, dram_limit)` (`0x80200000..0xffffffc0`), `host_flags` (`RUN`, `STOP`, `PARTITIONED`) |
 | `+0x0040` | `64 B` | `struct npu_ddc_prod_line` | Monotonic `submit_head` (A53-written, NPU `CDISCARD.D.L1` before read) |
 | `+0x0080` | `64 B` | `struct npu_ddc_claim_line` | Atomic `claim_tail`, `completed_count`, `mbq8_seq` |
-| `+0x00c0` | `512 B` | `struct npu_ddc_hart_state[8]` | One 64 B cache line per hart: `state`, `jobs_done`, `jobs_err`, `last_job_seq`, trap CSRs (`mcause`/`mepc`/`mtval`) |
+| `+0x00c0` | `512 B` | `struct npu_ddc_hart_state[8]` | One 64 B cache line per hart: `state`, `jobs_done`, `jobs_err`, `last_job_seq`, `fw_version`, trap CSRs (`mcause`/`mepc`/`mtval`) |
 | `+0x02c0` | `4096 B` | `struct npu_ddc_job_desc[64]` | 64 × 64 B descriptors: `(in_phys, out_phys, n_samples, nco_phase_q31, nco_step_q31, decim_stage_mask, flags, dc_i, dc_q, job_seq, status, out_samples, end_phase_q31, worker_hart, error_code, cycles)` |
 
 Two lock-free claiming modes are supported:
@@ -84,7 +84,7 @@ Both `firmware/npu/main.c` (RV32IMAC) and `services/common/src/npu_ddc.c` (A53/h
 python3 firmware/npu/build.py
 ```
 
-Outputs `firmware/npu/build/w1700k_npu_ddc.bin` (`4,604 B`, `< 16 KiB`), `w1700k_npu_ddc.elf`, and `npu_firmware.json`, automatically verifying soft-float ELF headers and zero RV32F/RV32D instructions across `.text`.
+Outputs `firmware/npu/build/w1700k_npu_ddc.bin` (`4,808 B`, `< 16 KiB`), `w1700k_npu_ddc.elf`, and `npu_firmware.json`, automatically verifying soft-float ELF headers and zero RV32F/RV32D instructions across `.text`.
 
 ### Run the full verification suite
 

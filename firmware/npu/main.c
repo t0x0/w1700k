@@ -53,24 +53,26 @@ static inline void npu_fence(void)
 
 static inline void npu_cdiscard_range(const void *addr, uint32_t bytes)
 {
-	uintptr_t p = (uintptr_t)addr & ~(uintptr_t)(NPU_DDC_CACHE_LINE - 1u);
-	uintptr_t end = (uintptr_t)addr + (uintptr_t)bytes;
+	if (bytes == 0u)
+		return;
+	uintptr_t start = (uintptr_t)addr & ~(uintptr_t)(NPU_DDC_CACHE_LINE - 1u);
+	uint32_t offset = (uint32_t)((uintptr_t)addr - start);
+	uint32_t lines = ((bytes - 1u) + offset) / NPU_DDC_CACHE_LINE + 1u;
 
-	while (p < end) {
-		npu_cdiscard_line((void *)p);
-		p += NPU_DDC_CACHE_LINE;
-	}
+	for (uint32_t i = 0u; i < lines; i++)
+		npu_cdiscard_line((void *)(start + (uintptr_t)i * NPU_DDC_CACHE_LINE));
 }
 
 static inline void npu_cflush_range(void *addr, uint32_t bytes)
 {
-	uintptr_t p = (uintptr_t)addr & ~(uintptr_t)(NPU_DDC_CACHE_LINE - 1u);
-	uintptr_t end = (uintptr_t)addr + (uintptr_t)bytes;
+	if (bytes == 0u)
+		return;
+	uintptr_t start = (uintptr_t)addr & ~(uintptr_t)(NPU_DDC_CACHE_LINE - 1u);
+	uint32_t offset = (uint32_t)((uintptr_t)addr - start);
+	uint32_t lines = ((bytes - 1u) + offset) / NPU_DDC_CACHE_LINE + 1u;
 
-	while (p < end) {
-		npu_cflush_line((void *)p);
-		p += NPU_DDC_CACHE_LINE;
-	}
+	for (uint32_t i = 0u; i < lines; i++)
+		npu_cflush_line((void *)(start + (uintptr_t)i * NPU_DDC_CACHE_LINE));
 }
 
 /* RV32A atomic fetch-add on uncached pool RAM. */
@@ -109,12 +111,13 @@ static inline int npu_try_claim_atomic(volatile uint32_t *cursor, uint32_t submi
 }
 
 /* Strict physical DRAM bounds check: prevents a corrupted descriptor from ever
- * steering an NPU core into hazardous MMIO/SRAM windows (npu.h). */
+ * steering an NPU core into hazardous MMIO/SRAM windows (npu.h) or BL31 ATF. */
 static int npu_phys_range_valid(uint32_t addr, uint32_t len, uint32_t dram_base, uint32_t dram_limit)
 {
-	if ((addr & 3u) != 0u || len == 0u)
+	if (!npu_ddc_dram_phys_range_is_safe(addr, len, 4u))
 		return 0;
-	if (dram_base < AN7581_DRAM_BASE || dram_limit <= dram_base)
+	if (dram_base < NPU_DDC_DRAM_SAFE_BASE || dram_limit <= dram_base ||
+	    dram_limit > NPU_DDC_DRAM_SAFE_LIMIT)
 		return 0;
 	if (addr < dram_base || addr >= dram_limit)
 		return 0;
@@ -159,14 +162,15 @@ void npu_ddc_main(uint32_t hart_id)
 
 	/* Locate shared DRAM ring published by A53 in safe MIB(10) register. */
 	uint32_t ring_phys = npu_mmio_read32(AN7581_NPU_MIB(AN7581_NPU_MIB_DRAM_SCRATCH));
-	if (ring_phys < AN7581_DRAM_BASE || (ring_phys & (NPU_DDC_CACHE_LINE - 1u)) != 0u)
+	if (!npu_ddc_dram_phys_range_is_safe(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
+					     NPU_DDC_CACHE_LINE)) {
 		return;
-	if (ring_phys > (0xffffffffu - (uint32_t)sizeof(struct npu_ddc_ring)))
-		return;
+	}
 
 	struct npu_ddc_ring *ring = (struct npu_ddc_ring *)(uintptr_t)ring_phys;
 	g_ring_cache = ring;
 
+	/* ring->ctrl is strictly A53-written / NPU-read-only: never flush it! */
 	npu_cdiscard_range(&ring->ctrl, sizeof(ring->ctrl));
 	if (ring->ctrl.magic != NPU_DDC_ABI_MAGIC ||
 	    ring->ctrl.version != NPU_DDC_ABI_VERSION ||
@@ -177,12 +181,10 @@ void npu_ddc_main(uint32_t hart_id)
 
 	uint32_t dram_base = ring->ctrl.dram_base;
 	uint32_t dram_limit = ring->ctrl.dram_limit;
-	if (dram_base < AN7581_DRAM_BASE || dram_limit <= dram_base)
+	if (dram_base < NPU_DDC_DRAM_SAFE_BASE ||
+	    dram_limit <= dram_base ||
+	    dram_limit > NPU_DDC_DRAM_SAFE_LIMIT) {
 		return;
-
-	if (hart_id == 0u) {
-		ring->ctrl.fw_version = NPU_DDC_FW_VERSION;
-		npu_cflush_range(&ring->ctrl, sizeof(ring->ctrl));
 	}
 
 	/* Per-hart scratchpad at the base of this hart's 32 KiB pool RAM bank. */
@@ -199,6 +201,7 @@ void npu_ddc_main(uint32_t hart_id)
 	hs->trap_mcause = 0u;
 	hs->trap_mepc = 0u;
 	hs->trap_mtval = 0u;
+	hs->fw_version = NPU_DDC_FW_VERSION;
 	npu_cflush_range(hs, sizeof(*hs));
 
 	volatile uint32_t *pool_claim =
@@ -211,6 +214,12 @@ void npu_ddc_main(uint32_t hart_id)
 		if (host_flags & NPU_DDC_CTRL_STOP) {
 			hs->state = NPU_DDC_HART_STOPPED;
 			npu_cflush_range(hs, sizeof(*hs));
+			if (hart_id == 0u) {
+				/* Clear pool ready flag so a subsequent warm reset re-synchronizes
+				 * Harts 1..7 behind Hart 0's .bss & claim_tail reset. */
+				*(volatile uint32_t *)(uintptr_t)NPU_DDC_POOL_BSS_DONE_ADDR = 0u;
+				npu_fence();
+			}
 			return;
 		}
 
@@ -233,7 +242,22 @@ void npu_ddc_main(uint32_t hart_id)
 			continue;
 
 		struct npu_ddc_job_desc *job = &ring->jobs[seq & NPU_DDC_JOB_MASK];
-		npu_cdiscard_range(job, sizeof(*job));
+		/* Spin-discard until the A53's descriptor writeback is visible in DRAM. */
+		for (;;) {
+			npu_cdiscard_range(job, sizeof(*job));
+			if (job->status == NPU_DDC_JOB_QUEUED)
+				break;
+			npu_cdiscard_range(&ring->ctrl, sizeof(ring->ctrl));
+			if (ring->ctrl.host_flags & NPU_DDC_CTRL_STOP) {
+				hs->state = NPU_DDC_HART_STOPPED;
+				npu_cflush_range(hs, sizeof(*hs));
+				if (hart_id == 0u) {
+					*(volatile uint32_t *)(uintptr_t)NPU_DDC_POOL_BSS_DONE_ADDR = 0u;
+					npu_fence();
+				}
+				return;
+			}
+		}
 
 		hs->state = NPU_DDC_HART_BUSY;
 		uint32_t c0 = npu_rdcycle();
