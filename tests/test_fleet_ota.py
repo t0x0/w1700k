@@ -288,6 +288,108 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
             rc = fo.main(['--dry-run', '--timeout', '0'])
         self.assertEqual(rc, 1)
 
+    @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
+    def test_resumable_partial_rollout_when_follower_already_confirmed(self):
+        auth = b'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestFleetKey test@example\n'
+        net_ldr = b'EXPORT_ADDRESS=10.77.0.1/24\n'
+        net_fol = b'EXPORT_ADDRESS=10.77.0.2/24\n'
+        sc_ldr, img_ldr = self._make_node_scratch('resume_ldr', auth, net_ldr)
+        sc_fol, img_fol = self._make_node_scratch('resume_fol', auth, net_fol)
+        sha_ldr = hashlib.sha256(img_ldr.read_bytes()).hexdigest()
+        sha_fol = hashlib.sha256(img_fol.read_bytes()).hexdigest()
+
+        plan = [
+            {'node_id': 'ldr1', 'ip': '10.77.0.1', 'is_leader': True},
+            {'node_id': 'fol1', 'ip': '10.77.0.2', 'is_leader': False},
+        ]
+        live_prov = {
+            '10.77.0.1': f'{hashlib.sha256(auth).hexdigest()}  /root/.ssh/authorized_keys\n'
+                         f'{hashlib.sha256(net_ldr).hexdigest()}  /etc/w1700k/network.conf\n',
+            '10.77.0.2': f'{hashlib.sha256(auth).hexdigest()}  /root/.ssh/authorized_keys\n'
+                         f'{hashlib.sha256(net_fol).hexdigest()}  /etc/w1700k/network.conf\n',
+        }
+        ssh_log: list[tuple[str, str]] = []
+        ldr_rebooted = {'done': False}
+
+        def fake_ssh(ip, key, cmd, timeout=30):
+            ssh_log.append((ip, cmd))
+            if 'sha256sum "$auth"' in cmd:
+                return subprocess.CompletedProcess([], 0, stdout=live_prov[ip], stderr='')
+            if 'boot_id' in cmd:
+                if ip == '10.77.0.2':
+                    return subprocess.CompletedProcess([], 0, stdout='fol-boot-1\n', stderr='')
+                bid = 'ldr-boot-2\n' if ldr_rebooted['done'] else 'ldr-boot-1\n'
+                return subprocess.CompletedProcess([], 0, stdout=bid, stderr='')
+            if 'reboot' in cmd:
+                if ip == '10.77.0.1':
+                    ldr_rebooted['done'] = True
+                return subprocess.CompletedProcess([], 255, stdout='', stderr='')
+            if 'verify-storage' in cmd:
+                return subprocess.CompletedProcess(
+                    [], 0, stdout='W1700K_STORAGE_READY\nerase_completed=0\nprogram_completed=0\n', stderr=''
+                )
+            if '/dev/ubi0_3' in cmd:
+                sha = sha_fol if ip == '10.77.0.2' else sha_ldr
+                return subprocess.CompletedProcess([], 0, stdout=f'{sha}  -\n', stderr='')
+            if cmd == 'system-update status':
+                sha = sha_fol if ip == '10.77.0.2' else sha_ldr
+                return subprocess.CompletedProcess([], 0, stdout=f'running={sha}\nstaged=\n', stderr='')
+            if cmd == 'system-update confirm':
+                if ip == '10.77.0.2':
+                    return subprocess.CompletedProcess([], 1, stdout='', stderr='system-update: nothing is staged\n')
+                return subprocess.CompletedProcess([], 0, stdout='confirmed\n', stderr='')
+            return subprocess.CompletedProcess([], 0, stdout='', stderr='')
+
+        real_subproc_run = subprocess.run
+
+        def fake_subproc_run(cmd, **kwargs):
+            if not any('sandbox_deploy.py' in str(a) for a in cmd):
+                return real_subproc_run(cmd, **kwargs)
+            ip_arg = cmd[cmd.index('--ip') + 1]
+            if ip_arg == '10.77.0.2':
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f'Unit 10.77.0.2 is already running and confirmed on {sha_fol}.\n', stderr=''
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout='Staged (skipping reboot due to --no-reboot).\n', stderr='')
+
+        with mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh), \
+                mock.patch.object(fo.subprocess, 'run', side_effect=fake_subproc_run), \
+                mock.patch.object(fo.time, 'sleep', return_value=None):
+            res = fo.run_rolling_ota(
+                plan=plan,
+                leader_spec='10.77.0.1:80',
+                image=None,
+                node_scratches={'10.77.0.1': sc_ldr, '10.77.0.2': sc_fol},
+                rejoin_fn=lambda l, n, t: True,
+            )
+        self.assertTrue(res['ok'], res.get('error'))
+        self.assertEqual(res['completed'], ['fol1', 'ldr1'])
+        fol_cmds = [c for ip, c in ssh_log if ip == '10.77.0.2']
+        ldr_cmds = [c for ip, c in ssh_log if ip == '10.77.0.1']
+        # Follower already confirmed -> NO redundant reboot and NO failing `system-update confirm`
+        self.assertFalse(any('reboot' in c for c in fol_cmds))
+        self.assertNotIn('system-update confirm', fol_cmds)
+        self.assertTrue(any('verify-storage' in c for c in fol_cmds))
+        self.assertTrue(any('/dev/ubi0_3' in c for c in fol_cmds))
+        # Leader needed upgrade -> rebooted AND confirmed
+        self.assertTrue(any('reboot' in c for c in ldr_cmds))
+        self.assertIn('system-update confirm', ldr_cmds)
+
+    def test_resolve_default_ssh_key_env_and_workspace_discovery(self):
+        fake_env_key = self.tmp / 'env_id_ed25519'
+        fake_env_key.write_text('dummy-key\n', encoding='utf-8')
+        with mock.patch.dict(os.environ, {'W1700K_SSH_KEY': str(fake_env_key)}):
+            self.assertEqual(fo.resolve_default_ssh_key(None), str(fake_env_key))
+
+        fake_root = self.tmp / 'repo_root'
+        parent_key = self.tmp / '.ssh/id_ed25519'
+        parent_key.parent.mkdir(parents=True)
+        parent_key.write_text('dummy-parent-key\n', encoding='utf-8')
+        fake_root.mkdir()
+        with mock.patch.dict(os.environ, {'W1700K_SSH_KEY': ''}), \
+                mock.patch.object(fo, 'ROOT', fake_root):
+            self.assertEqual(fo.resolve_default_ssh_key(None), str(parent_key))
+
 
 if __name__ == '__main__':
     unittest.main()

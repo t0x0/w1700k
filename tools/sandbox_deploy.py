@@ -743,7 +743,11 @@ def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=Fals
 
     # Re-verify Gates #1, #2, and #3 even if `push` is invoked standalone
     data, sha = verify_squashfs_image(unsq, img, prov)
-    img_prov_hashes = extract_squashfs_provision_hashes(unsq, img)
+    # Gate #2 already verified byte-for-byte equality between the SquashFS contents and `prov/` backups
+    img_prov_hashes = {
+        rel: hashlib.sha256((prov / backup).read_bytes()).hexdigest()
+        for rel, backup, _mode in PROVISIONED_FILES
+    }
 
     c = ssh_connect(ip, key_path)
     try:

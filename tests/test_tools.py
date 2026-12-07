@@ -366,6 +366,13 @@ class Batch6ToolsRegressionTest(unittest.TestCase):
         self.assertEqual(body, {'ok': True})
         self.assertEqual(seen_urls, ['http://[::1]:8080/api/status'])
 
+        # resolve_default_ssh_key discovers W1700K_SSH_KEY when key is omitted
+        with tempfile.TemporaryDirectory() as td:
+            k = Path(td) / 'test_key'
+            k.write_text('dummy\n', encoding='utf-8')
+            with mock.patch.dict(ls.os.environ, {'W1700K_SSH_KEY': str(k)}):
+                self.assertEqual(ls.resolve_default_ssh_key(None), str(k))
+
     def test_cbuild_have_empty_command_returns_false(self):
         import cbuild
         self.assertFalse(cbuild.have([]))

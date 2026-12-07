@@ -410,6 +410,35 @@ def verify_node_provision_match(
     return True, f'live network.conf & authorized_keys match {img_path.name}'
 
 
+def resolve_default_ssh_key(key: str | None = None) -> str | None:
+    """Resolve explicit or default workspace/env/home SSH private key path so 0600 temp-key copy works."""
+    if key:
+        return str(Path(key).expanduser())
+    candidates: list[Path] = []
+    env_key = os.environ.get('W1700K_SSH_KEY', '').strip()
+    if env_key:
+        candidates.append(Path(env_key).expanduser())
+    candidates.extend([
+        ROOT / '.ssh/id_ed25519',
+        ROOT.parent / '.ssh/id_ed25519',
+        Path.home() / '.ssh/id_ed25519',
+        Path.home() / '.ssh/id_rsa',
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _parse_kv_status(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (text or '').splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
 def build_sandbox_push_cmd(ip: str, scratch: Path, key: str | None = None) -> list[str]:
     """Build exact tools/sandbox_deploy.py push command using supported flags (--ip, --scratch, --no-reboot)."""
     if not _valid_ipv4(ip):
@@ -487,8 +516,9 @@ def _ssh_cmd_paramiko(ip: str, key: str | None, remote_cmd: str, timeout: int = 
 def _ssh_cmd(ip: str, key: str | None, remote_cmd: str, timeout: int = 20) -> subprocess.CompletedProcess:
     if not _valid_ipv4(ip):
         raise ValueError(f'invalid target IPv4: {ip!r}')
+    effective_key = resolve_default_ssh_key(key)
     if paramiko is not None:
-        return _ssh_cmd_paramiko(ip, key, remote_cmd, timeout=timeout)
+        return _ssh_cmd_paramiko(ip, effective_key, remote_cmd, timeout=timeout)
     ssh_bin = shutil.which('ssh')
     if not ssh_bin:
         raise RuntimeError('neither paramiko nor OpenSSH `ssh` CLI is available for SSH operations')
@@ -496,14 +526,14 @@ def _ssh_cmd(ip: str, key: str | None, remote_cmd: str, timeout: int = 20) -> su
         ssh_bin, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
         '-o', 'StrictHostKeyChecking=accept-new',
     ]
-    if key:
+    if effective_key:
         with tempfile.TemporaryDirectory(prefix='w1700k-fleet-ssh-') as td:
             os.chmod(td, 0o700)
             tmp_key = Path(td) / 'id'
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
             fd = os.open(tmp_key, flags, 0o600)
             with os.fdopen(fd, 'wb') as f:
-                f.write(Path(key).read_bytes())
+                f.write(Path(effective_key).read_bytes())
             full_cmd = [*cmd, '-i', str(tmp_key), '--', f'root@{ip}', remote_cmd]
             return subprocess.run(full_cmd, capture_output=True, text=True, timeout=timeout)
     cmd += ['--', f'root@{ip}', remote_cmd]
@@ -525,8 +555,10 @@ def _default_stage_and_reboot(node: dict, image: Path, key: str | None) -> None:
         raise RuntimeError(prov_msg)
 
     raw = img_path.read_bytes()
-    node['_expected_sha'] = hashlib.sha256(raw).hexdigest()
+    expected_sha = hashlib.sha256(raw).hexdigest()
+    node['_expected_sha'] = expected_sha
     node['_expected_size'] = len(raw)
+    node['_already_confirmed'] = False
 
     # Capture pre-reboot boot_id so post-reboot verification never races the shutting-down kernel
     r_bid = _ssh_cmd(ip, key, 'cat /proc/sys/kernel/random/boot_id', timeout=10)
@@ -535,10 +567,18 @@ def _default_stage_and_reboot(node: dict, image: Path, key: str | None) -> None:
         raise RuntimeError(f"failed to read pre-reboot boot_id on {node['node_id']} ({ip})")
     node['_pre_boot_id'] = pre_boot_id
 
-    cmd = build_sandbox_push_cmd(ip, scratch_dir, key)
+    effective_key = resolve_default_ssh_key(key)
+    cmd = build_sandbox_push_cmd(ip, scratch_dir, effective_key)
     r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"stage failed on {node['node_id']} ({ip}): {r.stderr.strip() or r.stdout.strip()}")
+
+    # Resumable partial rollout: if the node is already running and confirmed on the exact target SHA,
+    # sandbox_deploy.py exits 0 without staging anything. Skip the redundant reboot so subsequent
+    # verify-storage, /dev/ubi0_3 SHA-256, confirm (no-op), and rejoin checks succeed cleanly.
+    if f'already running and confirmed on {expected_sha}' in (r.stdout or ''):
+        node['_already_confirmed'] = True
+        return
 
     try:
         r_reb = _ssh_cmd(ip, key, 'sync && (sleep 1; reboot) >/dev/null 2>&1 </dev/null &', timeout=10)
@@ -560,6 +600,7 @@ def _default_stage_and_reboot(node: dict, image: Path, key: str | None) -> None:
 def _default_verify_storage(node: dict, key: str | None, timeout: int) -> tuple[bool, str]:
     ip = node['ip']
     pre_boot_id = node.get('_pre_boot_id')
+    already_confirmed = bool(node.get('_already_confirmed'))
     expected_sha = node.get('_expected_sha')
     expected_size = node.get('_expected_size')
     deadline = time.monotonic() + timeout
@@ -572,12 +613,12 @@ def _default_verify_storage(node: dict, key: str | None, timeout: int) -> tuple[
                 time.sleep(3.0)
                 continue
             cur_boot_id = r_bid.stdout.strip()
-            if pre_boot_id and cur_boot_id == pre_boot_id:
+            if not already_confirmed and pre_boot_id and cur_boot_id == pre_boot_id:
                 last_err = 'waiting for reboot (boot_id unchanged)'
                 time.sleep(3.0)
                 continue
 
-            # Unit is now on a new kernel: enforce fail-closed verify-storage + BMT counters (no `|| true`)
+            # Unit is now on a new kernel (or already confirmed on target SHA): enforce fail-closed verify-storage + BMT counters
             r = _ssh_cmd(
                 ip, key,
                 '/usr/sbin/verify-storage && cat /sys/kernel/sdr_bmt/counters',
@@ -607,8 +648,24 @@ def _default_verify_storage(node: dict, key: str | None, timeout: int) -> tuple[
 
 
 def _default_confirm(node: dict, key: str | None) -> None:
+    expected_sha = node.get('_expected_sha')
+    if node.get('_already_confirmed'):
+        r_st = _ssh_cmd(node['ip'], key, 'system-update status', timeout=20)
+        st = _parse_kv_status(r_st.stdout)
+        if r_st.returncode == 0 and expected_sha and st.get('running') == expected_sha and not st.get('staged'):
+            return
+        raise RuntimeError(
+            f"already-confirmed verification failed on {node['node_id']}: "
+            f"{r_st.stderr.strip() or r_st.stdout.strip()}"
+        )
     r = _ssh_cmd(node['ip'], key, 'system-update confirm', timeout=20)
     if r.returncode != 0:
+        # Handle idempotent resume if the unit is already confirmed on expected_sha
+        if expected_sha:
+            r_st = _ssh_cmd(node['ip'], key, 'system-update status', timeout=20)
+            st = _parse_kv_status(r_st.stdout)
+            if r_st.returncode == 0 and st.get('running') == expected_sha and not st.get('staged'):
+                return
         raise RuntimeError(f"confirm failed on {node['node_id']}: {r.stderr.strip() or r.stdout.strip()}")
 
 

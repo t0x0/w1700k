@@ -383,25 +383,48 @@ def _ssh_cmd_paramiko(safe_host: str, safe_user: str, key: str | None, remote_cm
         client.close()
 
 
+def resolve_default_ssh_key(key: str | None = None) -> str | None:
+    """Resolve explicit or default workspace/env/home SSH private key path so 0600 temp-key copy works."""
+    if key:
+        return str(Path(key).expanduser())
+    candidates: list[Path] = []
+    env_key = os.environ.get('W1700K_SSH_KEY', '').strip()
+    if env_key:
+        candidates.append(Path(env_key).expanduser())
+    candidates.extend([
+        ROOT / '.ssh/id_ed25519',
+        ROOT.parent / '.ssh/id_ed25519',
+        Path.home() / '.ssh/id_ed25519',
+        Path.home() / '.ssh/id_rsa',
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 def _ssh_cmd(host: str, user: str, key: str | None, remote_cmd: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
     safe_host = _validate_ssh_token('host', host, allow_colon=True)
     safe_user = _validate_ssh_token('user', user, allow_colon=False)
     if key and key.startswith('-'):
         raise ValueError('invalid SSH key path: must not start with "-"')
+    effective_key = resolve_default_ssh_key(key)
+    if effective_key and effective_key.startswith('-'):
+        raise ValueError('invalid SSH key path: must not start with "-"')
     ssh_bin = shutil.which('ssh')
     if ssh_bin is None:
         if paramiko is not None:
-            return _ssh_cmd_paramiko(safe_host, safe_user, key, remote_cmd, timeout=timeout)
+            return _ssh_cmd_paramiko(safe_host, safe_user, effective_key, remote_cmd, timeout=timeout)
         raise RuntimeError('neither OpenSSH `ssh` CLI nor `paramiko` is available')
     cmd = [ssh_bin, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
-    if key:
+    if effective_key:
         with tempfile.TemporaryDirectory(prefix='w1700k-lpbk-ssh-') as td:
             os.chmod(td, 0o700)
             tmp_key = Path(td) / 'id'
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
             fd = os.open(tmp_key, flags, 0o600)
             with os.fdopen(fd, 'wb') as f:
-                f.write(Path(key).read_bytes())
+                f.write(Path(effective_key).read_bytes())
             full_cmd = [*cmd, '-i', str(tmp_key), '--', f'{safe_user}@{safe_host}', remote_cmd]
             return subprocess.run(full_cmd, capture_output=True, text=True, timeout=timeout)
     cmd += ['--', f'{safe_user}@{safe_host}', remote_cmd]
