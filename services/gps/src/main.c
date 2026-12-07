@@ -363,6 +363,7 @@ struct gpsd_app {
 	uint64_t uart_tx_bytes;
 	uint64_t uart_last_rx_ms;
 	uint64_t uart_last_kick_ms;
+	int uart_esc_pending;
 
 	int http_listen_fd;
 	int raw_listen_fd;
@@ -1748,6 +1749,7 @@ static void try_open_uart(struct gpsd_app *app, uint64_t now)
 	}
 	app->uart_fd = fd;
 	app->uart_writable = writable;
+	app->uart_esc_pending = 0;
 	snprintf(app->port_state, sizeof(app->port_state), "connected");
 	app->port_error[0] = '\0';
 
@@ -1756,6 +1758,60 @@ static void try_open_uart(struct gpsd_app *app, uint64_t now)
 	pair_queue_push(app, 21, "PAIR021");
 	pair_queue_push(app, 67, "PAIR067");
 	pair_queue_push(app, 865, "PAIR865,0,0");
+}
+
+/* Airoha AG3352Q UART0 runs MediaTek software flow-control byte escaping:
+ *   0x11 (XON)  -> 0x77 0xEE (~0x11)
+ *   0x13 (XOFF) -> 0x77 0xEC (~0x13)
+ *   0x77 (ESC)  -> 0x77 0x88 (~0x77)
+ * Notably, RTCM3 1005 (Base Station ARP) always has payload length 19 (0x13),
+ * so every 1005 header arrives as D3 00 77 EC unless unescaped before raw TCP
+ * broadcast (:57020) and local NMEA/RTCM3 parsing. Any 0x77 followed by a byte
+ * outside {0x88, 0xEC, 0xEE} is emitted verbatim (0x77 + byte) so unescaped
+ * streams remain intact. */
+static size_t uart_unescape_swfc(uint8_t *dst, size_t dst_cap,
+				 const uint8_t *src, size_t src_len,
+				 int *esc_pending)
+{
+	size_t out = 0;
+
+	for (size_t i = 0; i < src_len; i++) {
+		uint8_t b = src[i];
+
+		if (*esc_pending) {
+			*esc_pending = 0;
+			if (b == 0x88u || b == 0xecu || b == 0xeeu) {
+				if (out < dst_cap)
+					dst[out++] = (uint8_t)(~b);
+			} else if (b == 0x77u) {
+				if (out < dst_cap)
+					dst[out++] = 0x77u;
+				*esc_pending = 1;
+			} else {
+				if (out < dst_cap)
+					dst[out++] = 0x77u;
+				if (out < dst_cap)
+					dst[out++] = b;
+			}
+		} else if (b == 0x77u) {
+			*esc_pending = 1;
+		} else {
+			if (out < dst_cap)
+				dst[out++] = b;
+		}
+	}
+	return out;
+}
+
+static void uart_flush_pending_esc(struct gpsd_app *app, uint64_t now)
+{
+	if (!app->uart_esc_pending)
+		return;
+	uint8_t lit = 0x77u;
+
+	app->uart_esc_pending = 0;
+	broadcast_fds(app->raw_fds, app->raw_stall_ms, MAX_TCP_CLIENTS, &lit, 1);
+	gnss_feed(&app->st, &lit, 1, now);
 }
 
 /* ---- JSON Assembly ---- */
@@ -2852,6 +2908,8 @@ int main(int argc, char **argv)
 				close_http_client(&app->http[i]);
 		}
 		try_open_uart(app, now);
+		if (app->uart_esc_pending && app->uart_last_rx_ms > 0 && now >= app->uart_last_rx_ms + 40u)
+			uart_flush_pending_esc(app, now);
 		pair_queue_tick(app, now);
 		rtk_sync_and_tick(app, now);
 
@@ -2896,7 +2954,7 @@ int main(int argc, char **argv)
 			pmap[nfds++] = i;
 		}
 
-		int pr = poll(pfds, (nfds_t)nfds, 120);
+		int pr = poll(pfds, (nfds_t)nfds, app->uart_esc_pending ? 40 : 120);
 
 		now = now_ms();
 		if (pr > 0) {
@@ -2907,22 +2965,31 @@ int main(int argc, char **argv)
 
 				if (tag == -1) {
 					uint8_t buf[2048];
+					uint8_t clean[2049];
 					ssize_t n = read(app->uart_fd, buf, sizeof(buf));
 
 					if (n > 0) {
 						int fresh_burst = (app->uart_last_rx_ms == 0 ||
 								   now >= app->uart_last_rx_ms + 80);
+						size_t cn = uart_unescape_swfc(clean, sizeof(clean),
+									       buf, (size_t)n,
+									       &app->uart_esc_pending);
 
 						app->uart_rx_bytes += (uint64_t)n;
 						app->uart_last_rx_ms = now;
-						broadcast_fds(app->raw_fds, app->raw_stall_ms, MAX_TCP_CLIENTS, buf, (size_t)n);
-						gnss_feed(&app->st, buf, (size_t)n, now);
+						if (cn > 0) {
+							broadcast_fds(app->raw_fds, app->raw_stall_ms,
+								      MAX_TCP_CLIENTS, clean, cn);
+							gnss_feed(&app->st, clean, cn, now);
+						}
 						if (fresh_burst &&
 						    (app->uart_last_kick_ms == 0 || now >= app->uart_last_kick_ms + 60))
 							pair_queue_kick_on_rx(app, now);
 					} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+						uart_flush_pending_esc(app, now);
 						close(app->uart_fd);
 						app->uart_fd = -1;
+						app->uart_esc_pending = 0;
 						app->uart_last_rx_ms = 0;
 						app->uart_last_kick_ms = 0;
 						snprintf(app->port_state, sizeof(app->port_state), "disconnected");

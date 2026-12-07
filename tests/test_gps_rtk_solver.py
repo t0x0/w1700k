@@ -891,6 +891,87 @@ class RtkSolverTests(unittest.TestCase):
                               '{"action":"rtk_solve","enabled":true,"base":"10.77.0.2:57020"}')
         self.assertEqual(code, 400, body)
 
+    def test_uart_swfc_0x77_unescape_for_rtcm1005_and_raw_tcp(self):
+        """AG3352Q UART0 escapes 0x11->77 EE, 0x13->77 EC, 0x77->77 88 (notably breaking 1005 length=0x13).
+        Verify w1700k-gpsd unescapes across read() boundaries before both gnss_feed() and :57020 raw TCP."""
+        gpsd = build_gpsd()
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-rtk-swfc-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fpty = FakePty()
+        self.addCleanup(fpty.close)
+        http_port = free_port()
+        raw_port = free_port()
+
+        proc = subprocess.Popen(
+            [gpsd, '--listen', '127.0.0.1', '--port', str(http_port),
+             '--raw-port', str(raw_port), '--nmea-port', '0',
+             '--device', fpty.slave_name, '--mode', 'rtk_base',
+             '--mesh-state', str(tmp / 'absent.json')],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(stop_proc, proc)
+
+        for _ in range(60):
+            try:
+                code, _ = http_req(http_port, 'GET', '/api/status')
+                if code == 200:
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        raw_sock = socket.create_connection(('127.0.0.1', raw_port), timeout=2.0)
+        raw_sock.settimeout(2.0)
+        self.addCleanup(raw_sock.close)
+
+        # Build a valid RTCM3 1005 frame (length = 19 = 0x13!) plus a 1019 ephemeris frame
+        base_ecef = lla_to_ecef(37.422, -122.084, 30.0)
+        f1005 = encode_1005(3335, base_ecef)
+        self.assertEqual(f1005[2], 0x13, 'RTCM 1005 payload length must be 0x13 (XOFF)')
+        ephs = build_constellation(37.422, -122.084, base_ecef, 100000.0)
+        f1019 = encode_1019(ephs[0])
+        # Also include raw 0x11, 0x13, 0x77 bytes in trailing marker to verify all 3 escape mappings
+        plain = f1005 + f1019 + b'\x11\x13\x77'
+
+        def swfc_escape(data: bytes) -> bytes:
+            out = bytearray()
+            for b in data:
+                if b in (0x11, 0x13, 0x77):
+                    out.append(0x77)
+                    out.append((~b) & 0xff)
+                else:
+                    out.append(b)
+            return bytes(out)
+
+        escaped = swfc_escape(plain)
+        # Verify 1005 header became D3 00 77 EC and split write right between 0x77 and 0xEC!
+        self.assertEqual(escaped[:4], b'\xd3\x00\x77\xec')
+        fpty.write(escaped[:3])
+        time.sleep(0.02)
+        fpty.write(escaped[3:])
+
+        # Raw TCP client on :57020 must receive the exact unescaped bytes
+        got = bytearray()
+        deadline = time.monotonic() + 2.0
+        while len(got) < len(plain) and time.monotonic() < deadline:
+            chunk = raw_sock.recv(4096)
+            if not chunk:
+                break
+            got.extend(chunk)
+        self.assertEqual(bytes(got), plain)
+
+        # Local parser must decode both 1005 and 1019 with 0 bad CRCs
+        st = None
+        for _ in range(40):
+            st = json.loads(http_req(http_port, 'GET', '/api/status')[1])
+            if st['rtcm']['frames'] >= 2:
+                break
+            time.sleep(0.05)
+        self.assertEqual(st['rtcm']['bad_crc'], 0)
+        self.assertEqual(st['rtcm']['frames'], 2)
+        types = {t['type']: t['count'] for t in st['rtcm']['types']}
+        self.assertEqual(types.get(1005), 1)
+        self.assertEqual(types.get(1019), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
