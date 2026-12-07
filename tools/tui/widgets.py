@@ -11,12 +11,20 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
+from textual.message import Message
 from textual.screen import ModalScreen
 from textual.strip import Strip
-from textual.widgets import Button, ProgressBar, SelectionList, Static
+from textual.widgets import Button, Checkbox, Input, ProgressBar, SelectionList, Static, TextArea
 from textual.widgets.option_list import OptionDoesNotExist
 
 from .catalog import BudgetReport, PackageInfo, format_bytes
+from .clipboard import (
+    ClipboardCopyResult,
+    copy_to_clipboard,
+    read_from_clipboard,
+    sanitize_single_line_paste,
+)
 from .commands import CommandSpec, SafetyGateStatus
 
 
@@ -466,17 +474,243 @@ class BudgetBar(Vertical):
         self.query_one('.budget-meta', Static).update(Text(_clip_col(meta_str, avail_w).rstrip()))
 
 
+class FlagCheckbox(Checkbox):
+    """Single-row high-contrast checkbox rendering literal [✓] / [ ] across dark, light, and ANSI themes."""
+
+    CHECKED_GLYPH = '[✓]'
+    UNCHECKED_GLYPH = '[ ]'
+
+    DEFAULT_CSS = """
+    FlagCheckbox {
+        width: 1fr;
+        height: 1;
+        min-height: 1;
+        padding: 0;
+        margin: 0;
+        border: none;
+        background: transparent;
+        color: $text;
+    }
+    FlagCheckbox:focus {
+        background: $boost;
+        text-style: bold;
+    }
+    FlagCheckbox:focus > .toggle--label {
+        color: $accent;
+        text-style: bold underline;
+    }
+    FlagCheckbox > .toggle--button {
+        color: $text;
+        background: $panel;
+    }
+    FlagCheckbox.-on > .toggle--button {
+        color: $text-success;
+        background: $panel;
+        text-style: bold;
+    }
+    FlagCheckbox > .toggle--label {
+        color: $text;
+    }
+    FlagCheckbox:ansi > .toggle--button {
+        color: $text;
+        background: $panel;
+    }
+    FlagCheckbox.-on:ansi > .toggle--button {
+        color: $success;
+        background: $panel;
+        text-style: bold;
+    }
+    """
+
+    def __init__(
+        self,
+        label: str = '',
+        value: bool = False,
+        *,
+        name: str | None = None,
+        id: str | None = None,
+        classes: str | None = None,
+        disabled: bool = False,
+        tooltip: str | None = None,
+    ) -> None:
+        super().__init__(
+            label,
+            value=value,
+            name=name,
+            id=id,
+            classes=classes,
+            disabled=disabled,
+            tooltip=tooltip,
+            compact=True,
+        )
+
+    @property
+    def _button(self) -> Content:
+        button_style = self.get_visual_style('toggle--button')
+        glyph = self.CHECKED_GLYPH if self.value else self.UNCHECKED_GLYPH
+        return Content.assemble((glyph, button_style))
+
+
+class ClipboardInput(Input):
+    """Input widget with cross-platform OS clipboard + OSC 52 copy/paste on Ctrl+C / Ctrl+V."""
+
+    def action_copy(self) -> None:
+        selected = self.selected_text
+        if selected:
+            copy_to_clipboard(self.app, selected, scope='selection')
+            return
+        super().action_copy()
+
+    def action_paste(self) -> None:
+        res = read_from_clipboard(self.app)
+        if not res.ok:
+            return
+        cleaned = sanitize_single_line_paste(res.text)
+        if not cleaned:
+            return
+        start, end = self.selection
+        self.replace(cleaned, start, end)
+
+
+class CopyableLog(TextArea):
+    """Read-only selectable command output log with cross-platform copy/paste and bounded buffer."""
+
+    BINDINGS = [
+        Binding('ctrl+c,super+c', 'copy', 'Copy', show=False, priority=True),
+        Binding('y', 'copy_log', 'Copy Log', show=False),
+        Binding('ctrl+a', 'select_all', 'Select All', show=False),
+    ]
+
+    DEFAULT_CSS = """
+    CopyableLog {
+        height: 1fr;
+        min-height: 3;
+        border: solid $primary;
+        background: $surface;
+        color: $text;
+    }
+    CopyableLog:focus {
+        border: solid $accent;
+    }
+    """
+
+    class Copied(Message):
+        """Posted after text is copied from a CopyableLog."""
+
+        def __init__(self, log: CopyableLog, result: ClipboardCopyResult, *, scope: str) -> None:
+            super().__init__()
+            self.log = log
+            self.result = result
+            self.scope = scope
+
+        @property
+        def control(self) -> CopyableLog:
+            return self.log
+
+    def __init__(
+        self,
+        *,
+        max_lines: int = 2000,
+        placeholder: str = 'Command output streams here — select text + Ctrl+C, or press y / Copy Log.',
+        name: str | None = None,
+        id: str | None = None,
+        classes: str | None = None,
+    ) -> None:
+        super().__init__(
+            '',
+            theme='css',
+            soft_wrap=True,
+            tab_behavior='focus',
+            read_only=True,
+            show_cursor=True,
+            show_line_numbers=False,
+            max_checkpoints=0,
+            highlight_cursor_line=False,
+            placeholder=placeholder,
+            name=name,
+            id=id,
+            classes=classes,
+        )
+        self._max_lines = max(50, int(max_lines))
+        self._lines: list[str] = []
+
+    def get_plain_text(self) -> str:
+        """Return the full plain-text contents of the log buffer."""
+        return '\n'.join(self._lines)
+
+    def clear(self) -> None:
+        """Clear all log lines and reset cursor/selection."""
+        self._lines.clear()
+        was_ro = self.read_only
+        self.read_only = False
+        try:
+            self.load_text('')
+        finally:
+            self.read_only = was_ro
+
+    def write(self, content: str | Text) -> None:
+        """Append one or more lines to the log buffer with bounded history and auto-follow."""
+        raw = content.plain if isinstance(content, Text) else str(content)
+        raw = raw.replace('\r\n', '\n').replace('\r', '\n')
+        new_lines = raw.split('\n') if raw else ['']
+
+        # Auto-follow if already at/near the bottom and user has no active selection
+        near_bottom = (self.max_scroll_y - self.scroll_y) <= 2
+        has_selection = bool(self.selected_text)
+
+        had_lines = bool(self._lines)
+        self._lines.extend(new_lines)
+
+        was_ro = self.read_only
+        self.read_only = False
+        try:
+            if len(self._lines) > self._max_lines:
+                self._lines = self._lines[-self._max_lines :]
+                self.load_text('\n'.join(self._lines))
+            else:
+                chunk = '\n'.join(new_lines)
+                prefix = '\n' if had_lines else ''
+                self.insert(prefix + chunk, location=self.document.end, maintain_selection_offset=has_selection)
+        finally:
+            self.read_only = was_ro
+
+        if near_bottom and not has_selection:
+            self.scroll_end(animate=False)
+
+    def copy_contents(self, *, prefer_selection: bool = True) -> ClipboardCopyResult:
+        """Copy selected text (if any and prefer_selection=True) or full log to clipboard."""
+        selected = self.selected_text if prefer_selection else ''
+        if selected:
+            scope = 'selection'
+            payload = selected
+        else:
+            scope = 'log'
+            payload = self.get_plain_text()
+        result = copy_to_clipboard(self.app, payload, scope=scope)
+        self.post_message(self.Copied(self, result, scope=scope))
+        return result
+
+    def action_copy(self) -> None:
+        self.copy_contents(prefer_selection=True)
+
+    def action_copy_log(self) -> None:
+        self.copy_contents(prefer_selection=False)
+
+
 class StatusBanner(Static):
     """Color-coded execution status & exit-code banner."""
 
     DEFAULT_CSS = """
     StatusBanner {
-        height: auto;
+        width: 1fr;
+        height: 1;
         padding: 0 1;
         margin: 0;
         border: none;
         border-left: thick $panel;
         background: $surface;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     StatusBanner.status-idle {
         border: none;
@@ -701,12 +935,19 @@ class HelpModal(ModalScreen[None]):
             'Navigation & Shortcuts\n'
             '  1 / 2 / 3 / 4    Switch tabs (Packages, Build, OTA Deploy, Serial Flash)\n'
             '  j / k or ↑ / ↓   Move cursor in the package list\n'
-            '  Space / Enter    Toggle package checkbox or select dropdown item\n'
+            '  Space / Enter    Toggle package/flag checkbox or select dropdown item\n'
             '  /                Quick-filter packages by ID, name, or category\n'
             '  Esc              Clear filter, close modal, or return focus to list\n'
             '  r                Refresh safety gates, serial ports & budget\n'
             '  ?                Open or close this help window\n'
             '  q                Quit the TUI\n'
+            '\n'
+            'Log Copy & Cross-Platform Clipboard\n'
+            '  Drag / Shift+↑↓  Highlight text inside the Build, OTA, or Serial log\n'
+            '  Ctrl+C (in log)  Copy selected log text (or full log if none selected)\n'
+            '  y / Copy Log     Copy active tab full log (OSC 52 + OS clipboard)\n'
+            '  Ctrl+A (in log)  Select all log output · Clear button clears log\n'
+            '  Ctrl+V (inputs)  Paste from OS clipboard (pbpaste/wl-paste/xclip/Win) or session\n'
             '\n'
             'Guided Workflow\n'
             '  1. Packages      Pick a profile or toggle services (required core locked)\n'

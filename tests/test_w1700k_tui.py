@@ -35,16 +35,40 @@ from tools.tui.commands import (  # noqa: E402
     validate_serial_port,
     validate_unit_serial,
 )
+from tools.tui.clipboard import (  # noqa: E402
+    copy_to_clipboard,
+    detect_copy_commands,
+    detect_paste_commands,
+    read_from_clipboard,
+    sanitize_single_line_paste,
+)
 from tools.tui.runner import AsyncCommandRunner, RunResult  # noqa: E402
 
 try:
     import textual  # noqa: F401
     from textual.containers import VerticalScroll
-    from textual.widgets import Button, Footer, Input, Label, ProgressBar, RichLog, Select, SelectionList, Static, Switch, TabbedContent, Tabs
+    from textual.widgets import Button, Checkbox, Footer, Input, Label, ProgressBar, Select, SelectionList, Static, TabbedContent, Tabs
     from textual.widgets._progress_bar import Bar as ProgressBarInner
     from tools.tui.app import W1700KTuiApp
+    from tools.tui.clipboard import (
+        copy_to_clipboard,
+        detect_copy_commands,
+        detect_paste_commands,
+        read_from_clipboard,
+        sanitize_single_line_paste,
+    )
     from tools.tui.commands import SafetyGateStatus
-    from tools.tui.widgets import BudgetBar, ConfirmCommandModal, HelpModal, PackageSelectionList, SafetyGateList, StatusBanner
+    from tools.tui.widgets import (
+        BudgetBar,
+        ClipboardInput,
+        ConfirmCommandModal,
+        CopyableLog,
+        FlagCheckbox,
+        HelpModal,
+        PackageSelectionList,
+        SafetyGateList,
+        StatusBanner,
+    )
     HAS_TEXTUAL = True
 except ImportError:
     HAS_TEXTUAL = False
@@ -660,6 +684,113 @@ class TuiCoreLogicTest(unittest.TestCase):
         self.assertIn('10.77.0.99', called_argv)
         self.assertIn('--with-tx', called_argv)
 
+    def test_cross_platform_clipboard_backends_copy_and_paste(self):
+        """Verify cross-platform clipboard detection, OSC 52 + OS copy, paste, and single-line sanitization (zero shell=True)."""
+        class FakeApp:
+            def __init__(self):
+                self.clipboard = ''
+                self.osc52_calls = []
+
+            def copy_to_clipboard(self, text: str) -> None:
+                self.clipboard = text
+                self.osc52_calls.append(text)
+
+        # 1. Backend detection across macOS, Wayland, X11 (xclip & xsel), Windows, and WSL
+        mac_copy = detect_copy_commands(platform='darwin', env={}, which=lambda b: '/usr/bin/pbcopy' if b == 'pbcopy' else None, is_wsl=False)
+        self.assertEqual(mac_copy, [('pbcopy', ('/usr/bin/pbcopy',))])
+        mac_paste = detect_paste_commands(platform='darwin', env={}, which=lambda b: '/usr/bin/pbpaste' if b == 'pbpaste' else None, is_wsl=False)
+        self.assertEqual(mac_paste, [('pbpaste', ('/usr/bin/pbpaste',))])
+
+        wl_copy = detect_copy_commands(
+            platform='linux',
+            env={'WAYLAND_DISPLAY': 'wayland-0'},
+            which=lambda b: f'/usr/bin/{b}' if b in ('wl-copy', 'xclip') else None,
+            is_wsl=False,
+        )
+        self.assertEqual(wl_copy[0], ('wl-copy', ('/usr/bin/wl-copy',)))
+        wl_paste = detect_paste_commands(
+            platform='linux',
+            env={'WAYLAND_DISPLAY': 'wayland-0'},
+            which=lambda b: f'/usr/bin/{b}' if b in ('wl-paste', 'xclip') else None,
+            is_wsl=False,
+        )
+        self.assertEqual(wl_paste[0], ('wl-paste', ('/usr/bin/wl-paste', '--no-newline')))
+
+        x11_copy = detect_copy_commands(platform='linux', env={'DISPLAY': ':0'}, which=lambda b: '/usr/bin/xsel' if b == 'xsel' else None, is_wsl=False)
+        self.assertEqual(x11_copy, [('xsel', ('/usr/bin/xsel', '--clipboard', '--input'))])
+        x11_paste = detect_paste_commands(platform='linux', env={'DISPLAY': ':0'}, which=lambda b: '/usr/bin/xclip' if b == 'xclip' else None, is_wsl=False)
+        self.assertEqual(x11_paste, [('xclip', ('/usr/bin/xclip', '-selection', 'clipboard', '-o'))])
+
+        win_copy = detect_copy_commands(platform='win32', env={}, which=lambda b: 'C:\\Windows\\System32\\clip.exe' if b == 'clip' else None, is_wsl=False)
+        self.assertEqual(win_copy[0][0], 'clip')
+        win_paste = detect_paste_commands(platform='win32', env={}, which=lambda b: 'powershell.exe' if b == 'powershell' else None, is_wsl=False)
+        self.assertEqual(win_paste[0][0], 'powershell')
+
+        wsl_copy = detect_copy_commands(platform='linux', env={'WSL_DISTRO_NAME': 'Ubuntu'}, which=lambda b: '/mnt/c/Windows/System32/clip.exe' if b == 'clip.exe' else None, is_wsl=True)
+        self.assertEqual(wsl_copy[0][0], 'clip.exe')
+        wsl_paste = detect_paste_commands(platform='linux', env={'WSL_DISTRO_NAME': 'Ubuntu'}, which=lambda b: '/mnt/c/Windows/System32/powershell.exe' if b == 'powershell.exe' else None, is_wsl=True)
+        self.assertEqual(wsl_paste[0][0], 'powershell.exe')
+
+        # 2. Copy with OSC 52 + mocked OS utility (wl-copy)
+        seen_cmds = []
+
+        def fake_copy_runner(argv, **kwargs):
+            seen_cmds.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        fake_app = FakeApp()
+        res = copy_to_clipboard(
+            fake_app,
+            'line one\nline two',
+            platform='linux',
+            env={'WAYLAND_DISPLAY': 'wayland-0'},
+            which=lambda b: '/usr/bin/wl-copy' if b == 'wl-copy' else None,
+            is_wsl=False,
+            runner=fake_copy_runner,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.backends, ('OSC 52', 'wl-copy'))
+        self.assertEqual(res.line_count, 2)
+        self.assertIn('OSC 52 + wl-copy', res.detail)
+        self.assertEqual(fake_app.osc52_calls, ['line one\nline two'])
+        self.assertEqual(seen_cmds[0][0], ['/usr/bin/wl-copy'])
+        self.assertEqual(seen_cmds[0][1]['input'], b'line one\nline two')
+        self.assertNotIn('shell', seen_cmds[0][1])
+
+        # 3. Copy with OSC 52 only (headless SSH / no OS utility)
+        res_osc = copy_to_clipboard(fake_app, 'ssh log line', which=lambda _b: None, is_wsl=False)
+        self.assertTrue(res_osc.ok)
+        self.assertEqual(res_osc.backends, ('OSC 52',))
+        self.assertIn('terminal OSC 52', res_osc.detail)
+
+        # 4. Empty copy returns ok=False
+        res_empty = copy_to_clipboard(fake_app, '', which=lambda _b: None, is_wsl=False)
+        self.assertFalse(res_empty.ok)
+
+        # 5. Native OS paste + fallback to app.clipboard + Windows CRLF trimming
+        def fake_win_paste(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, b'10.77.0.42\r\n', b'')
+
+        read_win = read_from_clipboard(
+            fake_app,
+            platform='win32',
+            env={},
+            which=lambda b: 'powershell.exe' if b == 'powershell' else None,
+            is_wsl=False,
+            runner=fake_win_paste,
+        )
+        self.assertTrue(read_win.ok)
+        self.assertEqual(read_win.backend, 'powershell')
+        self.assertEqual(read_win.text, '10.77.0.42')
+
+        read_fallback = read_from_clipboard(fake_app, which=lambda _b: None, is_wsl=False)
+        self.assertTrue(read_fallback.ok)
+        self.assertEqual(read_fallback.backend, 'app-clipboard')
+        self.assertEqual(read_fallback.text, 'ssh log line')
+
+        self.assertEqual(sanitize_single_line_paste('  /dev/ttyUSB1\r\n'), '  /dev/ttyUSB1')
+        self.assertEqual(sanitize_single_line_paste('a\r\nb\nc\n'), 'a b c')
+
 
 @unittest.skipUnless(HAS_TEXTUAL, 'textual not installed in current interpreter')
 class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
@@ -721,15 +852,15 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             app.apply_profile('minimal')
             await pilot.pause()
             self.assertEqual(app.selected_ids, {'base', 'hub', 'netd', 'sdr'})
-            self.assertFalse(app.query_one('#build-with-tx', Switch).value)
-            self.assertFalse(app.query_one('#ota-with-tx', Switch).value)
+            self.assertFalse(app.query_one('#build-with-tx', Checkbox).value)
+            self.assertFalse(app.query_one('#ota-with-tx', Checkbox).value)
 
             app.apply_profile('full')
             await pilot.pause()
             self.assertIn('tx', app.selected_ids)
             self.assertEqual(app.query_one('#pkg-profile-select', Select).value, 'full')
-            self.assertTrue(app.query_one('#build-with-tx', Switch).value)
-            self.assertTrue(app.query_one('#ota-with-tx', Switch).value)
+            self.assertTrue(app.query_one('#build-with-tx', Checkbox).value)
+            self.assertTrue(app.query_one('#ota-with-tx', Checkbox).value)
 
             # Clicking Reset Default must sync both selection AND #pkg-profile-select dropdown
             await pilot.click('#btn-pkg-reset')
@@ -864,7 +995,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             # 2. OTA tab: Push MUST open ConfirmCommandModal first!
             await pilot.press('3')
             await pilot.pause()
-            app.query_one('#ota-dry-run', Switch).value = False
+            app.query_one('#ota-dry-run', Checkbox).value = False
             await app._trigger_ota('push')
             await pilot.pause()
             self.assertIsInstance(app.screen, ConfirmCommandModal)
@@ -895,14 +1026,14 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             port_sel = app.query_one('#serial-port-select', Select)
             port_sel.value = '/dev/ttyUSB0'
             await pilot.pause()
-            self.assertTrue(app.query_one('#serial-dry-run', Switch).value)
+            self.assertTrue(app.query_one('#serial-dry-run', Checkbox).value)
             await app._trigger_serial()
             await app.workers.wait_for_complete()
             self.assertEqual(len(executed), 2)  # dry-run did not call fake_runner
             self.assertTrue(app.query_one('#serial-banner', StatusBanner).has_class('status-warn'))
 
             # Turn off Dry-run -> MUST show ConfirmCommandModal before running init/flash.py
-            app.query_one('#serial-dry-run', Switch).value = False
+            app.query_one('#serial-dry-run', Checkbox).value = False
             await app._trigger_serial()
             await pilot.pause()
             self.assertIsInstance(app.screen, ConfirmCommandModal)
@@ -942,7 +1073,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             # Serial tab: switch between install & provision and check exact command construction
             await pilot.press('4')
             app.query_one('#serial-tool-select', Select).value = 'install'
-            app.query_one('#serial-backup-only', Switch).value = True
+            app.query_one('#serial-backup-only', Checkbox).value = True
             await pilot.pause()
             inst_spec = app.current_serial_spec()
             self.assertEqual(inst_spec.argv[:3], ('uv', 'run', 'init/install.py'))
@@ -1308,7 +1439,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(pane, app.focused.ancestors_with_self, f'{size} {tab_id} focused outside active pane')
 
                     # Zero visible interactive widgets may clip past right edge
-                    for widget in pane.query('Button, Input, Select, Switch'):
+                    for widget in pane.query('Button, Input, Select, Checkbox'):
                         if not widget.display or not widget.visible:
                             continue
                         if any(not anc.display for anc in widget.ancestors):
@@ -1326,25 +1457,25 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(app.query_one('#btn-ota-cancel', Button).region.right, 80)
                     await pilot.press('4')
                     await pilot.pause()
-                    self.assertLessEqual(app.query_one('#serial-dry-run', Switch).region.right, 80)
+                    self.assertLessEqual(app.query_one('#serial-dry-run', Checkbox).region.right, 80)
 
-                    # Trigger Build, OTA (dry-run), and Serial (dry-run) at 80x24 -> StatusBanner & RichLog visibly on screen
+                    # Trigger Build, OTA (dry-run), and Serial (dry-run) at 80x24 -> StatusBanner & CopyableLog visibly on screen
                     await pilot.press('2')
                     await pilot.pause()
                     await app._trigger_build()
                     await app.workers.wait_for_complete()
                     await pilot.pause()
                     self.assertLess(app.query_one('#build-banner', StatusBanner).region.y, 23)
-                    self.assertLess(app.query_one('#build-log', RichLog).region.y, 23)
+                    self.assertLess(app.query_one('#build-log', CopyableLog).region.y, 23)
 
                     await pilot.press('3')
                     await pilot.pause()
-                    app.query_one('#ota-dry-run', Switch).value = True
+                    app.query_one('#ota-dry-run', Checkbox).value = True
                     await app._trigger_ota('pack')
                     await app.workers.wait_for_complete()
                     await pilot.pause()
                     self.assertLess(app.query_one('#ota-banner', StatusBanner).region.y, 23)
-                    self.assertLess(app.query_one('#ota-log', RichLog).region.y, 23)
+                    self.assertLess(app.query_one('#ota-log', CopyableLog).region.y, 23)
 
                     await pilot.press('4')
                     await pilot.pause()
@@ -1352,7 +1483,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                     await app.workers.wait_for_complete()
                     await pilot.pause()
                     self.assertLess(app.query_one('#serial-banner', StatusBanner).region.y, 23)
-                    self.assertLess(app.query_one('#serial-log', RichLog).region.y, 23)
+                    self.assertLess(app.query_one('#serial-log', CopyableLog).region.y, 23)
 
     async def test_p0_3_and_p1_6_responsive_package_sizes_inspector_and_required_lock(self):
         """Regression for TUI-UX-01 P0-3 & P1-6: sizes always visible at 80x24..120x36 + live #pkg-detail inspector & required lock."""
@@ -1397,7 +1528,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one('#build-target-select', Select).display)
             self.assertFalse(app.query_one('#build-container-select', Select).display)
             self.assertFalse(app.query_one('#build-jobs', Input).display)
-            self.assertFalse(app.query_one('#build-clean', Switch).display)
+            self.assertFalse(app.query_one('#build-clean', Checkbox).display)
             self.assertIn('zig cc', app.query_one('#build-mode-note', Static).render_line(0).text)
 
             # Host mode reveals container/jobs/clean, keeps full target hidden
@@ -1406,7 +1537,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one('#build-target-select', Select).display)
             self.assertTrue(app.query_one('#build-container-select', Select).display)
             self.assertTrue(app.query_one('#build-jobs', Input).display)
-            self.assertTrue(app.query_one('#build-clean', Switch).display)
+            self.assertTrue(app.query_one('#build-clean', Checkbox).display)
 
             # Full mode reveals all build controls
             app.query_one('#build-mode-select', Select).value = 'full'
@@ -1420,7 +1551,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertFalse(app.query_one('#serial-flash-action', Select).display)
             self.assertFalse(app.query_one('#serial-host-ip', Input).display)
-            self.assertFalse(app.query_one('#serial-backup-only', Switch).display)
+            self.assertFalse(app.query_one('#serial-backup-only', Checkbox).display)
             self.assertTrue(app.query_one('#serial-unit', Input).has_class('field-required-missing'))
             prov_preview = app.query_one('#serial-cmd-preview', Static).render_line(0).text
             self.assertIn('Enter Unit Serial', prov_preview)
@@ -1432,21 +1563,21 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one('#serial-unit', Input).has_class('field-required-missing'))
             self.assertIn('init/provision', app.query_one('#serial-cmd-preview', Static).render_line(0).text)
 
-            # Install mode hides flash-only switches and reveals install switches
+            # Install mode hides flash-only flags and reveals install flags
             app.query_one('#serial-tool-select', Select).value = 'install'
             await pilot.pause()
             self.assertFalse(app.query_one('#serial-flash-action', Select).display)
-            self.assertFalse(app.query_one('#serial-ssh', Switch).display)
-            self.assertTrue(app.query_one('#serial-backup-only', Switch).display)
-            self.assertTrue(app.query_one('#serial-enable-ble', Switch).display)
-            self.assertTrue(app.query_one('#serial-enable-gps', Switch).display)
+            self.assertFalse(app.query_one('#serial-ssh', Checkbox).display)
+            self.assertTrue(app.query_one('#serial-backup-only', Checkbox).display)
+            self.assertTrue(app.query_one('#serial-enable-ble', Checkbox).display)
+            self.assertTrue(app.query_one('#serial-enable-gps', Checkbox).display)
 
             # Flash bundle mode reveals bundle input & --no-rollback with friendly amber hint when empty
             app.query_one('#serial-tool-select', Select).value = 'flash'
             app.query_one('#serial-flash-action', Select).value = 'bundle'
             await pilot.pause()
             self.assertTrue(app.query_one('#serial-bundle', Input).display)
-            self.assertTrue(app.query_one('#serial-no-rollback', Switch).display)
+            self.assertTrue(app.query_one('#serial-no-rollback', Checkbox).display)
             self.assertTrue(app.query_one('#serial-bundle', Input).has_class('field-required-missing'))
             self.assertIn('Enter Bundle/Image', app.query_one('#serial-cmd-preview', Static).render_line(0).text)
 
@@ -1457,31 +1588,31 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             base_projected = app.budget_report.projected_bytes
             self.assertNotIn('tx', app.selected_ids)
-            self.assertFalse(app.query_one('#build-with-tx', Switch).value)
-            self.assertFalse(app.query_one('#ota-with-tx', Switch).value)
+            self.assertFalse(app.query_one('#build-with-tx', Checkbox).value)
+            self.assertFalse(app.query_one('#ota-with-tx', Checkbox).value)
 
             # Flipping #build-with-tx ON adds 'tx', syncs #ota-with-tx, and updates BudgetBar
-            app.query_one('#build-with-tx', Switch).value = True
+            app.query_one('#build-with-tx', Checkbox).value = True
             await pilot.pause()
             self.assertIn('tx', app.selected_ids)
-            self.assertTrue(app.query_one('#ota-with-tx', Switch).value)
+            self.assertTrue(app.query_one('#ota-with-tx', Checkbox).value)
             self.assertGreater(app.budget_report.projected_bytes, base_projected)
 
             # Flipping #ota-with-tx OFF removes 'tx' and syncs #build-with-tx
-            app.query_one('#ota-with-tx', Switch).value = False
+            app.query_one('#ota-with-tx', Checkbox).value = False
             await pilot.pause()
             self.assertNotIn('tx', app.selected_ids)
-            self.assertFalse(app.query_one('#build-with-tx', Switch).value)
+            self.assertFalse(app.query_one('#build-with-tx', Checkbox).value)
             self.assertEqual(app.budget_report.projected_bytes, base_projected)
 
             # Switching to minimal profile auto-enables #ota-prune; turning it off displays #ota-prune-warn on Tab 3
             app.apply_profile('minimal')
             await pilot.press('3')
             await pilot.pause()
-            self.assertTrue(app.query_one('#ota-prune', Switch).value)
+            self.assertTrue(app.query_one('#ota-prune', Checkbox).value)
             self.assertFalse(app.query_one('#ota-prune-warn', Static).display)
 
-            app.query_one('#ota-prune', Switch).value = False
+            app.query_one('#ota-prune', Checkbox).value = False
             await pilot.pause()
             prune_warn = app.query_one('#ota-prune-warn', Static)
             self.assertTrue(prune_warn.display)
@@ -1545,7 +1676,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press('3')
             await pilot.pause()
             app.active_profile = 'custom'
-            app.query_one('#ota-dry-run', Switch).value = False
+            app.query_one('#ota-dry-run', Checkbox).value = False
             await app._trigger_ota('all')
             await pilot.pause()
             self.assertIsInstance(app.screen, ConfirmCommandModal)
@@ -1716,24 +1847,306 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
                         _assert_onscreen(app.query_one(bid, Button), *size, f'{size} serial/{mode} {bid}')
                     self.assertEqual(app.query_one('#serial-banner', StatusBanner).region.height, 1)
 
-        # Zero switch label wrapping/clipping at breakpoint widths 110 & 118 (Serial install & OTA)
+        # Zero flag label wrapping/clipping at breakpoint widths 110 & 118 (Serial install & OTA)
         for size in ((110, 32), (118, 32)):
             app = W1700KTuiApp(root=ROOT, serial_ports_override=[])
             async with app.run_test(size=size) as pilot:
                 await pilot.press('3')
                 await pilot.pause()
-                for pair in app.query('#tab-ota .switch-pair'):
-                    if pair.display:
-                        lbl = pair.query_one(Label)
-                        self.assertEqual(lbl.render_line(0).text.strip(), str(lbl.render()).strip())
+                for cb in app.query('#tab-ota FlagCheckbox'):
+                    if cb.display:
+                        self.assertIn(str(cb.label), cb.render_line(0).text)
 
                 await pilot.press('4')
                 app.query_one('#serial-tool-select', Select).value = 'install'
                 await pilot.pause()
-                for pair in app.query('#tab-serial .switch-pair'):
-                    if pair.display:
-                        lbl = pair.query_one(Label)
-                        self.assertEqual(lbl.render_line(0).text.strip(), str(lbl.render()).strip())
+                for cb in app.query('#tab-serial FlagCheckbox'):
+                    if cb.display:
+                        self.assertIn(str(cb.label), cb.render_line(0).text)
+
+    async def test_tui_ux_02_flag_checkboxes_zero_overlap_click_keyboard_themes_and_select_overlays(self):
+        """Regression for TUI-UX-02 Part 1: zero overlap/clipping on Tabs 2-4 flag checkboxes & Select overlays across 80x24..160x45, full Space/Enter/click toggle, and 4-theme contrast."""
+        # 1. Geometry & zero overlap across all 5 viewport sizes and all tab modes
+        for size in ((80, 24), (100, 30), (110, 32), (120, 36), (160, 45)):
+            app = W1700KTuiApp(root=ROOT, serial_ports_override=[('/dev/ttyUSB0', 'FT232R USB UART', True)])
+            async with app.run_test(size=size) as pilot:
+                await pilot.pause()
+                for key, tab_id, modes in (
+                    ('2', 'tab-build', ('unit', 'host', 'full')),
+                    ('3', 'tab-ota', ('default',)),
+                    ('4', 'tab-serial', ('flash:system', 'flash:rootfs', 'flash:bundle', 'install', 'provision')),
+                ):
+                    await pilot.press(key)
+                    await pilot.pause()
+                    pane = app.query_one(f'#{tab_id}')
+                    ctrl = pane.query_one('.tab-controls')
+
+                    for mode in modes:
+                        if tab_id == 'tab-build':
+                            app.query_one('#build-mode-select', Select).value = mode
+                        elif tab_id == 'tab-serial':
+                            if mode.startswith('flash:'):
+                                app.query_one('#serial-tool-select', Select).value = 'flash'
+                                app.query_one('#serial-flash-action', Select).value = mode.split(':', 1)[1]
+                            else:
+                                app.query_one('#serial-tool-select', Select).value = mode
+                        await pilot.pause()
+
+                        vis_cbs = [
+                            cb for cb in pane.query(FlagCheckbox)
+                            if cb.display and not any(not anc.display for anc in cb.ancestors)
+                        ]
+                        self.assertGreaterEqual(len(vis_cbs), 2, f'{size} {tab_id}/{mode}: expected visible flags')
+
+                        for cb in vis_cbs:
+                            reg = cb.region
+                            self.assertEqual(reg.height, 1, f'{size} {tab_id}/{mode} {cb.id}: height != 1 ({reg})')
+                            self.assertGreaterEqual(reg.y, ctrl.region.y, f'{size} {tab_id}/{mode} {cb.id}: clipped above ctrl')
+                            self.assertLessEqual(reg.bottom, ctrl.region.bottom, f'{size} {tab_id}/{mode} {cb.id}: hidden below ctrl {reg} vs {ctrl.region}')
+                            self.assertGreaterEqual(reg.x, 0, f'{size} {tab_id}/{mode} {cb.id}: clipped left')
+                            self.assertLessEqual(reg.right, size[0], f'{size} {tab_id}/{mode} {cb.id}: clipped right')
+                            line0 = cb.render_line(0).text
+                            glyph = '[✓]' if cb.value else '[ ]'
+                            self.assertIn(glyph, line0, f'{size} {tab_id}/{mode} {cb.id}: missing {glyph} in {line0!r}')
+                            self.assertIn(str(cb.label), line0, f'{size} {tab_id}/{mode} {cb.id}: truncated label in {line0!r}')
+
+                        # Pairwise zero overlap among checkboxes
+                        for i in range(len(vis_cbs)):
+                            for j in range(i + 1, len(vis_cbs)):
+                                self.assertFalse(
+                                    vis_cbs[i].region.overlaps(vis_cbs[j].region),
+                                    f'{size} {tab_id}/{mode}: {vis_cbs[i].id} overlaps {vis_cbs[j].id}',
+                                )
+
+                        # Zero vertical overlap between direct siblings in controls container
+                        vis_children = [c for c in ctrl.children if c.display]
+                        for i in range(len(vis_children) - 1):
+                            self.assertLessEqual(
+                                vis_children[i].region.bottom,
+                                vis_children[i + 1].region.y,
+                                f'{size} {tab_id}/{mode}: sibling overlap {vis_children[i].id} vs {vis_children[i + 1].id}',
+                            )
+
+                    # Verify every visible Select on Tabs 2-4 opens a visible unclipped SelectOverlay
+                    if tab_id == 'tab-build':
+                        app.query_one('#build-mode-select', Select).value = 'full'
+                        await pilot.pause()
+                    elif tab_id == 'tab-serial':
+                        app.query_one('#serial-tool-select', Select).value = 'flash'
+                        app.query_one('#serial-flash-action', Select).value = 'system'
+                        await pilot.pause()
+
+                    for sel in pane.query(Select):
+                        if not sel.display or any(not anc.display for anc in sel.ancestors):
+                            continue
+                        sel.focus()
+                        await pilot.press('space')
+                        await pilot.pause()
+                        ov = sel.query_one('SelectOverlay')
+                        self.assertTrue(ov.display, f'{size} {tab_id} {sel.id}: overlay failed to open')
+                        self.assertGreaterEqual(ov.region.height, 2, f'{size} {tab_id} {sel.id}: overlay too short {ov.region}')
+                        self.assertGreaterEqual(ov.region.y, 0)
+                        self.assertLessEqual(ov.region.bottom, size[1], f'{size} {tab_id} {sel.id}: overlay clipped bottom {ov.region}')
+                        self.assertLessEqual(ov.region.right, size[0], f'{size} {tab_id} {sel.id}: overlay clipped right {ov.region}')
+                        await pilot.press('escape')
+                        await pilot.pause()
+
+        # 2. Full keyboard (Space & Enter) AND mouse click (box AND label) toggleability on Tabs 2, 3, and 4
+        app = W1700KTuiApp(root=ROOT, serial_ports_override=[('/dev/ttyUSB0', 'FT232R', True)])
+        async with app.run_test(size=(100, 30)) as pilot:
+            # Tab 2: Build (#build-dry-run via Space, Enter, box click, label click)
+            await pilot.press('2')
+            await pilot.pause()
+            cb_build = app.query_one('#build-dry-run', FlagCheckbox)
+            self.assertFalse(cb_build.value)
+            cb_build.focus()
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertTrue(cb_build.value)
+            await pilot.press('enter')
+            await pilot.pause()
+            self.assertFalse(cb_build.value)
+            await pilot.click('#build-dry-run', offset=(1, 0))  # click on [ ] box
+            await pilot.pause()
+            self.assertTrue(cb_build.value)
+            await pilot.click('#build-dry-run', offset=(12, 0))  # click on label text
+            await pilot.pause()
+            self.assertFalse(cb_build.value)
+
+            # Tab 3: OTA (#ota-no-reboot click on label & Space)
+            await pilot.press('3')
+            await pilot.pause()
+            cb_ota = app.query_one('#ota-no-reboot', FlagCheckbox)
+            self.assertTrue(cb_ota.value)
+            await pilot.click('#ota-no-reboot', offset=(12, 0))
+            await pilot.pause()
+            self.assertFalse(cb_ota.value)
+            cb_ota.focus()
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertTrue(cb_ota.value)
+
+            # Tab 4: Serial (#serial-dry-run click on label & Space)
+            await pilot.press('4')
+            await pilot.pause()
+            cb_serial = app.query_one('#serial-dry-run', FlagCheckbox)
+            self.assertTrue(cb_serial.value)
+            await pilot.click('#serial-dry-run', offset=(12, 0))
+            await pilot.pause()
+            self.assertFalse(cb_serial.value)
+            cb_serial.focus()
+            await pilot.press('space')
+            await pilot.pause()
+            self.assertTrue(cb_serial.value)
+
+        # 3. Contrast verification across textual-dark, textual-light, ansi-dark, ansi-light
+        for theme in ('textual-dark', 'textual-light', 'ansi-dark', 'ansi-light'):
+            app = W1700KTuiApp(root=ROOT, initial_tab='ota', serial_ports_override=[])
+            app.theme = theme
+            if theme.startswith('ansi'):
+                app.ansi_color = True
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                cb_on = app.query_one('#ota-no-reboot', FlagCheckbox)
+                cb_off = app.query_one('#ota-dry-run', FlagCheckbox)
+                self.assertTrue(cb_on.value)
+                self.assertFalse(cb_off.value)
+                seg_on = list(cb_on.render_line(0))[0]
+                seg_off = list(cb_off.render_line(0))[0]
+                self.assertEqual(seg_on.text, '[✓]')
+                self.assertEqual(seg_off.text, '[ ]')
+                self.assertIsNotNone(seg_on.style)
+                self.assertIsNotNone(seg_off.style)
+                if seg_on.style.color is not None and not seg_on.style.color.is_default:
+                    self.assertNotEqual(seg_on.style.color, seg_on.style.bgcolor, f'{theme} checked invisible')
+                if seg_off.style.color is not None and not seg_off.style.color.is_default:
+                    self.assertNotEqual(seg_off.style.color, seg_off.style.bgcolor, f'{theme} unchecked invisible')
+                self.assertNotEqual(seg_on.style.color, seg_off.style.color, f'{theme} checked/unchecked same color')
+
+    async def test_tui_ux_02_log_copy_selection_clear_and_input_paste(self):
+        """Regression for TUI-UX-02 Part 2: Copy Log button, Ctrl+C selection/full copy, y shortcut, Clear, Ctrl+V paste into Input, and HelpModal docs."""
+        os_clipboard_store = {'data': ''}
+
+        def fake_which(cmd: str) -> str | None:
+            if cmd in ('wl-copy', 'wl-paste', 'xclip', 'pbcopy', 'pbpaste'):
+                return f'/usr/bin/{cmd}'
+            return None
+
+        def fake_subprocess_run(argv, **kwargs):
+            prog = Path(argv[0]).name
+            if prog in ('wl-copy', 'pbcopy', 'xclip') and '-o' not in argv:
+                os_clipboard_store['data'] = kwargs.get('input', b'').decode('utf-8')
+                return subprocess.CompletedProcess(argv, 0, b'', b'')
+            if prog in ('wl-paste', 'pbpaste', 'xclip'):
+                return subprocess.CompletedProcess(argv, 0, os_clipboard_store['data'].encode('utf-8'), b'')
+            return subprocess.CompletedProcess(argv, 1, b'', b'')
+
+        async def mock_runner(spec: CommandSpec, on_line):
+            on_line('BUILD STEP 1: compiling w1700k-hubd')
+            on_line('BUILD STEP 2: sha256=deadbeef12345678')
+            return RunResult(returncode=0, command=spec.argv)
+
+        with (
+            mock.patch('tools.tui.clipboard.shutil.which', side_effect=fake_which),
+            mock.patch('tools.tui.clipboard.subprocess.run', side_effect=fake_subprocess_run),
+        ):
+            app = W1700KTuiApp(
+                root=ROOT,
+                initial_tab='build',
+                runner_override=mock_runner,
+                serial_ports_override=[('/dev/ttyUSB0', 'FT232R', True)],
+            )
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+
+                # Run build to populate #build-log
+                await app._trigger_build()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+                build_log = app.query_one('#build-log', CopyableLog)
+                self.assertIn('BUILD STEP 1', build_log.get_plain_text())
+                self.assertIn('deadbeef12345678', build_log.get_plain_text())
+
+                # 1. Click Copy Log button -> copies full log via OSC 52 + mocked OS clipboard and updates StatusBanner
+                await pilot.click('#btn-build-copy-log')
+                await pilot.pause()
+                self.assertIn('BUILD STEP 1', app.clipboard)
+                self.assertIn('deadbeef12345678', app.clipboard)
+                self.assertEqual(os_clipboard_store['data'], build_log.get_plain_text())
+                banner_txt = app.query_one('#build-banner', StatusBanner).render_line(0).text
+                self.assertIn('Copied', banner_txt)
+                self.assertIn('OSC 52', banner_txt)
+
+                # 2. Select specific substring inside CopyableLog and press Ctrl+C -> copies ONLY the selection
+                build_log.focus()
+                build_log.selection = ((2, 14), (2, 37))  # 'sha256=deadbeef12345678'
+                await pilot.pause()
+                self.assertEqual(build_log.selected_text, 'sha256=deadbeef12345678')
+                await pilot.press('ctrl+c')
+                await pilot.pause()
+                self.assertEqual(app.clipboard, 'sha256=deadbeef12345678')
+                self.assertEqual(os_clipboard_store['data'], 'sha256=deadbeef12345678')
+                self.assertIn('Copied selection', app.query_one('#build-banner', StatusBanner).render_line(0).text)
+
+                # 3. Clear selection and press Ctrl+C -> copies full log
+                build_log.selection = ((0, 0), (0, 0))
+                await pilot.pause()
+                await pilot.press('ctrl+c')
+                await pilot.pause()
+                self.assertEqual(app.clipboard, build_log.get_plain_text())
+
+                # 4. Paste from OS clipboard into a ClipboardInput via Ctrl+V (on Tab 4 #serial-unit)
+                os_clipboard_store['data'] = 'SN9942\r\n'
+                await pilot.press('4')
+                await pilot.pause()
+                unit_in = app.query_one('#serial-unit', ClipboardInput)
+                self.assertIsInstance(unit_in, Input)
+                unit_in.focus()
+                await pilot.pause()
+                await pilot.press('ctrl+v')
+                await pilot.pause()
+                self.assertEqual(unit_in.value, 'SN9942')
+
+                # Pressing 'y' while focused inside an Input MUST type 'y' (NOT trigger copy_active_log)
+                await pilot.press('y')
+                await pilot.pause()
+                self.assertEqual(unit_in.value, 'SN9942y')
+
+                # 5. Serial log copy via 'y' shortcut when focused outside Input + OTA Copy Log button
+                serial_log = app.query_one('#serial-log', CopyableLog)
+                serial_log.write('SERIAL_TEST_LINE_OK')
+                app.query_one('#btn-serial-run', Button).focus()
+                await pilot.pause()
+                await pilot.press('y')
+                await pilot.pause()
+                self.assertEqual(app.clipboard, 'SERIAL_TEST_LINE_OK')
+                self.assertEqual(os_clipboard_store['data'], 'SERIAL_TEST_LINE_OK')
+
+                await pilot.press('3')
+                await pilot.pause()
+                ota_log = app.query_one('#ota-log', CopyableLog)
+                ota_log.write('OTA_GATE_OK')
+                await pilot.click('#btn-ota-copy-log')
+                await pilot.pause()
+                self.assertEqual(app.clipboard, 'OTA_GATE_OK')
+
+                # 6. Clear button empties log cleanly
+                await pilot.click('#btn-ota-clear-log')
+                await pilot.pause()
+                self.assertEqual(ota_log.get_plain_text(), '')
+                self.assertIn('Log cleared', app.query_one('#ota-banner', StatusBanner).render_line(0).text)
+
+                # 7. HelpModal documents new copy/paste shortcuts
+                await pilot.press('?')
+                await pilot.pause()
+                self.assertIsInstance(app.screen, HelpModal)
+                help_body = str(app.screen.query_one('#help-body', Static).render())
+                self.assertIn('Ctrl+C', help_body)
+                self.assertIn('Copy Log', help_body)
+                self.assertIn('Ctrl+V', help_body)
+                await pilot.press('escape')
+                await pilot.pause()
 
 
 class AsyncRunnerCancellationTest(unittest.IsolatedAsyncioTestCase):

@@ -60,7 +60,8 @@ uv run tools/sandbox_deploy.py --tui          # open directly on the OTA Deploy 
 uv run tools/w1700k_tui.py --profile counter-uas --tab ota
 ```
 
-- **Keyboard shortcuts:** `1`–`4` switch tabs, `j`/`k` (or `↑`/`↓`) navigate packages, `Space`/`Enter` toggle selection, `/` quick-filters packages (`Esc` clears), `r` refreshes safety gates and USB UARTs, `?` opens the help reference, and `q` quits. Fits cleanly down to `80x24` terminals and 16-color ANSI SSH sessions.
+- **Keyboard shortcuts:** `1`–`4` switch tabs, `j`/`k` (or `↑`/`↓`) navigate packages, `Space`/`Enter` toggle package or option checkboxes (clicking any checkbox or label also toggles it), `/` quick-filters packages (`Esc` clears), `r` refreshes safety gates and USB UARTs, `?` opens the help reference, and `q` quits. Fits cleanly down to `80x24` terminals and 16-color ANSI SSH sessions.
+- **Cross-platform log copy & paste:** The Build, OTA Deploy, and Serial Flash output logs support drag or `Shift+Arrow` text selection with `Ctrl+C` (copies selection, or the full log if nothing is selected), `y` or the **Copy Log** button (copies the full log), `Ctrl+A` (select all), and **Clear**. Copying writes to both terminal OSC 52 (works over SSH/tmux/Windows Terminal) and native OS clipboards (`pbcopy`, `wl-copy`, `xclip`/`xsel`, `clip.exe`), while `Ctrl+V` inside any input field pastes from the native OS clipboard (`pbpaste`, `wl-paste`, `xclip`/`xsel`, PowerShell `Get-Clipboard`) or the in-session clipboard.
 - All existing non-interactive CLI switches in `build.py`, `tools/sandbox_deploy.py`, `init/flash.py`, `init/install.py`, and `init/provision` remain 100% unchanged.
 - OTA operations in the TUI delegate strictly to `uv run tools/sandbox_deploy.py` (enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf`, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
 

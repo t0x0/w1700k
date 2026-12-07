@@ -14,16 +14,15 @@ from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.timer import Timer
 from textual.widgets import (
     Button,
+    Checkbox,
     Footer,
     Header,
     Input,
     Label,
     OptionList,
-    RichLog,
     Select,
     SelectionList,
     Static,
-    Switch,
     TabbedContent,
     TabPane,
 )
@@ -48,7 +47,10 @@ from .commands import (
 from .runner import AsyncCommandRunner, RunnerOverride, RunResult
 from .widgets import (
     BudgetBar,
+    ClipboardInput,
     ConfirmCommandModal,
+    CopyableLog,
+    FlagCheckbox,
     HelpModal,
     PackageSelectionList,
     SafetyGateList,
@@ -101,6 +103,7 @@ class W1700KTuiApp(App[None]):
         ('?', 'show_help', 'Help'),
         ('q', 'quit', 'Quit'),
         Binding('/', 'focus_pkg_filter', 'Filter', show=False),
+        Binding('y', 'copy_active_log', 'Copy Log', show=False),
         Binding('escape', 'handle_escape', 'Back', show=False),
         Binding('space', 'select_list_option', 'Select', show=False, priority=True),
     ]
@@ -164,13 +167,35 @@ class W1700KTuiApp(App[None]):
     }
     .tab-controls {
         height: auto;
-        max-height: 56%;
+        max-height: 60%;
         width: 100%;
         overflow-x: hidden;
         margin-bottom: 0;
     }
     #ota-controls {
-        max-height: 54%;
+        max-height: 56%;
+    }
+    #ota-controls BudgetBar {
+        border: none;
+        border-left: thick $primary;
+        padding: 0 1;
+    }
+    #ota-controls BudgetBar.budget-ok {
+        border: none;
+        border-left: thick $success;
+    }
+    #ota-controls BudgetBar.budget-warn {
+        border: none;
+        border-left: thick $warning;
+    }
+    #ota-controls BudgetBar.budget-fail {
+        border: none;
+        border-left: thick $error;
+    }
+    #ota-controls SafetyGateList {
+        border: none;
+        border-left: thick $primary;
+        padding: 0 1;
     }
     .pinned-actions {
         height: auto;
@@ -181,6 +206,17 @@ class W1700KTuiApp(App[None]):
         height: 1fr;
         min-height: 5;
         width: 100%;
+    }
+    .log-header-bar {
+        height: 1;
+        width: 100%;
+        align: left middle;
+        margin: 0;
+    }
+    .log-tool-btn {
+        min-width: 0;
+        width: auto;
+        margin-left: 1;
     }
     .form-grid-2 {
         layout: grid;
@@ -201,9 +237,10 @@ class W1700KTuiApp(App[None]):
         margin-bottom: 0;
     }
     Screen.compact .form-grid-3 {
-        grid-size: 1;
+        grid-size: 2;
     }
-    Screen.narrow .form-grid-2 {
+    Screen.narrow .form-grid-2,
+    Screen.narrow .form-grid-3 {
         grid-size: 1;
     }
     .field-pair {
@@ -225,6 +262,11 @@ class W1700KTuiApp(App[None]):
         width: 1fr;
         height: 1;
     }
+    Select > SelectOverlay {
+        border: solid $accent;
+        background: $panel;
+        max-height: 10;
+    }
     .field-required-missing {
         background: $warning 25%;
         border-left: thick $warning;
@@ -235,7 +277,7 @@ class W1700KTuiApp(App[None]):
         width: auto;
         margin-left: 1;
     }
-    .switch-grid {
+    .flag-grid {
         layout: grid;
         grid-size: 3;
         grid-rows: auto;
@@ -245,25 +287,11 @@ class W1700KTuiApp(App[None]):
         margin-top: 0;
         margin-bottom: 0;
     }
-    Screen.compact .switch-grid {
+    Screen.compact .flag-grid {
         grid-size: 2;
     }
-    .switch-pair {
-        width: 1fr;
-        height: 1;
-        align: left middle;
-    }
-    .switch-pair Switch {
-        height: 1;
-        width: 6;
-        border: none;
-        padding: 0 1;
-        margin-right: 1;
-    }
-    .switch-pair Label {
-        width: 1fr;
-        height: 1;
-        padding: 0;
+    Screen.narrow .flag-grid {
+        grid-size: 1;
     }
     .inline-hint {
         height: auto;
@@ -306,12 +334,6 @@ class W1700KTuiApp(App[None]):
         min-width: 0;
         width: auto;
         margin-right: 1;
-    }
-    RichLog {
-        height: 1fr;
-        min-height: 3;
-        border: solid $primary;
-        background: $surface;
     }
     """
 
@@ -416,7 +438,7 @@ class W1700KTuiApp(App[None]):
                     yield Button('Next: Build →', variant='success', compact=True, id='btn-pkg-next-build')
                 with Horizontal(id='pkg-filter-row', classes='pkg-filter-row'):
                     yield Label('Filter (/):', classes='field-label')
-                    yield Input(
+                    yield ClipboardInput(
                         value='',
                         placeholder='Filter by ID, name, or category (Esc clears)…',
                         compact=True,
@@ -478,23 +500,17 @@ class W1700KTuiApp(App[None]):
                             )
                         with Horizontal(id='build-jobs-field', classes='field-pair'):
                             yield Label('Jobs (--jobs):', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value='',
                                 placeholder='auto',
                                 compact=True,
                                 id='build-jobs',
                                 classes='field-input',
                             )
-                    with Grid(classes='switch-grid'):
-                        with Horizontal(id='build-with-tx-pair', classes='switch-pair'):
-                            yield Switch(value=initial_tx, id='build-with-tx')
-                            yield Label('Include TX (--with-tx)')
-                        with Horizontal(id='build-clean-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='build-clean')
-                            yield Label('Clean first (clean)')
-                        with Horizontal(id='build-dry-run-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='build-dry-run')
-                            yield Label('Preview only (dry-run)')
+                    with Grid(id='build-flags', classes='flag-grid'):
+                        yield FlagCheckbox('Include TX (--with-tx)', value=initial_tx, id='build-with-tx')
+                        yield FlagCheckbox('Clean first (clean)', value=False, id='build-clean')
+                        yield FlagCheckbox('Preview only (dry-run)', value=False, id='build-dry-run')
                     yield Static('', id='build-pkg-summary', classes='feedback-inline')
                     yield Static('', id='build-cmd-preview', classes='cmd-preview')
                 with Horizontal(id='build-actions', classes='action-bar'):
@@ -502,18 +518,19 @@ class W1700KTuiApp(App[None]):
                     yield Button('Cancel', variant='error', compact=True, id='btn-build-cancel', disabled=True)
                     yield Button('Next: OTA Deploy →', variant='primary', compact=True, id='btn-build-next-ota')
                 with Vertical(id='build-output', classes='tab-output'):
-                    yield StatusBanner('Ready — configure options and press Run Build.', id='build-banner')
-                    yield RichLog(id='build-log', highlight=True, markup=False, wrap=True)
+                    with Horizontal(classes='log-header-bar'):
+                        yield StatusBanner('Ready — configure options and press Run Build.', id='build-banner')
+                        yield Button('Copy Log', variant='default', compact=True, id='btn-build-copy-log', classes='log-tool-btn')
+                        yield Button('Clear', variant='default', compact=True, id='btn-build-clear-log', classes='log-tool-btn')
+                    yield CopyableLog(id='build-log')
 
             # 3. OTA DEPLOY TAB
             with TabPane('3. OTA Deploy', id='tab-ota'):
                 with VerticalScroll(id='ota-controls', classes='tab-controls'):
-                    yield BudgetBar(id='ota-budget-bar')
-                    yield SafetyGateList(id='ota-gates')
                     with Grid(classes='form-grid-3'):
                         with Horizontal(classes='field-pair'):
                             yield Label('Host:', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value=self.initial_ota_host,
                                 compact=True,
                                 id='ota-host',
@@ -521,7 +538,7 @@ class W1700KTuiApp(App[None]):
                             )
                         with Horizontal(classes='field-pair'):
                             yield Label('SSH Key:', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value=str(self.initial_ssh_key),
                                 compact=True,
                                 id='ota-key',
@@ -529,28 +546,22 @@ class W1700KTuiApp(App[None]):
                             )
                         with Horizontal(classes='field-pair'):
                             yield Label('Scratch:', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value=str(self.initial_scratch),
                                 compact=True,
                                 id='ota-scratch',
                                 classes='field-input',
                             )
                     yield Static('', id='ota-preflight-hint', classes='inline-hint')
-                    with Grid(classes='switch-grid'):
-                        with Horizontal(classes='switch-pair'):
-                            yield Switch(value=initial_prune, id='ota-prune')
-                            yield Label('Prune (--prune-unselected)')
-                        with Horizontal(classes='switch-pair'):
-                            yield Switch(value=True, id='ota-no-reboot')
-                            yield Label('Safe stage (--no-reboot)')
-                        with Horizontal(classes='switch-pair'):
-                            yield Switch(value=initial_tx, id='ota-with-tx')
-                            yield Label('Include TX (--with-tx)')
-                        with Horizontal(classes='switch-pair'):
-                            yield Switch(value=False, id='ota-dry-run')
-                            yield Label('Preview only (dry-run)')
+                    with Grid(id='ota-flags', classes='flag-grid'):
+                        yield FlagCheckbox('Prune (--prune-unselected)', value=initial_prune, id='ota-prune')
+                        yield FlagCheckbox('Safe stage (--no-reboot)', value=True, id='ota-no-reboot')
+                        yield FlagCheckbox('Include TX (--with-tx)', value=initial_tx, id='ota-with-tx')
+                        yield FlagCheckbox('Preview only (dry-run)', value=False, id='ota-dry-run')
                     yield Static('', id='ota-prune-warn', classes='prune-warn')
                     yield Static('', id='ota-cmd-preview', classes='cmd-preview')
+                    yield SafetyGateList(id='ota-gates')
+                    yield BudgetBar(id='ota-budget-bar')
                 with Vertical(id='ota-actions', classes='pinned-actions'):
                     with Horizontal(classes='action-bar'):
                         yield Button('Pack SquashFS', variant='primary', compact=True, id='btn-ota-pack')
@@ -562,11 +573,14 @@ class W1700KTuiApp(App[None]):
                         yield Button('Confirm OTA', variant='success', compact=True, id='btn-ota-confirm')
                         yield Button('Refresh Gates', variant='default', compact=True, id='btn-ota-refresh')
                 with Vertical(id='ota-output', classes='tab-output'):
-                    yield StatusBanner(
-                        'Ready — delegates to uv run tools/sandbox_deploy.py.',
-                        id='ota-banner',
-                    )
-                    yield RichLog(id='ota-log', highlight=True, markup=False, wrap=True)
+                    with Horizontal(classes='log-header-bar'):
+                        yield StatusBanner(
+                            'Ready — delegates to uv run tools/sandbox_deploy.py.',
+                            id='ota-banner',
+                        )
+                        yield Button('Copy Log', variant='default', compact=True, id='btn-ota-copy-log', classes='log-tool-btn')
+                        yield Button('Clear', variant='default', compact=True, id='btn-ota-clear-log', classes='log-tool-btn')
+                    yield CopyableLog(id='ota-log')
 
             # 4. SERIAL FLASH TAB
             with TabPane('4. Serial Flash', id='tab-serial'):
@@ -622,7 +636,7 @@ class W1700KTuiApp(App[None]):
                             yield Button('Scan', variant='default', compact=True, id='btn-serial-refresh', classes='field-inline-btn')
                         with Horizontal(classes='field-pair'):
                             yield Label('Manual:', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value='' if self.initial_uart == 'auto' else self.initial_uart,
                                 placeholder='/dev/ttyUSB0',
                                 compact=True,
@@ -633,10 +647,10 @@ class W1700KTuiApp(App[None]):
                     with Grid(id='serial-net-row', classes='form-grid-3'):
                         with Horizontal(classes='field-pair'):
                             yield Label('Host IP:', classes='field-label')
-                            yield Input(value=DEFAULT_HOST_IP, compact=True, id='serial-host-ip', classes='field-input')
+                            yield ClipboardInput(value=DEFAULT_HOST_IP, compact=True, id='serial-host-ip', classes='field-input')
                         with Horizontal(classes='field-pair'):
                             yield Label('Device IP:', classes='field-label')
-                            yield Input(value=DEFAULT_DEVICE_IP, compact=True, id='serial-device-ip', classes='field-input')
+                            yield ClipboardInput(value=DEFAULT_DEVICE_IP, compact=True, id='serial-device-ip', classes='field-input')
                         with Horizontal(classes='field-pair'):
                             yield Label('Xfer:', classes='field-label')
                             yield Select(
@@ -654,7 +668,7 @@ class W1700KTuiApp(App[None]):
                     with Grid(classes='form-grid-2'):
                         with Horizontal(id='serial-unit-field', classes='field-pair'):
                             yield Label('Unit Serial:', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value='',
                                 placeholder='optional (required for provision)',
                                 compact=True,
@@ -663,7 +677,7 @@ class W1700KTuiApp(App[None]):
                             )
                         with Horizontal(id='serial-auth-field', classes='field-pair'):
                             yield Label('Auth Key:', classes='field-label')
-                            yield Input(
+                            yield ClipboardInput(
                                 value='',
                                 placeholder='default ~/.ssh/id_ed25519.pub',
                                 compact=True,
@@ -672,48 +686,35 @@ class W1700KTuiApp(App[None]):
                             )
                     with Horizontal(id='serial-bundle-field', classes='field-pair'):
                         yield Label('Bundle/Image:', classes='field-label')
-                        yield Input(
+                        yield ClipboardInput(
                             value='',
                             placeholder='platform/build/images/w1700k-update.tar',
                             compact=True,
                             id='serial-bundle',
                             classes='field-input',
                         )
-                    with Grid(classes='switch-grid'):
-                        with Horizontal(id='serial-ssh-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-ssh')
-                            yield Label('Flash via SSH (--ssh)')
-                        with Horizontal(id='serial-no-boot-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-no-boot')
-                            yield Label('Skip boot (--no-boot)')
-                        with Horizontal(id='serial-no-rollback-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-no-rollback')
-                            yield Label('No rollback (--no-rollback)')
-                        with Horizontal(id='serial-backup-only-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-backup-only')
-                            yield Label('Backup only (--backup-only)')
-                        with Horizontal(id='serial-enable-ble-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-enable-ble')
-                            yield Label('Enable BLE (--enable-ble)')
-                        with Horizontal(id='serial-enable-gps-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-enable-gps')
-                            yield Label('Enable GPS (--enable-gps)')
-                        with Horizontal(id='serial-no-login-key-pair', classes='switch-pair'):
-                            yield Switch(value=False, id='serial-no-login-key')
-                            yield Label('No login key (--no-login-key)')
-                        with Horizontal(id='serial-dry-run-pair', classes='switch-pair'):
-                            yield Switch(value=True, id='serial-dry-run')
-                            yield Label('Preview only (dry-run)')
+                    with Grid(id='serial-flags', classes='flag-grid'):
+                        yield FlagCheckbox('Flash via SSH (--ssh)', value=False, id='serial-ssh')
+                        yield FlagCheckbox('Skip boot (--no-boot)', value=False, id='serial-no-boot')
+                        yield FlagCheckbox('No rollback (--no-rollback)', value=False, id='serial-no-rollback')
+                        yield FlagCheckbox('Backup only (--backup-only)', value=False, id='serial-backup-only')
+                        yield FlagCheckbox('Enable BLE (--enable-ble)', value=False, id='serial-enable-ble')
+                        yield FlagCheckbox('Enable GPS (--enable-gps)', value=False, id='serial-enable-gps')
+                        yield FlagCheckbox('No login key (--no-login-key)', value=False, id='serial-no-login-key')
+                        yield FlagCheckbox('Preview only (dry-run)', value=True, id='serial-dry-run')
                     yield Static('', id='serial-cmd-preview', classes='cmd-preview')
                 with Horizontal(id='serial-actions', classes='action-bar'):
                     yield Button('Run Serial Op', variant='warning', compact=True, id='btn-serial-run')
                     yield Button('Cancel', variant='error', compact=True, id='btn-serial-cancel', disabled=True)
                 with Vertical(id='serial-output', classes='tab-output'):
-                    yield StatusBanner(
-                        'Ready — Dry-run ON by default; live runs require confirmation.',
-                        id='serial-banner',
-                    )
-                    yield RichLog(id='serial-log', highlight=True, markup=False, wrap=True)
+                    with Horizontal(classes='log-header-bar'):
+                        yield StatusBanner(
+                            'Ready — Dry-run ON by default; live runs require confirmation.',
+                            id='serial-banner',
+                        )
+                        yield Button('Copy Log', variant='default', compact=True, id='btn-serial-copy-log', classes='log-tool-btn')
+                        yield Button('Clear', variant='default', compact=True, id='btn-serial-clear-log', classes='log-tool-btn')
+                    yield CopyableLog(id='serial-log')
 
         yield Footer(compact=True)
 
@@ -972,15 +973,15 @@ class W1700KTuiApp(App[None]):
     def _auto_sync_prune_switch(self, notes: list[str]) -> None:
         if self._prune_user_overridden:
             return
-        prune_sw = self.query_one('#ota-prune', Switch)
+        prune_cb = self.query_one('#ota-prune', Checkbox)
         has_unselected = bool(self._unselected_optional_rx())
-        if has_unselected and not prune_sw.value:
-            with prune_sw.prevent(Switch.Changed):
-                prune_sw.value = True
+        if has_unselected and not prune_cb.value:
+            with prune_cb.prevent(Checkbox.Changed):
+                prune_cb.value = True
             notes.append('Enabled --prune-unselected so excluded packages are omitted from SquashFS.')
-        elif not has_unselected and prune_sw.value:
-            with prune_sw.prevent(Switch.Changed):
-                prune_sw.value = False
+        elif not has_unselected and prune_cb.value:
+            with prune_cb.prevent(Checkbox.Changed):
+                prune_cb.value = False
 
     def apply_profile(self, profile_id: str) -> None:
         prof = self.catalog.get_profile(profile_id)
@@ -1062,11 +1063,11 @@ class W1700KTuiApp(App[None]):
         self._sync_all_views()
 
     def _sync_tx_switches(self, enabled: bool) -> None:
-        build_tx = self.query_one('#build-with-tx', Switch)
-        ota_tx = self.query_one('#ota-with-tx', Switch)
-        with build_tx.prevent(Switch.Changed):
+        build_tx = self.query_one('#build-with-tx', Checkbox)
+        ota_tx = self.query_one('#ota-with-tx', Checkbox)
+        with build_tx.prevent(Checkbox.Changed):
             build_tx.value = enabled
-        with ota_tx.prevent(Switch.Changed):
+        with ota_tx.prevent(Checkbox.Changed):
             ota_tx.value = enabled
 
     # ---- Progressive disclosure -------------------------------------------------------------
@@ -1085,8 +1086,7 @@ class W1700KTuiApp(App[None]):
         self.query_one('#build-jobs-field').display = not is_unit
         self.query_one('#build-jobs', Input).display = not is_unit
 
-        self.query_one('#build-clean-pair').display = not is_unit
-        self.query_one('#build-clean', Switch).display = not is_unit
+        self.query_one('#build-clean', Checkbox).display = not is_unit
 
         notes = {
             'unit': 'Cross-compiling AArch64 unit binaries via zig cc (uses selected packages from Tab 1).',
@@ -1098,7 +1098,7 @@ class W1700KTuiApp(App[None]):
     def _update_serial_disclosure(self) -> None:
         tool = str(self.query_one('#serial-tool-select', Select).value)
         flash_action = str(self.query_one('#serial-flash-action', Select).value)
-        flash_ssh = self.query_one('#serial-ssh', Switch).value
+        flash_ssh = self.query_one('#serial-ssh', Checkbox).value
 
         is_flash = tool == 'flash'
         is_install = tool == 'install'
@@ -1135,18 +1135,17 @@ class W1700KTuiApp(App[None]):
         show_no_boot = is_flash and not flash_ssh and flash_action not in ('bundle', 'detect-only')
         show_no_rb = is_flash and (flash_action == 'bundle' or (flash_ssh and flash_action == 'rootfs'))
 
-        for pair_id, sw_id, visible in (
-            ('#serial-ssh-pair', '#serial-ssh', show_ssh),
-            ('#serial-no-boot-pair', '#serial-no-boot', show_no_boot),
-            ('#serial-no-rollback-pair', '#serial-no-rollback', show_no_rb),
-            ('#serial-backup-only-pair', '#serial-backup-only', is_install),
-            ('#serial-enable-ble-pair', '#serial-enable-ble', is_install),
-            ('#serial-enable-gps-pair', '#serial-enable-gps', is_install),
-            ('#serial-no-login-key-pair', '#serial-no-login-key', True),
-            ('#serial-dry-run-pair', '#serial-dry-run', True),
+        for cb_id, visible in (
+            ('#serial-ssh', show_ssh),
+            ('#serial-no-boot', show_no_boot),
+            ('#serial-no-rollback', show_no_rb),
+            ('#serial-backup-only', is_install),
+            ('#serial-enable-ble', is_install),
+            ('#serial-enable-gps', is_install),
+            ('#serial-no-login-key', True),
+            ('#serial-dry-run', True),
         ):
-            self.query_one(pair_id).display = visible
-            self.query_one(sw_id, Switch).display = visible
+            self.query_one(cb_id, Checkbox).display = visible
 
     # ---- View synchronization ---------------------------------------------------------------
 
@@ -1173,7 +1172,7 @@ class W1700KTuiApp(App[None]):
         self.query_one('#ota-preflight-hint', Static).update(hint)
 
         unselected = self._unselected_optional_rx()
-        prune_on = self.query_one('#ota-prune', Switch).value
+        prune_on = self.query_one('#ota-prune', Checkbox).value
         warn_widget = self.query_one('#ota-prune-warn', Static)
         if unselected and not prune_on:
             sample = ', '.join(unselected[:4]) + ('…' if len(unselected) > 4 else '')
@@ -1239,8 +1238,8 @@ class W1700KTuiApp(App[None]):
         full_target = str(self.query_one('#build-target-select', Select).value)
         container = str(self.query_one('#build-container-select', Select).value)
         jobs = validate_optional_int(self.query_one('#build-jobs', Input).value, '--jobs', 1, 256)
-        with_tx = self.query_one('#build-with-tx', Switch).value
-        clean_first = self.query_one('#build-clean', Switch).value
+        with_tx = self.query_one('#build-with-tx', Checkbox).value
+        clean_first = self.query_one('#build-clean', Checkbox).value
         scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
         return build_command(
             mode,
@@ -1261,9 +1260,9 @@ class W1700KTuiApp(App[None]):
         host = self.query_one('#ota-host', Input).value
         key = self.query_one('#ota-key', Input).value
         scratch = self.query_one('#ota-scratch', Input).value
-        with_tx = self.query_one('#ota-with-tx', Switch).value
-        no_reboot = self.query_one('#ota-no-reboot', Switch).value
-        prune = self.query_one('#ota-prune', Switch).value
+        with_tx = self.query_one('#ota-with-tx', Checkbox).value
+        no_reboot = self.query_one('#ota-no-reboot', Checkbox).value
+        prune = self.query_one('#ota-prune', Checkbox).value
         return ota_command(
             action,
             target_ip=host,
@@ -1292,16 +1291,16 @@ class W1700KTuiApp(App[None]):
             stock_transport=str(self.query_one('#serial-transport', Select).value),
             unit=self.query_one('#serial-unit', Input).value,
             authorized_key=self.query_one('#serial-auth-key', Input).value,
-            no_login_key=self.query_one('#serial-no-login-key', Switch).value,
+            no_login_key=self.query_one('#serial-no-login-key', Checkbox).value,
             flash_action=str(self.query_one('#serial-flash-action', Select).value),
-            flash_ssh=self.query_one('#serial-ssh', Switch).value,
-            no_boot=self.query_one('#serial-no-boot', Switch).value,
-            no_rollback=self.query_one('#serial-no-rollback', Switch).value,
+            flash_ssh=self.query_one('#serial-ssh', Checkbox).value,
+            no_boot=self.query_one('#serial-no-boot', Checkbox).value,
+            no_rollback=self.query_one('#serial-no-rollback', Checkbox).value,
             bundle_path=self.query_one('#serial-bundle', Input).value,
             expect_serial=self.query_one('#serial-unit', Input).value if tool == 'install' else None,
-            backup_only=self.query_one('#serial-backup-only', Switch).value,
-            enable_ble=self.query_one('#serial-enable-ble', Switch).value,
-            enable_gps=self.query_one('#serial-enable-gps', Switch).value,
+            backup_only=self.query_one('#serial-backup-only', Checkbox).value,
+            enable_ble=self.query_one('#serial-enable-ble', Checkbox).value,
+            enable_gps=self.query_one('#serial-enable-gps', Checkbox).value,
             root=self.root,
         )
 
@@ -1413,12 +1412,56 @@ class W1700KTuiApp(App[None]):
                     return False
                 return True
             return False
+        if action == 'copy_active_log':
+            if isinstance(self.focused, Input):
+                return False
+            try:
+                active = self.query_one('#main-tabs', TabbedContent).active
+            except Exception:
+                return False
+            return active in ('tab-build', 'tab-ota', 'tab-serial')
         return True
 
     def action_select_list_option(self) -> None:
         focused = self.focused
         if isinstance(focused, OptionList) and not isinstance(focused, SelectionList):
             focused.action_select()
+
+    def _active_log_channel(self) -> str | None:
+        try:
+            active = self.query_one('#main-tabs', TabbedContent).active
+        except Exception:
+            return None
+        return {
+            'tab-build': 'build',
+            'tab-ota': 'ota',
+            'tab-serial': 'serial',
+        }.get(active)
+
+    def action_copy_active_log(self) -> None:
+        channel = self._active_log_channel()
+        if channel is None:
+            return
+        log = self.query_one(f'#{channel}-log', CopyableLog)
+        log.copy_contents(prefer_selection=True)
+
+    def on_copyable_log_copied(self, event: CopyableLog.Copied) -> None:
+        log_id = event.log.id or ''
+        channel = log_id.removesuffix('-log') if log_id.endswith('-log') else ''
+        runner_map = {
+            'build': self._build_runner,
+            'ota': self._ota_runner,
+            'serial': self._serial_runner,
+        }
+        runner = runner_map.get(channel)
+        if channel and (runner is None or not runner.running):
+            banner = self.query_one(f'#{channel}-banner', StatusBanner)
+            banner.set_state('ok' if event.result.ok else 'warn', event.result.detail)
+        self.notify(
+            event.result.detail,
+            severity='information' if event.result.ok else 'warning',
+            timeout=3,
+        )
 
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
         if not self.is_running or not self.screen_stack:
@@ -1472,9 +1515,9 @@ class W1700KTuiApp(App[None]):
         elif sid in ('serial-port-select', 'serial-transport'):
             self._refresh_serial_preview()
 
-    def on_switch_changed(self, event: Switch.Changed) -> None:
-        sw_id = event.switch.id or ''
-        if sw_id in ('build-with-tx', 'ota-with-tx'):
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        cb_id = event.checkbox.id or ''
+        if cb_id in ('build-with-tx', 'ota-with-tx'):
             want_tx = bool(event.value)
             has_tx = self.catalog.selection_includes_tx(self.selected_ids)
             if want_tx != has_tx:
@@ -1484,19 +1527,19 @@ class W1700KTuiApp(App[None]):
                 self._refresh_build_preview()
                 self._refresh_ota_preview()
             return
-        if sw_id == 'ota-prune':
+        if cb_id == 'ota-prune':
             self._prune_user_overridden = True
             self._refresh_ota_preflight_hints()
             self._refresh_ota_preview()
             return
-        if sw_id.startswith('build-'):
+        if cb_id.startswith('build-'):
             self._refresh_build_preview()
-        elif sw_id.startswith('ota-'):
+        elif cb_id.startswith('ota-'):
             self._refresh_ota_preview()
-        elif sw_id == 'serial-ssh':
+        elif cb_id == 'serial-ssh':
             self._update_serial_disclosure()
             self._refresh_serial_preview()
-        elif sw_id.startswith('serial-'):
+        elif cb_id.startswith('serial-'):
             self._refresh_serial_preview()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -1574,6 +1617,16 @@ class W1700KTuiApp(App[None]):
             await self._ota_runner.cancel()
             return
 
+        # Log Copy / Clear toolbar buttons across Build, OTA, and Serial
+        for channel in ('build', 'ota', 'serial'):
+            if bid == f'btn-{channel}-copy-log':
+                self.query_one(f'#{channel}-log', CopyableLog).copy_contents(prefer_selection=True)
+                return
+            if bid == f'btn-{channel}-clear-log':
+                self.query_one(f'#{channel}-log', CopyableLog).clear()
+                self.query_one(f'#{channel}-banner', StatusBanner).set_state('idle', 'Log cleared.')
+                return
+
         # Serial tab
         if bid == 'btn-serial-refresh':
             self._refresh_serial_ports()
@@ -1595,7 +1648,7 @@ class W1700KTuiApp(App[None]):
         except ValueError as exc:
             banner.set_state('fail', f'Invalid build configuration: {exc}')
             return
-        dry_run = self.query_one('#build-dry-run', Switch).value
+        dry_run = self.query_one('#build-dry-run', Checkbox).value
         self._launch_worker('build', spec, dry_run=dry_run)
 
     async def _trigger_ota(self, action: str) -> None:
@@ -1619,7 +1672,7 @@ class W1700KTuiApp(App[None]):
             banner.set_state('fail', f'Invalid OTA configuration: {exc}')
             return
 
-        dry_run = self.query_one('#ota-dry-run', Switch).value
+        dry_run = self.query_one('#ota-dry-run', Checkbox).value
         if spec.dangerous and not dry_run:
             notes = (
                 f'Projected SquashFS: {format_bytes(self.budget_report.projected_bytes)} '
@@ -1646,7 +1699,7 @@ class W1700KTuiApp(App[None]):
             banner.set_state('fail', f'Invalid OTA verify configuration: {exc}')
             return
 
-        dry_run = self.query_one('#ota-dry-run', Switch).value
+        dry_run = self.query_one('#ota-dry-run', Checkbox).value
         if confirm and not dry_run:
             self.push_screen(
                 ConfirmCommandModal(spec, notes='Confirms the currently booted OTA rootfs slot on the unit.'),
@@ -1663,7 +1716,7 @@ class W1700KTuiApp(App[None]):
             banner.set_state('fail', f'Invalid serial configuration: {exc}')
             return
 
-        dry_run = self.query_one('#serial-dry-run', Switch).value
+        dry_run = self.query_one('#serial-dry-run', Checkbox).value
         if not dry_run:
             notes = 'Review the serial port, IPs, and target flags carefully before writing NAND.'
             self.push_screen(
@@ -1700,7 +1753,7 @@ class W1700KTuiApp(App[None]):
             'serial': self._serial_runner,
         }
         runner = runner_map[channel]
-        log = self.query_one(f'#{channel}-log', RichLog)
+        log = self.query_one(f'#{channel}-log', CopyableLog)
         banner = self.query_one(f'#{channel}-banner', StatusBanner)
         cancel_btn = self.query_one(f'#btn-{channel}-cancel', Button)
 
