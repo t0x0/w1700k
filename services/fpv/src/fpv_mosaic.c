@@ -143,6 +143,7 @@ static void slot_configure(struct fpv_mosaic_slot *s, int idx, const struct fpv_
 
 	memset(s->fir_i, 0, sizeof(s->fir_i));
 	memset(s->fir_q, 0, sizeof(s->fir_q));
+	s->fir_head = 0u;
 	s->fir_phase = 0;
 	s->pwr_ema = 0.0f;
 
@@ -175,6 +176,7 @@ static void slot_process_iq160(struct fpv_mosaic_slot *s, const int16_t *iq160, 
 	const float sre = s->step_re;
 	const float sim = s->step_im;
 	int rcnt = s->nco_renorm_cnt;
+	unsigned head = s->fir_head;
 	int ph = s->fir_phase;
 	double pwr_sum = 0.0;
 	int pwr_cnt = 0;
@@ -201,23 +203,25 @@ static void slot_process_iq160(struct fpv_mosaic_slot *s, const int16_t *iq160, 
 			rcnt = 0;
 		}
 
-		/* Shift 19-tap FIR delay line */
-		memmove(&s->fir_i[1], &s->fir_i[0], (FPV_MOSAIC_FIR_TAPS - 1) * sizeof(float));
-		memmove(&s->fir_q[1], &s->fir_q[0], (FPV_MOSAIC_FIR_TAPS - 1) * sizeof(float));
-		s->fir_i[0] = mi;
-		s->fir_q[0] = mq;
+		/* O(1) power-of-2 ring insert (zero per-sample memmove) */
+		head = (head + 1u) & FPV_MOSAIC_FIR_MASK;
+		s->fir_i[head] = mi;
+		s->fir_q[head] = mq;
 
 		if (++ph >= 4) {
 			ph = 0;
-			/* Symmetric 19-tap FIR dot product */
-			float yi = k_ddc4_h[9] * s->fir_i[9];
-			float yq = k_ddc4_h[9] * s->fir_q[9];
+			/* Symmetric 19-tap FIR dot product over ring */
+			unsigned cidx = (head - 9u) & FPV_MOSAIC_FIR_MASK;
+			float yi = k_ddc4_h[9] * s->fir_i[cidx];
+			float yq = k_ddc4_h[9] * s->fir_q[cidx];
 
-			for (int k = 0; k < 9; k++) {
+			for (unsigned k = 0; k < 9u; k++) {
 				float h = k_ddc4_h[k];
+				unsigned ia = (head - k) & FPV_MOSAIC_FIR_MASK;
+				unsigned ib = (head - (18u - k)) & FPV_MOSAIC_FIR_MASK;
 
-				yi += h * (s->fir_i[k] + s->fir_i[18 - k]);
-				yq += h * (s->fir_q[k] + s->fir_q[18 - k]);
+				yi += h * (s->fir_i[ia] + s->fir_i[ib]);
+				yq += h * (s->fir_q[ia] + s->fir_q[ib]);
 			}
 			float si = yi * (1.0f / 8192.0f);
 			float sq = yq * (1.0f / 8192.0f);
@@ -246,6 +250,7 @@ static void slot_process_iq160(struct fpv_mosaic_slot *s, const int16_t *iq160, 
 	s->nco_re = nre;
 	s->nco_im = nim;
 	s->nco_renorm_cnt = rcnt;
+	s->fir_head = head;
 	s->fir_phase = ph;
 }
 

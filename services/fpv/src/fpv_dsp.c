@@ -9,6 +9,7 @@
  *   6. Real synthetic NTSC/PAL FM modulator (--demo & unit tests) with color bars + OSD
  */
 #include "fpv.h"
+#include "hw/mt7996/iq_format.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -52,48 +53,55 @@ static inline float fast_atan2f(float y, float x)
 	return y < 0.0f ? -angle : angle;
 }
 
-/* Sign-extend 14-bit MT7996 sample to int16_t. */
-static inline int16_t signext14(uint32_t v)
-{
-	v &= 0x3fffu;
-	if (v & 0x2000u)
-		v |= 0xc000u;
-	return (int16_t)v;
-}
-
+/*
+ * Unpack an 8192-byte MT7996 IQ slice (2048 32-bit sample words) using the
+ * hardware bit layout in include/hw/mt7996/iq_format.h:
+ *   - Each 32-bit word packs signed 14-bit I in [29:16] and Q in [13:0]
+ *     (I + jQ at +f corresponds to RF LO + f with no spectral inversion).
+ *   - Single-RX (64->128 packer): 2048 sequential words -> 2048 pairs on ch0.
+ *   - Dual-RX (no packer, 512 x 128-bit beats): each 4-word beat holds
+ *     [w0, w1 = path 0 t, t+1; w2, w3 = path 1 t, t+1] -> 1024 pairs/channel.
+ */
 void fpv_unpack_mt7996_slice(const uint8_t *slice, int16_t *out_ch0, int16_t *out_ch1,
 			     int dual_rx, int *n_pairs_out)
 {
 	const uint32_t *w = (const uint32_t *)slice;
 
 	if (!dual_rx) {
-		/* 1-RX: 2048 complex samples per 8192-byte slice (1 uint32 per I/Q pair). */
 		for (int i = 0; i < FPV_SLICE_SAMPLES; i++) {
 			uint32_t word = w[i];
 
-			out_ch0[2 * i]     = signext14(word);
-			out_ch0[2 * i + 1] = signext14(word >> 16);
+			out_ch0[2 * i]     = (int16_t)MT7996_IQ_GET_I(word);
+			out_ch0[2 * i + 1] = (int16_t)MT7996_IQ_GET_Q(word);
 		}
 		if (n_pairs_out)
 			*n_pairs_out = FPV_SLICE_SAMPLES;
 		return;
 	}
-	/* Dual-RX: 1024 interleaved ch0/ch1 complex pairs per 8192-byte slice. */
-	int n = FPV_SLICE_SAMPLES / 2;
+	int beats = FPV_SLICE_SAMPLES / 4;
 
-	for (int i = 0; i < n; i++) {
-		uint32_t w0 = w[2 * i];
-		uint32_t w1 = w[2 * i + 1];
+	for (int b = 0; b < beats; b++) {
+		uint32_t w0 = w[4 * b + 0];
+		uint32_t w1 = w[4 * b + 1];
+		int s0 = 2 * b;
+		int s1 = s0 + 1;
 
-		out_ch0[2 * i]     = signext14(w0);
-		out_ch0[2 * i + 1] = signext14(w0 >> 16);
+		out_ch0[2 * s0]     = (int16_t)MT7996_IQ_GET_I(w0);
+		out_ch0[2 * s0 + 1] = (int16_t)MT7996_IQ_GET_Q(w0);
+		out_ch0[2 * s1]     = (int16_t)MT7996_IQ_GET_I(w1);
+		out_ch0[2 * s1 + 1] = (int16_t)MT7996_IQ_GET_Q(w1);
 		if (out_ch1) {
-			out_ch1[2 * i]     = signext14(w1);
-			out_ch1[2 * i + 1] = signext14(w1 >> 16);
+			uint32_t w2 = w[4 * b + 2];
+			uint32_t w3 = w[4 * b + 3];
+
+			out_ch1[2 * s0]     = (int16_t)MT7996_IQ_GET_I(w2);
+			out_ch1[2 * s0 + 1] = (int16_t)MT7996_IQ_GET_Q(w2);
+			out_ch1[2 * s1]     = (int16_t)MT7996_IQ_GET_I(w3);
+			out_ch1[2 * s1 + 1] = (int16_t)MT7996_IQ_GET_Q(w3);
 		}
 	}
 	if (n_pairs_out)
-		*n_pairs_out = n;
+		*n_pairs_out = beats * 2;
 }
 
 int fpv_demod_init(struct fpv_demod *d, int req_std, int color_mode)

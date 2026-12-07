@@ -104,7 +104,7 @@ class FpvCoreCTest(unittest.TestCase):
                 str(FPV_SRC / 'fpv_http.c'),
                 str(ROOT / 'services/fpv/build/host/web_assets.c'),
             ]
-            inc = [f'-I{FPV_SRC}']
+            inc = [f'-I{FPV_SRC}', f'-I{ROOT / "include"}']
 
             strict_bin = td_p / 'fpv_check_strict'
             r1 = subprocess.run(

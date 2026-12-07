@@ -11,6 +11,7 @@
 
 #include "fpv.h"
 #include "fpv_mosaic.h"
+#include "hw/mt7996/iq_format.h"
 
 #include <assert.h>
 #include <math.h>
@@ -303,11 +304,111 @@ static void test_control_json_mosaic_endpoints(void)
 	free(app);
 }
 
+/*
+ * Lock down real MT7996 silicon I/Q bit ordering & spectral sign:
+ * Pack a single positive-offset (+55.5 MHz = R4) PAL FM carrier via MT7996_IQ_WORD(i, q)
+ * into real 8192-byte slices, unpack via fpv_unpack_mt7996_slice(), and feed the
+ * R1-R4 mosaic engine. Slot 3 (+55.5 MHz, R4) MUST lock PAL pattern 3 while slot 0
+ * (-55.5 MHz, R1) MUST stay unlocked (proving I+jQ at +f maps to LO+f, no conjugation).
+ */
+static void test_mt7996_iq_word_sign_and_positive_offset_carrier(void)
+{
+	struct fpv_mosaic_plan plan;
+	char err[160] = "";
+
+	assert(fpv_mosaic_make_plan("R1-R4", NULL, &plan, err, sizeof(err)) == 0);
+
+	struct fpv_mosaic *m = calloc(1, sizeof(*m));
+	uint8_t *slice = malloc(FPV_SLICE_BYTES);
+	int16_t *unpacked = malloc(FPV_SLICE_SAMPLES * 2 * sizeof(int16_t));
+	int16_t bb[257 * 2];
+
+	assert(m && slice && unpacked);
+	assert(fpv_mosaic_init(m, &plan, FPV_STD_AUTO, 1, 0) == 0);
+
+	struct fpv_synth_state s_r4;
+
+	fpv_synth_init(&s_r4, FPV_STD_PAL, 1, "R4", 5769);
+	s_r4.pattern_id = 3;
+
+	const double w_step = 2.0 * 3.14159265358979323846 * (plan.offset_mhz[3] * 1.0e6) / FPV_MOSAIC_FS_HZ;
+	double ph = 0.0;
+	uint32_t rng = 0x12345678u;
+
+	/* 3600 slices x 2048 samples @ 160 Msps = 46.08 ms (~2.3 PAL fields) */
+	for (int sl = 0; sl < 3600; sl++) {
+		fpv_synth_generate_iq20(&s_r4, bb, 256);
+		bb[2 * 256]     = bb[2 * 255];
+		bb[2 * 256 + 1] = bb[2 * 255 + 1];
+
+		uint32_t *words = (uint32_t *)slice;
+
+		for (int i = 0; i < FPV_SLICE_SAMPLES; i++) {
+			int idx = i >> 3;
+			float frac = (float)(i & 7) * 0.125f;
+			float bi = (1.0f - frac) * (float)bb[2 * idx] + frac * (float)bb[2 * (idx + 1)];
+			float bq = (1.0f - frac) * (float)bb[2 * idx + 1] + frac * (float)bb[2 * (idx + 1) + 1];
+			float c = (float)cos(ph);
+			float sn = (float)sin(ph);
+			/* Add realistic ~-50 dB thermal noise floor (12 LSB vs ~4000 LSB carrier) */
+			rng ^= rng << 13;
+			rng ^= rng >> 17;
+			rng ^= rng << 5;
+			int ni = (int)(rng & 31u) - 16;
+			int nq = (int)((rng >> 8) & 31u) - 16;
+			/* Scale within signed 14-bit MT7996 range [-8192, +8191] */
+			int iv = (int)(0.5f * (bi * c - bq * sn)) + ni;
+			int qv = (int)(0.5f * (bi * sn + bq * c)) + nq;
+
+			if (iv > MT7996_IQ_MAX) iv = MT7996_IQ_MAX;
+			if (iv < MT7996_IQ_MIN) iv = MT7996_IQ_MIN;
+			if (qv > MT7996_IQ_MAX) qv = MT7996_IQ_MAX;
+			if (qv < MT7996_IQ_MIN) qv = MT7996_IQ_MIN;
+			words[i] = MT7996_IQ_WORD(iv, qv);
+
+			ph += w_step;
+			if (ph > 3.14159265358979323846) ph -= 2.0 * 3.14159265358979323846;
+			else if (ph < -3.14159265358979323846) ph += 2.0 * 3.14159265358979323846;
+		}
+		int np = 0;
+
+		fpv_unpack_mt7996_slice(slice, unpacked, NULL, 0, &np);
+		assert(np == FPV_SLICE_SAMPLES);
+		fpv_mosaic_feed_iq160(m, unpacked, np, FPV_STD_AUTO, 1);
+		(void)fpv_mosaic_collect_frames(m, (uint64_t)(2000 + sl));
+	}
+
+	struct fpv_mosaic_slot_stat stats[FPV_MOSAIC_SLOTS];
+
+	fpv_mosaic_get_stats(m, stats);
+	/* Slot 3 (+55.5 MHz = R4) MUST lock PAL with pattern 3 (bottom bright > top dark) */
+	assert(stats[3].locked == 1);
+	assert(stats[3].std == FPV_STD_PAL);
+	assert(stats[3].frames >= 1);
+	assert(stats[3].hsync_score >= 0.35f);
+	double s3_top = region_mean_y(&m->slots[3].frame, 40, 280, 50, 90);
+	double s3_bot = region_mean_y(&m->slots[3].frame, 40, 280, 150, 190);
+
+	assert(s3_bot > s3_top + 70.0);
+
+	/* Slot 0 (-55.5 MHz = R1, image frequency) MUST NOT lock, have low H-sync corr & >35 dB lower RSSI! */
+	assert(stats[0].locked == 0);
+	assert(stats[0].vsync_locked == 0);
+	assert(stats[0].hsync_score < 0.20f);
+	assert(stats[3].rssi_dbm > stats[0].rssi_dbm + 35.0f);
+
+	fpv_mosaic_destroy(m);
+	free(m);
+	free(slice);
+	free(unpacked);
+}
+
 int main(void)
 {
 	test_mosaic_plan_validation();
 	test_4carrier_composite_160msps_pipeline(0);
 	test_4carrier_composite_160msps_pipeline(1);
+	test_mt7996_iq_word_sign_and_positive_offset_carrier();
 	test_control_json_mosaic_endpoints();
 	puts("fpv_mosaic_check: ALL PASS");
 	return 0;

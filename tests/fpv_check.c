@@ -10,6 +10,7 @@
  *   7. HTTP JSON control parser validation & rejection
  */
 #include "fpv.h"
+#include "hw/mt7996/iq_format.h"
 
 #include <assert.h>
 #include <math.h>
@@ -183,19 +184,28 @@ static void test_dual_rx_diversity_and_unpack(void)
 	assert(slice && c0 && c1);
 	uint32_t *w = (uint32_t *)slice;
 
-	/* +1234 I, -2345 Q (14-bit two's complement) on ch0; -500 I, +700 Q on ch1 */
-	w[0] = (1234u & 0x3fffu) | (((uint32_t)(-2345) & 0x3fffu) << 16);
-	w[1] = (((uint32_t)(-500) & 0x3fffu)) | ((700u & 0x3fffu) << 16);
+	/*
+	 * Verify 14-bit sign extension & hardware beat layout per include/hw/mt7996/iq_format.h:
+	 *   - I in [29:16], Q in [13:0] via MT7996_IQ_WORD(i, q)
+	 *   - Dual-RX 128-bit beat: [w0, w1 = path 0 t, t+1; w2, w3 = path 1 t, t+1]
+	 */
+	w[0] = MT7996_IQ_WORD(1234, -2345);
+	w[1] = MT7996_IQ_WORD(-8192, 8191);
+	w[2] = MT7996_IQ_WORD(-500, 700);
+	w[3] = MT7996_IQ_WORD(4095, -4096);
 	int n1 = 0, n2 = 0;
 
 	fpv_unpack_mt7996_slice(slice, c0, NULL, 0, &n1);
 	assert(n1 == FPV_SLICE_SAMPLES);
 	assert(c0[0] == 1234 && c0[1] == -2345);
+	assert(c0[2] == -8192 && c0[3] == 8191);
 
 	fpv_unpack_mt7996_slice(slice, c0, c1, 1, &n2);
 	assert(n2 == FPV_SLICE_SAMPLES / 2);
 	assert(c0[0] == 1234 && c0[1] == -2345);
+	assert(c0[2] == -8192 && c0[3] == 8191);
 	assert(c1[0] == -500 && c1[1] == 700);
+	assert(c1[2] == 4095 && c1[3] == -4096);
 
 	/* Dual-RX diversity: weak noise on Ch0, strong NTSC FM signal on Ch1 */
 	struct fpv_demod *d = calloc(1, sizeof(*d));

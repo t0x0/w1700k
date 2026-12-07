@@ -22,6 +22,8 @@
 #define FPV_MOSAIC_Y_BYTES        (FPV_MOSAIC_W * FPV_MOSAIC_H)
 #define FPV_MOSAIC_UV_BYTES       ((FPV_MOSAIC_W / 2) * (FPV_MOSAIC_H / 2))
 #define FPV_MOSAIC_FIR_TAPS       19
+#define FPV_MOSAIC_FIR_RING       32
+#define FPV_MOSAIC_FIR_MASK       (FPV_MOSAIC_FIR_RING - 1u)
 
 struct fpv_mosaic_slot {
 	int      slot_idx;
@@ -36,9 +38,10 @@ struct fpv_mosaic_slot {
 	float    step_im;
 	int      nco_renorm_cnt;
 
-	/* 19-tap symmetric /4 decimation FIR state (160 -> 40 Msps) */
-	float    fir_i[FPV_MOSAIC_FIR_TAPS];
-	float    fir_q[FPV_MOSAIC_FIR_TAPS];
+	/* 19-tap symmetric /4 decimation FIR power-of-2 ring (160 -> 40 Msps) */
+	float    fir_i[FPV_MOSAIC_FIR_RING];
+	float    fir_q[FPV_MOSAIC_FIR_RING];
+	unsigned fir_head;
 	int      fir_phase;
 	float    pwr_ema;
 

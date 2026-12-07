@@ -1187,8 +1187,9 @@ int main(int argc, char **argv)
 	app->mosaic_audio_slot = 0;
 	(void)fpv_mosaic_make_plan("R1-R4", NULL, &app->mosaic_plan, NULL, 0);
 	for (int s = 0; s < FPV_MOSAIC_SLOTS; s++) {
-		snprintf(app->mosaic_slots[s].channel, sizeof(app->mosaic_slots[s].channel),
-			 "%s", app->mosaic_plan.ch_ids[s]);
+		memcpy(app->mosaic_slots[s].channel, app->mosaic_plan.ch_ids[s],
+		       sizeof(app->mosaic_slots[s].channel));
+		app->mosaic_slots[s].channel[sizeof(app->mosaic_slots[s].channel) - 1] = '\0';
 		app->mosaic_slots[s].freq_mhz = app->mosaic_plan.freq_mhz[s];
 		app->mosaic_slots[s].offset_mhz = app->mosaic_plan.offset_mhz[s];
 		app->mosaic_slots[s].rssi_dbm = -110.0f;
