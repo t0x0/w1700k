@@ -183,6 +183,9 @@ struct gnss_state {
 	struct rtk_epoch rtk_hist[GPSD_RTK_HIST];
 	int rtk_head;
 	int rtk_count;
+	struct rtk_epoch rtk_sol_hist[GPSD_RTK_HIST];
+	int rtk_sol_head;
+	int rtk_sol_count;
 	int rtk_ref_custom;
 	double rtk_ref_lat;
 	double rtk_ref_lon;
@@ -294,6 +297,13 @@ void gnss_reset_survey(struct gnss_state *st);
 void gnss_clear_waterfall(struct gnss_state *st);
 void gnss_record_waterfall(struct gnss_state *st, uint64_t now_ms);
 void gnss_set_rtk_ref(struct gnss_state *st, double lat, double lon, double alt);
+void gnss_record_rtk_sol_epoch(struct gnss_state *st, uint64_t now_ms, int replace_last,
+			       int fix_quality, int sats_used, double pos_std_m,
+			       double lat, double lon, double alt_msl);
+void gnss_compute_rtk_stats_buf(const struct rtk_epoch *hist, int head, int count,
+				int ref_custom, double ref_lat, double ref_lon, double ref_alt,
+				int use_survey_ref, double survey_lat, double survey_lon, double survey_alt,
+				struct rtk_stats *out);
 void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out);
 void gnss_feed(struct gnss_state *st, const uint8_t *data, size_t len, uint64_t now_ms);
 void gnss_prune_sats(struct gnss_state *st, uint64_t now_ms);

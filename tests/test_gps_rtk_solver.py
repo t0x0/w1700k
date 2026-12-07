@@ -702,6 +702,22 @@ class RtkSolverTests(unittest.TestCase):
         fixed_err = math.sqrt((rs['de_m'] - 12.345) ** 2 + (rs['dn_m'] - (-6.789)) ** 2 + (rs['du_m'] - 1.234) ** 2)
         self.assertLess(fixed_err, 0.05, rs)
 
+        # Verify rtk_scope plots the on-device RTK solution (source="rtk", Q4 points) when active
+        full_st = json.loads(body)
+        sc = full_st['rtk_scope']
+        self.assertEqual(sc['source'], 'rtk', sc)
+        self.assertGreaterEqual(sc['valid'], 5)
+        self.assertEqual(sc['pts'][-1][4], 4)
+        self.assertLess(sc['rms']['h2d_m'], 0.25)
+        self.assertLess(math.hypot(sc['last']['dn_m'], sc['last']['de_m']), 0.02)
+
+        # Verify Pin Current Fix as Ref (rtk_set_ref) pins the active RTK solution
+        pcode, pbody = http_req(http_port, 'POST', '/api/control', '{"action":"rtk_set_ref"}')
+        self.assertEqual(pcode, 200, pbody)
+        pj = json.loads(pbody)
+        self.assertAlmostEqual(pj['lat'], rs['lat'], delta=1e-6)
+        self.assertAlmostEqual(pj['lon'], rs['lon'], delta=1e-6)
+
         # Verify SSE /events and status.json also publish rtk_solver FIXED
         with socket.create_connection(('127.0.0.1', http_port), timeout=5) as s:
             s.sendall(b'GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')

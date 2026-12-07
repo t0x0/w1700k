@@ -414,6 +414,8 @@ struct gpsd_app {
 	int rtk_mode_pinned;        /* 1 if operator manually pinned waas/standard via /api/control */
 	enum gps_op_mode rtk_saved_mode;
 	char rtk_last_err[96];
+	uint64_t rtk_scope_last_epochs;
+	uint64_t rtk_scope_last_solved_ms;
 };
 
 static size_t format_pair_pkt(const char *body, char *out, size_t cap)
@@ -919,6 +921,28 @@ static void on_clean_nmea(void *ctx, const char *line, size_t len)
 
 static void close_http_client(struct http_client *c);
 
+static void rtk_sync_scope(struct gpsd_app *app, uint64_t now)
+{
+	if (!app->rtk_enabled || !app->rtk.sol.valid || app->rtk.sol.solved_ms == 0)
+		return;
+	const struct rtk_solution *sol = &app->rtk.sol;
+
+	if (sol->epochs_solved != app->rtk_scope_last_epochs) {
+		gnss_record_rtk_sol_epoch(&app->st, now, 0, sol->fix_quality,
+					  sol->common_sats, sol->pos_std_m,
+					  sol->lat, sol->lon, sol->alt_msl);
+		app->rtk_scope_last_epochs = sol->epochs_solved;
+		app->rtk_scope_last_solved_ms = sol->solved_ms;
+		app->st.dirty = 1;
+	} else if (sol->solved_ms != app->rtk_scope_last_solved_ms) {
+		gnss_record_rtk_sol_epoch(&app->st, now, 1, sol->fix_quality,
+					  sol->common_sats, sol->pos_std_m,
+					  sol->lat, sol->lon, sol->alt_msl);
+		app->rtk_scope_last_solved_ms = sol->solved_ms;
+		app->st.dirty = 1;
+	}
+}
+
 static void on_rtcm_frame(void *ctx, const uint8_t *frame, size_t len)
 {
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
@@ -931,6 +955,7 @@ static void on_rtcm_frame(void *ctx, const uint8_t *frame, size_t len)
 		}
 		if (rtk_solver_feed_rover_frame(&app->rtk, frame, len, now))
 			app->st.dirty = 1;
+		rtk_sync_scope(app, now);
 	}
 
 	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
@@ -1434,6 +1459,10 @@ static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
 	if (target_changed) {
 		rtk_base_close(app, NULL, now);
 		rtk_solver_reset_base(&app->rtk);
+		app->st.rtk_sol_head = 0;
+		app->st.rtk_sol_count = 0;
+		app->rtk_scope_last_epochs = 0;
+		app->rtk_scope_last_solved_ms = 0;
 		app->rtk_enabled = want_active;
 		snprintf(app->rtk_target_node, sizeof(app->rtk_target_node), "%s", want_node);
 		snprintf(app->rtk_target_ip, sizeof(app->rtk_target_ip), "%s", want_ip);
@@ -1488,6 +1517,7 @@ static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
 	}
 
 	rtk_solver_tick(&app->rtk, app->rtk_link_state == 2, want_active, now);
+	rtk_sync_scope(app, now);
 }
 
 static double rtk_fin(double x)
@@ -2017,18 +2047,28 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 	}
 	sb_puts(&sb, "]}");
 
-	/* High-resolution RTK Baseline & Drift Scope (240 epochs) */
+	/* High-resolution RTK Baseline & Drift Scope (240 epochs)
+	 * Plots on-device Mesh RTK solutions when RTK solving is active and has epochs,
+	 * otherwise falls back to standalone NMEA GGA history. */
 	struct rtk_stats rs;
+	int use_rtk_scope = (app->rtk_enabled && st->rtk_sol_count > 0);
+	const struct rtk_epoch *scope_hist = use_rtk_scope ? st->rtk_sol_hist : st->rtk_hist;
+	int scope_head = use_rtk_scope ? st->rtk_sol_head : st->rtk_head;
+	int scope_count = use_rtk_scope ? st->rtk_sol_count : st->rtk_count;
 
-	gnss_compute_rtk_stats(st, &rs);
+	gnss_compute_rtk_stats_buf(scope_hist, scope_head, scope_count,
+				   st->rtk_ref_custom, st->rtk_ref_lat, st->rtk_ref_lon, st->rtk_ref_alt,
+				   !use_rtk_scope && st->survey_count > 0,
+				   st->survey_lat, st->survey_lon, st->survey_alt, &rs);
 	sb_printf(&sb,
-		  ",\"rtk_scope\":{\"epochs\":%d,\"valid\":%d,"
+		  ",\"rtk_scope\":{\"source\":\"%s\",\"epochs\":%d,\"valid\":%d,"
 		  "\"ref\":{\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.3f,\"custom\":%s},"
 		  "\"rms\":{\"n_m\":%.4f,\"e_m\":%.4f,\"u_m\":%.4f,\"h2d_m\":%.4f,\"d3_m\":%.4f},"
 		  "\"cep50_m\":%.4f,\"cep95_m\":%.4f,\"max_2d_m\":%.4f,"
 		  "\"span\":{\"n_m\":%.4f,\"e_m\":%.4f,\"u_m\":%.4f},"
 		  "\"last\":{\"dn_m\":%.4f,\"de_m\":%.4f,\"du_m\":%.4f},"
 		  "\"fix_counts\":[%d,%d,%d,%d,%d],\"transitions\":%d,\"pts\":[",
+		  use_rtk_scope ? "rtk" : "nmea",
 		  rs.total_epochs, rs.valid_epochs,
 		  rs.ref_lat, rs.ref_lon, rs.ref_alt, rs.ref_custom ? "true" : "false",
 		  rs.rms_n_m, rs.rms_e_m, rs.rms_u_m, rs.rms_2d_m, rs.rms_3d_m,
@@ -2037,13 +2077,13 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 		  rs.last_dn_m, rs.last_de_m, rs.last_du_m,
 		  rs.fix_counts[0], rs.fix_counts[1], rs.fix_counts[2], rs.fix_counts[3], rs.fix_counts[4],
 		  rs.transitions);
-	if (st->rtk_count > 0) {
-		int rstart_rtk = (st->rtk_head - st->rtk_count + GPSD_RTK_HIST) % GPSD_RTK_HIST;
+	if (scope_count > 0) {
+		int rstart_rtk = (scope_head - scope_count + GPSD_RTK_HIST) % GPSD_RTK_HIST;
 		double rcos = cos(rs.ref_lat * (3.14159265358979323846 / 180.0));
-		uint64_t t0 = st->rtk_hist[rstart_rtk].ts_ms;
+		uint64_t t0 = scope_hist[rstart_rtk].ts_ms;
 
-		for (int i = 0; i < st->rtk_count; i++) {
-			const struct rtk_epoch *e = &st->rtk_hist[(rstart_rtk + i) % GPSD_RTK_HIST];
+		for (int i = 0; i < scope_count; i++) {
+			const struct rtk_epoch *e = &scope_hist[(rstart_rtk + i) % GPSD_RTK_HIST];
 			double dt_s = (e->ts_ms >= t0) ? (double)(e->ts_ms - t0) / 1000.0 : 0.0;
 			double dn = e->have_pos ? (e->lat - rs.ref_lat) * 111319.5 : 0.0;
 			double de = e->have_pos ? (e->lon - rs.ref_lon) * 111319.5 * rcos : 0.0;
@@ -2386,6 +2426,8 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 		if (json_get_str(body, "action", action, sizeof(action))) {
 			if (!strcmp(action, "reset_survey") || !strcmp(action, "rtk_reset")) {
 				gnss_reset_survey(&app->st);
+				app->rtk_scope_last_epochs = 0;
+				app->rtk_scope_last_solved_ms = 0;
 				char out[96];
 
 				snprintf(out, sizeof(out), "{\"ok\":true,\"action\":\"%s\"}\n", action);
@@ -2408,6 +2450,9 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 					if (!has_alt)
 						ralt = app->st.have_alt ? app->st.alt_msl : 0.0;
 					gnss_set_rtk_ref(&app->st, rlat, rlon, ralt);
+				} else if (app->rtk_enabled && app->rtk.sol.valid) {
+					gnss_set_rtk_ref(&app->st, app->rtk.sol.lat, app->rtk.sol.lon,
+							 app->rtk.sol.alt_msl);
 				} else if (app->st.have_fix) {
 					gnss_set_rtk_ref(&app->st, app->st.lat, app->st.lon,
 							 app->st.have_alt ? app->st.alt_msl : 0.0);
@@ -3061,6 +3106,7 @@ int main(int argc, char **argv)
 							}
 							if (rtk_solver_feed_base_bytes(&app->rtk, rbuf, (size_t)n, now) > 0)
 								app->st.dirty = 1;
+							rtk_sync_scope(app, now);
 						} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 							rtk_base_close(app, n == 0 ? "base closed stream" : strerror(errno), now);
 							rtk_solver_reset_base(&app->rtk);

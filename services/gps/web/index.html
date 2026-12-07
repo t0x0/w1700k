@@ -320,7 +320,7 @@ tr:hover td{background:#1b222c}
     <div class="legend">
       <span><i class="cdot" style="background:#3fb950"></i> RTK Fix (Q4)</span>
       <span><i class="cdot" style="background:#a371f7"></i> RTK Float (Q5)</span>
-      <span><i class="cdot" style="background:#58a6ff"></i> WAAS / SBAS (Q2)</span>
+      <span><i class="cdot" style="background:#58a6ff"></i> DGPS / WAAS (Q2)</span>
       <span><i class="cdot" style="background:#d29922"></i> 3D / 2D (Q1)</span>
       <span><i class="cdot" style="background:#f85149"></i> No Fix (Q0)</span>
     </div>
@@ -915,8 +915,9 @@ function renderRtkScope(scope) {
 
   const lastQ = pts.length ? pts[pts.length - 1][4] : 0;
   const qm = fixQualityMeta(lastQ);
+  const srcTag = sc.source === 'rtk' ? 'Mesh RTK · ' : '';
   const qp = $('rtk-q-pill');
-  qp.textContent = pts.length ? `${qm.label} · ${valid}/${sc.epochs || pts.length} epochs` : '0 epochs';
+  qp.textContent = pts.length ? `${srcTag}${qm.label} · ${valid}/${sc.epochs || pts.length} epochs` : '0 epochs';
   qp.className = 'pill ' + (pts.length ? qm.cls : 'dim');
 
   $('v-rtk-cep').textContent = valid ? `${fmtMetricLen(sc.cep50_m)} / ${fmtMetricLen(sc.cep95_m)}` : '—';
@@ -1675,7 +1676,9 @@ function renderRtkSolver(rs) {
     $('v-rtks-enu').textContent = '—';
     $('v-rtks-len').textContent = `Epochs: ${s.epochs_solved || 0} (Fix ${s.epochs_fixed || 0} / Flt ${s.epochs_float || 0} / DGPS ${s.epochs_dgps || 0})`;
   }
-  $('v-rtks-sats').textContent = `${s.common_sats || 0} common · ${s.phase_sats || 0} phase · ${s.eph_count || 0} eph`;
+  const mgnss = (s.common_gps || s.common_gal || s.common_bds)
+    ? ` (G${s.common_gps || 0} E${s.common_gal || 0} C${s.common_bds || 0})` : '';
+  $('v-rtks-sats').textContent = `${s.common_sats || 0} common${mgnss} · ${s.phase_sats || 0} phase · ${s.eph_count || 0} eph`;
   $('v-rtks-rms').textContent = `Ratio: ${s.ratio ? Number(s.ratio).toFixed(2) : '—'} · Code ${Number(s.rms_code_m || 0).toFixed(3)} m · Phase ${Number(s.rms_phase_m || 0).toFixed(4)} m`;
   const btnT = $('btn-rtk-toggle');
   const activeOrAuto = !!(s.enabled || s.auto_mode);

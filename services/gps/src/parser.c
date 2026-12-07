@@ -158,6 +158,8 @@ void gnss_reset_survey(struct gnss_state *st)
 	st->survey_pt_count = 0;
 	st->rtk_head = 0;
 	st->rtk_count = 0;
+	st->rtk_sol_head = 0;
+	st->rtk_sol_count = 0;
 	st->rtk_ref_custom = 0;
 	st->rtk_ref_lat = st->rtk_ref_lon = st->rtk_ref_alt = 0.0;
 	st->dirty = 1;
@@ -438,6 +440,36 @@ static void record_rtk_epoch(struct gnss_state *st, uint64_t now_ms, int have_po
 		st->rtk_count++;
 }
 
+void gnss_record_rtk_sol_epoch(struct gnss_state *st, uint64_t now_ms, int replace_last,
+			       int fix_quality, int sats_used, double pos_std_m,
+			       double lat, double lon, double alt_msl)
+{
+	if (!st || !isfinite(lat) || !isfinite(lon) || !isfinite(alt_msl))
+		return;
+	int idx = st->rtk_sol_head;
+
+	if (replace_last && st->rtk_sol_count > 0) {
+		idx = (st->rtk_sol_head - 1 + GPSD_RTK_HIST) % GPSD_RTK_HIST;
+	} else {
+		st->rtk_sol_head = (st->rtk_sol_head + 1) % GPSD_RTK_HIST;
+		if (st->rtk_sol_count < GPSD_RTK_HIST)
+			st->rtk_sol_count++;
+	}
+	struct rtk_epoch *e = &st->rtk_sol_hist[idx];
+
+	memset(e, 0, sizeof(*e));
+	e->ts_ms = now_ms;
+	e->fix_quality = (uint8_t)(fix_quality >= 0 && fix_quality <= 9 ? fix_quality : 0);
+	e->fix_dims = 3;
+	e->sats_used = (uint8_t)(sats_used > 255 ? 255 : (sats_used < 0 ? 0 : sats_used));
+	e->hdop = isfinite(pos_std_m) ? (float)pos_std_m : 0.0f;
+	e->have_pos = 1;
+	e->lat = lat;
+	e->lon = lon;
+	e->have_alt = 1;
+	e->alt_msl = alt_msl;
+}
+
 static int fix_bucket(uint8_t q)
 {
 	if (q == 4) return 4; /* RTK Fix */
@@ -447,37 +479,55 @@ static int fix_bucket(uint8_t q)
 	return 0;             /* No Fix */
 }
 
-void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out)
+void gnss_compute_rtk_stats_buf(const struct rtk_epoch *hist, int head, int count,
+				int ref_custom, double ref_lat, double ref_lon, double ref_alt,
+				int use_survey_ref, double survey_lat, double survey_lon, double survey_alt,
+				struct rtk_stats *out)
 {
 	if (!out)
 		return;
 	memset(out, 0, sizeof(*out));
-	if (!st || st->rtk_count <= 0)
+	if (!hist || count <= 0)
 		return;
+	if (count > GPSD_RTK_HIST)
+		count = GPSD_RTK_HIST;
 
-	int n = st->rtk_count;
-	int start = (st->rtk_head - n + GPSD_RTK_HIST) % GPSD_RTK_HIST;
+	int n = count;
+	int start = (head - n + GPSD_RTK_HIST) % GPSD_RTK_HIST;
 
 	out->total_epochs = n;
-	out->ref_custom = st->rtk_ref_custom;
-	if (st->rtk_ref_custom) {
-		out->ref_lat = st->rtk_ref_lat;
-		out->ref_lon = st->rtk_ref_lon;
-		out->ref_alt = st->rtk_ref_alt;
-	} else if (st->survey_count > 0) {
-		out->ref_lat = st->survey_lat;
-		out->ref_lon = st->survey_lon;
-		out->ref_alt = st->survey_alt;
+	out->ref_custom = ref_custom;
+	if (ref_custom) {
+		out->ref_lat = ref_lat;
+		out->ref_lon = ref_lon;
+		out->ref_alt = ref_alt;
+	} else if (use_survey_ref) {
+		out->ref_lat = survey_lat;
+		out->ref_lon = survey_lon;
+		out->ref_alt = survey_alt;
 	} else {
-		for (int i = n - 1; i >= 0; i--) {
-			const struct rtk_epoch *e = &st->rtk_hist[(start + i) % GPSD_RTK_HIST];
+		/* Quality-weighted running mean (FIXED=100, FLOAT=10, DGPS/other=1) */
+		double wsum = 0.0, slat = 0.0, slon = 0.0, salt = 0.0, walt = 0.0;
 
-			if (e->have_pos) {
-				out->ref_lat = e->lat;
-				out->ref_lon = e->lon;
-				out->ref_alt = e->alt_msl;
-				break;
+		for (int i = 0; i < n; i++) {
+			const struct rtk_epoch *e = &hist[(start + i) % GPSD_RTK_HIST];
+
+			if (!e->have_pos)
+				continue;
+			double w = (e->fix_quality == 4) ? 100.0 : (e->fix_quality == 5 ? 10.0 : 1.0);
+
+			wsum += w;
+			slat += w * e->lat;
+			slon += w * e->lon;
+			if (e->have_alt) {
+				walt += w;
+				salt += w * e->alt_msl;
 			}
+		}
+		if (wsum > 0.0) {
+			out->ref_lat = slat / wsum;
+			out->ref_lon = slon / wsum;
+			out->ref_alt = (walt > 0.0) ? (salt / walt) : 0.0;
 		}
 	}
 
@@ -489,7 +539,7 @@ void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out)
 	int prev_b = -1;
 
 	for (int i = 0; i < n; i++) {
-		const struct rtk_epoch *e = &st->rtk_hist[(start + i) % GPSD_RTK_HIST];
+		const struct rtk_epoch *e = &hist[(start + i) % GPSD_RTK_HIST];
 		int b = fix_bucket(e->fix_quality);
 
 		out->fix_counts[b]++;
@@ -565,6 +615,19 @@ void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out)
 		i95 = nv - 1;
 	out->cep50_m = (double)r2d[i50];
 	out->cep95_m = (double)r2d[i95];
+}
+
+void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out)
+{
+	if (!st) {
+		if (out)
+			memset(out, 0, sizeof(*out));
+		return;
+	}
+	gnss_compute_rtk_stats_buf(st->rtk_hist, st->rtk_head, st->rtk_count,
+				   st->rtk_ref_custom, st->rtk_ref_lat, st->rtk_ref_lon, st->rtk_ref_alt,
+				   st->survey_count > 0, st->survey_lat, st->survey_lon, st->survey_alt,
+				   out);
 }
 
 static int talker_to_sysid(const char *t)
