@@ -13,7 +13,9 @@ image build and installer size their volumes from it.
 The board carries one of two 512 MiB parts: the W25N04KV (2048-byte pages,
 128 KiB blocks) or, on some W1700K2s, the W25N04LV (4096-byte pages, 256 KiB
 blocks). The partitions are the same bytes on both; the UBI volumes are sized
-per part. Only the W25N04KV has been run on a unit.
+per part. Full first-time serial install has been tested on the W25N04KV;
+W25N04LV runtime and SSH OTA have been verified on W1700K2 hardware while
+keeping `tested=False` for the serial first-install safety gate.
 
     platform/partitions.py            # check the device trees are current
     platform/partitions.py --write    # regenerate their partition regions

@@ -35,7 +35,7 @@ saveenv() {
     for name in update_tried update_failed loader_tried loader_failed loader_booted; do
         eval "[ -z \"\${$name+x}\" ]" || eval "echo \"$name=\$$name\""
     done > "$M/saved"
-    for name in update_new update_old update_file update_want update_got loader_new loader_kind key_line key_on gps_v serial_number efr32_v efr32_keep efr32_port gps_keep gps_port; do
+    for name in update_new update_old update_no_rollback update_file update_want update_got loader_new loader_kind key_line key_on gps_v serial_number efr32_v efr32_keep efr32_port gps_keep gps_port; do
         eval "[ -z \"\${$name+x}\" ]" || { echo "saved a scratch variable: $name" >> "$M/log"; }
     done
 }
@@ -331,6 +331,23 @@ class LoaderUpdate(Model):
         self.assertEqual(self.boot(), ['env erase', f'booted {digest(self.OLD)}'])
         self.assertIsNone(self.saved())
 
+    def test_unconfirmed_no_rollback_root_clears_update_tried_without_wedging(self):
+        staged = self.model / 'durable' / 'update'
+        staged.mkdir(exist_ok=True)
+        (staged / 'rootfs.new').write_bytes(self.NEW)
+        (staged / 'request').write_text(
+            f'update_new={digest(self.NEW)}\nupdate_old={digest(self.OLD)}\nupdate_no_rollback=1\n'
+        )
+        # First boot writes NEW and records update_tried
+        self.assertEqual(self.boot(), ['write rootfs', 'saveenv', f'booted {digest(self.NEW)}'])
+        self.assertEqual(self.root(), self.NEW)
+        self.assertEqual(self.saved(), {'update_tried': digest(self.NEW)})
+        # Unconfirmed reboot with --no-rollback: does NOT attempt doomed rootfs.old rollback,
+        # clears update_tried, and boots NEW cleanly (not wedged on every subsequent boot)
+        self.assertEqual(self.boot(), ['saveenv', f'booted {digest(self.NEW)}'])
+        self.assertEqual(self.root(), self.NEW)
+        self.assertEqual(self.saved(), {})
+
     def test_another_root_after_a_failed_one_is_tried(self):
         self.stage(self.NEW, self.OLD)
         self.boot()
@@ -436,6 +453,23 @@ class SecondLoader(LoaderUpdate):
         self.settle()
         self.assertEqual(self.boot(), ['env erase', f'booted {digest(self.OLD)}'])
         self.assertIsNone(self.saved())
+
+    def test_unconfirmed_no_rollback_root_clears_update_tried_without_wedging(self):
+        staged = self.model / 'durable' / 'update'
+        staged.mkdir(exist_ok=True)
+        (staged / 'rootfs.new').write_bytes(self.NEW)
+        (staged / 'request').write_text(
+            f'update_new={digest(self.NEW)}\nupdate_old={digest(self.OLD)}\nupdate_no_rollback=1\n'
+        )
+        # First boot writes NEW and records update_tried
+        self.assertEqual(self.boot(), ['write rootfs', 'saveenv', f'booted {digest(self.NEW)}'])
+        self.assertEqual(self.root(), self.NEW)
+        self.assertEqual(self.saved(), {'update_tried': digest(self.NEW)})
+        # Unconfirmed reboot with --no-rollback: does NOT attempt doomed rootfs.old rollback,
+        # clears update_tried, and boots NEW cleanly (not wedged on every subsequent boot)
+        self.assertEqual(self.boot(), ['saveenv', f'booted {digest(self.NEW)}'])
+        self.assertEqual(self.root(), self.NEW)
+        self.assertEqual(self.saved(), {})
 
     def test_a_second_loader_that_hangs_is_removed_after_the_power_cycle(self):
         self.stage_loader(self.B1)

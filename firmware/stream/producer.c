@@ -227,6 +227,13 @@ __attribute__((used)) void producer(uint32_t packing)
 				if (fn)
 					((void (*)(int))(uintptr_t)fn)(ctl.active);
 			}
+#ifdef WM_WITH_TX
+			if (!ctl.active && R32(MT7996_PROBE_TXBR_CTRL)) {
+				uint32_t fn = R32(MT7996_PROBE_TXBR_STEP_FN);
+				if (fn)
+					((void (*)(void))(uintptr_t)fn)();
+			}
+#endif
 		}
 		if (wm_mask) {
 			if ((int32_t)(wc - inval_at) >= (int32_t)INVAL_EVERY) {

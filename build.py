@@ -147,7 +147,10 @@ ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/
              ('services/netd/build/host', ('w1700k-netd',)), ('services/netd/build/unit', ('w1700k-netd',)),
              ('services/mesh/build/host', ('w1700k-meshd',)), ('services/mesh/build/unit', ('w1700k-meshd',)),
              ('services/tx/build/host', ('w1700k-txd',)), ('services/tx/build/unit', ('w1700k-txd',)),
-             ('kernel/w1700k_sdr/build', ('w1700k_sdr.ko',)), ('platform/build/logs', None))
+             ('kernel/w1700k_sdr/build', ('w1700k_sdr.ko', 'mt7996-probe', 'mt7996-download',
+                                          'mt7996-stream', 'mt7996-ctl', 'w1700k-led', 'w1700k-key',
+                                          'w1700k-gps-line', 'w1700k-efr32-line', 'w1700k-port-link')),
+             ('platform/build/logs', None))
 
 
 class Failed(RuntimeError):

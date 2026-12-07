@@ -174,7 +174,7 @@ To unlock **unbounded continuous 17.78 Msps per band (71 MB/s/band, 213 MB/s tri
 
 ```text
 Userspace TX Ring (mmap or write())
-   └─► w1700k_sdr.ko: W1700K_SDR_STREAM_TX ioctl (new ABI v6)
+   └─► w1700k_sdr.ko: W1700K_SDR_STREAM_TX ioctl (ABI v5)
         └─► sdr_dma_tx_submit(SDR_DMA_WM_TX, 4096 B chunk)  [~1.4 GB/s PCIe Gen3 x2]
              └─► MT7996 MCU_DMA0 RX0 (WM ULM2 staging buffer, 8 × 4 KiB)
                   └─► WM polls RX0 DIDX (zero CPU payload touch!)

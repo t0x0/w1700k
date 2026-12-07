@@ -157,6 +157,25 @@ class Staging(Unit):
         self.assertEqual(res_nr.returncode, 0, res_nr.stderr)
         self.assertTrue((self.staged / 'rootfs.new').is_file())
         self.assertFalse((self.staged / 'rootfs.old').exists())
+        self.assertIn('update_no_rollback=1\n', self.request())
+        self.assertEqual(self.state()['no_rollback'], '1')
+
+    def test_unconfirmed_no_rollback_root_can_be_cancelled_and_replaced(self):
+        path = self.dir / 'work/image'
+        path.write_bytes(NEW_ROOT)
+        self.assertEqual(self.update('stage', '--no-rollback', path, digest(NEW_ROOT)).returncode, 0)
+        self.written()
+        # Staging another root directly gives an accurate --no-rollback error (not claiming reboot rolls back)
+        newer = b'hsqs a newer root'
+        res_stage = self.stage(data=newer)
+        self.assertEqual(res_stage.returncode, 1)
+        self.assertIn('--no-rollback', res_stage.stderr)
+        self.assertNotIn('previous root is put back', res_stage.stderr)
+        # Cancelling clears the unconfirmed --no-rollback request so a replacement can be staged cleanly
+        res_cancel = self.update('cancel')
+        self.assertEqual(res_cancel.returncode, 0, res_cancel.stderr)
+        self.assertFalse(self.staged.exists())
+        self.assertEqual(self.stage(data=newer).returncode, 0)
 
 
 class ReadsThatWereNotMade(Unit):

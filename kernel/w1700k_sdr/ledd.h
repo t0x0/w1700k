@@ -31,7 +31,7 @@ struct led_levels {
 
 static inline float led_clamp(float v)
 {
-	return v < 0 ? 0 : v > 1 ? 1 : v;
+	return !(v >= 0.0f) ? 0.0f : v > 1.0f ? 1.0f : v;
 }
 
 /* The colour a fraction t of the way from a to c: hue along the shorter way round, saturation and
@@ -59,7 +59,8 @@ static inline struct hsb hsb_blend(struct hsb a, struct hsb c, float t)
  * white emitter alone), all of it scaled by the brightness. */
 static inline struct led_levels hsb_to_levels(struct hsb c)
 {
-	float h = fmodf(fmodf(c.h, 360.0f) + 360.0f, 360.0f) / 60.0f, s = led_clamp(c.s);
+	float hue = isfinite(c.h) ? c.h : 0.0f;
+	float h = fmodf(fmodf(hue, 360.0f) + 360.0f, 360.0f) / 60.0f, s = led_clamp(c.s);
 	float light = powf(led_clamp(c.b), LED_GAMMA), x = 1.0f - fabsf(fmodf(h, 2.0f) - 1.0f);
 	float r = 0, g = 0, b = 0, w = 1.0f - s;
 	struct led_levels out;

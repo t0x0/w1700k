@@ -54,6 +54,9 @@ struct sdr_device {
 	struct pci_dev *pdev;
 	void __iomem *regs;
 	struct mutex io_lock;
+	/* Serializes W1700K_SDR_STREAM_TX over SDR_DMA_WM_TX (WFDMA0 TX17) without
+	 * taking io_lock, enabling full-duplex RX+TX. Lock order: always io_lock -> tx_lock. */
+	struct mutex tx_lock;
 	struct kref refs;
 	struct miscdevice misc;
 	struct sdr_mmio io;
@@ -397,10 +400,12 @@ static long sdr_do_download(struct sdr_device *sdr, void __user *user)
 	}
 	ret = mutex_lock_interruptible(&sdr->io_lock);
 	if (!ret) {
+		mutex_lock(&sdr->tx_lock);
 		ret = sdr_session_locked(sdr);
 		if (!ret)
 			ret = sdr_fwdl_run_image(sdr->loader, image, req.bytes,
 						 req.ram_type, &result);
+		mutex_unlock(&sdr->tx_lock);
 		mutex_unlock(&sdr->io_lock);
 	}
 	kvfree(image);
@@ -523,6 +528,7 @@ static long sdr_do_reset(struct sdr_device *sdr, void __user *user)
 		return ret;
 	ret = sdr_live_locked(sdr);
 	if (!ret) {
+		mutex_lock(&sdr->tx_lock);
 		mutex_lock(&sdr->map_lock);
 		if (sdr->stream_maps || sdr_export_inflight())
 			ret = -EBUSY;
@@ -531,6 +537,7 @@ static long sdr_do_reset(struct sdr_device *sdr, void __user *user)
 		if (!ret)
 			sdr_unpin_locked(sdr);
 		mutex_unlock(&sdr->map_lock);
+		mutex_unlock(&sdr->tx_lock);
 	}
 	mutex_unlock(&sdr->io_lock);
 	if (copy_to_user(user, &out, sizeof(out)))
@@ -887,11 +894,18 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 		ret = -ENOMEM;
 		goto report;
 	}
-	ret = mutex_lock_interruptible(&sdr->io_lock);
+	ret = mutex_lock_interruptible(&sdr->tx_lock);
 	if (ret)
 		goto free_buf;
-	ret = sdr_session_locked(sdr);
-	if (!ret) {
+	if (!READ_ONCE(sdr->online) || READ_ONCE(sdr->removing)) {
+		ret = -ENODEV;
+	} else if (READ_ONCE(sdr->suspended)) {
+		ret = -EHOSTDOWN;
+	} else if (pci_channel_offline(sdr->pdev)) {
+		ret = -EIO;
+	} else if (!READ_ONCE(sdr->dma_exposed) || !sdr_fwdl_tx_ready(sdr->loader)) {
+		ret = -ENODEV;
+	} else {
 		tx = sdr->ring[SDR_DMA_WM_TX];
 		if (!tx)
 			ret = -ENODEV;
@@ -926,7 +940,8 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 				ret = rc;
 				break;
 			}
-			if (signal_pending(current) || READ_ONCE(sdr->removing)) {
+			if (signal_pending(current) || READ_ONCE(sdr->removing) ||
+			    READ_ONCE(sdr->suspended)) {
 				ret = -EINTR;
 				break;
 			}
@@ -952,7 +967,8 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 				ret = rc;
 			break;
 		}
-		if (signal_pending(current) || READ_ONCE(sdr->removing)) {
+		if (signal_pending(current) || READ_ONCE(sdr->removing) ||
+		    READ_ONCE(sdr->suspended)) {
 			if (!ret)
 				ret = -EINTR;
 			break;
@@ -966,7 +982,7 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 		cond_resched();
 	}
 unlock:
-	mutex_unlock(&sdr->io_lock);
+	mutex_unlock(&sdr->tx_lock);
 free_buf:
 	kfree(buf);
 report:
@@ -1098,6 +1114,7 @@ static int sdr_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	kref_init(&sdr->refs);
 	mutex_init(&sdr->io_lock);
+	mutex_init(&sdr->tx_lock);
 	mutex_init(&sdr->map_lock);
 	spin_lock_init(&sdr->ctl_lock);
 	mutex_init(&sdr->ctl_serial);
@@ -1158,6 +1175,7 @@ static void sdr_remove(struct pci_dev *pdev)
 
 	WRITE_ONCE(sdr->removing, true);
 	mutex_lock(&sdr->io_lock);
+	mutex_lock(&sdr->tx_lock);
 	WRITE_ONCE(sdr->online, false);
 	mutex_lock(&sdr->map_lock);
 	if (sdr->dma_exposed) {
@@ -1172,6 +1190,7 @@ static void sdr_remove(struct pci_dev *pdev)
 		sdr_session_free_locked(sdr);	/* never bound */
 	}
 	mutex_unlock(&sdr->map_lock);
+	mutex_unlock(&sdr->tx_lock);
 	mutex_unlock(&sdr->io_lock);
 	/* Not under io_lock: misc_open takes misc_mtx before sdr_open. */
 	misc_deregister(&sdr->misc);
@@ -1187,7 +1206,9 @@ static int sdr_suspend(struct device *dev)
 	struct sdr_device *sdr = dev_get_drvdata(dev);
 
 	mutex_lock(&sdr->io_lock);
+	mutex_lock(&sdr->tx_lock);
 	WRITE_ONCE(sdr->suspended, true);
+	mutex_unlock(&sdr->tx_lock);
 	mutex_unlock(&sdr->io_lock);
 	return 0;
 }

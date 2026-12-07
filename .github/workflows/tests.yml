@@ -5,10 +5,10 @@
 # is opened. A pull request from a fork runs it here as well; one from a branch of this repository
 # does not, since the push to that branch already has.
 #
-# What runs: `python3 build.py check`, after building the two things the tests cannot do without,
-# the radio firmware and the host programs (seconds each). That is every test that needs no unit
-# and no full platform build. The tests that need the kernel, the root filesystem or the boot images
-# built skip here and say so: those builds take hours and gigabytes, and `uv run build.py` then
+# What runs: `python3 build.py check`, after building the radio firmware, the host programs, and
+# the host C11 service daemons (seconds each). That is every test that needs no unit and no full
+# platform build. The tests that need the kernel, the root filesystem or the boot images built
+# skip here and say so: those builds take hours and gigabytes, and `uv run build.py` then
 # `uv run build.py check` on a development machine is where they run.
 #
 # The page `build.py check` writes, every test with its outcome, time and reason if skipped, is kept
@@ -58,8 +58,10 @@ jobs:
             libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev
           python3 -m pip install --require-hashes -r .github/requirements.txt
 
-      - name: Build the firmware and the host programs
-        run: python3 build.py --native firmware host
+      - name: Build the firmware, host programs, and host services
+        run: |
+          python3 build.py --native firmware host sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap ism hub netd mesh
+          python3 build.py --native --with-tx tx
 
       - name: Run the tests
         id: check

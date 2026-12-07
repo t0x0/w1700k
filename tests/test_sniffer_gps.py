@@ -127,6 +127,26 @@ class ReaderTest(unittest.TestCase):
         self.assertAlmostEqual(got['epv_m'], 3.5, delta=1e-3)
         self.assertEqual(stats, {'sentences': 4, 'bad': 0, 'fixes': 1, 'searching': 0})
 
+    def test_gst_sentinels_negative_and_fix_loss_clear_accuracy(self):
+        # AG3352Q emits 99999.0 sentinels when unlocked; negative/sentinel errors must not pollute fixes.
+        t0, _ = moment(NOON, errors=(99999.0, 99999.0, 99999.0))
+        t1, _ = moment(NOON + 1, errors=(-1.5, 2.0, -3.0))
+        t2, _ = moment(NOON + 2, errors=(1.5, 2.0, 99999.0))
+        # Valid fix with accuracy, followed by fix loss (RMC 'V'), followed by fix without GST:
+        # stale GST from before fix loss must NOT leak onto the post-recovery fix.
+        t3, _ = moment(NOON + 3, errors=(1.5, 2.0, 3.5))
+        t4, _ = moment(NOON + 3.25, valid='V', quality=0, errors=None)
+        t5, _ = moment(NOON + 3.5, errors=None)
+        fixes, _ = self.read(t0 + t1 + t2 + t3 + t4 + t5)
+        self.assertEqual(len(fixes), 5)
+        self.assertEqual((fixes[0]['eph_m'], fixes[0]['epv_m']), (-1, -1))
+        self.assertEqual((fixes[1]['eph_m'], fixes[1]['epv_m']), (-1, -1))
+        self.assertAlmostEqual(fixes[2]['eph_m'], 2.5, delta=1e-3)
+        self.assertEqual(fixes[2]['epv_m'], -1)
+        self.assertAlmostEqual(fixes[3]['eph_m'], 2.5, delta=1e-3)
+        self.assertAlmostEqual(fixes[3]['epv_m'], 3.5, delta=1e-3)
+        self.assertEqual((fixes[4]['eph_m'], fixes[4]['epv_m']), (-1, -1))
+
     def test_in_whatever_order_the_receiver_sends_them(self):
         # Given out when the second of RMC and GGA has come, whichever that is, and once.
         import itertools

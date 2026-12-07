@@ -21,7 +21,7 @@ BOARD_PATCH = (Path(__file__).resolve().parent /
 
 def prepare(name, patches, files, policy=None):
     """A U-Boot tree with `patches` applied, `files` ({dest: source}) copied in and
-    the BMT write policy header (`policy`, default our loader's) generated."""
+    the BMT write policy header (`policy`, default Linux's 'system' policy) generated."""
     src = SRC / f'u-boot-{name}'
     stamp = patch_stamp(patches) + sources()['u-boot']['sha256']
     if not prepared(src, stamp):

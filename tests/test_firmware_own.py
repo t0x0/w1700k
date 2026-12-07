@@ -163,6 +163,13 @@ int main(void) {
         self.assertIn('MT7996_PROBE_TXBR_BASE + 0x60u', tx_bridge)
         self.assertIn('tx_desc[7] = 0u', tx_bridge)
         self.assertIn('rx_desc[7] = 0u', tx_bridge)
+        self.assertIn('ctl_unlocked()', tx_bridge)
+        self.assertIn('ctl_loopback_ok()', tx_bridge)
+        self.assertIn('MT7996_DSP_CORE_ENABLE', tx_bridge)
+        self.assertIn('MT7996_DSP_CORE_RESET', tx_bridge)
+        self.assertIn('MT7996_PROBE_TXBR_STEP_FN', tx_bridge)
+        producer_c = (FIRMWARE / 'stream/producer.c').read_text(encoding='utf-8')
+        self.assertIn('MT7996_PROBE_TXBR_STEP_FN', producer_c)
         mac_mon = (FIRMWARE / 'stream/mac_mon.h').read_text(encoding='utf-8')
         self.assertIn('if (wr < rd || rd <= need)', mac_mon)
 

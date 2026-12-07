@@ -28,6 +28,8 @@ NPU_DDC_STATIC_ASSERT((AN7581_NPU_BASE + AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN))
 
 extern void npu_cflush_line(void *addr);
 extern void npu_cdiscard_line(void *addr);
+extern char _start[];
+extern char __bss_end[];
 
 static volatile struct npu_ddc_ring *g_ring_cache;
 
@@ -115,9 +117,10 @@ static inline int npu_try_claim_atomic(volatile uint32_t *cursor, uint32_t submi
 
 /* Strict physical DRAM bounds check: prevents a corrupted descriptor from ever
  * steering an NPU core into hazardous MMIO/SRAM windows (npu.h) or BL31 ATF. */
-static int npu_phys_range_valid(uint32_t addr, uint32_t len, uint32_t dram_base, uint32_t dram_limit)
+static int npu_phys_range_valid(uint32_t addr, uint32_t len, uint32_t align,
+				uint32_t dram_base, uint32_t dram_limit)
 {
-	if (!npu_ddc_dram_phys_range_is_safe(addr, len, 4u))
+	if (!npu_ddc_dram_phys_range_is_safe(addr, len, align))
 		return 0;
 	if (dram_base < NPU_DDC_DRAM_SAFE_BASE || dram_limit <= dram_base ||
 	    dram_limit > NPU_DDC_DRAM_SAFE_LIMIT)
@@ -187,8 +190,12 @@ void npu_ddc_main(uint32_t hart_id)
 
 	/* Locate shared DRAM ring published by A53 in safe MIB(10) register. */
 	uint32_t ring_phys = npu_mmio_read32(AN7581_NPU_MIB(AN7581_NPU_MIB_DRAM_SCRATCH));
+	uint32_t fw_start = (uint32_t)(uintptr_t)_start;
+	uint32_t fw_len = (uint32_t)((uintptr_t)__bss_end - (uintptr_t)_start);
 	if (!npu_ddc_dram_phys_range_is_safe(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
-					     NPU_DDC_CACHE_LINE)) {
+					     NPU_DDC_CACHE_LINE) ||
+	    npu_ddc_ranges_overlap_cl(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
+				      fw_start, fw_len)) {
 		return;
 	}
 
@@ -303,8 +310,12 @@ void npu_ddc_main(uint32_t hart_id)
 			uint32_t in_bytes = job->n_samples * 4u;
 			uint32_t out_bytes = (job->n_samples / decim) * 4u;
 
-			if (!npu_phys_range_valid(job->in_phys, in_bytes, dram_base, dram_limit) ||
-			    !npu_phys_range_valid(job->out_phys, out_bytes, dram_base, dram_limit)) {
+			if (!npu_phys_range_valid(job->in_phys, in_bytes, 4u, dram_base, dram_limit) ||
+			    !npu_phys_range_valid(job->out_phys, out_bytes, NPU_DDC_CACHE_LINE,
+						  dram_base, dram_limit) ||
+			    npu_ddc_ranges_overlap_cl(job->out_phys, out_bytes,
+						      ring_phys, (uint32_t)sizeof(struct npu_ddc_ring)) ||
+			    npu_ddc_ranges_overlap_cl(job->out_phys, out_bytes, fw_start, fw_len)) {
 				err = NPU_DDC_ERR_BAD_PHYS;
 			} else {
 				const void *in_ptr = (const void *)(uintptr_t)job->in_phys;

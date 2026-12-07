@@ -135,15 +135,15 @@ int npu_ddc_hw_boot(npu_ddc_ctx_t *ctx, uint32_t fw_phys, size_t fw_bytes,
 	if (!npu_ddc_dram_phys_range_is_safe(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
 					     NPU_DDC_PAGE_SIZE))
 		return -EINVAL;
-	/* Reject overlapping firmware image and shared descriptor ring regions. */
-	{
-		uint64_t fw_start = (uint64_t)fw_phys;
-		uint64_t fw_end = fw_start + (uint64_t)fw_bytes;
-		uint64_t ring_start = (uint64_t)ring_phys;
-		uint64_t ring_end = ring_start + (uint64_t)sizeof(struct npu_ddc_ring);
-
-		if (fw_start < ring_end && ring_start < fw_end)
-			return -EINVAL;
+	/* Reject overlapping firmware image and shared descriptor ring regions (64B cache-line safe). */
+	if (npu_ddc_ranges_overlap_cl(fw_phys, (uint32_t)fw_bytes,
+				      ring_phys, (uint32_t)sizeof(struct npu_ddc_ring)))
+		return -EINVAL;
+	if (ctx->ring) {
+		ctx->ring->ctrl.ring_phys = ring_phys;
+		ctx->ring->ctrl.fw_phys = fw_phys;
+		ctx->ring->ctrl.fw_bytes = (uint32_t)fw_bytes;
+		__atomic_thread_fence(__ATOMIC_RELEASE);
 	}
 
 	int rc = npu_ddc_mmio_write32(ctx, AN7581_NPU_MIB(AN7581_NPU_MIB_DRAM_SCRATCH), ring_phys);
@@ -312,6 +312,8 @@ int npu_ddc_init(npu_ddc_ctx_t *ctx, const npu_ddc_config_t *cfg)
 		uint32_t flags = NPU_DDC_CTRL_RUN |
 				 (ctx->partitioned_mode ? NPU_DDC_CTRL_PARTITIONED : 0u);
 		npu_ddc_ring_init(ctx->ring, ctx->dram_base, ctx->dram_limit, flags);
+		ctx->ring->ctrl.ring_phys = ctx->ring_phys;
+		__atomic_thread_fence(__ATOMIC_RELEASE);
 		ctx->backend = NPU_DDC_BACKEND_HW_NPU;
 		return 0;
 	}
@@ -570,10 +572,10 @@ int npu_ddc_exec_batch(npu_ddc_ctx_t *ctx, const npu_ddc_job_req_t *reqs, size_t
 	return 0;
 }
 
-static int npu_ddc_phys_range_valid(uint32_t addr, uint32_t len,
+static int npu_ddc_phys_range_valid(uint32_t addr, uint32_t len, uint32_t align,
 				    uint32_t dram_base, uint32_t dram_limit)
 {
-	if (!npu_ddc_dram_phys_range_is_safe(addr, len, 4u))
+	if (!npu_ddc_dram_phys_range_is_safe(addr, len, align))
 		return 0;
 	if (dram_base < NPU_DDC_DRAM_SAFE_BASE ||
 	    dram_limit <= dram_base ||
@@ -653,10 +655,16 @@ int npu_ddc_worker_step(struct npu_ddc_ring *ring, uint32_t hart_id, uint32_t *p
 		uint32_t in_bytes = job->n_samples * 4u;
 		uint32_t out_bytes = (job->n_samples / decim) * 4u;
 
-		if (!npu_ddc_phys_range_valid(job->in_phys, in_bytes,
+		if (!npu_ddc_phys_range_valid(job->in_phys, in_bytes, 4u,
 					      ring->ctrl.dram_base, ring->ctrl.dram_limit) ||
-		    !npu_ddc_phys_range_valid(job->out_phys, out_bytes,
-					      ring->ctrl.dram_base, ring->ctrl.dram_limit)) {
+		    !npu_ddc_phys_range_valid(job->out_phys, out_bytes, NPU_DDC_CACHE_LINE,
+					      ring->ctrl.dram_base, ring->ctrl.dram_limit) ||
+		    (ring->ctrl.ring_phys &&
+		     npu_ddc_ranges_overlap_cl(job->out_phys, out_bytes,
+					       ring->ctrl.ring_phys, (uint32_t)sizeof(struct npu_ddc_ring))) ||
+		    (ring->ctrl.fw_phys && ring->ctrl.fw_bytes &&
+		     npu_ddc_ranges_overlap_cl(job->out_phys, out_bytes,
+					       ring->ctrl.fw_phys, ring->ctrl.fw_bytes))) {
 			err = NPU_DDC_ERR_BAD_PHYS;
 		} else {
 			const void *in_ptr = phys_map(job->in_phys, in_bytes, map_user);

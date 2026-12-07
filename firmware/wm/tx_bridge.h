@@ -15,15 +15,68 @@
 
 #include <stdint.h>
 
+#include "hw/mt7996/dsp.h"
 #include "hw/mt7996/mcu_dma.h"
 #include "hw/mt7996/probe_page.h"
 
 #define TXBR_DESC_BYTES 16u
+/* Status codes written to MT7996_PROBE_TXBR_STATUS. */
+#define TXBR_STATUS_OK          0u
+#define TXBR_STATUS_BAD_LEN     1u
+#define TXBR_STATUS_TIMEOUT     2u
+#define TXBR_STATUS_DENIED      3u
+#define TXBR_STATUS_BAD_ADDR    4u
 /* Fixed uncached ULM1 addresses in the free probe-page tail (0x0090ff40..0x0090ff7f):
  * 2 TX descriptors (+0x40..+0x5f) and 2 RX descriptors (+0x60..+0x7f).
  * Keeps ULM1 wm.c free of .bss sections and avoids any D-cache coherency hazard for MEM_DMA. */
 #define TXBR_MEM_TX_DESC ((volatile uint32_t *)(uintptr_t)(MT7996_PROBE_TXBR_BASE + 0x40u))
 #define TXBR_MEM_RX_DESC ((volatile uint32_t *)(uintptr_t)(MT7996_PROBE_TXBR_BASE + 0x60u))
+
+/* True iff DSP core b (0..2) is enabled and out of reset (touching a disabled DSP
+ * core's ITCM/DTCM window hard-hangs the MT7996 AHB bus until power cycle). */
+static int txbr_dsp_core_ready(uint32_t b)
+{
+	uint32_t bit = MT7996_DSP_CORE_BIT(b);
+
+	return (R32(MT7996_DSP_CORE_ENABLE) & bit) && !(R32(MT7996_DSP_CORE_RESET) & bit);
+}
+
+/* Guard any address in the 0x86000000..0x86ffffff DSP aperture against disabled cores. */
+static int txbr_dsp_window_safe(uint32_t addr, uint32_t bytes)
+{
+	if (!bytes || addr > 0xffffffffu - bytes)
+		return 0;
+	uint32_t end = addr + bytes - 1u;
+	if ((addr & 0xff000000u) != 0x86000000u && (end & 0xff000000u) != 0x86000000u)
+		return 1;
+	for (uint32_t b = 0; b < MT7996_DSP_NUM; b++) {
+		uint32_t dtcm = MT7996_DSP_MCU_DTCM(b);
+		uint32_t itcm = MT7996_DSP_MCU_ITCM(b);
+
+		if (addr >= dtcm && addr + bytes <= dtcm + MT7996_DSP_DTCM_SIZE)
+			return txbr_dsp_core_ready(b);
+		if (addr >= itcm && addr + bytes <= itcm + MT7996_DSP_ITCM_SIZE)
+			return txbr_dsp_core_ready(b);
+	}
+	return 0;
+}
+
+/* True iff [addr, addr + bytes) is 4-byte aligned and strictly inside an enabled
+ * DSP core's DTCM (when !unlocked, restricted to TX mailbox/buffer [0x20..0xfc00)). */
+static int txbr_dsp_dtcm_ok(uint32_t addr, uint32_t bytes, int unlocked)
+{
+	if (!bytes || (addr & 3u) || (bytes & 3u) || addr > 0xffffffffu - bytes)
+		return 0;
+	for (uint32_t b = 0; b < MT7996_DSP_NUM; b++) {
+		uint32_t base = MT7996_DSP_MCU_DTCM(b);
+		uint32_t lo = unlocked ? 0u : 0x0020u;
+		uint32_t hi = unlocked ? MT7996_DSP_DTCM_SIZE : 0xfc00u;
+
+		if (addr >= base + lo && addr + bytes <= base + hi)
+			return txbr_dsp_core_ready(b);
+	}
+	return 0;
+}
 
 static uint32_t txbr_mem_dma_copy(uint32_t src, uint32_t dst, uint32_t bytes)
 {
@@ -92,15 +145,18 @@ static uint32_t txbr_mem_dma_copy(uint32_t src, uint32_t dst, uint32_t bytes)
 	return 2u;	/* timeout */
 }
 
+static void tx_bridge_step(void);
+
 static void tx_bridge_init(void)
 {
 	for (uint32_t i = 0; i < MT7996_PROBE_TXBR_WORDS; i++)
 		R32(MT7996_PROBE_TXBR_BASE + 4u * i) = 0u;
+	R32(MT7996_PROBE_TXBR_STEP_FN) = (uint32_t)(uintptr_t)tx_bridge_step;
 	asm volatile("fence" ::: "memory");
 	R32(MT7996_PROBE_TXBR_MAGIC) = MT7996_PROBE_TXBR_MAGIC_VAL;
 }
 
-static void tx_bridge_drain_rx0(void)
+static void tx_bridge_drain_rx0(int unlocked)
 {
 	const uint32_t dbase = MT7996_MCU_DMA0_BASE;
 	uint32_t rx_base = R32(MT7996_MCU_DMA_RX_BASE(dbase, 0));
@@ -114,11 +170,21 @@ static void tx_bridge_drain_rx0(void)
 
 	if (!rx_base || !rx_cnt || !ring_base || !ring_mask || !head_addr || !tail_addr)
 		return;
-	if (ring_mask == 0xffffffffu || (ring_mask & (ring_mask + 1u)) != 0u)
+	if (ring_mask == 0xffffffffu || (ring_mask & (ring_mask + 1u)) != 0u) {
+		R32(MT7996_PROBE_TXBR_STATUS) = TXBR_STATUS_BAD_ADDR;
 		return;
+	}
 	uint32_t ring_words = ring_mask + 1u;
-	if (ring_words <= 16u)
+	if (ring_words <= 16u || ring_words > (MT7996_DSP_DTCM_SIZE >> 2)) {
+		R32(MT7996_PROBE_TXBR_STATUS) = TXBR_STATUS_BAD_ADDR;
 		return;
+	}
+	if (!txbr_dsp_dtcm_ok(ring_base, ring_words * 4u, unlocked) ||
+	    !txbr_dsp_dtcm_ok(head_addr, 4u, unlocked) ||
+	    !txbr_dsp_dtcm_ok(tail_addr, 4u, unlocked)) {
+		R32(MT7996_PROBE_TXBR_STATUS) = TXBR_STATUS_BAD_ADDR;
+		return;
+	}
 
 	uint32_t next = (cidx + 1u) % rx_cnt;
 	if (next == didx)
@@ -176,15 +242,31 @@ static void tx_bridge_step(void)
 
 	if (ctrl == MT7996_PROBE_TXBR_CTRL_IDLE)
 		return;
+	int unlocked = ctl_unlocked();
+	if (!unlocked && !ctl_loopback_ok()) {
+		R32(MT7996_PROBE_OWN_WM_DENIED) = R32(MT7996_PROBE_OWN_WM_DENIED) + 1u;
+		R32(MT7996_PROBE_TXBR_STATUS) = TXBR_STATUS_DENIED;
+		asm volatile("fence" ::: "memory");
+		R32(MT7996_PROBE_TXBR_CTRL) = MT7996_PROBE_TXBR_CTRL_IDLE;
+		return;
+	}
 	if (ctrl == MT7996_PROBE_TXBR_CTRL_COPY) {
-		uint32_t err = txbr_mem_dma_copy(R32(MT7996_PROBE_TXBR_SRC),
-						 R32(MT7996_PROBE_TXBR_DST),
-						 R32(MT7996_PROBE_TXBR_LEN));
+		uint32_t src = R32(MT7996_PROBE_TXBR_SRC);
+		uint32_t dst = R32(MT7996_PROBE_TXBR_DST);
+		uint32_t len = R32(MT7996_PROBE_TXBR_LEN);
+		uint32_t err;
+
+		if (!txbr_dsp_window_safe(src, len) ||
+		    !(unlocked ? txbr_dsp_window_safe(dst, len) : txbr_dsp_dtcm_ok(dst, len, 0))) {
+			err = TXBR_STATUS_BAD_ADDR;
+		} else {
+			err = txbr_mem_dma_copy(src, dst, len);
+		}
 		R32(MT7996_PROBE_TXBR_STATUS) = err;
 		asm volatile("fence" ::: "memory");
 		R32(MT7996_PROBE_TXBR_CTRL) = MT7996_PROBE_TXBR_CTRL_IDLE;
 	} else if (ctrl == MT7996_PROBE_TXBR_CTRL_BRIDGE) {
-		tx_bridge_drain_rx0();
+		tx_bridge_drain_rx0(unlocked);
 	}
 }
 

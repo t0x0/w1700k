@@ -722,7 +722,13 @@ static void run_8hart_mode_test(int partitioned, uint32_t n_jobs)
 	CHECK(posix_memalign((void **)&ring, NPU_DDC_CACHE_LINE, sizeof(*ring)) == 0 && ring != NULL,
 	      "posix_memalign ring");
 	uint32_t host_flags = NPU_DDC_CTRL_RUN | (partitioned ? NPU_DDC_CTRL_PARTITIONED : 0u);
+	const uint32_t sim_fw_phys = dram_base + 0x1e0000u;
+	const uint32_t sim_fw_bytes = 4864u;
+	const uint32_t sim_ring_phys = dram_base + 0x1f0000u;
 	npu_ddc_ring_init(ring, dram_base, dram_base + dram_size, host_flags);
+	ring->ctrl.fw_phys = sim_fw_phys;
+	ring->ctrl.fw_bytes = sim_fw_bytes;
+	ring->ctrl.ring_phys = sim_ring_phys;
 
 	npu_ddc_config_t cfg;
 	memset(&cfg, 0, sizeof(cfg));
@@ -841,10 +847,15 @@ static void run_8hart_mode_test(int partitioned, uint32_t n_jobs)
 		{ AN7581_NPU_SRAM_WINDOW_BASE, dram_base + 4096u, 64u, NPU_DDC_DECIM_2, 0u, NPU_DDC_ERR_BAD_PHYS },
 		{ dram_base + 2u, dram_base + 4096u, 64u, NPU_DDC_DECIM_2, 0u, NPU_DDC_ERR_BAD_PHYS },
 		{ 0xfffffffcu, dram_base + 4096u, 64u, NPU_DDC_DECIM_2, 0u, NPU_DDC_ERR_BAD_PHYS },
+		/* Non-64B-aligned out_phys (false-sharing hazard on non-coherent Rocket D-cache) */
+		{ dram_base, dram_base + 0x80004u, 64u, NPU_DDC_DECIM_2, 0u, NPU_DDC_ERR_BAD_PHYS },
+		/* out_phys overlapping shared descriptor ring or NPU firmware image */
+		{ dram_base, sim_ring_phys, 64u, NPU_DDC_DECIM_2, 0u, NPU_DDC_ERR_BAD_PHYS },
+		{ dram_base, sim_fw_phys, 64u, NPU_DDC_DECIM_2, 0u, NPU_DDC_ERR_BAD_PHYS },
 	};
 	size_t n_bad = sizeof(bad_jobs) / sizeof(bad_jobs[0]);
-	npu_ddc_job_req_t bad_reqs[8];
-	npu_ddc_job_result_t bad_res[8];
+	npu_ddc_job_req_t bad_reqs[16];
+	npu_ddc_job_result_t bad_res[16];
 	memset(bad_reqs, 0, sizeof(bad_reqs));
 	for (size_t i = 0; i < n_bad; i++) {
 		bad_reqs[i].in_phys = bad_jobs[i].in_phys;

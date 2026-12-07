@@ -41,7 +41,8 @@ ENTRY_POINTS = sorted(
 # The build's own: these are started through uv.
 BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py', 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py', 'services/spectrum/build.py', 'services/radar/build.py', 'services/ddc/build.py', 'services/fpv/build.py', 'services/wfb/build.py', 'services/auracast/build.py', 'services/tap/build.py', 'services/ism/build.py', 'services/hub/build.py', 'services/netd/build.py', 'services/mesh/build.py', 'services/tx/build.py', 'firmware/build.py', 'firmware/npu/build.py', 'platform/linux/sdr.py',
                  'platform/linux/build.py', 'platform/rootfs/build.py', 'platform/loader/build.py', 'platform/dumper/build.py',
-                 'platform/restorer/build.py', 'platform/images.py', 'tools/test_report.py', 'tools/check_hw_names.py',
+                 'platform/restorer/build.py', 'platform/images.py', 'platform/lab-ap/build_lab_ap.py',
+                 'tools/test_report.py', 'tools/check_hw_names.py', 'tools/dsp/build.py',
                  'tools/r8152-rtl8159/build.py', 'services/sniffer/tools/design_filters.py'}
 
 
@@ -839,6 +840,18 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
             ('host', ['distclean']),
             ('container', ['images']),
         ])
+
+        # Verify ARTIFACTS includes static kernel client binaries and CI builds all host services.
+        exported = {
+            f'{d}/{n}' for d, names in build.ARTIFACTS if names is not None for n in names
+        }
+        for cli_bin in ('mt7996-probe', 'mt7996-download', 'mt7996-stream', 'mt7996-ctl',
+                        'w1700k-led', 'w1700k-key', 'w1700k-gps-line', 'w1700k-efr32-line',
+                        'w1700k-port-link'):
+            self.assertIn(f'kernel/w1700k_sdr/build/{cli_bin}', exported)
+        ci_yml = (ROOT / '.github/workflows/tests.yml').read_text(encoding='utf-8')
+        for svc in build.SERVICE_TARGETS:
+            self.assertRegex(ci_yml, rf'\b{re.escape(svc)}\b', f'tests.yml missing service target {svc}')
 
 
 if __name__ == '__main__':
