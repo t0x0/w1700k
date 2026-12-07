@@ -60,7 +60,11 @@ NETD = ROOT / 'services/netd/build/unit/w1700k-netd'
 MESH = ROOT / 'services/mesh/build/unit/w1700k-meshd'
 DDC = ROOT / 'services/ddc/build/unit/w1700k-ddcd'
 FPV = ROOT / 'services/fpv/build/unit/w1700k-fpvd'
+WFB = ROOT / 'services/wfb/build/unit/w1700k-wfbd'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
+# Overlay files and inittab lines omitted from the default image unless explicitly selected.
+OPTIONAL_DEFAULT_OFF_OVERLAY = {'usr/sbin/w1700k-wfb', 'etc/w1700k/wfb.conf'}
+OPTIONAL_DEFAULT_OFF_INITTAB = {'::respawn:/usr/sbin/w1700k-wfb run'}
 # Overlay files and inittab line included only when building the --with-tx path.
 TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
 TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'
@@ -248,13 +252,17 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             name = path.relative_to(templates).as_posix()
             if not with_tx and name in TX_OVERLAY_FILES:
                 continue
+            if installed_set is None and name in OPTIONAL_DEFAULT_OFF_OVERLAY:
+                continue
             if name in omit_overlay:
                 continue
             data = path.read_bytes()
-            if name == 'etc/inittab' and (not with_tx or omit_inittab):
+            if name == 'etc/inittab' and (not with_tx or omit_inittab or installed_set is None):
                 lines = [
                     line for line in data.decode().splitlines(keepends=True)
-                    if (with_tx or line.strip() != TX_INITTAB_LINE) and line.strip() not in omit_inittab
+                    if (with_tx or line.strip() != TX_INITTAB_LINE)
+                    and (installed_set is not None or line.strip() not in OPTIONAL_DEFAULT_OFF_INITTAB)
+                    and line.strip() not in omit_inittab
                 ]
                 data = ''.join(lines).encode()
             files[name] = (data, overlay_mode(name))
@@ -297,6 +305,8 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             ('ddcd', DDC),
             ('fpvd', FPV),
         ]
+        if installed_set is not None and 'wfb' in installed_set:
+            service_bins.append(('wfb', WFB))
         if with_tx:
             service_bins.append(('tx', TX))
         if installed_set is not None:

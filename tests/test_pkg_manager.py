@@ -39,7 +39,7 @@ class ManifestValidationTest(unittest.TestCase):
 
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
-            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'tx',
+            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'tx',
         }
         expected_planned = {'auracastd', 'tapd'}
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
@@ -51,7 +51,7 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertEqual(mf.packages['esb-video'].est_squashfs_bytes, 95_000)
         self.assertEqual(
             set(mf.profiles),
-            {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'full'},
+            {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'fpv', 'full'},
         )
 
     def test_manifest_sync_with_overlay_inittab_build_and_sandbox_deploy(self):
@@ -159,6 +159,11 @@ class SelectionResolutionTest(unittest.TestCase):
 
         res_fpv = pm.resolve_selection(['fpvd'])
         self.assertFalse(any('planned' in w for w in res_fpv.warnings))
+
+        res_wfb = pm.resolve_selection(['wfb'])
+        self.assertEqual(res_wfb.resolved, ('base', 'hub', 'netd', 'sniffer', 'wfb'))
+        self.assertIn('sniffer', res_wfb.auto_added)
+        self.assertFalse(any('planned' in w for w in res_wfb.warnings))
 
         res_plan = pm.resolve_selection(['auracastd'])
         self.assertTrue(any('planned' in w for w in res_plan.warnings))
@@ -635,7 +640,7 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertEqual(r_list.returncode, 0, r_list.stderr)
         data = json.loads(r_list.stdout)
         self.assertGreaterEqual(len(data['packages']), 14)
-        self.assertEqual(len(data['profiles']), 6)
+        self.assertEqual(len(data['profiles']), 7)
 
         # Ambient W1700K_TX=1 must NOT silently inject tx into --profile minimal
         env_tx = dict(os.environ, W1700K_TX='1')

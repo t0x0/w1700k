@@ -333,7 +333,7 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 	return 0;
 }
 
-static int hdr_allowed(const char *name, size_t nlen)
+static int hdr_allowed(const char *name, size_t nlen, int is_ws)
 {
 	static const char *const keep[] = {
 		"Content-Type",
@@ -343,10 +343,21 @@ static int hdr_allowed(const char *name, size_t nlen)
 		"If-None-Match",
 		"If-Modified-Since"
 	};
+	static const char *const keep_ws[] = {
+		"Sec-WebSocket-Key",
+		"Sec-WebSocket-Version",
+		"Sec-WebSocket-Protocol"
+	};
 
 	for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
 		if (strlen(keep[i]) == nlen && strncasecmp(name, keep[i], nlen) == 0)
 			return 1;
+	}
+	if (is_ws) {
+		for (size_t i = 0; i < sizeof(keep_ws) / sizeof(keep_ws[0]); i++) {
+			if (strlen(keep_ws[i]) == nlen && strncasecmp(name, keep_ws[i], nlen) == 0)
+				return 1;
+		}
 	}
 	return 0;
 }
@@ -362,6 +373,48 @@ static int hdr_line_safe(const char *line, size_t len)
 	return 1;
 }
 
+int hub_proxy_is_ws_upgrade(const char *orig_hdrs, size_t orig_hdr_len)
+{
+	if (!orig_hdrs || orig_hdr_len == 0)
+		return 0;
+	int has_upgrade = 0;
+	int has_key = 0;
+	const char *end = orig_hdrs + orig_hdr_len;
+	const char *line = strstr(orig_hdrs, "\r\n");
+
+	while (line && line < end) {
+		line += 2;
+		if (line >= end)
+			break;
+		const char *eol = strstr(line, "\r\n");
+
+		if (!eol || eol > end)
+			eol = end;
+		size_t llen = (size_t)(eol - line);
+		const char *colon = memchr(line, ':', llen);
+
+		if (colon) {
+			size_t nlen = (size_t)(colon - line);
+			const char *val = colon + 1;
+
+			while (val < eol && (*val == ' ' || *val == '\t'))
+				val++;
+			size_t vlen = (size_t)(eol - val);
+
+			while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t'))
+				vlen--;
+			if (nlen == 7 && strncasecmp(line, "Upgrade", 7) == 0 &&
+			    vlen == 9 && strncasecmp(val, "websocket", 9) == 0)
+				has_upgrade = 1;
+			else if (nlen == 17 && strncasecmp(line, "Sec-WebSocket-Key", 17) == 0 &&
+				 vlen >= 16 && vlen <= 64)
+				has_key = 1;
+		}
+		line = eol;
+	}
+	return has_upgrade && has_key;
+}
+
 uint8_t *hub_proxy_build_request(const char *method,
 				 const struct hub_proxy_target *tgt,
 				 const char *orig_hdrs, size_t orig_hdr_len,
@@ -372,6 +425,8 @@ uint8_t *hub_proxy_build_request(const char *method,
 		return NULL;
 	*out_len = 0;
 
+	int is_ws = (strcmp(method, "GET") == 0) && hub_proxy_is_ws_upgrade(orig_hdrs, orig_hdr_len);
+
 	/* Bound allocation cleanly: base headers + whitelisted orig headers + body */
 	size_t cap = 1024u + orig_hdr_len + body_len;
 	uint8_t *buf = malloc(cap);
@@ -380,13 +435,25 @@ uint8_t *hub_proxy_build_request(const char *method,
 		return NULL;
 
 	size_t pos = 0;
-	int n = snprintf((char *)buf, cap,
-			 "%s %s HTTP/1.1\r\n"
-			 "Host: %s:%u\r\n"
-			 "Connection: close\r\n"
-			 "Accept-Encoding: identity\r\n",
-			 method, tgt->upstream_path,
-			 tgt->dst_ip_str, (unsigned)tgt->dst_port);
+	int n;
+
+	if (is_ws) {
+		n = snprintf((char *)buf, cap,
+			     "%s %s HTTP/1.1\r\n"
+			     "Host: %s:%u\r\n"
+			     "Connection: Upgrade\r\n"
+			     "Upgrade: websocket\r\n",
+			     method, tgt->upstream_path,
+			     tgt->dst_ip_str, (unsigned)tgt->dst_port);
+	} else {
+		n = snprintf((char *)buf, cap,
+			     "%s %s HTTP/1.1\r\n"
+			     "Host: %s:%u\r\n"
+			     "Connection: close\r\n"
+			     "Accept-Encoding: identity\r\n",
+			     method, tgt->upstream_path,
+			     tgt->dst_ip_str, (unsigned)tgt->dst_port);
+	}
 
 	if (n <= 0 || (size_t)n >= cap) {
 		free(buf);
@@ -419,7 +486,7 @@ uint8_t *hub_proxy_build_request(const char *method,
 			size_t llen = (size_t)(eol - line);
 			const char *colon = memchr(line, ':', llen);
 
-			if (colon && hdr_allowed(line, (size_t)(colon - line))) {
+			if (colon && hdr_allowed(line, (size_t)(colon - line), is_ws)) {
 				if (!hdr_line_safe(line, llen)) {
 					free(buf);
 					return NULL;

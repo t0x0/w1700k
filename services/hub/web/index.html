@@ -403,6 +403,14 @@ function serviceMetrics(s, radio) {
         ['SPA', ':' + (s.spa_port || 57030)],
       ];
     }
+    if (s.id === 'wfb') {
+      return [
+        ['State', s.state],
+        ['Source', 'Companion to sniffer (:57012)'],
+        ['Pipeline', 'GF(2^8) RS FEC · WebCodecs GPU'],
+        ['SPA / WS', ':' + (s.spa_port || 57031)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -536,6 +544,16 @@ function serviceMetrics(s, radio) {
       ['Sync / Std', lock + ' · ' + String(st.detected_standard || 'auto').toUpperCase()],
       ['RSSI / Mode', (st.rssi_dbm != null ? Number(st.rssi_dbm).toFixed(1) + ' dBm' : '—') + ' · ' + (st.color ? 'Color' : 'Mono')],
       ['Frames / Clients', (st.frames_decoded ?? 0) + ' · ' + (st.clients ?? 0)],
+    ];
+  }
+  if (s.id === 'wfb') {
+    const ch = st.active_channel_id ? ('0x' + (Number(st.active_channel_id) >>> 0).toString(16).padStart(8, '0')) : '—';
+    const res = (st.width && st.height) ? (st.width + 'x' + st.height) : '—';
+    return [
+      ['Channel / Codec', ch + ' · ' + String(st.codec || 'unknown').toUpperCase() + ' ' + res],
+      ['Bitrate / FPS', Number(st.bitrate_kbps || 0).toFixed(0) + ' kbps · ' + Number(st.fps || 0).toFixed(1) + ' fps'],
+      ['FEC Recov / Lost', (st.fec_recovered ?? 0) + ' / ' + (st.fec_lost ?? 0) + ' (' + (st.fec_k ?? 0) + '/' + (st.fec_n ?? 0) + ')'],
+      ['RSSI / WS Clients', (st.has_rssi ? (st.rssi_dbm + ' dBm') : '—') + ' · ' + (st.ws_clients ?? 0)],
     ];
   }
   if (s.id === 'tx') {

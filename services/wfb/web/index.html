@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W1700K WFB-ng Digital HD FPV Player</title>
+<style>
+:root{--bg:#0b0f17;--card:#131a26;--bd:#232f44;--fg:#e6edf7;--mut:#8fa0bc;--acc:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.4}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--bd)}
+.title{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--bd);background:#0f1520;color:var(--mut)}
+.badge.ok{color:var(--ok);border-color:#166534;background:#052e16}
+.badge.warn{color:var(--warn);border-color:#854d0e;background:#2a1a04}
+.badge.bad{color:var(--bad);border-color:#991b1b;background:#2c0a0a}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select{background:#182234;color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer}
+button:hover,select:hover{border-color:var(--acc)}
+button.active{background:#0c4a6e;border-color:var(--acc);color:#fff}
+button.rec{background:#7f1d1d;border-color:var(--bad);color:#fff}
+main{max-width:1280px;margin:0 auto;padding:14px 16px;display:grid;gap:14px}
+.banner{padding:10px 14px;border-radius:8px;border:1px solid #854d0e;background:#2a1a04;color:#fde68a;display:none}
+.banner.show{display:block}
+.stage-card{background:var(--card);border:1px solid var(--bd);border-radius:10px;overflow:hidden}
+.stage-wrap{position:relative;background:#05080f;display:flex;align-items:center;justify-content:center;min-height:320px;aspect-ratio:16/9;max-height:66vh;width:100%}
+canvas{width:100%;height:100%;object-fit:contain;display:block;image-rendering:auto}
+.overlay-msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;pointer-events:none;color:var(--mut);text-align:center;padding:16px}
+.overlay-msg.hidden{display:none}
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;padding:12px;border-top:1px solid var(--bd);background:#0f1520}
+.stat{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:8px 10px}
+.stat .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+.stat .v{font-size:16px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.panel{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px}
+.panel h2{margin:0 0 10px 0;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd)}
+th{color:var(--mut);font-weight:600}
+tr.clickable{cursor:pointer}
+tr.clickable:hover{background:#1a2436}
+tr.selected{background:#0c2d48}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <span>WFB-ng 5.8 GHz HD FPV</span>
+    <span id="bLink" class="badge">Connecting</span>
+    <span id="bWs" class="badge">WS: idle</span>
+    <span id="bDec" class="badge">WebCodecs</span>
+  </div>
+  <div class="controls">
+    <select id="selChannel" title="Channel Filter"><option value="0">Channel: Auto</option></select>
+    <select id="selCodec" title="Codec Hint">
+      <option value="auto">Codec: Auto</option>
+      <option value="h264">H.264</option>
+      <option value="h265">H.265</option>
+    </select>
+    <button id="btnPause" type="button">Pause</button>
+    <button id="btnSnap" type="button">Snapshot PNG</button>
+    <button id="btnRec" type="button">Record .h264</button>
+    <button id="btnDemo" type="button">Demo Mode</button>
+    <button id="btnReset" type="button">Reset Stats</button>
+  </div>
+</header>
+
+<main>
+  <div id="wcBanner" class="banner"></div>
+
+  <section class="stage-card">
+    <div class="stage-wrap">
+      <canvas id="videoCanvas" width="640" height="360"></canvas>
+      <div id="stageOverlay" class="overlay-msg">
+        <div id="overlayTitle" style="font-size:15px;font-weight:600;color:#cbd5e1">Waiting for WFB-ng H.264 / H.265 video stream</div>
+        <div id="overlaySub">Listening on w1700k-sniffd :57012 — enable Demo Mode to test RS FEC + WebCodecs locally</div>
+      </div>
+    </div>
+    <div class="strip">
+      <div class="stat"><div class="k">Channel ID</div><div id="sChan" class="v mono">—</div></div>
+      <div class="stat"><div class="k">Codec / Res</div><div id="sCodec" class="v">—</div></div>
+      <div class="stat"><div class="k">Bitrate</div><div id="sBps" class="v">0 kbps</div></div>
+      <div class="stat"><div class="k">FPS (RX / GPU)</div><div id="sFps" class="v">0.0 / 0.0</div></div>
+      <div class="stat"><div class="k">RSSI / SNR</div><div id="sRssi" class="v">—</div></div>
+      <div class="stat"><div class="k">Freq / PHY</div><div id="sFreq" class="v">—</div></div>
+      <div class="stat"><div class="k">FEC (k/n)</div><div id="sFec" class="v">8/12</div></div>
+      <div class="stat"><div class="k">FEC Recov / Lost</div><div id="sRecov" class="v">0 / 0</div></div>
+      <div class="stat"><div class="k">Blocks OK / Lost</div><div id="sBlk" class="v">0 / 0</div></div>
+      <div class="stat"><div class="k">Crypto / Errors</div><div id="sCrypt" class="v">Plain / 0</div></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Active WFB-ng Sessions</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Channel ID</th>
+          <th>Link / Port</th>
+          <th>Freq</th>
+          <th>RSSI / SNR</th>
+          <th>Bitrate</th>
+          <th>FEC</th>
+          <th>Crypto</th>
+          <th>Packets</th>
+          <th>Errors</th>
+        </tr>
+      </thead>
+      <tbody id="chanRows"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  const canvas = document.getElementById('videoCanvas');
+  const ctx = canvas.getContext('2d');
+  const wcBanner = document.getElementById('wcBanner');
+  const stageOverlay = document.getElementById('stageOverlay');
+  const overlayTitle = document.getElementById('overlayTitle');
+  const overlaySub = document.getElementById('overlaySub');
+  const bLink = document.getElementById('bLink');
+  const bWs = document.getElementById('bWs');
+  const bDec = document.getElementById('bDec');
+  const selChannel = document.getElementById('selChannel');
+  const selCodec = document.getElementById('selCodec');
+  const btnPause = document.getElementById('btnPause');
+  const btnSnap = document.getElementById('btnSnap');
+  const btnRec = document.getElementById('btnRec');
+  const btnDemo = document.getElementById('btnDemo');
+  const btnReset = document.getElementById('btnReset');
+  const chanRows = document.getElementById('chanRows');
+
+  const hasWebCodecs = (typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function');
+  let decoder = null;
+  let configuredCodec = '';
+  let activeCodecId = 0;
+  let needKeyframe = true;
+  let paused = false;
+  let recording = false;
+  let recChunks = [];
+  let recBytes = 0;
+  let recExt = 'h264';
+  let lastStatus = null;
+
+  let cachedVps = null;
+  let cachedSps = null;
+  let cachedPps = null;
+  let gpuFrames = 0;
+  let gpuFps = 0;
+  let gpuWinStart = performance.now();
+  let lastDecodedAt = 0;
+
+  function setBadge(el, text, cls) {
+    el.textContent = text;
+    el.className = 'badge' + (cls ? (' ' + cls) : '');
+  }
+
+  function showBanner(msg) {
+    wcBanner.textContent = msg;
+    wcBanner.classList.add('show');
+  }
+
+  function clearBanner() {
+    wcBanner.textContent = '';
+    wcBanner.classList.remove('show');
+  }
+
+  if (!hasWebCodecs) {
+    setBadge(bDec, 'WebCodecs Unavailable', 'warn');
+    showBanner('Browser does not expose WebCodecs VideoDecoder (requires Chromium/Edge/Firefox 130+ over HTTPS or localhost). Telemetry, FEC stats, and raw .h264/.h265 recording remain active.');
+  } else {
+    setBadge(bDec, 'WebCodecs Ready', 'ok');
+  }
+
+  function hex2(b) {
+    return (b & 0xff).toString(16).padStart(2, '0');
+  }
+
+  function fmtChanId(id) {
+    return '0x' + (Number(id) >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function concatBuffers(parts) {
+    let total = 0;
+    for (let i = 0; i < parts.length; i++) total += parts[i].byteLength;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (let i = 0; i < parts.length; i++) {
+      out.set(parts[i], off);
+      off += parts[i].byteLength;
+    }
+    return out;
+  }
+
+  function inferCodecString(codecId, spsAnnexB) {
+    if (codecId === 2) return 'hev1.1.6.L93.B0';
+    if (spsAnnexB && spsAnnexB.length >= 8) {
+      return 'avc1.' + hex2(spsAnnexB[5]) + hex2(spsAnnexB[6]) + hex2(spsAnnexB[7]);
+    }
+    return 'avc1.42e01e';
+  }
+
+  function resetDecoder() {
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+      decoder = null;
+    }
+    configuredCodec = '';
+    needKeyframe = true;
+  }
+
+  function ensureDecoder(codecStr) {
+    if (!hasWebCodecs) return false;
+    if (decoder && decoder.state === 'configured' && configuredCodec === codecStr) {
+      return true;
+    }
+    resetDecoder();
+    try {
+      decoder = new window.VideoDecoder({
+        output: function (frame) {
+          if (!paused) {
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth || frame.codedWidth || 640;
+              canvas.height = frame.displayHeight || frame.codedHeight || 360;
+            }
+            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+            stageOverlay.classList.add('hidden');
+          }
+          frame.close();
+          gpuFrames++;
+          lastDecodedAt = performance.now();
+          const dt = lastDecodedAt - gpuWinStart;
+          if (dt >= 1000) {
+            gpuFps = (gpuFrames * 1000) / dt;
+            gpuFrames = 0;
+            gpuWinStart = lastDecodedAt;
+          }
+        },
+        error: function (err) {
+          setBadge(bDec, 'Decode Error', 'bad');
+          showBanner('WebCodecs decoder error: ' + (err && err.message ? err.message : String(err)));
+          resetDecoder();
+        }
+      });
+      decoder.configure({
+        codec: codecStr,
+        optimizeForLatency: true,
+        hardwareAcceleration: 'prefer-hardware'
+      });
+      configuredCodec = codecStr;
+      needKeyframe = true;
+      setBadge(bDec, 'GPU: ' + codecStr, 'ok');
+      clearBanner();
+      return true;
+    } catch (err) {
+      setBadge(bDec, 'Codec Unsupported', 'warn');
+      showBanner('Browser could not configure WebCodecs for ' + codecStr + ': ' + (err && err.message ? err.message : String(err)));
+      resetDecoder();
+      return false;
+    }
+  }
+
+  function onVideoPacket(buf) {
+    const view = new DataView(buf);
+    if (buf.byteLength < 17) return;
+    if (view.getUint8(0) !== 0x57 || view.getUint8(1) !== 0x46 ||
+        view.getUint8(2) !== 0x42 || view.getUint8(3) !== 0x56) {
+      return;
+    }
+    const codecId = view.getUint8(4);
+    const flags = view.getUint8(5);
+    const nalType = view.getUint8(6);
+    const ptsMs = view.getUint32(8, false);
+    const annexB = new Uint8Array(buf, 12);
+
+    if (codecId !== activeCodecId && activeCodecId !== 0) {
+      cachedVps = null;
+      cachedSps = null;
+      cachedPps = null;
+      resetDecoder();
+    }
+    activeCodecId = codecId;
+    recExt = (codecId === 2) ? 'h265' : 'h264';
+    if (!recording) btnRec.textContent = 'Record .' + recExt;
+
+    if (recording && recBytes < 64 * 1024 * 1024) {
+      const copy = new Uint8Array(annexB.byteLength);
+      copy.set(annexB);
+      recChunks.push(copy);
+      recBytes += copy.byteLength;
+      btnRec.textContent = 'Stop Rec (' + (recBytes / 1024).toFixed(0) + ' KB)';
+    }
+
+    const isParam = (flags & 0x02) !== 0;
+    const isKey = (flags & 0x01) !== 0;
+
+    if (isParam) {
+      const copy = new Uint8Array(annexB.byteLength);
+      copy.set(annexB);
+      if (codecId === 2) {
+        if (nalType === 32) cachedVps = copy;
+        else if (nalType === 33) cachedSps = copy;
+        else if (nalType === 34) cachedPps = copy;
+      } else {
+        if (nalType === 7) cachedSps = copy;
+        else if (nalType === 8) cachedPps = copy;
+      }
+      return;
+    }
+
+    if (!hasWebCodecs || paused) return;
+    const codecStr = inferCodecString(codecId, cachedSps);
+    if (!ensureDecoder(codecStr)) return;
+
+    if (needKeyframe && !isKey) return;
+
+    let payload = annexB;
+    if (isKey) {
+      const parts = [];
+      if (codecId === 2 && cachedVps) parts.push(cachedVps);
+      if (cachedSps) parts.push(cachedSps);
+      if (cachedPps) parts.push(cachedPps);
+      parts.push(annexB);
+      payload = (parts.length > 1) ? concatBuffers(parts) : annexB;
+      needKeyframe = false;
+    }
+
+    if (decoder.decodeQueueSize > 8) {
+      if (!isKey) return;
+      try { decoder.reset(); } catch (_) {}
+      resetDecoder();
+      return;
+    }
+
+    try {
+      const chunk = new window.EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: ptsMs * 1000,
+        data: payload
+      });
+      decoder.decode(chunk);
+    } catch (_) {
+      needKeyframe = true;
+    }
+  }
+
+  let ws = null;
+  let wsRetryTimer = null;
+
+  function connectWs() {
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer);
+      wsRetryTimer = null;
+    }
+    const wsUrl = new URL('./ws/video', window.location.href);
+    wsUrl.protocol = (wsUrl.protocol === 'https:') ? 'wss:' : 'ws:';
+    setBadge(bWs, 'WS: connecting', 'warn');
+    try {
+      ws = new WebSocket(wsUrl.href);
+      ws.binaryType = 'arraybuffer';
+    } catch (_) {
+      setBadge(bWs, 'WS: error', 'bad');
+      wsRetryTimer = setTimeout(connectWs, 1500);
+      return;
+    }
+    ws.onopen = function () {
+      setBadge(bWs, 'WS: live', 'ok');
+    };
+    ws.onmessage = function (ev) {
+      if (ev.data instanceof ArrayBuffer) onVideoPacket(ev.data);
+    };
+    ws.onclose = function () {
+      setBadge(bWs, 'WS: reconnecting', 'warn');
+      wsRetryTimer = setTimeout(connectWs, 1500);
+    };
+    ws.onerror = function () {
+      try { ws.close(); } catch (_) {}
+    };
+  }
+
+  async function postControl(payload) {
+    try {
+      const res = await fetch('./api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        const st = await res.json();
+        renderStatus(st);
+      }
+    } catch (_) {}
+  }
+
+  function renderStatus(st) {
+    if (!st) return;
+    lastStatus = st;
+    if (st.mode === 'demo') {
+      setBadge(bLink, 'DEMO STREAM', 'ok');
+    } else if (st.mode === 'replay') {
+      setBadge(bLink, 'PCAP REPLAY', 'ok');
+    } else if (st.sniffer_connected) {
+      setBadge(bLink, 'Sniffer :57012 OK', 'ok');
+    } else {
+      setBadge(bLink, 'Waiting for Sniffer', 'warn');
+    }
+
+    btnDemo.classList.toggle('active', Boolean(st.demo));
+    document.getElementById('sChan').textContent = st.active_channel_id ? fmtChanId(st.active_channel_id) : '—';
+    const resStr = (st.width && st.height) ? (st.width + 'x' + st.height) : '—';
+    document.getElementById('sCodec').textContent = String(st.codec || 'unknown').toUpperCase() + ' · ' + resStr;
+    document.getElementById('sBps').textContent = Number(st.bitrate_kbps || 0).toFixed(1) + ' kbps';
+    document.getElementById('sFps').textContent = Number(st.fps || 0).toFixed(1) + ' / ' + gpuFps.toFixed(1);
+    document.getElementById('sRssi').textContent = st.has_rssi
+      ? (st.rssi_dbm + ' dBm' + (st.has_snr ? (' / ' + st.snr_db + ' dB') : ''))
+      : '—';
+    document.getElementById('sFreq').textContent = st.freq_mhz
+      ? (st.freq_mhz + ' MHz · ' + Number(st.rate_mbps || 0).toFixed(1) + 'M')
+      : '—';
+    document.getElementById('sFec').textContent = (st.fec_k || 0) + ' / ' + (st.fec_n || 0);
+    document.getElementById('sRecov').textContent = (st.fec_recovered || 0) + ' / ' + (st.fec_lost || 0);
+    document.getElementById('sBlk').textContent = (st.blocks_ok || 0) + ' / ' + (st.blocks_lost || 0);
+    const encStr = st.encrypted ? 'AEAD' : (st.key_configured ? 'Key Ready' : 'Plain');
+    document.getElementById('sCrypt').textContent = encStr + ' / ' + ((st.decrypt_errors || 0) + (st.key_errors || 0));
+
+    if (!st.nal_count && (performance.now() - lastDecodedAt > 3000 || lastDecodedAt === 0)) {
+      stageOverlay.classList.remove('hidden');
+      overlayTitle.textContent = st.sniffer_connected
+        ? 'Connected to w1700k-sniffd — awaiting WFB-ng 802.11 frames'
+        : 'Waiting for w1700k-sniffd (:57012) or Demo Mode';
+      overlaySub.textContent = 'Ensure SNIFFER_FRAMES=all (or data) on 5.8 GHz Band 1, or click Demo Mode';
+    }
+
+    const chans = Array.isArray(st.channels) ? st.channels : [];
+    const prevSel = String(st.channel_filter || 0);
+    while (selChannel.firstChild) selChannel.removeChild(selChannel.firstChild);
+    const optAuto = document.createElement('option');
+    optAuto.value = '0';
+    optAuto.textContent = 'Channel: Auto';
+    selChannel.appendChild(optAuto);
+    for (let i = 0; i < chans.length; i++) {
+      const ch = chans[i];
+      const o = document.createElement('option');
+      o.value = String(ch.channel_id);
+      o.textContent = fmtChanId(ch.channel_id) + ' (port ' + ch.radio_port + ')';
+      selChannel.appendChild(o);
+    }
+    selChannel.value = prevSel;
+
+    while (chanRows.firstChild) chanRows.removeChild(chanRows.firstChild);
+    if (chans.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 9;
+      td.textContent = 'No active WFB-ng sessions seen yet.';
+      td.style.color = '#8fa0bc';
+      tr.appendChild(td);
+      chanRows.appendChild(tr);
+    } else {
+      for (let i = 0; i < chans.length; i++) {
+        const ch = chans[i];
+        const tr = document.createElement('tr');
+        tr.className = 'clickable' + (ch.active ? ' selected' : '');
+        tr.addEventListener('click', function () {
+          postControl({ channel_id: ch.channel_id });
+        });
+        const vals = [
+          fmtChanId(ch.channel_id),
+          '0x' + Number(ch.link_id || 0).toString(16) + ' / ' + ch.radio_port,
+          ch.freq_mhz ? (ch.freq_mhz + ' MHz') : '—',
+          ch.rssi_dbm + ' dBm / ' + ch.snr_db + ' dB',
+          Number(ch.bitrate_kbps || 0).toFixed(1) + ' kbps',
+          ch.fec_k + '/' + ch.fec_n,
+          ch.encrypted ? 'ChaCha20-Poly1305' : 'Plaintext',
+          String(ch.rx_packets || 0),
+          String(ch.decrypt_errors || 0)
+        ];
+        for (let c = 0; c < vals.length; c++) {
+          const td = document.createElement('td');
+          if (c === 0) td.className = 'mono';
+          td.textContent = vals[c];
+          tr.appendChild(td);
+        }
+        chanRows.appendChild(tr);
+      }
+    }
+  }
+
+  selChannel.addEventListener('change', function () {
+    postControl({ channel_id: Number(selChannel.value) || 0 });
+  });
+  selCodec.addEventListener('change', function () {
+    resetDecoder();
+    postControl({ codec: selCodec.value });
+  });
+  btnPause.addEventListener('click', function () {
+    paused = !paused;
+    btnPause.textContent = paused ? 'Resume' : 'Pause';
+    btnPause.classList.toggle('active', paused);
+    if (!paused) needKeyframe = true;
+  });
+  btnSnap.addEventListener('click', function () {
+    canvas.toBlob(function (blob) {
+      if (!blob) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'w1700k-wfb-snapshot.png';
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+    }, 'image/png');
+  });
+  btnRec.addEventListener('click', function () {
+    if (!recording) {
+      recChunks = [];
+      recBytes = 0;
+      if (activeCodecId === 2 && cachedVps) { recChunks.push(cachedVps); recBytes += cachedVps.byteLength; }
+      if (cachedSps) { recChunks.push(cachedSps); recBytes += cachedSps.byteLength; }
+      if (cachedPps) { recChunks.push(cachedPps); recBytes += cachedPps.byteLength; }
+      recording = true;
+      btnRec.classList.add('rec');
+      btnRec.textContent = 'Stop Rec (0 KB)';
+    } else {
+      recording = false;
+      btnRec.classList.remove('rec');
+      btnRec.textContent = 'Record .' + recExt;
+      if (recChunks.length > 0) {
+        const blob = new Blob(recChunks, { type: 'application/octet-stream' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'w1700k-wfb-capture.' + recExt;
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+      }
+      recChunks = [];
+      recBytes = 0;
+    }
+  });
+  btnDemo.addEventListener('click', function () {
+    const nextDemo = !(lastStatus && lastStatus.demo);
+    postControl({ demo: nextDemo });
+  });
+  btnReset.addEventListener('click', function () {
+    postControl({ reset_stats: true });
+  });
+
+  function startEvents() {
+    if (typeof EventSource === 'function') {
+      const es = new EventSource('./events');
+      es.addEventListener('status', function (ev) {
+        try { renderStatus(JSON.parse(ev.data)); } catch (_) {}
+      });
+      es.onerror = function () {
+        setTimeout(function () {
+          fetch('./api/status').then(function (r) { return r.json(); }).then(renderStatus).catch(function () {});
+        }, 1000);
+      };
+    } else {
+      setInterval(function () {
+        fetch('./api/status').then(function (r) { return r.json(); }).then(renderStatus).catch(function () {});
+      }, 1000);
+    }
+  }
+
+  fetch('./api/status').then(function (r) { return r.json(); }).then(renderStatus).catch(function () {});
+  startEvents();
+  connectWs();
+})();
+</script>
+</body>
+</html>

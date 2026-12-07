@@ -98,6 +98,7 @@ The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores
 | **Wi-Fi Micro-Doppler Radar** | `http://10.77.0.1:57023/` | `w1700k-radar` | Passive 2.4 / 5 / 6 GHz dual-RX OFDM CSI micro-Doppler, Detail PC1 vitals & Range multi-AP spatial sensing SPA |
 | **1 GbE Narrowband DDC Exporter** | `http://10.77.0.1:57025/`, `TCP :57026–57029`, `rtl_tcp :1234` | `w1700k-ddc` | 4 independent digitally-tuned narrowband VFOs (`1.25–20 Msps` `CS16`/`CF32`/`CU8` TCP/UDP) + `rtl_tcp` server over plain 1 GbE |
 | **Analog 5.8 / 2.4 GHz FPV Video** | `http://10.77.0.1:57030/` | `w1700k-fpv` | Live 5.8 GHz (48 ch: Raceband/FatShark/Boscam/Lowband) & 2.4 GHz (16 ch) analog NTSC/PAL FM video decoder with dual-RX diversity, 64-ch H-sync auto-scanner & MJPEG SPA |
+| **OpenIPC / WFB-ng 5.8 GHz HD FPV** *(optional `fpv`/`full` profile)* | `http://10.77.0.1:57031/` | `w1700k-wfb` | Zero-contention companion to `sniffer` (`:57012`): GF(2^8) Cauchy RS FEC erasure recovery, optional RFC 7539 ChaCha20-Poly1305 AEAD, RTP/Annex-B H.264/H.265 depacketizer & browser `WebCodecs` GPU live player (`/ws/video`) |
 | **Wideband SDR Stream** | `UDP 10.77.0.10:7700` | `w1700k-sdr` | Launches 40–320 Msps IQ export for `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR |
 | **Full-Duplex TX SDR** *(opt-in `--with-tx`)* | `TCP/UDP :7701`, `TCP :7702` | `w1700k-tx` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; 3-band arbitrary-IQ TX, `autocal`, `vna`, `radar`, `relay`, `serve` |
 

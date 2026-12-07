@@ -1,0 +1,141 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# The W1700K OpenIPC / WFB-ng 5.8 GHz Digital HD FPV companion lifecycle script, on the unit.
+#
+#   w1700k-wfb run       what init runs (inittab): w1700k-wfbd in the foreground, or a wait
+#   w1700k-wfb start     ensure w1700k-sniffer is running and launch w1700k-wfbd
+#   w1700k-wfb stop      stop w1700k-wfbd (leaving w1700k-sniffer running)
+#   w1700k-wfb status    what it is doing, as JSON; exit status 0 when running
+#   w1700k-wfb args      print the command line `run` would use
+set -u
+CONF=${W1700K_WFB_CONF:-/etc/w1700k/wfb.conf}
+SNIFFER_CONF=${W1700K_SNIFFER_CONF:-/etc/w1700k/sniffer.conf}
+NETWORK=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
+RUN=${W1700K_WFB_RUN:-/run/w1700k-wfb}
+SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
+SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
+HOLD=$RUN/hold
+DAEMON=w1700k-wfbd
+
+say() { echo "w1700k-wfb: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+settings() {
+	[ -r "$SNIFFER_CONF" ] && . "$SNIFFER_CONF"
+	[ -r "$CONF" ] && . "$CONF"
+	[ -r "$NETWORK" ] && . "$NETWORK"
+	listen=${WFB_LISTEN:-0.0.0.0}
+	listen=${listen%/*}
+	port=${WFB_PORT:-57031}
+	sniffer_host=${WFB_SNIFFER_HOST:-}
+	if [ -z "$sniffer_host" ]; then
+		snif_listen=${SNIFFER_LISTEN:-}
+		snif_listen=${snif_listen%/*}
+		if [ -n "$snif_listen" ] && [ "$snif_listen" != "0.0.0.0" ]; then
+			sniffer_host=$snif_listen
+		else
+			sniffer_host=127.0.0.1
+		fi
+	fi
+	sniffer_port=${WFB_SNIFFER_PORT:-${SNIFFER_PORT:-57012}}
+	channel_id=${WFB_CHANNEL_ID:-}
+	key_file=${WFB_KEY_FILE:-}
+	demo_mode=${WFB_DEMO:-0}
+}
+
+arguments() {
+	settings
+	printf '%s\n' \
+		--listen "$listen" \
+		--port "$port" \
+		--sniffer-host "$sniffer_host" \
+		--sniffer-port "$sniffer_port" \
+		--status "$RUN/status.json"
+	if [ -n "$channel_id" ]; then
+		printf '%s\n' --channel-id "$channel_id"
+	fi
+	if [ -n "$key_file" ] && [ -r "$key_file" ]; then
+		printf '%s\n' --key-file "$key_file"
+	fi
+	if [ "$demo_mode" = 1 ]; then
+		printf '%s\n' --demo
+	fi
+	if [ -n "${WFB_EXTRA:-}" ]; then
+		set -f
+		# shellcheck disable=SC2086
+		printf '%s\n' $WFB_EXTRA
+		set +f
+	fi
+}
+
+running() { pidof "$DAEMON" > /dev/null 2>&1; }
+
+run() {
+	settings
+	mkdir -p "$RUN"
+	if [ -e "$HOLD" ] || { [ "${WFB_ENABLE:-0}" != 1 ] && [ ! -e "$RUN/wanted" ]; }; then
+		exec sleep 5
+	fi
+	set --
+	while IFS= read -r argument; do
+		set -- "$@" "$argument"
+	done <<LIST
+$(arguments)
+LIST
+	exec "$DAEMON" "$@"
+}
+
+stop() {
+	mkdir -p "$RUN"
+	: > "$HOLD"
+	rm -f "$RUN/wanted"
+	n=0
+	while pids=$(pidof "$DAEMON"); do
+		if [ "$n" -eq 0 ] || [ "$n" -eq 25 ]; then
+			kill -TERM $pids 2>/dev/null || true
+		elif [ "$n" -ge 50 ]; then
+			kill -KILL $pids 2>/dev/null || true
+		fi
+		[ "$n" -lt 80 ] || die "$DAEMON does not end"
+		sleep 0.1
+		n=$((n + 1))
+	done
+	rm -f "$RUN/status.json"
+	return 0
+}
+
+start() {
+	# Companion service: does not touch /dev/w1700k-sdr. Ensure w1700k-sniffer is active
+	# without restarting it if it is already running or wanted.
+	if [ -x "$SNIFFER" ] && ! pidof w1700k-sniffd > /dev/null 2>&1 && [ ! -e "$SNIFFER_RUN/wanted" ]; then
+		"$SNIFFER" start || die "could not start $SNIFFER"
+	fi
+	mkdir -p "$RUN"
+	: > "$RUN/wanted"
+	rm -f "$HOLD"
+}
+
+status() {
+	if running && [ -r "$RUN/status.json" ]; then
+		cat "$RUN/status.json"
+		grep -q '"state":"running"' "$RUN/status.json"
+	elif [ -e "$HOLD" ]; then
+		echo '{"state":"stopped"}'
+		return 1
+	else
+		echo '{"state":"not running"}'
+		return 1
+	fi
+}
+
+case ${1:-} in
+run) run ;;
+start) start ;;
+stop) stop ;;
+status) status ;;
+args) arguments ;;
+*)
+	echo "usage: w1700k-wfb run|start|stop|status|args" >&2
+	exit 2
+	;;
+esac

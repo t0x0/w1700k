@@ -186,6 +186,14 @@ def fpv():
     return ROOT / 'services/fpv/build/unit/w1700k-fpvd'
 
 
+def wfb():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/wfb/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the WFB-ng digital HD FPV daemon did not build')
+    return ROOT / 'services/wfb/build/unit/w1700k-wfbd'
+
+
 def tx():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -194,7 +202,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'fpv': fpv, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'fpv': fpv, 'wfb': wfb, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 TARGET_TO_STEP = {'esb-video': 'esb_video', 'ddcd': 'ddc', 'fpvd': 'fpv'}

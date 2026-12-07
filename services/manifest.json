@@ -535,6 +535,38 @@
       "est_squashfs_bytes": 75000
     },
     {
+      "id": "wfb",
+      "name": "OpenIPC / WFB-ng 5.8 GHz HD FPV",
+      "description": "Zero-contention companion to w1700k-sniffd (:57012) decoding OpenIPC / WFB-ng 802.11n video with GF(2^8) Reed-Solomon FEC, optional ChaCha20-Poly1305 AEAD, and browser WebCodecs H.264/H.265 GPU live player on :57031 (T2-08).",
+      "category": "video",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": "T2-08",
+      "ports": [57031],
+      "binaries": [
+        "usr/sbin/w1700k-wfbd"
+      ],
+      "built_artifacts": [
+        "services/wfb/build/unit/w1700k-wfbd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-wfb",
+        "etc/w1700k/wfb.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-wfb run"
+      ],
+      "build_target": "wfb",
+      "build_script": "services/wfb/build.py",
+      "depends_on": ["base", "sniffer"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 88000
+    },
+    {
       "id": "ddcd",
       "name": "1 GbE Narrowband DDC Exporter",
       "description": "Multi-VFO wideband-to-narrowband digital downconverter exporting 1.25-20 Msps CS16/CF32/CU8 and rtl_tcp streams over 1 GbE (T1-07).",
@@ -711,6 +743,24 @@
       ]
     },
     {
+      "id": "fpv",
+      "name": "FPV Analog & Digital HD Suite",
+      "description": "Analog 5.8/2.4 GHz FPV receiver (fpvd), OpenIPC / WFB-ng 5.8 GHz HD FPV player (wfb + sniffer), ExpressLRS, DroneID, Spectrum Analyzer, and GNSS viewer.",
+      "packages": [
+        "base",
+        "hub",
+        "netd",
+        "sdr",
+        "sniffer",
+        "fpvd",
+        "wfb",
+        "elrs",
+        "droneid",
+        "spectrum",
+        "gps"
+      ]
+    },
+    {
       "id": "full",
       "name": "Full Suite (RX + Opt-In TX)",
       "description": "Every implemented receive-only service plus the opt-in 3-band TX SDR daemon (requires --with-tx to build/pack).",
@@ -731,6 +781,7 @@
         "radar",
         "ddcd",
         "fpvd",
+        "wfb",
         "tx"
       ]
     }

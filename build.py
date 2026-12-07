@@ -90,8 +90,9 @@ TARGETS = {
     'mesh': ((), [['services/mesh/build.py', 'host']]),
     'ddc': ((), [['services/ddc/build.py', 'host']]),
     'fpv': ((), [['services/fpv/build.py', 'host']]),
+    'wfb': ((), [['services/wfb/build.py', 'host']]),
     'tx': ((), [['services/tx/build.py', 'host']]),
-    'all': (('images', 'dumper', 'restorer', 'firmware', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'hub', 'netd', 'mesh'), []),
+    'all': (('images', 'dumper', 'restorer', 'firmware', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'hub', 'netd', 'mesh'), []),
     'check': ((), [['tools/check_hw_names.py'], ['tools/test_report.py']]),
     'sweep': ((), [['tools/unit_sweep.py']]),
     'bench': ((), [['tools/host_bench.py']]),
@@ -101,16 +102,16 @@ TARGETS = {
 TX_AWARE_TARGETS = {'firmware', 'sdr', 'rootfs'}
 # Targets that build only on Linux: elsewhere they are a container's work.
 LINUX_ONLY = {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host',
-              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'hub', 'netd', 'mesh', 'tx'}
+              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'hub', 'netd', 'mesh', 'tx'}
 CLEAN = ('platform/build/buildroot', 'platform/build/linux', 'platform/build/loader', 'platform/build/dumper',
          'platform/build/restorer', 'platform/build/mkimage', 'platform/build/bootstrap', 'platform/build/images',
          'platform/build/rootfs-overlay', 'platform/build/logs', 'firmware/build', 'kernel/w1700k_sdr/build',
          'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
-         'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/ddc/build', 'services/fpv/build', 'services/hub/build', 'services/netd/build', 'services/mesh/build', 'services/tx/build',
+         'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/ddc/build', 'services/fpv/build', 'services/wfb/build', 'services/hub/build', 'services/netd/build', 'services/mesh/build', 'services/tx/build',
          'tools/dsp/build', 'tests/build')
 DISTCLEAN = ('platform/build', 'firmware/build', 'kernel/w1700k_sdr/build',
              'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
-             'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/ddc/build', 'services/fpv/build', 'services/hub/build', 'services/netd/build', 'services/mesh/build', 'services/tx/build',
+             'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/ddc/build', 'services/fpv/build', 'services/wfb/build', 'services/hub/build', 'services/netd/build', 'services/mesh/build', 'services/tx/build',
              'tools/dsp/build', 'tests/build')
 
 # ---- the container ---------------------------------------------------------------------------
@@ -135,6 +136,7 @@ ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/
              ('services/radar/build/host', ('w1700k-radard',)), ('services/radar/build/unit', ('w1700k-radard',)),
              ('services/ddc/build/host', ('w1700k-ddcd',)), ('services/ddc/build/unit', ('w1700k-ddcd',)),
              ('services/fpv/build/host', ('w1700k-fpvd',)), ('services/fpv/build/unit', ('w1700k-fpvd',)),
+             ('services/wfb/build/host', ('w1700k-wfbd',)), ('services/wfb/build/unit', ('w1700k-wfbd',)),
              ('services/hub/build/host', ('w1700k-hubd', 'w1700k-sdrd')), ('services/hub/build/unit', ('w1700k-hubd', 'w1700k-sdrd')),
              ('services/netd/build/host', ('w1700k-netd',)), ('services/netd/build/unit', ('w1700k-netd',)),
              ('services/mesh/build/host', ('w1700k-meshd',)), ('services/mesh/build/unit', ('w1700k-meshd',)),
@@ -146,7 +148,7 @@ class Failed(RuntimeError):
     pass
 
 
-SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'hub', 'netd', 'mesh', 'tx')
+SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'hub', 'netd', 'mesh', 'tx')
 
 
 def _load_pkg_manager():

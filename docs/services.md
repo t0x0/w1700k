@@ -19,6 +19,7 @@ All on-unit user-space services live under [`services/`](../services/) and share
 | **Wi-Fi Micro-Doppler Radar** | [`services/radar/`](../services/radar/) | `w1700k-radard` | `w1700k-radar` / `radar.conf` | `http://10.77.0.1:57023/` | On-demand |
 | **1 GbE Narrowband DDC Exporter** | [`services/ddc/`](../services/ddc/) | `w1700k-ddcd` | `w1700k-ddc` / `ddc.conf` | `http://10.77.0.1:57025/`, VFO `:57026–57029`, `rtl_tcp :1234` | On-demand (`DDC_ENABLE=0`) |
 | **Analog 5.8 / 2.4 GHz FPV Video** | [`services/fpv/`](../services/fpv/) | `w1700k-fpvd` | `w1700k-fpv` / `fpv.conf` | `http://10.77.0.1:57030/` | On-demand (`FPV_ENABLE=0`) |
+| **OpenIPC / WFB-ng 5.8 GHz HD FPV** | [`services/wfb/`](../services/wfb/) | `w1700k-wfbd` | `w1700k-wfb` / `wfb.conf` | `http://10.77.0.1:57031/` (`ws://.../ws/video`) | Optional (`fpv`/`full` profile, companion to `sniffer`) |
 | **Full-Duplex TX SDR** *(`--with-tx`)* | [`services/tx/`](../services/tx/) | `w1700k-txd` | `w1700k-tx` / `tx.conf` | `TCP/UDP :7701` (IQ), `TCP :7702` (JSON) | Disabled (`TX_ENABLE=0`, loopback ePA OFF) |
 
 ---
@@ -46,6 +47,7 @@ Because the MT7996 has one capture ring, only one radio-owning service (`sniffer
 - **`w1700k-sigwatchd`** attaches as a companion to `w1700k-sniffd` over `TCP :57012` (auto-starting `sniffer` if needed), optionally reads passive BLE advertisements from the EFR32MG21 on `/dev/ttyS1`, and optionally polls Band-0 WF4 DFS/RDD radar pulses from the WM's lock-free patch-SRAM ring (`0x0090b580`) via `W1700K_SDR_CTL` without claiming the capture DMA ring.
 - **`w1700k-gpsd`** (`w1700k-gpsview`) never opens `/dev/w1700k-sdr`; it opens only `/dev/ttyS2` and re-serves a clean NMEA mirror on `127.0.0.1:57021`, so it runs simultaneously alongside any radio service without conflict.
 - **`w1700k-esb-videod`** does not open `/dev/w1700k-sdr`; it attaches as a companion to `w1700k-esbd` over `unix:///tmp/esb.sock`. Starting `esb-video` leaves `esb` running (and auto-starts `esb` if needed).
+- **`w1700k-wfbd`** (`w1700k-wfb`) never opens `/dev/w1700k-sdr`; it attaches as a zero-contention companion to `w1700k-sniffd` over `127.0.0.1:57012` (auto-starting `sniffer` if needed), and is packaged as an optional service (`default_selected: false`, included in `fpv` and `full` profiles) so the `default` SquashFS stays below the `5,500,000 B` W25N04LV rollback threshold.
 - All default configs live in [`platform/rootfs/overlay/etc/w1700k/`](../platform/rootfs/overlay/etc/w1700k/) and control scripts in [`platform/rootfs/overlay/usr/sbin/`](../platform/rootfs/overlay/usr/sbin/). Per-unit overrides placed in `~/.local/share/w1700k/units/<SERIAL>/` replace them on install or OTA flash.
 - All four wideband sniffers share the same forced-gain ladder (`auto`: LNA/LPF `{4,9} -> {3,9} -> {2,9} -> {1,9} -> {0,9} -> {0,5} -> {0,0}` with measured steps `0, 5.6, 11.4, 17.5, 24.3, 32.3 dB`), optional hardware `agc`, or fixed `LNA,LPF`.
 
@@ -97,6 +99,14 @@ On-demand radio-owning service (`FPV_ENABLE=0` at boot; configured via `/etc/w17
 
 - **FM + CVBS Pipeline:** 7-tap `/2` half-band decimation (`40 → 20 Msps`), quadrature FM discriminator (`atan2f`), baseband LPF (`10 Msps` CVBS) with rolling AFC, sync-pulse autocorrelation scanner distinguishing `15.734 kHz` NTSC vs `15.625 kHz` PAL vs noise/CW, flywheel H/V-sync PLL, luma + optional colorburst chroma demod (`Color` / `Mono` sharp-OSD mode), and zero-dependency pure-C11 Baseline JPEG encoder (`320×240`).
 - **Live Viewer SPA & API (`http://10.77.0.1:57030/` or Hub `/svc/fpv/`):** Zero-CDN SPA using relative `./api/...` paths (`GET /api/status`, `GET /api/scan`, `POST /api/control`, `GET /api/frame.jpg`, `GET /api/mjpg`). Supports hardware-free `--demo` (real synthetic NTSC/PAL FM modulator fed through the full demod pipeline) and `--input-file <path>` `ci16` replay modes.
+
+### OpenIPC / WFB-ng 5.8 GHz Digital HD FPV Live Player (`services/wfb/`, `w1700k-wfbd`, `T2-08`)
+
+Optional companion service (`WFB_ENABLE=0`, packaged in `fpv` and `full` profiles to preserve the `default` `<= 5,500,000 B` rollback-safe SquashFS budget; configured via `/etc/w1700k/wfb.conf` and `/usr/sbin/w1700k-wfb`) that connects to `w1700k-sniffd` (`127.0.0.1:57012` PCAPng stream) with **zero `/dev/w1700k-sdr` contention**:
+
+- **WFB-ng + GF(2^8) RS FEC + AEAD Pipeline (`wfb_pcap.c`, `wfb_proto.c`, `wfb_fec.c`, `wfb_crypto.c`):** Parses PCAPng/PCAP + Radiotap/PPI/802.11 raw-injection WFB-ng frames (`57:42:<channel_id>` MAC encoding, `WFB_PACKET_KEY` `0x02` and `WFB_PACKET_DATA` `0x01`), supports both plaintext/unencrypted WFB-ng video streams and opt-in RFC 7539 ChaCha20-Poly1305 AEAD decryption via `WFB_KEY_FILE` / `--key-file` (zero key material ever logged or exposed in `/api/status` or HTML), and recovers lost shards in real time with a zero-malloc GF(2^8) (`0x11d`) Cauchy Reed-Solomon erasure decoder (`k <= 32, n <= 64`).
+- **RTP & Annex-B H.264 / H.265 Depacketizer (`wfb_video.c`):** Extracts H.264 (`FU-A`, `STAP-A`, single NAL with SPS resolution/`avc1.PPCCLL` parsing) and H.265/HEVC (`FU`, `AP`, `VPS`/`SPS`/`PPS`/IDR) Annex-B NAL units, caching latest parameter sets for instant late-join browser decode.
+- **Single-Thread `poll()` HTTP/WebSocket/SSE Server (`http://10.77.0.1:57031/` or Hub `/svc/wfb/`):** Serves a zero-CDN DOM-only browser **`WebCodecs` `VideoDecoder`** SPA (`0%` video decode CPU on the unit, with graceful fallback banner if WebCodecs is unavailable), binary RFC 6455 WebSocket `GET /ws/video` (with bidirectional WebSocket upgrade tunneling through Hub `/svc/wfb/ws/video` and slow-client non-blocking drop), `GET /api/status`, SSE `GET /events`, `POST /api/control`, snapshot PNG, and `.h264`/`.h265` recording download. Supports `--replay <file.pcapng> [--loop]` and hardware-free `--demo` synthetic H.264 RS-FEC mode.
 
 ---
 

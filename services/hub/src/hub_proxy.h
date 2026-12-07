@@ -53,6 +53,9 @@ int hub_proxy_node_id_valid(const char *id);
 /* Validate /api/mesh/<subpath> against strict endpoint allowlist. */
 int hub_proxy_mesh_subpath_valid(const char *sub);
 
+/* Return 1 if original request headers request a WebSocket upgrade. */
+int hub_proxy_is_ws_upgrade(const char *orig_hdrs, size_t orig_hdr_len);
+
 /* Build sanitized upstream HTTP/1.1 request buffer (caller frees). */
 uint8_t *hub_proxy_build_request(const char *method,
 				 const struct hub_proxy_target *tgt,

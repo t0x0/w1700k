@@ -62,7 +62,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 13
+#define NUM_SERVICES 14
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -76,8 +76,9 @@ enum svc_idx {
 	SVC_DRONEID = 8,
 	SVC_DDC = 9,
 	SVC_FPV = 10,
-	SVC_SDR = 11,
-	SVC_TX = 12
+	SVC_WFB = 11,
+	SVC_SDR = 12,
+	SVC_TX = 13
 };
 
 struct service_cfg {
@@ -143,6 +144,9 @@ struct http_client {
 	uint8_t *dn_buf;
 	size_t dn_len, dn_sent;
 	int up_eof;
+	int up_is_ws;
+	uint8_t ws_up_buf[1024];
+	size_t ws_up_len, ws_up_sent;
 	uint64_t last_io_ms;
 };
 
@@ -1256,8 +1260,8 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
-		/* Optional --with-tx service is omitted from RX-only images where w1700k-tx is absent. */
-		if (i == SVC_TX && (!sc->script || access(sc->script, X_OK) != 0))
+		/* Optional --with-tx and optional wfb services are omitted when their wrapper is absent. */
+		if ((i == SVC_TX || i == SVC_WFB) && (!sc->script || access(sc->script, X_OK) != 0))
 			continue;
 		char status_path[PATH_MAX];
 		int running = (i == SVC_SDR) ? (sdrd_proc || stream_proc) : prun[i];
@@ -1274,13 +1278,13 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		if (running) {
 			if (!has_status || !json_get_str(svc_json, "state", state, sizeof(state)))
 				snprintf(state, sizeof(state), i == SVC_SDR ? "streaming" : "running");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW)
+			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB)
 				active_id = sc->id;
 		} else if (held) {
 			snprintf(state, sizeof(state), "stopped");
 		} else if (wanted) {
 			snprintf(state, sizeof(state), "starting");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW)
+			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB)
 				active_id = sc->id;
 		} else {
 			snprintf(state, sizeof(state), "not running");
@@ -1893,7 +1897,7 @@ static int svc_is_radio_owner(int idx)
 {
 	if (idx < 0 || idx >= NUM_SERVICES)
 		return 0;
-	return idx != SVC_SIGWATCH && idx != SVC_GPSVIEW && idx != SVC_ESB_VIDEO;
+	return idx != SVC_SIGWATCH && idx != SVC_GPSVIEW && idx != SVC_ESB_VIDEO && idx != SVC_WFB;
 }
 
 static void hub_patrol_manual_override(struct hub_server *h, const char *svc, const char *action)
@@ -2028,13 +2032,19 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
 	}
 	if (idx == SVC_TX && (!h->cfg.svcs[SVC_TX].script || access(h->cfg.svcs[SVC_TX].script, X_OK) != 0)) {
 		const char *err = "{\"ok\":false,\"error\":\"tx service is not installed (build with --with-tx)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (idx == SVC_WFB && (!h->cfg.svcs[SVC_WFB].script || access(h->cfg.svcs[SVC_WFB].script, X_OK) != 0)) {
+		const char *err = "{\"ok\":false,\"error\":\"wfb service is not installed (select profile fpv/full or package wfb)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2193,6 +2203,9 @@ static int start_proxy(struct hub_server *h, struct http_client *c,
 	c->dn_len = 0;
 	c->dn_sent = 0;
 	c->up_eof = 0;
+	c->up_is_ws = (strcmp(method, "GET") == 0) && hub_proxy_is_ws_upgrade(c->req, orig_hdr_len);
+	c->ws_up_len = 0;
+	c->ws_up_sent = 0;
 	c->mode = (r == 0) ? CLI_PROXY_STREAM : CLI_PROXY_CONNECT;
 	c->mode_start_ms = now_ms();
 	c->last_io_ms = c->mode_start_ms;
@@ -3190,24 +3203,26 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			close_client(h, cidx);
 			return 0;
 		}
-		/* Drain and discard any unexpected/pipelined client bytes without busy-spinning,
-		 * closing immediately if the downstream client closed the socket (e.g. SSE tab closed). */
-		for (int d_iter = 0; d_iter < 8; d_iter++) {
-			char drain[256];
-			ssize_t dn = recv(c->fd, drain, sizeof(drain), 0);
+		if (!c->up_is_ws) {
+			/* Drain and discard any unexpected/pipelined client bytes without busy-spinning,
+			 * closing immediately if the downstream client closed the socket (e.g. SSE tab closed). */
+			for (int d_iter = 0; d_iter < 8; d_iter++) {
+				char drain[256];
+				ssize_t dn = recv(c->fd, drain, sizeof(drain), 0);
 
-			if (dn > 0)
-				continue;
-			if (dn == 0) {
+				if (dn > 0)
+					continue;
+				if (dn == 0) {
+					close_client(h, cidx);
+					return 0;
+				}
+				if (errno == EAGAIN || errno == EWOULDBLOCK)
+					break;
+				if (errno == EINTR)
+					continue;
 				close_client(h, cidx);
 				return 0;
 			}
-			if (errno == EAGAIN || errno == EWOULDBLOCK)
-				break;
-			if (errno == EINTR)
-				continue;
-			close_client(h, cidx);
-			return 0;
 		}
 
 		/* 1. Push pending request bytes to upstream */
@@ -3230,7 +3245,45 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			}
 		}
 
-		/* 2. Pump upstream -> downstream chunks (streaming SSE + regular HTTP) */
+		/* 1b. Bidirectional WebSocket client -> upstream forwarding once upgrade request is sent */
+		if (c->up_is_ws && c->up_tx_sent >= c->up_tx_len) {
+			for (int w_iter = 0; w_iter < 4; w_iter++) {
+				if (c->ws_up_sent == c->ws_up_len) {
+					c->ws_up_sent = 0;
+					c->ws_up_len = 0;
+					ssize_t n = recv(c->fd, c->ws_up_buf, sizeof(c->ws_up_buf), 0);
+
+					if (n > 0) {
+						c->ws_up_len = (size_t)n;
+						c->last_io_ms = now;
+					} else if (n == 0) {
+						close_client(h, cidx);
+						return 0;
+					} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+						close_client(h, cidx);
+						return 0;
+					}
+				}
+				if (c->ws_up_sent < c->ws_up_len) {
+					ssize_t n = send(c->up_fd, c->ws_up_buf + c->ws_up_sent,
+							 c->ws_up_len - c->ws_up_sent, MSG_NOSIGNAL);
+
+					if (n > 0) {
+						c->ws_up_sent += (size_t)n;
+						c->last_io_ms = now;
+					} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+						break;
+					} else {
+						close_client(h, cidx);
+						return 0;
+					}
+				} else {
+					break;
+				}
+			}
+		}
+
+		/* 2. Pump upstream -> downstream chunks (streaming SSE, WebSocket + regular HTTP) */
 		for (int iter = 0; iter < 8; iter++) {
 			if (c->dn_sent == c->dn_len && !c->up_eof) {
 				c->dn_sent = 0;
@@ -3268,12 +3321,12 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			close_client(h, cidx);
 			return 0;
 		}
-		short cev = POLLIN;
+		short cev = (!c->up_is_ws || c->ws_up_sent == c->ws_up_len) ? POLLIN : 0;
 		short uev = 0;
 
 		if (c->dn_sent < c->dn_len)
 			cev |= POLLOUT;
-		if (c->up_tx_sent < c->up_tx_len)
+		if (c->up_tx_sent < c->up_tx_len || (c->up_is_ws && c->ws_up_sent < c->ws_up_len))
 			uev |= POLLOUT;
 		if (c->dn_sent == c->dn_len && !c->up_eof)
 			uev |= POLLIN;
@@ -3426,6 +3479,7 @@ static int usage(void)
 		"       [--radar-script PATH] [--radar-run DIR] [--radar-port N]\n"
 		"       [--ddc-script PATH] [--ddc-run DIR] [--ddc-port N] [--ddc-rtltcp-port N]\n"
 		"       [--fpv-script PATH] [--fpv-run DIR] [--fpv-port N]\n"
+		"       [--wfb-script PATH] [--wfb-run DIR] [--wfb-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
@@ -3571,6 +3625,13 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_FPV].run_dir = v;
 		} else if (!strcmp(a, "--fpv-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_FPV].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--wfb-script")) {
+			c->svcs[SVC_WFB].script = v;
+		} else if (!strcmp(a, "--wfb-run")) {
+			c->svcs[SVC_WFB].run_dir = v;
+		} else if (!strcmp(a, "--wfb-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_WFB].spa_port))
 				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
@@ -3769,6 +3830,16 @@ int main(int argc, char **argv)
 				.script = "/usr/sbin/w1700k-fpv",
 				.run_dir = "/run/w1700k-fpv",
 				.spa_port = 57030,
+				.pcap_port = 0,
+			},
+			[SVC_WFB] = {
+				.id = "wfb",
+				.name = "OpenIPC / WFB-ng 5.8 GHz HD FPV",
+				.daemon = "w1700k-wfbd",
+				.description = "Zero-contention companion to w1700k-sniffd (:57012) with GF(2^8) RS FEC recovery, optional ChaCha20-Poly1305 AEAD & browser WebCodecs H.264/H.265 GPU live player",
+				.script = "/usr/sbin/w1700k-wfb",
+				.run_dir = "/run/w1700k-wfb",
+				.spa_port = 57031,
 				.pcap_port = 0,
 			},
 			[SVC_SDR] = {
