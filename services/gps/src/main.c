@@ -1463,6 +1463,7 @@ static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
 		app->st.rtk_sol_count = 0;
 		app->rtk_scope_last_epochs = 0;
 		app->rtk_scope_last_solved_ms = 0;
+		app->rtk_mode_pinned = 0;
 		app->rtk_enabled = want_active;
 		snprintf(app->rtk_target_node, sizeof(app->rtk_target_node), "%s", want_node);
 		snprintf(app->rtk_target_ip, sizeof(app->rtk_target_ip), "%s", want_ip);
@@ -2737,10 +2738,13 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 			set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
 			return;
 		}
-		/* Manual mode switch clears auto-switched flag; pin waas/standard against auto-override;
-		 * switching to rtk_base stops rover solver. */
+		/* Manual mode switch clears auto-switched flag; only pin waas/standard
+		 * against auto-override when the operator explicitly switches away while
+		 * rover RTK solving is already active (not when stepping down from
+		 * rtk_base -> waas during a mesh role swap). */
 		app->rtk_auto_switched_mode = 0;
-		app->rtk_mode_pinned = (next_mode == GPS_MODE_WAAS || next_mode == GPS_MODE_STANDARD) ? 1 : 0;
+		app->rtk_mode_pinned = (app->rtk_enabled &&
+					(next_mode == GPS_MODE_WAAS || next_mode == GPS_MODE_STANDARD)) ? 1 : 0;
 		pair_queue_apply_mode(app, next_mode, rate_ms);
 		if (next_mode == GPS_MODE_RTK_BASE)
 			rtk_sync_and_tick(app, now);

@@ -782,6 +782,14 @@ class RtkSolverTests(unittest.TestCase):
         self.assertEqual(st['control']['mode'], 'waas')
         self.assertEqual(st['rtk_solver']['status'], 'IDLE')
 
+        # Role-swap regression: stepping down from rtk_base -> waas before a peer becomes base
+        # must NOT pin waas and block future auto-switch to rtk_msm7!
+        code, _ = http_req(http_port, 'POST', '/api/control', '{"mode":"rtk_base"}')
+        self.assertEqual(code, 200)
+        code, _ = http_req(http_port, 'POST', '/api/control', '{"mode":"waas"}')
+        self.assertEqual(code, 200)
+        fpty.drain_pair_and_ack()
+
         # Now advertise peer base01 in mesh state!
         mesh_state.write_text(json.dumps({
             'self': {'node_id': 'rover01', 'ip': '10.77.0.2', 'rtk_base_active': False},
