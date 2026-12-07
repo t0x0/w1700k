@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-gpsd'
-SOURCES = ('parser.c', 'main.c')
+SOURCES = ('parser.c', 'rtk_solver.c', 'main.c')
 CFLAGS = ('-std=gnu11', '-O3', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'

@@ -649,7 +649,44 @@ int mesh_geoloc_set_rtk(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
 		snprintf(g->rtk_base_node_id, sizeof(g->rtk_base_node_id), "%s", base_node_id);
 	}
 	g->rtk_enabled = enabled ? 1 : 0;
+	g->rtk_explicit = 1;
 	return 0;
+}
+
+int mesh_geoloc_find_auto_rtk_base(const struct mesh_cluster *c,
+				   char *base_id_out, size_t cap, uint32_t *ip_out)
+{
+	if (base_id_out && cap > 0)
+		base_id_out[0] = '\0';
+	if (ip_out)
+		*ip_out = 0;
+	if (!c)
+		return 0;
+
+	const char *best_id = NULL;
+	uint32_t best_ip = 0;
+
+	if (c->rtk_base_active && c->node_id[0]) {
+		best_id = c->node_id;
+		best_ip = c->own_ip;
+	}
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		const struct mesh_peer *p = &c->peers[i];
+
+		if (!p->in_use || !p->paired || !p->online || !p->rtk_base_active)
+			continue;
+		if (!best_id || strcmp(p->node_id, best_id) < 0) {
+			best_id = p->node_id;
+			best_ip = p->ip;
+		}
+	}
+	if (!best_id)
+		return 0;
+	if (base_id_out && cap > 0)
+		snprintf(base_id_out, cap, "%s", best_id);
+	if (ip_out)
+		*ip_out = best_ip;
+	return 1;
 }
 
 /* ---- JSON Serializers ------------------------------------------------------------------------ */
@@ -756,7 +793,14 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 	if (!g || !c || !buf || cap < 128)
 		return -1;
 
-	/* Resolve effective base node: explicit base_node_id, else first GPS online node, else leader */
+	/* Resolve auto-advertised RTK base (any online paired node or self with rtk_base_active) */
+	char auto_base_id[MESH_NODE_ID_MAX] = "";
+	int have_auto = mesh_geoloc_find_auto_rtk_base(c, auto_base_id, sizeof(auto_base_id), NULL);
+	int auto_detected = (!g->rtk_explicit && have_auto);
+	int eff_enabled = g->rtk_explicit ? g->rtk_enabled : (have_auto ? 1 : g->rtk_enabled);
+
+	/* Resolve effective base node: explicit base_node_id, else auto-advertised RTK base,
+	 * else first GPS online node, else leader */
 	char base_id[MESH_NODE_ID_MAX] = "";
 	uint32_t base_ip = 0;
 	int base_has_gps = 0;
@@ -764,6 +808,8 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 
 	if (g->rtk_base_node_id[0]) {
 		snprintf(base_id, sizeof(base_id), "%s", g->rtk_base_node_id);
+	} else if (have_auto) {
+		snprintf(base_id, sizeof(base_id), "%s", auto_base_id);
 	} else if (c->has_gps) {
 		snprintf(base_id, sizeof(base_id), "%s", c->node_id);
 	} else {
@@ -810,8 +856,11 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 	struct gsb s;
 
 	gsb_init(&s, buf, cap);
-	gsb_printf(&s, "{\"ok\":true,\"enabled\":%s,\"base_node_id\":",
-		   g->rtk_enabled ? "true" : "false");
+	gsb_printf(&s, "{\"ok\":true,\"enabled\":%s,\"auto_detected\":%s,\"auto_base_node_id\":",
+		   eff_enabled ? "true" : "false",
+		   auto_detected ? "true" : "false");
+	gsb_json_str(&s, auto_base_id);
+	gsb_puts(&s, ",\"base_node_id\":");
 	gsb_json_str(&s, base_id);
 	gsb_puts(&s, ",\"base_ip\":");
 	gsb_json_str(&s, ip_s);
@@ -835,8 +884,9 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 		gsb_json_str(&s, c->node_id);
 		gsb_puts(&s, ",\"ip\":");
 		gsb_json_str(&s, sip);
-		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"has_gps\":%s",
+		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"rtk_base_active\":%s,\"has_gps\":%s",
 			   is_base ? "rtk_base" : "rtk_msm7",
+			   c->rtk_base_active ? "true" : "false",
 			   c->has_gps ? "true" : "false");
 		if (!is_base && base_has_gps && c->has_gps &&
 		    geo_coord_valid(base_lat, base_lon) && geo_coord_valid(c->lat, c->lon)) {
@@ -867,8 +917,9 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 		gsb_json_str(&s, p->node_id);
 		gsb_puts(&s, ",\"ip\":");
 		gsb_json_str(&s, pip);
-		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"has_gps\":%s",
+		gsb_printf(&s, ",\"rtk_role\":\"%s\",\"rtk_base_active\":%s,\"has_gps\":%s",
 			   is_base ? "rtk_base" : "rtk_msm7",
+			   p->rtk_base_active ? "true" : "false",
 			   p->has_gps ? "true" : "false");
 		if (!is_base && base_has_gps && p->has_gps &&
 		    geo_coord_valid(base_lat, base_lon) && geo_coord_valid(p->lat, p->lon)) {

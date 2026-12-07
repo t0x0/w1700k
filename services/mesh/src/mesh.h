@@ -58,6 +58,7 @@ enum mesh_msg_type {
 #define MESH_FLAG_AUTH       (1u << 0)
 #define MESH_FLAG_IS_LEADER  (1u << 1)
 #define MESH_FLAG_OPEN_TRUST (1u << 2)
+#define MESH_FLAG_RTK_BASE   (1u << 3)
 
 /* Capability bitmask */
 #define MESH_CAP_RX       (1u << 0)
@@ -125,6 +126,7 @@ struct mesh_peer {
 	int has_gps;
 	double lat;
 	double lon;
+	int rtk_base_active;	/* 1 if peer advertises active RTCM3 base output (:57020) */
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
 	char desired_role[MESH_ROLE_MAX];	/* set by leader when partitioning */
@@ -156,6 +158,7 @@ struct mesh_cluster {
 	int has_gps;
 	double lat;
 	double lon;
+	int rtk_base_active;	/* 1 if local w1700k-gpsd outputs RTCM3 base stream (:57020) */
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
 

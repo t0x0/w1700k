@@ -60,6 +60,7 @@ struct mesh_geoloc_mgr {
 
 	/* RTK Base -> Rover coordination */
 	int rtk_enabled;
+	int rtk_explicit;	/* 1 if operator explicitly set POST /api/rtk override */
 	char rtk_base_node_id[MESH_NODE_ID_MAX];
 	uint16_t rtk_port;
 };
@@ -95,6 +96,11 @@ int mesh_geoloc_best_fix(const struct mesh_geoloc_mgr *g, const char *category,
 /* Configure RTK Base node. Returns 0 on success, -1 if node_id invalid/not in cluster. */
 int mesh_geoloc_set_rtk(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
 			const char *base_node_id, int enabled);
+
+/* Detect any active RTK base node in the cluster (self or online paired peer with rtk_base_active).
+ * Picks deterministically by lowest node_id. Returns 1 if found, 0 otherwise. */
+int mesh_geoloc_find_auto_rtk_base(const struct mesh_cluster *c,
+				   char *base_id_out, size_t cap, uint32_t *ip_out);
 
 /* JSON serializers */
 int mesh_geoloc_format_json(const struct mesh_geoloc_mgr *g, const struct mesh_federate *fed,

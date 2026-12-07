@@ -274,6 +274,8 @@ void mesh_cluster_build_beacon(struct mesh_cluster *c, uint64_t now_ms,
 		out->flags |= MESH_FLAG_IS_LEADER;
 	if (c->trust_mode == MESH_TRUST_OPEN)
 		out->flags |= MESH_FLAG_OPEN_TRUST;
+	if (c->rtk_base_active)
+		out->flags |= MESH_FLAG_RTK_BASE;
 
 	snprintf(out->node_id, sizeof(out->node_id), "%.8s", c->node_id);
 	memcpy(out->mac, c->mac, 6);
@@ -545,8 +547,15 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 	p->is_leader = (pkt.flags & MESH_FLAG_IS_LEADER) ? 1 : 0;
 	if (pkt.active_svc[0])
 		snprintf(p->active_svc, sizeof(p->active_svc), "%s", pkt.active_svc);
-	if (pkt.msg_type == MESH_MSG_BEACON)
+	if (pkt.msg_type == MESH_MSG_BEACON) {
+		int rtk_b = (pkt.flags & MESH_FLAG_RTK_BASE) ? 1 : 0;
+
+		if (p->rtk_base_active != rtk_b) {
+			p->rtk_base_active = rtk_b;
+			c->state_json_dirty = 1;
+		}
 		snprintf(p->assigned_role, sizeof(p->assigned_role), "%s", pkt.assigned_role);
+	}
 
 	if (pkt.msg_type == MESH_MSG_STEPDOWN) {
 		p->leader_prio = 0;
@@ -1074,7 +1083,8 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 		sb_printf(&sb, ",\"temp_c\":%d", (int)c->temp_c);
 	if (c->has_gps && isfinite(c->lat) && isfinite(c->lon))
 		sb_printf(&sb, ",\"lat\":%.6f,\"lon\":%.6f", c->lat, c->lon);
-	sb_puts(&sb, ",\"caps\":");
+	sb_printf(&sb, ",\"rtk_base_active\":%s,\"caps\":",
+		  c->rtk_base_active ? "true" : "false");
 	sb_put_caps(&sb, c->caps_mask);
 	sb_puts(&sb, "},\"peers\":[");
 
@@ -1125,7 +1135,8 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 			sb_printf(&sb, ",\"temp_c\":%d", (int)p->temp_c);
 		if (p->has_gps && isfinite(p->lat) && isfinite(p->lon))
 			sb_printf(&sb, ",\"lat\":%.6f,\"lon\":%.6f", p->lat, p->lon);
-		sb_puts(&sb, ",\"caps\":");
+		sb_printf(&sb, ",\"rtk_base_active\":%s,\"caps\":",
+			  p->rtk_base_active ? "true" : "false");
 		sb_put_caps(&sb, p->caps_mask);
 		sb_puts(&sb, "}");
 	}

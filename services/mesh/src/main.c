@@ -104,6 +104,7 @@ struct mesh_daemon {
 	char fallback_key_file[256];
 	char net_state_file[256];
 	char radio_state_file[256];
+	char gps_status_file[256];
 	char role_script[256];
 	char http_port_file[256];
 	char serial_file[256];
@@ -948,6 +949,98 @@ static int refresh_radio_state(struct mesh_daemon *d)
 	return 0;
 }
 
+static int refresh_local_gps_status(struct mesh_daemon *d)
+{
+	int changed = 0;
+	int rtk_base = 0;
+
+	if (!d->gps_status_file[0])
+		goto apply_rtk;
+
+	FILE *f = fopen(d->gps_status_file, "r");
+
+	if (!f)
+		goto apply_rtk;
+
+	size_t n = fread(d->net_buf, 1, sizeof(d->net_buf) - 1, f);
+
+	fclose(f);
+	d->net_buf[n] = '\0';
+	if (n == 0)
+		goto apply_rtk;
+
+	/* Populate local GPS fix unless overridden via --lat/--lon */
+	if (!d->explicit_gps) {
+		int fix_ok = 0;
+		double lat = 0.0, lon = 0.0;
+		const char *fix_obj = json_find_val(d->net_buf, "fix");
+
+		if (fix_obj && *fix_obj == '{') {
+			int valid = 0;
+
+			if (json_get_bool(fix_obj, "valid", &valid) && valid &&
+			    json_get_f64(fix_obj, "lat", &lat) &&
+			    json_get_f64(fix_obj, "lon", &lon) &&
+			    lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0)
+				fix_ok = 1;
+		} else {
+			int have_fix = 0;
+			char st_s[32] = "";
+
+			(void)json_get_bool(d->net_buf, "have_fix", &have_fix);
+			if (!have_fix && json_get_str(d->net_buf, "state", st_s, sizeof(st_s)) &&
+			    strcmp(st_s, "fix") == 0)
+				have_fix = 1;
+			if (have_fix &&
+			    json_get_f64(d->net_buf, "lat", &lat) &&
+			    json_get_f64(d->net_buf, "lon", &lon) &&
+			    lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0)
+				fix_ok = 1;
+		}
+		if (fix_ok) {
+			if (!d->cl.has_gps || fabs(d->cl.lat - lat) > 1e-6 || fabs(d->cl.lon - lon) > 1e-6) {
+				d->cl.has_gps = 1;
+				d->cl.lat = lat;
+				d->cl.lon = lon;
+				d->cl.state_json_dirty = 1;
+				changed = 1;
+			}
+		}
+	}
+
+	/* Detect whether local w1700k-gpsd is actively configured for RTCM3 Base output */
+	const char *ctrl_obj = json_find_val(d->net_buf, "control");
+	const char *src = (ctrl_obj && *ctrl_obj == '{') ? ctrl_obj : d->net_buf;
+	char mode_s[32] = "";
+	int64_t hw_rtcm_mode = -2;
+	int64_t hw_rtcm_1005 = -1;
+
+	if (json_get_str(src, "mode", mode_s, sizeof(mode_s)) && strcmp(mode_s, "rtk_base") == 0)
+		rtk_base = 1;
+	else if (src != d->net_buf &&
+		 json_get_str(d->net_buf, "mode", mode_s, sizeof(mode_s)) &&
+		 strcmp(mode_s, "rtk_base") == 0)
+		rtk_base = 1;
+
+	if (!json_get_i64(src, "hw_rtcm_1005", &hw_rtcm_1005) && src != d->net_buf)
+		(void)json_get_i64(d->net_buf, "hw_rtcm_1005", &hw_rtcm_1005);
+	if (!json_get_i64(src, "hw_rtcm_mode", &hw_rtcm_mode) && src != d->net_buf)
+		(void)json_get_i64(d->net_buf, "hw_rtcm_mode", &hw_rtcm_mode);
+
+	if (hw_rtcm_1005 == 1)
+		rtk_base = 1;
+	else if (hw_rtcm_mode >= 0 && strstr(d->net_buf, "\"type\":1005") != NULL)
+		rtk_base = 1;
+
+apply_rtk:
+	if (d->cl.rtk_base_active != rtk_base) {
+		d->cl.rtk_base_active = rtk_base;
+		d->cl.state_json_dirty = 1;
+		changed = 1;
+	}
+	return changed;
+}
+
 static int refresh_local_telemetry(struct mesh_daemon *d)
 {
 	int changed = 0;
@@ -986,6 +1079,10 @@ static int refresh_local_telemetry(struct mesh_daemon *d)
 
 	/* Active radio service from /tmp/w1700k-state.json (clears to "idle" when absent/empty) */
 	if (refresh_radio_state(d))
+		changed = 1;
+
+	/* Local GPS fix & RTCM3 base status from /run/w1700k-gpsview/status.json */
+	if (refresh_local_gps_status(d))
 		changed = 1;
 
 	/* Local board temperature (millidegrees C -> C) unless explicitly overridden */
@@ -2512,6 +2609,19 @@ static int format_full_state_json(struct mesh_daemon *d, uint64_t now, char *buf
 		return -1;
 	pos += (size_t)flen;
 
+	n = snprintf(buf + pos, cap - pos, ",\"rtk\":");
+	if (n < 0 || pos + (size_t)n >= cap)
+		return -1;
+	pos += (size_t)n;
+
+	int rlen = mesh_geoloc_format_rtk_json(&d->geoloc, &d->cl, buf + pos, cap - pos);
+
+	if (rlen < 0 || pos + (size_t)rlen >= cap)
+		return -1;
+	while (rlen > 0 && (buf[pos + (size_t)rlen - 1] == '\n' || buf[pos + (size_t)rlen - 1] == '\r'))
+		rlen--;
+	pos += (size_t)rlen;
+
 	if (pos + 3 > cap)
 		return -1;
 	buf[pos++] = '}';
@@ -2966,6 +3076,9 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 					   "{\"ok\":false,\"error\":\"unknown base_node_id in cluster\"}\n");
 			return;
 		}
+		d->cl.state_json_dirty = 1;
+		if (format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf)) > 0)
+			(void)mesh_write_file_atomic(d->state_file, d->state_buf, 0644);
 		int len = mesh_geoloc_format_rtk_json(&d->geoloc, &d->cl, d->api_buf, sizeof(d->api_buf));
 
 		if (len > 0)
@@ -3983,6 +4096,7 @@ int main(int argc, char **argv)
 	snprintf(d->fallback_key_file, sizeof(d->fallback_key_file), "/etc/w1700k/mesh.key");
 	snprintf(d->net_state_file, sizeof(d->net_state_file), "/run/w1700k-net/state.json");
 	snprintf(d->radio_state_file, sizeof(d->radio_state_file), "/tmp/w1700k-state.json");
+	snprintf(d->gps_status_file, sizeof(d->gps_status_file), "/run/w1700k-gpsview/status.json");
 	snprintf(d->role_script, sizeof(d->role_script), "/usr/sbin/w1700k-mesh");
 	const char *env_serial = getenv("W1700K_SERIAL_FILE");
 
@@ -4037,6 +4151,8 @@ int main(int argc, char **argv)
 			snprintf(d->net_state_file, sizeof(d->net_state_file), "%s", argv[++i]);
 		} else if (strcmp(a, "--radio-state") == 0 && i + 1 < argc) {
 			snprintf(d->radio_state_file, sizeof(d->radio_state_file), "%s", argv[++i]);
+		} else if (strcmp(a, "--gps-status") == 0 && i + 1 < argc) {
+			snprintf(d->gps_status_file, sizeof(d->gps_status_file), "%s", argv[++i]);
 		} else if (strcmp(a, "--role-script") == 0 && i + 1 < argc) {
 			snprintf(d->role_script, sizeof(d->role_script), "%s", argv[++i]);
 		} else if (strcmp(a, "--serial-file") == 0 && i + 1 < argc) {

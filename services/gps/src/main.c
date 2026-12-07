@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include "gpsd.h"
+#include "rtk_solver.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -384,6 +385,33 @@ struct gpsd_app {
 	char *json_buf;
 	uint64_t last_status_ms;
 	uint64_t last_sse_ms;
+
+	/* On-device Mesh RTK Solver & non-blocking Base RTCM3 TCP client */
+	struct rtk_solver rtk;
+	char mesh_state_path[256];
+	int rtk_explicit;           /* 1 if controlled via CLI --rtk-base or manual POST */
+	int rtk_enabled;            /* 1 if solver currently active */
+	int rtk_auto_disabled;      /* 1 if user explicitly disabled auto-solving */
+	int rtk_allow_loopback;     /* 1 if bound to loopback or CLI passed loopback base */
+	char rtk_manual_ip[64];
+	int rtk_manual_port;
+	char rtk_disc_node[32];
+	char rtk_disc_ip[64];
+	int rtk_disc_port;
+	int rtk_disc_valid;
+	char rtk_target_node[32];
+	char rtk_target_ip[64];
+	int rtk_target_port;
+	int rtk_base_fd;
+	int rtk_link_state;         /* 0=IDLE, 1=CONNECTING, 2=CONNECTED */
+	uint64_t rtk_conn_start_ms;
+	uint64_t rtk_last_rx_ms;
+	uint64_t rtk_next_try_ms;
+	uint32_t rtk_backoff_ms;
+	uint64_t rtk_last_poll_mesh_ms;
+	int rtk_auto_switched_mode; /* 1 if we auto-switched WAAS/standard -> rtk_msm7 */
+	enum gps_op_mode rtk_saved_mode;
+	char rtk_last_err[96];
 };
 
 static size_t format_pair_pkt(const char *body, char *out, size_t cap)
@@ -894,6 +922,15 @@ static void on_rtcm_frame(void *ctx, const uint8_t *frame, size_t len)
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
 	uint64_t now = now_ms();
 
+	if (app->rtk_enabled) {
+		if (app->st.have_geoid) {
+			app->rtk.have_geoid_sep = 1;
+			app->rtk.geoid_sep_m = app->st.geoid_sep;
+		}
+		if (rtk_solver_feed_rover_frame(&app->rtk, frame, len, now))
+			app->st.dirty = 1;
+	}
+
 	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
 		struct http_client *c = &app->http[i];
 
@@ -931,6 +968,551 @@ static void sb_wf_sweep_json(struct sb *sb, int band, const struct wf_sweep *sw)
 		sb_printf(sb, "%.1f", (double)wf_q_to_db(sw->bins_q[i]));
 	}
 	sb_puts(sb, "]}");
+}
+
+static const char *rtk_link_state_name(int st)
+{
+	switch (st) {
+	case 1:  return "CONNECTING";
+	case 2:  return "CONNECTED";
+	default: return "IDLE";
+	}
+}
+
+static int is_loopback_ipv4_str(const char *ip)
+{
+	struct in_addr a;
+
+	if (!ip || inet_pton(AF_INET, ip, &a) != 1)
+		return 0;
+	uint32_t h = ntohl(a.s_addr);
+
+	return (h & 0xff000000u) == 0x7f000000u;
+}
+
+/* Strictly validate an IPv4[:port] RTK base endpoint.
+ * Rejects 0.0.0.0/8, multicast 224.0.0.0/4, broadcast/reserved 240.0.0.0/4,
+ * and loopback 127.0.0.0/8 unless allow_loopback != 0. */
+static int parse_rtk_base_endpoint(const char *spec, int allow_loopback,
+				   char *ip_out, size_t ip_cap, int *port_out)
+{
+	if (!spec || !spec[0] || !ip_out || ip_cap < 16 || !port_out)
+		return -1;
+	char tmp[96];
+
+	if (strlen(spec) >= sizeof(tmp))
+		return -1;
+	snprintf(tmp, sizeof(tmp), "%s", spec);
+
+	int port = 57020;
+	char *colon = strchr(tmp, ':');
+
+	if (colon) {
+		*colon = '\0';
+		const char *ps = colon + 1;
+
+		if (!ps[0] || !isdigit((unsigned char)ps[0]))
+			return -1;
+		char *end = NULL;
+		long pv = strtol(ps, &end, 10);
+
+		if (!end || *end != '\0' || pv < 1 || pv > 65535)
+			return -1;
+		port = (int)pv;
+	}
+	struct in_addr addr;
+
+	if (inet_pton(AF_INET, tmp, &addr) != 1)
+		return -1;
+	uint32_t h = ntohl(addr.s_addr);
+
+	if ((h & 0xff000000u) == 0u)
+		return -1;
+	if ((h & 0xe0000000u) == 0xe0000000u)
+		return -1;
+	if (!allow_loopback && (h & 0xff000000u) == 0x7f000000u)
+		return -1;
+
+	snprintf(ip_out, ip_cap, "%u.%u.%u.%u",
+		 (unsigned)((h >> 24) & 0xffu), (unsigned)((h >> 16) & 0xffu),
+		 (unsigned)((h >> 8) & 0xffu), (unsigned)(h & 0xffu));
+	*port_out = port;
+	return 0;
+}
+
+/* Depth-aware top-level key lookup inside a JSON object starting at '{'. */
+static const char *json_obj_find(const char *obj, const char *key)
+{
+	if (!obj || !key)
+		return NULL;
+	const char *p = obj;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return NULL;
+	size_t klen = strlen(key);
+	int depth = 0;
+
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return NULL;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				return a;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return NULL;
+}
+
+static int json_obj_str(const char *obj, const char *key, char *out, size_t cap)
+{
+	const char *p = json_obj_find(obj, key);
+
+	if (!p || *p != '"' || cap == 0)
+		return 0;
+	p++;
+	size_t n = 0;
+
+	while (*p && *p != '"' && n + 1 < cap) {
+		if (*p == '\\' && p[1])
+			p++;
+		out[n++] = *p++;
+	}
+	out[n] = '\0';
+	return *p == '"';
+}
+
+static int json_obj_bool(const char *obj, const char *key, int *out)
+{
+	const char *p = json_obj_find(obj, key);
+
+	if (!p || !out)
+		return 0;
+	if (!strncmp(p, "true", 4)) {
+		*out = 1;
+		return 1;
+	}
+	if (!strncmp(p, "false", 5)) {
+		*out = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static int json_obj_int(const char *obj, const char *key, int *out)
+{
+	const char *p = json_obj_find(obj, key);
+
+	if (!p || !out || (*p != '-' && !isdigit((unsigned char)*p)))
+		return 0;
+	char *end = NULL;
+	long v = strtol(p, &end, 10);
+
+	if (!end || end == p)
+		return 0;
+	*out = (int)v;
+	return 1;
+}
+
+/* Parse mesh state JSON to auto-discover an active paired peer RTK base (not self!). */
+static int mesh_discover_rtk_base(struct gpsd_app *app, char *node_out, size_t node_cap,
+				  char *ip_out, size_t ip_cap, int *port_out)
+{
+	node_out[0] = '\0';
+	ip_out[0] = '\0';
+	*port_out = 57020;
+
+	const char *paths[2] = { NULL, NULL };
+	int npaths = 0;
+
+	if (app->mesh_state_path[0]) {
+		paths[npaths++] = app->mesh_state_path;
+	} else {
+		paths[npaths++] = "/run/w1700k-mesh/state.json";
+		paths[npaths++] = "/tmp/w1700k-mesh-state.json";
+	}
+
+	FILE *f = NULL;
+
+	for (int i = 0; i < npaths && !f; i++)
+		f = fopen(paths[i], "r");
+	if (!f)
+		return 0;
+
+	char *buf = malloc(32768);
+
+	if (!buf) {
+		fclose(f);
+		return 0;
+	}
+	size_t n = fread(buf, 1, 32767, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	if (n < 2) {
+		free(buf);
+		return 0;
+	}
+
+	char self_id[32] = "";
+	char self_ip[64] = "";
+	const char *self_obj = json_obj_find(buf, "self");
+
+	if (self_obj && *self_obj == '{') {
+		(void)json_obj_str(self_obj, "node_id", self_id, sizeof(self_id));
+		(void)json_obj_str(self_obj, "ip", self_ip, sizeof(self_ip));
+	}
+
+	int found = 0;
+	const char *rtk_obj = json_obj_find(buf, "rtk");
+
+	if (rtk_obj && *rtk_obj == '{') {
+		int enabled = 0;
+
+		if (json_obj_bool(rtk_obj, "enabled", &enabled) && enabled) {
+			char bid[32] = "";
+			char bip[64] = "";
+			int bport = 57020;
+
+			if (!json_obj_str(rtk_obj, "base_node_id", bid, sizeof(bid)) || !bid[0])
+				(void)json_obj_str(rtk_obj, "auto_base_node_id", bid, sizeof(bid));
+			(void)json_obj_str(rtk_obj, "base_ip", bip, sizeof(bip));
+			(void)json_obj_int(rtk_obj, "rtcm3_port", &bport);
+			if (bport < 1 || bport > 65535)
+				bport = 57020;
+
+			int is_self = (self_id[0] && bid[0] && strcmp(bid, self_id) == 0) ||
+				      (self_ip[0] && bip[0] && strcmp(bip, self_ip) == 0);
+			char ep[80];
+			char clean_ip[64];
+			int clean_port = 57020;
+
+			if (!is_self && bip[0]) {
+				snprintf(ep, sizeof(ep), "%s:%d", bip, bport);
+				if (parse_rtk_base_endpoint(ep, app->rtk_allow_loopback,
+							    clean_ip, sizeof(clean_ip), &clean_port) == 0) {
+					snprintf(node_out, node_cap, "%s", bid[0] ? bid : "mesh-base");
+					snprintf(ip_out, ip_cap, "%s", clean_ip);
+					*port_out = clean_port;
+					found = 1;
+				}
+			}
+		}
+		free(buf);
+		return found;
+	}
+
+	/* Fallback: scan peers[] for an online paired peer advertising rtk_base_active */
+	const char *peers_arr = json_obj_find(buf, "peers");
+
+	if (peers_arr && *peers_arr == '[') {
+		const char *p = peers_arr + 1;
+		char best_id[32] = "";
+		char best_ip[64] = "";
+
+		while (*p) {
+			while (*p && *p != '{' && *p != ']')
+				p++;
+			if (*p != '{')
+				break;
+			const char *obj_start = p;
+			int depth = 0, in_str = 0;
+
+			while (*p) {
+				if (*p == '"' && (p == obj_start || p[-1] != '\\'))
+					in_str = !in_str;
+				else if (!in_str) {
+					if (*p == '{')
+						depth++;
+					else if (*p == '}') {
+						depth--;
+						if (depth == 0) {
+							p++;
+							break;
+						}
+					}
+				}
+				p++;
+			}
+			int paired = 0, online = 0, rtk_act = 0;
+			char pid[32] = "", pip[64] = "";
+
+			if (json_obj_bool(obj_start, "paired", &paired) && paired &&
+			    json_obj_bool(obj_start, "online", &online) && online &&
+			    json_obj_bool(obj_start, "rtk_base_active", &rtk_act) && rtk_act &&
+			    json_obj_str(obj_start, "ip", pip, sizeof(pip)) && pip[0]) {
+				(void)json_obj_str(obj_start, "node_id", pid, sizeof(pid));
+				int is_self = (self_id[0] && pid[0] && strcmp(pid, self_id) == 0) ||
+					      (self_ip[0] && strcmp(pip, self_ip) == 0);
+				char clean_ip[64];
+				int clean_port = 57020;
+
+				if (!is_self &&
+				    parse_rtk_base_endpoint(pip, app->rtk_allow_loopback,
+							    clean_ip, sizeof(clean_ip), &clean_port) == 0) {
+					if (!best_ip[0] || (pid[0] && strcmp(pid, best_id) < 0)) {
+						snprintf(best_id, sizeof(best_id), "%s", pid[0] ? pid : "mesh-base");
+						snprintf(best_ip, sizeof(best_ip), "%s", clean_ip);
+					}
+				}
+			}
+		}
+		if (best_ip[0]) {
+			snprintf(node_out, node_cap, "%s", best_id);
+			snprintf(ip_out, ip_cap, "%s", best_ip);
+			*port_out = 57020;
+			found = 1;
+		}
+	}
+
+	/* Minimal flat JSON fallback: {"rtk_enabled":true,"base_ip":"...","rtcm3_port":57020} */
+	if (!found) {
+		int rtk_en = 0;
+		char bip[64] = "", bid[32] = "";
+		int bport = 57020;
+
+		if (json_obj_bool(buf, "rtk_enabled", &rtk_en) && rtk_en &&
+		    json_obj_str(buf, "base_ip", bip, sizeof(bip)) && bip[0]) {
+			(void)json_obj_str(buf, "base_node_id", bid, sizeof(bid));
+			(void)json_obj_int(buf, "rtcm3_port", &bport);
+			if (bport < 1 || bport > 65535)
+				bport = 57020;
+			char ep[80], clean_ip[64];
+			int clean_port = 57020;
+			int is_self = (self_id[0] && bid[0] && strcmp(bid, self_id) == 0) ||
+				      (self_ip[0] && strcmp(bip, self_ip) == 0);
+
+			snprintf(ep, sizeof(ep), "%s:%d", bip, bport);
+			if (!is_self &&
+			    parse_rtk_base_endpoint(ep, app->rtk_allow_loopback,
+						    clean_ip, sizeof(clean_ip), &clean_port) == 0) {
+				snprintf(node_out, node_cap, "%s", bid[0] ? bid : "mesh-base");
+				snprintf(ip_out, ip_cap, "%s", clean_ip);
+				*port_out = clean_port;
+				found = 1;
+			}
+		}
+	}
+
+	free(buf);
+	return found;
+}
+
+static void rtk_base_close(struct gpsd_app *app, const char *reason, uint64_t now)
+{
+	if (app->rtk_base_fd >= 0) {
+		close(app->rtk_base_fd);
+		app->rtk_base_fd = -1;
+	}
+	app->rtk_link_state = 0;
+	if (reason && reason[0]) {
+		snprintf(app->rtk_last_err, sizeof(app->rtk_last_err), "%s", reason);
+		if (app->rtk_backoff_ms < 500u)
+			app->rtk_backoff_ms = 500u;
+		app->rtk_next_try_ms = now + app->rtk_backoff_ms;
+		app->rtk_backoff_ms = app->rtk_backoff_ms < 15000u ? (app->rtk_backoff_ms * 2u) : 15000u;
+	} else {
+		app->rtk_last_err[0] = '\0';
+		app->rtk_backoff_ms = 500u;
+		app->rtk_next_try_ms = 0;
+	}
+}
+
+static void rtk_base_try_connect(struct gpsd_app *app, uint64_t now)
+{
+	if (app->rtk_base_fd >= 0 || !app->rtk_target_ip[0] || app->rtk_target_port <= 0)
+		return;
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)app->rtk_target_port);
+	if (inet_pton(AF_INET, app->rtk_target_ip, &sa.sin_addr) != 1) {
+		rtk_base_close(app, "invalid base IPv4", now);
+		return;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0) {
+		rtk_base_close(app, strerror(errno), now);
+		return;
+	}
+	int one = 1;
+
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+
+	if (rc == 0) {
+		app->rtk_base_fd = fd;
+		app->rtk_link_state = 2;
+		app->rtk_last_rx_ms = now;
+		app->rtk_backoff_ms = 500u;
+		app->rtk_last_err[0] = '\0';
+	} else if (errno == EINPROGRESS) {
+		app->rtk_base_fd = fd;
+		app->rtk_link_state = 1;
+		app->rtk_conn_start_ms = now;
+	} else {
+		int e = errno;
+
+		close(fd);
+		rtk_base_close(app, strerror(e), now);
+	}
+}
+
+static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
+{
+	int want_active = 0;
+	char want_node[32] = "";
+	char want_ip[64] = "";
+	int want_port = 57020;
+
+	if (app->st.mode == GPS_MODE_RTK_BASE) {
+		/* A configured RTK Base never runs the rover solver against itself/peers. */
+		want_active = 0;
+	} else if (app->rtk_explicit) {
+		if (app->rtk_manual_ip[0]) {
+			want_active = 1;
+			snprintf(want_node, sizeof(want_node), "manual");
+			snprintf(want_ip, sizeof(want_ip), "%s", app->rtk_manual_ip);
+			want_port = app->rtk_manual_port > 0 ? app->rtk_manual_port : 57020;
+		}
+	} else if (!app->rtk_auto_disabled) {
+		if (app->rtk_last_poll_mesh_ms == 0 || now >= app->rtk_last_poll_mesh_ms + 1000u) {
+			app->rtk_last_poll_mesh_ms = now;
+			app->rtk_disc_valid = mesh_discover_rtk_base(
+				app, app->rtk_disc_node, sizeof(app->rtk_disc_node),
+				app->rtk_disc_ip, sizeof(app->rtk_disc_ip), &app->rtk_disc_port);
+		}
+		if (app->rtk_disc_valid && app->rtk_disc_ip[0]) {
+			want_active = 1;
+			snprintf(want_node, sizeof(want_node), "%s", app->rtk_disc_node);
+			snprintf(want_ip, sizeof(want_ip), "%s", app->rtk_disc_ip);
+			want_port = app->rtk_disc_port > 0 ? app->rtk_disc_port : 57020;
+		}
+	}
+
+	int target_changed = (want_active != app->rtk_enabled) ||
+			     (want_active && (strcmp(want_ip, app->rtk_target_ip) != 0 ||
+					      want_port != app->rtk_target_port));
+
+	if (target_changed) {
+		rtk_base_close(app, NULL, now);
+		rtk_solver_reset_base(&app->rtk);
+		app->rtk_enabled = want_active;
+		snprintf(app->rtk_target_node, sizeof(app->rtk_target_node), "%s", want_node);
+		snprintf(app->rtk_target_ip, sizeof(app->rtk_target_ip), "%s", want_ip);
+		app->rtk_target_port = want_active ? want_port : 0;
+		app->st.dirty = 1;
+	} else if (want_active && strcmp(want_node, app->rtk_target_node) != 0) {
+		snprintf(app->rtk_target_node, sizeof(app->rtk_target_node), "%s", want_node);
+	}
+
+	/* Auto-switch AG3352Q to rtk_msm7 when solving as a rover (and restore cleanly when done) */
+	if (want_active) {
+		if (app->st.mode == GPS_MODE_WAAS || app->st.mode == GPS_MODE_STANDARD) {
+			app->rtk_saved_mode = app->st.mode;
+			app->rtk_auto_switched_mode = 1;
+			pair_queue_apply_mode(app, GPS_MODE_RTK_MSM7, app->st.rate_ms);
+		}
+	} else if (app->rtk_auto_switched_mode) {
+		if (app->st.mode == GPS_MODE_RTK_MSM7)
+			pair_queue_apply_mode(app, app->rtk_saved_mode, app->st.rate_ms);
+		app->rtk_auto_switched_mode = 0;
+	}
+
+	if (want_active) {
+		if (app->rtk_base_fd < 0) {
+			if (now >= app->rtk_next_try_ms)
+				rtk_base_try_connect(app, now);
+		} else if (app->rtk_link_state == 1 && now >= app->rtk_conn_start_ms + 5000u) {
+			rtk_base_close(app, "connect timeout", now);
+		} else if (app->rtk_link_state == 2 && now >= app->rtk_last_rx_ms + 15000u) {
+			rtk_base_close(app, "base stream stall", now);
+			rtk_solver_reset_base(&app->rtk);
+		}
+	}
+
+	rtk_solver_tick(&app->rtk, app->rtk_link_state == 2, want_active, now);
+}
+
+static void sb_append_rtk_solver_json(struct sb *sb, const struct gpsd_app *app, int compact)
+{
+	const struct rtk_solution *sol = &app->rtk.sol;
+	const char *src = !app->rtk_enabled ? "off" : (app->rtk_explicit ? "manual" : "mesh");
+	char ep[80] = "";
+
+	if (app->rtk_target_ip[0] && app->rtk_target_port > 0)
+		snprintf(ep, sizeof(ep), "%s:%d", app->rtk_target_ip, app->rtk_target_port);
+
+	sb_printf(sb, "{\"enabled\":%s,\"auto_mode\":%s,\"source\":\"%s\",\"link_state\":\"%s\",\"status\":\"%s\","
+		  "\"valid\":%s,\"fix_quality\":%d,\"base_node_id\":",
+		  app->rtk_enabled ? "true" : "false",
+		  (!app->rtk_explicit && !app->rtk_auto_disabled) ? "true" : "false",
+		  src, rtk_link_state_name(app->rtk_link_state), rtk_status_name(sol->status),
+		  sol->valid ? "true" : "false", sol->fix_quality);
+	sb_json_str(sb, app->rtk_target_node);
+	sb_puts(sb, ",\"base_ip\":");
+	sb_json_str(sb, app->rtk_target_ip);
+	sb_printf(sb, ",\"base_port\":%d,\"base_endpoint\":", app->rtk_target_port);
+	sb_json_str(sb, ep);
+	sb_printf(sb, ",\"common_sats\":%d,\"phase_sats\":%d,\"eph_count\":%d,"
+		  "\"lat\":%.7f,\"lon\":%.7f,\"alt_ellip\":%.3f,\"alt_msl\":%.3f,"
+		  "\"de_m\":%.4f,\"dn_m\":%.4f,\"du_m\":%.4f,\"baseline_m\":%.4f,"
+		  "\"ratio\":%.2f,\"rms_code_m\":%.4f,\"rms_phase_m\":%.4f,\"pos_std_m\":%.4f",
+		  sol->common_sats, sol->phase_sats, rtk_solver_eph_count(&app->rtk),
+		  sol->lat, sol->lon, sol->alt_ellip, sol->alt_msl,
+		  sol->de_m, sol->dn_m, sol->du_m, sol->baseline_m,
+		  sol->ratio, sol->rms_code_m, sol->rms_phase_m, sol->pos_std_m);
+	if (!compact) {
+		sb_printf(sb, ",\"pivot_prn\":%d,\"tow_s\":%.3f,\"age_s\":%.3f,"
+			  "\"base_frames\":%llu,\"base_bad_crc\":%llu,"
+			  "\"base_have_arp\":%s,\"base_lat\":%.7f,\"base_lon\":%.7f,\"base_alt_ellip\":%.3f,"
+			  "\"epochs_solved\":%llu,\"epochs_fixed\":%llu,\"epochs_float\":%llu,"
+			  "\"epochs_dgps\":%llu,\"cycle_slips\":%llu,\"auto_switched_msm7\":%s,\"last_error\":",
+			  sol->pivot_prn, sol->tow_s, sol->age_s,
+			  (unsigned long long)app->rtk.base_frames,
+			  (unsigned long long)app->rtk.base_framer.bad_crc,
+			  sol->have_base_arp ? "true" : "false",
+			  sol->base_lat, sol->base_lon, sol->base_alt_ellip,
+			  (unsigned long long)sol->epochs_solved,
+			  (unsigned long long)sol->epochs_fixed,
+			  (unsigned long long)sol->epochs_float,
+			  (unsigned long long)sol->epochs_dgps,
+			  (unsigned long long)sol->cycle_slips,
+			  app->rtk_auto_switched_mode ? "true" : "false");
+		sb_json_str(sb, app->rtk_last_err);
+	}
+	sb_puts(sb, "}");
 }
 
 static size_t build_waterfall_json(const struct gpsd_app *app, int band_filter, int limit,
@@ -1404,6 +1986,10 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 	}
 	sb_puts(&sb, "]}");
 
+	/* On-Device Mesh RTK Solver telemetry */
+	sb_puts(&sb, ",\"rtk_solver\":");
+	sb_append_rtk_solver_json(&sb, app, 0);
+
 	/* Satellite summary + full list */
 	sb_printf(&sb, ",\"sats_summary\":{\"used\":%d,\"tracked\":%d,\"in_view\":%d,\"max_snr\":%d,"
 		  "\"by_const\":{\"GP\":[%d,%d],\"GL\":[%d,%d],\"GA\":[%d,%d],\"GB\":[%d,%d],\"GQ\":[%d,%d]}}",
@@ -1463,7 +2049,7 @@ static void write_hub_status_file(struct gpsd_app *app, uint64_t now)
 		sats_view++;
 		if (st->sats[i].snr > max_snr) max_snr = st->sats[i].snr;
 	}
-	char buf[1536];
+	char buf[2560];
 	struct sb sb;
 
 	sb_init(&sb, buf, sizeof(buf));
@@ -1471,20 +2057,29 @@ static void write_hub_status_file(struct gpsd_app *app, uint64_t now)
 	sb_json_str(&sb, app->uart_fd >= 0 ? (st->have_fix ? "fix" : "searching") : app->port_state);
 	sb_puts(&sb, ",\"mode\":");
 	sb_json_str(&sb, gps_mode_name(st->mode));
-	sb_printf(&sb, ",\"fix_quality\":%d,\"fix_dims\":%d,\"differential\":%s,"
+	sb_printf(&sb, ",\"have_fix\":%s,\"lat\":%.7f,\"lon\":%.7f,\"alt_msl\":%.3f,"
+		  "\"fix_quality\":%d,\"fix_dims\":%d,\"differential\":%s,"
 		  "\"sats_used\":%d,\"sats_in_view\":%d,\"max_snr\":%d,\"hdop\":%.2f,"
-		  "\"hw_sbas\":%d,\"hw_rtcm_mode\":%d,\"hw_aic\":%d,\"rf_status\":",
+		  "\"hw_sbas\":%d,\"hw_rtcm_mode\":%d,\"hw_rtcm_1005\":%d,\"hw_rtcm_ephem\":%d,"
+		  "\"hw_aic\":%d,\"control\":{\"mode\":",
+		  st->have_fix ? "true" : "false", st->lat, st->lon, st->alt_msl,
 		  st->fix_quality, st->fix_dims,
 		  (st->fix_quality == 2 || st->fix_quality == 4 || st->fix_quality == 5) ? "true" : "false",
 		  st->sats_used_gga, sats_view, max_snr, st->hdop,
-		  st->hw_sbas, st->hw_rtcm_mode, st->hw_aic);
+		  st->hw_sbas, st->hw_rtcm_mode, st->hw_rtcm_1005, st->hw_rtcm_ephem,
+		  st->hw_aic);
+	sb_json_str(&sb, gps_mode_name(st->mode));
+	sb_printf(&sb, ",\"hw_rtcm_mode\":%d,\"hw_rtcm_1005\":%d,\"hw_rtcm_ephem\":%d},\"rf_status\":",
+		  st->hw_rtcm_mode, st->hw_rtcm_1005, st->hw_rtcm_ephem);
 	sb_json_str(&sb, rf_status_name(st, now));
 	sb_printf(&sb, ",\"rtcm_frames\":%llu,"
-		  "\"raw_clients\":%d,\"nmea_clients\":%d,\"sentences\":%llu,\"error\":",
+		  "\"raw_clients\":%d,\"nmea_clients\":%d,\"sentences\":%llu,\"rtk_solver\":",
 		  (unsigned long long)st->rtcm_frames,
 		  count_open_fds(app->raw_fds, MAX_TCP_CLIENTS),
 		  count_open_fds(app->nmea_fds, MAX_TCP_CLIENTS),
 		  (unsigned long long)st->nmea_sentences);
+	sb_append_rtk_solver_json(&sb, app, 1);
+	sb_puts(&sb, ",\"error\":");
 	sb_json_str(&sb, app->port_error);
 	sb_puts(&sb, "}\n");
 	write_file_atomic(app->status_path, sb.buf);
@@ -1760,6 +2355,84 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				set_http_resp(c, 200, "OK", "application/json", ok, strlen(ok));
 				return;
 			}
+			if (!strcmp(action, "rtk_solve")) {
+				int en = -1;
+				int has_en = json_get_bool(body, "enabled", &en);
+				int want_auto = 0;
+				int has_auto = json_get_bool(body, "auto", &want_auto);
+				char base_s[96] = "";
+				int has_base = json_get_str(body, "base", base_s, sizeof(base_s));
+
+				if (!has_en && !has_auto && !has_base) {
+					const char *err = "{\"ok\":false,\"error\":\"expected enabled, base, or auto\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				if (has_en && !en) {
+					app->rtk_explicit = 0;
+					app->rtk_auto_disabled = 1;
+					app->rtk_manual_ip[0] = '\0';
+					app->rtk_manual_port = 0;
+					rtk_sync_and_tick(app, now);
+					write_hub_status_file(app, now);
+					char out[512];
+					struct sb osb;
+
+					sb_init(&osb, out, sizeof(out));
+					sb_puts(&osb, "{\"ok\":true,\"action\":\"rtk_solve\",\"rtk_solver\":");
+					sb_append_rtk_solver_json(&osb, app, 1);
+					sb_puts(&osb, "}\n");
+					set_http_resp(c, 200, "OK", "application/json", osb.buf, osb.len);
+					return;
+				}
+				if (app->st.mode == GPS_MODE_RTK_BASE) {
+					const char *err = "{\"ok\":false,\"error\":\"cannot run rover RTK solver while mode is rtk_base\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				if (has_auto && want_auto) {
+					app->rtk_explicit = 0;
+					app->rtk_auto_disabled = 0;
+					app->rtk_manual_ip[0] = '\0';
+					app->rtk_manual_port = 0;
+					app->rtk_last_poll_mesh_ms = 0;
+					rtk_sync_and_tick(app, now);
+				} else if (has_base && base_s[0]) {
+					char clean_ip[64];
+					int clean_port = 57020;
+
+					if (parse_rtk_base_endpoint(base_s, app->rtk_allow_loopback,
+								    clean_ip, sizeof(clean_ip), &clean_port) != 0) {
+						const char *err = "{\"ok\":false,\"error\":\"invalid RTK base IPv4[:port] (loopback/multicast/broadcast rejected)\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					app->rtk_explicit = 1;
+					app->rtk_auto_disabled = 0;
+					snprintf(app->rtk_manual_ip, sizeof(app->rtk_manual_ip), "%s", clean_ip);
+					app->rtk_manual_port = clean_port;
+					rtk_sync_and_tick(app, now);
+				} else {
+					/* {"action":"rtk_solve","enabled":true} -> enable auto mesh discovery */
+					app->rtk_explicit = 0;
+					app->rtk_auto_disabled = 0;
+					app->rtk_last_poll_mesh_ms = 0;
+					rtk_sync_and_tick(app, now);
+				}
+				write_hub_status_file(app, now);
+				char out[768];
+				struct sb osb;
+
+				sb_init(&osb, out, sizeof(out));
+				sb_puts(&osb, "{\"ok\":true,\"action\":\"rtk_solve\",\"rtk_solver\":");
+				sb_append_rtk_solver_json(&osb, app, 1);
+				sb_puts(&osb, "}\n");
+				set_http_resp(c, 200, "OK", "application/json", osb.buf, osb.len);
+				return;
+			}
 			if (!strcmp(action, "jam_scan")) {
 	int had_band = (strstr(body, "\"band\"") != NULL);
 				int band = 0;
@@ -1929,7 +2602,11 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 			set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
 			return;
 		}
+		/* Manual mode switch clears auto-switched flag; switching to rtk_base stops rover solver */
+		app->rtk_auto_switched_mode = 0;
 		pair_queue_apply_mode(app, next_mode, rate_ms);
+		if (next_mode == GPS_MODE_RTK_BASE)
+			rtk_sync_and_tick(app, now);
 		write_hub_status_file(app, now);
 		char out[192];
 
@@ -1981,6 +2658,7 @@ static void usage(void)
 		"usage: w1700k-gpsd [--listen IP] [--port 57019] [--raw-port 57020] [--nmea-port 57021]\n"
 		"                   [--device /dev/ttyS2] [--baud 921600]\n"
 		"                   [--mode waas|standard|rtk_msm4|rtk_msm7|rtk_base] [--rate-ms 1000]\n"
+		"                   [--mesh-state PATH] [--rtk-base HOST[:PORT]]\n"
 		"                   [--status PATH] [--port-file PATH]\n");
 }
 
@@ -1997,6 +2675,8 @@ int main(int argc, char **argv)
 	snprintf(app->dev_path, sizeof(app->dev_path), "/dev/ttyS2");
 	app->baud = 921600;
 	app->uart_fd = -1;
+	app->rtk_base_fd = -1;
+	app->rtk_backoff_ms = 500u;
 	app->http_listen_fd = app->raw_listen_fd = app->nmea_listen_fd = -1;
 	snprintf(app->port_state, sizeof(app->port_state), "starting");
 	for (int i = 0; i < MAX_HTTP_CLIENTS; i++)
@@ -2005,6 +2685,7 @@ int main(int argc, char **argv)
 		app->raw_fds[i] = app->nmea_fds[i] = -1;
 
 	gnss_init(&app->st);
+	rtk_solver_init(&app->rtk);
 	app->st.on_nmea = on_clean_nmea;
 	app->st.on_ack = pair_queue_on_ack;
 	app->st.on_rtcm = on_rtcm_frame;
@@ -2045,6 +2726,21 @@ int main(int argc, char **argv)
 			snprintf(app->status_path, sizeof(app->status_path), "%s", argv[++i]);
 		} else if (!strcmp(argv[i], "--port-file") && i + 1 < argc) {
 			snprintf(app->port_file, sizeof(app->port_file), "%s", argv[++i]);
+		} else if (!strcmp(argv[i], "--mesh-state") && i + 1 < argc) {
+			snprintf(app->mesh_state_path, sizeof(app->mesh_state_path), "%s", argv[++i]);
+		} else if (!strcmp(argv[i], "--rtk-base") && i + 1 < argc) {
+			const char *spec = argv[++i];
+
+			/* Explicit CLI --rtk-base allows loopback for local test harnesses */
+			if (parse_rtk_base_endpoint(spec, 1, app->rtk_manual_ip,
+						    sizeof(app->rtk_manual_ip), &app->rtk_manual_port) != 0) {
+				fprintf(stderr, "w1700k-gpsd: invalid --rtk-base '%s'\n", spec);
+				free(app);
+				return 2;
+			}
+			app->rtk_explicit = 1;
+			if (is_loopback_ipv4_str(app->rtk_manual_ip))
+				app->rtk_allow_loopback = 1;
 		} else {
 			usage();
 			free(app);
@@ -2090,7 +2786,11 @@ int main(int argc, char **argv)
 		write_file_atomic(app->port_file, pbuf);
 	}
 
+	if (is_loopback_ipv4_str(app->listen_ip))
+		app->rtk_allow_loopback = 1;
+
 	try_open_uart(app, now_ms());
+	rtk_sync_and_tick(app, now_ms());
 	write_hub_status_file(app, now_ms());
 
 	while (!g_stop) {
@@ -2118,9 +2818,10 @@ int main(int argc, char **argv)
 		}
 		try_open_uart(app, now);
 		pair_queue_tick(app, now);
+		rtk_sync_and_tick(app, now);
 
-		struct pollfd pfds[4 + MAX_HTTP_CLIENTS];
-		int pmap[4 + MAX_HTTP_CLIENTS];
+		struct pollfd pfds[5 + MAX_HTTP_CLIENTS];
+		int pmap[5 + MAX_HTTP_CLIENTS];
 		int nfds = 0;
 
 		if (app->uart_fd >= 0) {
@@ -2138,6 +2839,12 @@ int main(int argc, char **argv)
 		if (app->nmea_listen_fd >= 0) {
 			pfds[nfds] = (struct pollfd){ .fd = app->nmea_listen_fd, .events = POLLIN };
 			pmap[nfds++] = -4;
+		}
+		if (app->rtk_base_fd >= 0) {
+			short rev = (app->rtk_link_state == 1) ? (POLLOUT | POLLERR | POLLHUP)
+							       : (POLLIN | POLLERR | POLLHUP);
+			pfds[nfds] = (struct pollfd){ .fd = app->rtk_base_fd, .events = rev };
+			pmap[nfds++] = -5;
 		}
 		for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
 			if (app->http[i].fd < 0)
@@ -2223,6 +2930,37 @@ int main(int argc, char **argv)
 						}
 						if (!placed)
 							close(cfd);
+					}
+				} else if (tag == -5) {
+					if (app->rtk_link_state == 1) {
+						int err = 0;
+						socklen_t elen = sizeof(err);
+
+						if (getsockopt(app->rtk_base_fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+							app->rtk_link_state = 2;
+							app->rtk_last_rx_ms = now;
+							app->rtk_backoff_ms = 500u;
+							app->rtk_last_err[0] = '\0';
+							app->st.dirty = 1;
+						} else {
+							rtk_base_close(app, err ? strerror(err) : "connect failed", now);
+						}
+					} else if (app->rtk_link_state == 2) {
+						uint8_t rbuf[4096];
+						ssize_t n = recv(app->rtk_base_fd, rbuf, sizeof(rbuf), 0);
+
+						if (n > 0) {
+							app->rtk_last_rx_ms = now;
+							if (app->st.have_geoid) {
+								app->rtk.have_geoid_sep = 1;
+								app->rtk.geoid_sep_m = app->st.geoid_sep;
+							}
+							if (rtk_solver_feed_base_bytes(&app->rtk, rbuf, (size_t)n, now) > 0)
+								app->st.dirty = 1;
+						} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+							rtk_base_close(app, n == 0 ? "base closed stream" : strerror(errno), now);
+							rtk_solver_reset_base(&app->rtk);
+						}
 					}
 				} else if (tag >= 0) {
 					struct http_client *c = &app->http[tag];
@@ -2355,6 +3093,7 @@ int main(int argc, char **argv)
 	pair_restore_safe_on_exit(app);
 
 	if (app->uart_fd >= 0) close(app->uart_fd);
+	if (app->rtk_base_fd >= 0) close(app->rtk_base_fd);
 	if (app->http_listen_fd >= 0) close(app->http_listen_fd);
 	if (app->raw_listen_fd >= 0) close(app->raw_listen_fd);
 	if (app->nmea_listen_fd >= 0) close(app->nmea_listen_fd);
