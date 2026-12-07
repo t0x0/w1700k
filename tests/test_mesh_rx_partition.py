@@ -729,6 +729,234 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         for c in loc_conns:
             c.close()
 
+    def _spawn_mesh_rebalance(self, nid, mac, udp_port, peer_ports, radio_state,
+                              role_script, grace_ms=2500, debounce_ms=400, cooldown_ms=1500):
+        ndir = self.tmp / f'reb-{nid}'
+        ndir.mkdir(parents=True, exist_ok=True)
+        port_file = ndir / 'http.port'
+        peers_csv = ','.join(f'127.0.0.1:{p}' for p in peer_ports)
+        cmd = [
+            str(MESH_BIN),
+            '--conf', str(ndir / 'none.conf'),
+            '--run-dir', str(ndir),
+            '--node-id', nid,
+            '--mac', mac,
+            '--advertise-ip', '127.0.0.1',
+            '--udp-bind', '127.0.0.1',
+            '--udp-port', str(udp_port),
+            '--no-mcast', '--no-bcast',
+            '--peers', peers_csv,
+            '--http-listen', '127.0.0.1',
+            '--http-port', '0',
+            '--http-port-file', str(port_file),
+            '--net-state', str(ndir / 'no-net.json'),
+            '--radio-state', str(radio_state),
+            '--role-script', str(role_script),
+            '--role-grace-ms', str(grace_ms),
+            '--rebalance-debounce-ms', str(debounce_ms),
+            '--rebalance-cooldown-ms', str(cooldown_ms),
+            '--beacon-ms', '150',
+            '--lease-ms', '800',
+            '--allow-open-loopback',
+        ]
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        http_port = _wait_for_port_file(port_file)
+        return {'proc': p, 'dir': ndir, 'http_port': http_port, 'state_file': ndir / 'state.json'}
+
+    def test_role_grace_preserves_assigned_role_and_slots_while_manual_stop_clears_idle(self):
+        """Regression for #140 Bug 1: transient missing radio-state.json during inittab startup
+        grace MUST preserve active_service, assigned_role, and slots==2 in state.json, while
+        manual stop outside grace (and grace expiry) still resets immediately to 'idle'."""
+        p1, p2 = _free_udp_port(), _free_udp_port()
+        rs1 = self.tmp / 'grace-r1.json'
+        rs2 = self.tmp / 'grace-r2.json'
+        log1 = self.tmp / 'grace-log1.txt'
+        log2 = self.tmp / 'grace-log2.txt'
+
+        def make_role_script(name, log_path):
+            sc = self.tmp / f'grace-ctl-{name}.sh'
+            sc.write_text(f'#!/bin/sh\necho "$*" >> "{log_path}"\nexit 0\n', encoding='utf-8')
+            sc.chmod(0o755)
+            return sc
+
+        n1 = self._spawn_mesh_rebalance('aa01', '02:00:00:00:01:01', p1, [p2], rs1,
+                                        make_role_script('1', log1), grace_ms=2500, debounce_ms=400)
+        n2 = self._spawn_mesh_rebalance('aa02', '02:00:00:00:01:02', p2, [p1], rs2,
+                                        make_role_script('2', log2), grace_ms=2500, debounce_ms=400)
+
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+
+        # Assign esb to BOTH nodes while radio-state.json is ABSENT (simulating inittab sleep 5)
+        st1, _, _ = _http_req(n1['http_port'], 'POST', '/api/role', {'node_id': 'aa01', 'role': 'esb'})
+        st2, _, _ = _http_req(n1['http_port'], 'POST', '/api/role', {'node_id': 'aa02', 'role': 'esb'})
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+
+        def both_slots_2():
+            s1 = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
+            s2 = json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])
+            p_a = [x for x in s1.get('partitions', []) if x.get('node_id') == 'aa01']
+            p_b = [x for x in s2.get('partitions', []) if x.get('node_id') == 'aa02']
+            if (s1['self']['active_service'] == 'esb' and s1['self']['assigned_role'] == 'esb' and
+                    s2['self']['active_service'] == 'esb' and s2['self']['assigned_role'] == 'esb' and
+                    p_a and p_a[0]['slots'] == 2 and p_b and p_b[0]['slots'] == 2):
+                return (s1, s2)
+            return None
+
+        _wait_until(both_slots_2, timeout=3.0)
+
+        # Wait past a full 1s telemetry poll tick while radio-state.json is STILL missing -> MUST hold!
+        time.sleep(1.2)
+        s1_after = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
+        s2_after = json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])
+        self.assertEqual(s1_after['self']['active_service'], 'esb')
+        self.assertEqual(s1_after['self']['assigned_role'], 'esb')
+        self.assertEqual(s2_after['self']['active_service'], 'esb')
+        self.assertEqual(s2_after['self']['assigned_role'], 'esb')
+        self.assertEqual([x['slots'] for x in s1_after['partitions'] if x['node_id'] == 'aa01'], [2])
+        self.assertEqual([x['slots'] for x in s2_after['partitions'] if x['node_id'] == 'aa02'], [2])
+
+        # Live daemon starts up and writes radio-state.json -> clears grace early!
+        live_payload = json.dumps({'session': 'esb', 'pid': os.getpid()}) + '\n'
+        rs1.write_text(live_payload, encoding='utf-8')
+        rs2.write_text(live_payload, encoding='utf-8')
+        _http_req(n1['http_port'], 'GET', '/api/state')
+        _http_req(n2['http_port'], 'GET', '/api/state')
+
+        # Manual stop (unlink radio-state.json outside grace) MUST reset IMMEDIATELY to idle (#6/#47)!
+        rs2.unlink()
+        s2_stopped = json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])
+        self.assertEqual(s2_stopped['self']['active_service'], 'idle')
+        self.assertEqual(s2_stopped['self']['assigned_role'], '')
+
+        # Also verify grace expiry: assign droneid with missing radio-state.json -> holds then expires to idle
+        st3, _, _ = _http_req(n1['http_port'], 'POST', '/api/role', {'node_id': 'aa02', 'role': 'droneid'})
+        self.assertEqual(st3, 200)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])['self']['active_service'] == 'droneid',
+                    timeout=2.0)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])['self']['active_service'] == 'idle',
+                    timeout=5.0)
+        s2_exp = json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])
+        self.assertEqual(s2_exp['self']['assigned_role'], '')
+
+    def test_two_node_esb_auto_rebalance_slots_1_to_2_and_no_flap(self):
+        """Regression for #140 Bug 2: manual w1700k-esb start on Unit A then Unit B transitions
+        slots 1 -> 2, flushes state.json BEFORE invoking role_script rebalance, invokes rebalance
+        exactly once (no flap loop), and w1700k-esb args yields ism & oob flags."""
+        p1, p2 = _free_udp_port(), _free_udp_port()
+        rs1 = self.tmp / 'reb-r1.json'
+        rs2 = self.tmp / 'reb-r2.json'
+        log1 = self.tmp / 'reb-log1.jsonl'
+        log2 = self.tmp / 'reb-log2.jsonl'
+
+        def make_rebalance_script(nid, state_path, rstate_path, log_path):
+            sc = self.tmp / f'reb-ctl-{nid}.sh'
+            # Records args + state.json snapshot BEFORE simulating brief daemon respawn gap
+            sc.write_text(
+                '#!/bin/sh\n'
+                'set -u\n'
+                f'STATE_F="{state_path}"\n'
+                f'RSTATE_F="{rstate_path}"\n'
+                f'LOG_F="{log_path}"\n'
+                f'ARGS_OUT=$(W1700K_MESH_SLICE="{SLICE_BIN}" W1700K_MESH_STATE="$STATE_F" '
+                f'W1700K_NETWORK_CONF="{self.tmp}/no-net.conf" W1700K_ESB_CONF="{self.tmp}/no-esb.conf" '
+                f'W1700K_GPS="/bin/false" "{SBIN_DIR}/w1700k-esb" args | tr "\\n" " ")\n'
+                'SNAP=$(tr -d "\\n" < "$STATE_F" 2>/dev/null || true)\n'
+                'printf "%s\\t%s\\t%s\\n" "$*" "$ARGS_OUT" "$SNAP" >> "$LOG_F"\n'
+                'if [ "${1:-}" = "rebalance" ]; then\n'
+                '  rm -f "$RSTATE_F"\n'
+                '  sleep 0.2\n'
+                f'  printf \'{{"session":"esb","pid":{os.getpid()}}}\\n\' > "$RSTATE_F"\n'
+                'fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            sc.chmod(0o755)
+            return sc
+
+        n1 = self._spawn_mesh_rebalance('aa01', '02:00:00:00:02:01', p1, [p2], rs1,
+                                        make_rebalance_script('aa01', self.tmp / 'reb-aa01/state.json', rs1, log1),
+                                        grace_ms=4000, debounce_ms=400, cooldown_ms=1500)
+        n2 = self._spawn_mesh_rebalance('aa02', '02:00:00:00:02:02', p2, [p1], rs2,
+                                        make_rebalance_script('aa02', self.tmp / 'reb-aa02/state.json', rs2, log2),
+                                        grace_ms=4000, debounce_ms=400, cooldown_ms=1500)
+
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+
+        # 1. Start ESB on Unit A alone -> slots == 1, MUST NOT rebalance
+        rs1.write_text(json.dumps({'session': 'esb', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])['self']['active_service'] == 'esb')
+        time.sleep(1.0)
+        self.assertFalse(log1.exists(), 'Standalone 1-node ESB must not trigger spurious rebalance')
+
+        # 2. Start ESB on Unit B -> BOTH units transition slots 1 -> 2 and rebalance ONCE!
+        rs2.write_text(json.dumps({'session': 'esb', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+
+        def both_rebalanced():
+            if not (log1.exists() and log2.exists()):
+                return None
+            l1 = [ln for ln in log1.read_text(encoding='utf-8').splitlines() if ln.startswith('rebalance esb\t')]
+            l2 = [ln for ln in log2.read_text(encoding='utf-8').splitlines() if ln.startswith('rebalance esb\t')]
+            return (l1, l2) if (l1 and l2) else None
+
+        l1, l2 = _wait_until(both_rebalanced, timeout=6.0)
+        cmd1, args1, snap1 = l1[0].split('\t', 2)
+        cmd2, args2, snap2 = l2[0].split('\t', 2)
+        self.assertEqual(cmd1, 'rebalance esb')
+        self.assertEqual(cmd2, 'rebalance esb')
+
+        # state.json MUST already have slots == 2 BEFORE role_script rebalance ran!
+        j1 = json.loads(snap1)
+        j2 = json.loads(snap2)
+        p1_self = [x for x in j1['partitions'] if x['node_id'] == 'aa01'][0]
+        p2_self = [x for x in j2['partitions'] if x['node_id'] == 'aa02'][0]
+        self.assertEqual(p1_self['slots'], 2)
+        self.assertEqual(p1_self['band_mode'], 'ism')
+        self.assertEqual(p2_self['slots'], 2)
+        self.assertEqual(p2_self['band_mode'], 'oob')
+
+        # w1700k-esb args computed from that state.json MUST produce exact ism / oob flags!
+        self.assertIn('--lo 2438e6', args1)
+        self.assertIn('--filter 80', args1)
+        self.assertIn('--channels 0-75', args1)
+        self.assertIn('--lo 2495e6', args2)
+        self.assertIn('--filter 80', args2)
+        self.assertIn('--channels 65-125', args2)
+
+        # Wait > debounce + cooldown -> MUST NOT flap (exact count == 1 on both nodes!)
+        time.sleep(2.0)
+        l1_final = [ln for ln in log1.read_text(encoding='utf-8').splitlines() if ln.startswith('rebalance ')]
+        l2_final = [ln for ln in log2.read_text(encoding='utf-8').splitlines() if ln.startswith('rebalance ')]
+        self.assertEqual(len(l1_final), 1, f'aa01 flapped: {l1_final}')
+        self.assertEqual(len(l2_final), 1, f'aa02 flapped: {l2_final}')
+
+        # 3. Verify w1700k-mesh rebalance shell script guards (rejects invalid role, no-ops on idle/disabled/hold)
+        mesh_sh = SBIN_DIR / 'w1700k-mesh'
+        env = os.environ.copy()
+        sh_run = self.tmp / 'mesh-sh-run'
+        sh_run.mkdir(exist_ok=True)
+        env['W1700K_MESH_RUN'] = str(sh_run)
+        env['W1700K_ESB_RUN'] = str(self.tmp / 'esb-sh-run')
+        env['W1700K_STATE'] = str(self.tmp / 'no-radio-sh.json')
+
+        bad = subprocess.run(['sh', str(mesh_sh), 'rebalance', 'esb;id'], capture_output=True, text=True, env=env)
+        self.assertNotEqual(bad.returncode, 0)
+        bad_opt = subprocess.run(['sh', str(mesh_sh), 'apply-role', 'esb', '--evil'], capture_output=True, text=True, env=env)
+        self.assertNotEqual(bad_opt.returncode, 0)
+
+        # auto_partition: false -> clean no-op (exit 0)
+        (sh_run / 'state.json').write_text('{"auto_partition":false,"self":{"active_service":"esb"}}\n', encoding='utf-8')
+        r_off = subprocess.run(['sh', str(mesh_sh), 'rebalance', 'esb'], capture_output=True, text=True, env=env)
+        self.assertEqual(r_off.returncode, 0)
+
+        # self.active_service: "idle" -> clean no-op (exit 0)
+        (sh_run / 'state.json').write_text('{"auto_partition":true,"self":{"active_service":"idle"}}\n', encoding='utf-8')
+        r_idle = subprocess.run(['sh', str(mesh_sh), 'apply-role', 'esb', '--rebalance'], capture_output=True, text=True, env=env)
+        self.assertEqual(r_idle.returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

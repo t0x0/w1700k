@@ -51,6 +51,9 @@
 #define STATE_JSON_CAP 32768
 #define NET_STATE_BUF_CAP 8192
 #define ROLE_TIMEOUT_MS 15000u
+#define ROLE_GRACE_MS 15000u
+#define PART_REBALANCE_DEBOUNCE_MS 2000u
+#define PART_REBALANCE_COOLDOWN_MS 10000u
 #define SSE_STALL_TIMEOUT_MS 15000u
 #define ESB_RELAY_STALL_MS 15000u
 #define MESH_ESB_UDP_SIZE 100u
@@ -94,6 +97,19 @@ struct role_job {
 	pid_t pid;
 	uint64_t deadline_ms;
 	char role[MESH_ROLE_MAX];
+};
+
+struct local_part_sig {
+	int valid;
+	char svc[MESH_ROLE_MAX];
+	uint8_t slots;
+	int band_mask;
+	int band_id;
+	int lo_mhz;
+	int filter_mhz;
+	int chan_start;
+	int chan_end;
+	char mode[24];
 };
 
 struct mesh_daemon {
@@ -172,6 +188,20 @@ struct mesh_daemon {
 	int http_fd;
 	struct http_cli clients[HTTP_CLIENTS_MAX];
 	struct role_job rjob;
+
+	/* Grace window holding active_svc/assigned_role while inittab spawns/restarts a role */
+	uint32_t role_grace_ms;
+	uint64_t role_grace_until_ms;
+	char role_grace_svc[MESH_ROLE_MAX];
+
+	/* Automatic partition-change rebalance tracking (debounced & cooldown-limited) */
+	uint32_t rebalance_debounce_ms;
+	uint32_t rebalance_cooldown_ms;
+	struct local_part_sig on_disk_part;	/* local slice last flushed to state.json */
+	struct local_part_sig applied_part;	/* slice currently applied by local daemon */
+	struct local_part_sig pending_part;	/* candidate changed slice waiting for debounce */
+	uint64_t pending_part_since_ms;		/* 0 when no pending change */
+	uint64_t last_rebalance_ms;		/* 0 or monotonic ms of last rebalance trigger */
 
 	uint64_t last_beacon_ms;
 	uint64_t last_telemetry_ms;
@@ -921,7 +951,89 @@ static void read_local_boot_id(char *out, size_t cap)
 		out[--n] = '\0';
 }
 
-static int refresh_radio_state(struct mesh_daemon *d)
+static int svc_to_rebalance_target(const char *svc, char *out, size_t cap)
+{
+	if (!svc || !svc[0] || !out || cap == 0)
+		return 0;
+	out[0] = '\0';
+	if (strcmp(svc, "esb") == 0 || strcmp(svc, "esb-video") == 0) {
+		snprintf(out, cap, "esb");
+		return 1;
+	}
+	if (strcmp(svc, "sniffer") == 0 || strcmp(svc, "sniffer+sigwatch") == 0) {
+		snprintf(out, cap, "sniffer");
+		return 1;
+	}
+	if (strcmp(svc, "droneid") == 0 ||
+	    strcmp(svc, "fpv") == 0 ||
+	    strcmp(svc, "spectrum") == 0 ||
+	    strcmp(svc, "elrs") == 0 ||
+	    strcmp(svc, "radar") == 0 ||
+	    strcmp(svc, "auracast") == 0 ||
+	    strcmp(svc, "ism") == 0) {
+		snprintf(out, cap, "%s", svc);
+		return 1;
+	}
+	return 0;
+}
+
+static void part_sig_from_bp(const struct mesh_band_partition *bp, struct local_part_sig *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!bp)
+		return;
+	out->valid = 1;
+	snprintf(out->svc, sizeof(out->svc), "%s", bp->role);
+	out->slots = bp->slot_count;
+	out->band_mask = bp->band_mask;
+	out->band_id = bp->band_id;
+	out->lo_mhz = bp->lo_mhz;
+	out->filter_mhz = bp->filter_mhz;
+	out->chan_start = bp->chan_start;
+	out->chan_end = bp->chan_end;
+	snprintf(out->mode, sizeof(out->mode), "%s", bp->band_mode);
+}
+
+static void part_sig_unpartitioned(const char *canon_svc, struct local_part_sig *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!canon_svc || !canon_svc[0])
+		return;
+	out->valid = 1;
+	snprintf(out->svc, sizeof(out->svc), "%s", canon_svc);
+	out->slots = 1;
+}
+
+static int part_sig_equal(const struct local_part_sig *a, const struct local_part_sig *b)
+{
+	if (!a || !b || !a->valid || !b->valid)
+		return 0;
+	if (strcmp(a->svc, b->svc) != 0)
+		return 0;
+	if (a->slots <= 1 && b->slots <= 1)
+		return 1;
+	return a->slots == b->slots &&
+	       a->band_mask == b->band_mask &&
+	       a->band_id == b->band_id &&
+	       a->lo_mhz == b->lo_mhz &&
+	       a->filter_mhz == b->filter_mhz &&
+	       a->chan_start == b->chan_start &&
+	       a->chan_end == b->chan_end &&
+	       strcmp(a->mode, b->mode) == 0;
+}
+
+static void sync_on_disk_part(struct mesh_daemon *d)
+{
+	const struct mesh_band_partition *bp =
+		mesh_partition_find_node(&d->part_plan, d->cl.node_id);
+
+	if (bp && d->coord.policy.auto_partition)
+		part_sig_from_bp(bp, &d->on_disk_part);
+	else
+		memset(&d->on_disk_part, 0, sizeof(d->on_disk_part));
+}
+
+static int refresh_radio_state(struct mesh_daemon *d, uint64_t now)
 {
 	if (d->explicit_active_svc || !d->radio_state_file[0] || d->rjob.active)
 		return 0;
@@ -958,10 +1070,42 @@ static int refresh_radio_state(struct mesh_daemon *d)
 		    session_name_valid(sess))
 			snprintf(next_svc, sizeof(next_svc), "%s", sess);
 	}
+	if (strcmp(next_svc, "idle") == 0) {
+		/* Hold active_svc & assigned_role during inittab startup/rebalance grace window */
+		if (d->role_grace_until_ms > 0 && now < d->role_grace_until_ms)
+			return 0;
+		d->role_grace_until_ms = 0;
+		d->role_grace_svc[0] = '\0';
+	} else {
+		/* Live daemon wrote radio_state_file: clear grace early so manual stops clear immediately */
+		d->role_grace_until_ms = 0;
+		d->role_grace_svc[0] = '\0';
+	}
 	if (strcmp(d->cl.active_svc, next_svc) != 0) {
 		snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", next_svc);
-		if (strcmp(next_svc, "idle") == 0 && !d->cl.pending_role_apply)
-			d->cl.assigned_role[0] = '\0';
+		if (strcmp(next_svc, "idle") == 0) {
+			if (!d->cl.pending_role_apply)
+				d->cl.assigned_role[0] = '\0';
+			memset(&d->applied_part, 0, sizeof(d->applied_part));
+			d->pending_part_since_ms = 0;
+		} else {
+			char canon[MESH_ROLE_MAX] = "";
+
+			if (svc_to_rebalance_target(next_svc, canon, sizeof(canon))) {
+				if (!d->applied_part.valid ||
+				    strcmp(d->applied_part.svc, canon) != 0) {
+					if (d->on_disk_part.valid &&
+					    strcmp(d->on_disk_part.svc, canon) == 0)
+						d->applied_part = d->on_disk_part;
+					else
+						part_sig_unpartitioned(canon, &d->applied_part);
+					d->pending_part_since_ms = 0;
+				}
+			} else {
+				memset(&d->applied_part, 0, sizeof(d->applied_part));
+				d->pending_part_since_ms = 0;
+			}
+		}
 		d->cl.state_json_dirty = 1;
 		return 1;
 	}
@@ -1078,7 +1222,7 @@ apply_rtk:
 	return changed;
 }
 
-static int refresh_local_telemetry(struct mesh_daemon *d)
+static int refresh_local_telemetry(struct mesh_daemon *d, uint64_t now)
 {
 	int changed = 0;
 
@@ -1115,7 +1259,7 @@ static int refresh_local_telemetry(struct mesh_daemon *d)
 	}
 
 	/* Active radio service from /tmp/w1700k-state.json (clears to "idle" when absent/empty) */
-	if (refresh_radio_state(d))
+	if (refresh_radio_state(d, now))
 		changed = 1;
 
 	/* Local GPS fix & RTCM3 base status from /run/w1700k-gpsview/status.json */
@@ -1758,6 +1902,8 @@ static void dispatch_pending_peer_roles(struct mesh_daemon *d, uint64_t now)
 }
 
 static void flush_runtime_files(struct mesh_daemon *d, uint64_t now);
+static int compute_partition_plan(struct mesh_daemon *d, const char *role_filter,
+				  struct mesh_partition_plan *out);
 static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 			      uint32_t src_ip, uint64_t now);
 static void handle_radar_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
@@ -1816,9 +1962,9 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 	}
 }
 
-/* ---- Non-blocking local role apply job (fork/execv) ------------------------------------------ */
+/* ---- Non-blocking local role apply / rebalance job (fork/execv) ------------------------------ */
 
-static void start_role_job(struct mesh_daemon *d, const char *role, uint64_t now)
+static void start_role_job(struct mesh_daemon *d, const char *role, int rebalance, uint64_t now)
 {
 	if (!role || !mesh_role_valid(role))
 		return;
@@ -1826,6 +1972,45 @@ static void start_role_job(struct mesh_daemon *d, const char *role, uint64_t now
 		return;
 	if (d->rjob.active)
 		return;
+
+	char prev_canon[MESH_ROLE_MAX] = "";
+	char next_canon[MESH_ROLE_MAX] = "";
+	int had_prev_part = svc_to_rebalance_target(d->cl.active_svc, prev_canon, sizeof(prev_canon));
+	int has_next_part = svc_to_rebalance_target(role, next_canon, sizeof(next_canon));
+	int svc_changed = (strcmp(d->cl.active_svc, role) != 0);
+
+	/* Flush state.json synchronously BEFORE fork/exec so w1700k-mesh-slice immediately
+	 * observes the updated partitions[] when inittab respawns the daemon. */
+	if (!rebalance)
+		snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", role);
+	if (strcmp(role, "idle") == 0) {
+		d->role_grace_until_ms = 0;
+		d->role_grace_svc[0] = '\0';
+		memset(&d->applied_part, 0, sizeof(d->applied_part));
+		d->pending_part_since_ms = 0;
+	} else {
+		d->role_grace_until_ms = now + d->role_grace_ms;
+		snprintf(d->role_grace_svc, sizeof(d->role_grace_svc), "%s",
+			 rebalance ? d->cl.active_svc : role);
+	}
+	d->cl.state_json_dirty = 1;
+	flush_runtime_files(d, now);
+
+	if (strcmp(role, "idle") != 0) {
+		if (rebalance || !had_prev_part || !has_next_part ||
+		    strcmp(prev_canon, next_canon) != 0) {
+			const struct mesh_band_partition *bp =
+				mesh_partition_find_node(&d->part_plan, d->cl.node_id);
+
+			if (bp && has_next_part)
+				part_sig_from_bp(bp, &d->applied_part);
+			else
+				memset(&d->applied_part, 0, sizeof(d->applied_part));
+			d->pending_part_since_ms = 0;
+		}
+	}
+	if (!rebalance && svc_changed)
+		send_beacon(d, now);
 
 	pid_t pid = fork();
 
@@ -1845,14 +2030,17 @@ static void start_role_job(struct mesh_daemon *d, const char *role, uint64_t now
 			if (dn > 2)
 				close(dn);
 		}
-		char *argv[4] = { d->role_script, "apply-role", (char *)role, NULL };
+		char *argv[4] = {
+			d->role_script,
+			rebalance ? "rebalance" : "apply-role",
+			(char *)role,
+			NULL
+		};
 
 		execv(d->role_script, argv);
 		_exit(127);
 	}
 	(void)setpgid(pid, pid);
-	snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", role);
-	d->cl.state_json_dirty = 1;
 	d->rjob.active = 1;
 	d->rjob.pid = pid;
 	d->rjob.deadline_ms = now + ROLE_TIMEOUT_MS;
@@ -1867,7 +2055,7 @@ static void step_role_job(struct mesh_daemon *d, uint64_t now)
 
 			snprintf(role, sizeof(role), "%s", d->cl.pending_role);
 			d->cl.pending_role_apply = 0;
-			start_role_job(d, role, now);
+			start_role_job(d, role, 0, now);
 		}
 		return;
 	}
@@ -1877,6 +2065,8 @@ static void step_role_job(struct mesh_daemon *d, uint64_t now)
 	if (w == d->rjob.pid) {
 		d->rjob.active = 0;
 		d->rjob.pid = -1;
+		if (strcmp(d->rjob.role, "idle") != 0 && d->role_grace_until_ms > 0)
+			d->role_grace_until_ms = now + d->role_grace_ms;
 	} else if (now >= d->rjob.deadline_ms) {
 		kill(-d->rjob.pid, SIGKILL);
 		while (waitpid(d->rjob.pid, &st, 0) < 0 && errno == EINTR)
@@ -1884,6 +2074,61 @@ static void step_role_job(struct mesh_daemon *d, uint64_t now)
 		d->rjob.active = 0;
 		d->rjob.pid = -1;
 	}
+}
+
+static void step_partition_rebalance(struct mesh_daemon *d, uint64_t now)
+{
+	if (!d->coord.policy.auto_partition) {
+		d->pending_part_since_ms = 0;
+		return;
+	}
+	if (!d->role_script[0] || access(d->role_script, X_OK) != 0)
+		return;
+	if (d->rjob.active || d->cl.pending_role_apply)
+		return;
+
+	char reb_svc[MESH_ROLE_MAX] = "";
+
+	if (!svc_to_rebalance_target(d->cl.active_svc, reb_svc, sizeof(reb_svc))) {
+		d->pending_part_since_ms = 0;
+		return;
+	}
+
+	(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
+	const struct mesh_band_partition *bp =
+		mesh_partition_find_node(&d->part_plan, d->cl.node_id);
+
+	if (!bp) {
+		d->pending_part_since_ms = 0;
+		return;
+	}
+
+	struct local_part_sig cur;
+
+	part_sig_from_bp(bp, &cur);
+	if (!d->applied_part.valid || strcmp(d->applied_part.svc, cur.svc) != 0)
+		part_sig_unpartitioned(cur.svc, &d->applied_part);
+
+	if (part_sig_equal(&cur, &d->applied_part)) {
+		d->applied_part = cur;
+		d->pending_part_since_ms = 0;
+		return;
+	}
+
+	/* Material slice change: debounce before restarting running daemon */
+	if (d->pending_part_since_ms == 0 || !part_sig_equal(&cur, &d->pending_part)) {
+		d->pending_part = cur;
+		d->pending_part_since_ms = now ? now : 1u;
+		return;
+	}
+	if (now < d->pending_part_since_ms + d->rebalance_debounce_ms)
+		return;
+	if (d->last_rebalance_ms > 0 && now < d->last_rebalance_ms + d->rebalance_cooldown_ms)
+		return;
+
+	d->pending_part_since_ms = 0;
+	d->last_rebalance_ms = now ? now : 1u;
+	start_role_job(d, reb_svc, 1, now);
 }
 
 /* ---- Local HTTP/1.1 JSON API ----------------------------------------------------------------- */
@@ -2412,6 +2657,8 @@ static void send_esb_udp_to_leader(struct mesh_daemon *d, const struct mesh_esb_
 }
 
 static void flush_runtime_files(struct mesh_daemon *d, uint64_t now);
+static int compute_partition_plan(struct mesh_daemon *d, const char *role_filter,
+				  struct mesh_partition_plan *out);
 static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 			      uint32_t src_ip, uint64_t now)
 {
@@ -3484,6 +3731,10 @@ static void step_coord_failover(struct mesh_daemon *d, uint64_t now)
 			if (strcmp(evs[i].reason, "thermal") == 0) {
 				rc = mesh_cluster_assign_role(&d->cl, evs[i].from_node, "idle",
 							      now, &pkt, &dst_ip, &dst_port);
+				if (rc == 0) {
+					d->role_grace_until_ms = 0;
+					d->role_grace_svc[0] = '\0';
+				}
 				if (rc == 1 && (d->cl.has_key || d->cl.trust_mode == MESH_TRUST_OPEN)) {
 					uint8_t raw[MESH_PACKET_SIZE];
 
@@ -3514,8 +3765,10 @@ static void flush_runtime_files(struct mesh_daemon *d, uint64_t now)
 		(void)mesh_cluster_write_leader_state_atomic(&d->cl, d->leader_file);
 		d->cl.leader_file_dirty = 0;
 	}
-	if (format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf)) > 0)
-		(void)mesh_write_file_atomic(d->state_file, d->state_buf, 0644);
+	if (format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf)) > 0) {
+		if (mesh_write_file_atomic(d->state_file, d->state_buf, 0644) == 0)
+			sync_on_disk_part(d);
+	}
 	d->cl.state_json_dirty = 0;
 	d->last_state_write_ms = now;
 }
@@ -3527,7 +3780,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	if (strcmp(method, "GET") == 0 &&
 	    (strcmp(path, "/api/state") == 0 || strcmp(path, "/api/status") == 0 ||
 	     strcmp(path, "/api/fleet") == 0 || strcmp(path, "/api/peers") == 0)) {
-		(void)refresh_radio_state(d);
+		(void)refresh_radio_state(d, now);
 		int len = format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf));
 
 		if (len > 0)
@@ -3539,7 +3792,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	}
 
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/plan") == 0) {
-		(void)refresh_radio_state(d);
+		(void)refresh_radio_state(d, now);
 		char role_q[MESH_ROLE_MAX] = "";
 
 		(void)query_get_param(query, "role", role_q, sizeof(role_q));
@@ -4438,6 +4691,12 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			if (have_svc) {
 				snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", svc);
 				d->explicit_active_svc = 1;
+				if (strcmp(svc, "idle") == 0) {
+					d->role_grace_until_ms = 0;
+					d->role_grace_svc[0] = '\0';
+					memset(&d->applied_part, 0, sizeof(d->applied_part));
+					d->pending_part_since_ms = 0;
+				}
 			}
 			updated = 1;
 		} else {
@@ -4636,6 +4895,10 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			send_http_json(c, 404, "Not Found",
 				       "{\"ok\":false,\"error\":\"unknown or unpaired peer\"}\n", 49);
 			return;
+		}
+		if (rc == 0 && strcmp(role, "idle") == 0) {
+			d->role_grace_until_ms = 0;
+			d->role_grace_svc[0] = '\0';
 		}
 		if (rc == 1 && (d->cl.has_key || d->cl.trust_mode == MESH_TRUST_OPEN)) {
 			uint8_t raw[MESH_PACKET_SIZE];
@@ -5108,6 +5371,9 @@ int main(int argc, char **argv)
 	d->esb_sock_fd = -1;
 	d->esb_in_fd = -1;
 	d->rjob.pid = -1;
+	d->role_grace_ms = ROLE_GRACE_MS;
+	d->rebalance_debounce_ms = PART_REBALANCE_DEBOUNCE_MS;
+	d->rebalance_cooldown_ms = PART_REBALANCE_COOLDOWN_MS;
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
 		d->clients[i].fd = -1;
 	for (int i = 0; i < ESB_RELAY_CLIENTS_MAX; i++)
@@ -5366,6 +5632,30 @@ int main(int argc, char **argv)
 				return usage();
 			}
 			d->coord.policy.thermal_sustain_ms = (uint32_t)ms;
+		} else if (strcmp(a, "--role-grace-ms") == 0 && i + 1 < argc) {
+			long ms = strtol(argv[++i], NULL, 10);
+
+			if (ms < 0 || ms > 60000) {
+				free(d);
+				return usage();
+			}
+			d->role_grace_ms = (uint32_t)ms;
+		} else if (strcmp(a, "--rebalance-debounce-ms") == 0 && i + 1 < argc) {
+			long ms = strtol(argv[++i], NULL, 10);
+
+			if (ms < 0 || ms > 60000) {
+				free(d);
+				return usage();
+			}
+			d->rebalance_debounce_ms = (uint32_t)ms;
+		} else if (strcmp(a, "--rebalance-cooldown-ms") == 0 && i + 1 < argc) {
+			long ms = strtol(argv[++i], NULL, 10);
+
+			if (ms < 0 || ms > 60000) {
+				free(d);
+				return usage();
+			}
+			d->rebalance_cooldown_ms = (uint32_t)ms;
 		} else if (strcmp(a, "--dry-run") == 0) {
 			dry_run = 1;
 		} else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
@@ -5472,21 +5762,25 @@ int main(int argc, char **argv)
 	if (d->udp_fd < 0)
 		say("warning: UDP socket bind failed on %s:%u (%s)",
 		    d->udp_bind, (unsigned)d->udp_port, strerror(errno));
+	uint64_t t0 = now_ms();
+
 	(void)refresh_lan_ifaces(d);
-	(void)refresh_local_telemetry(d);
+	(void)refresh_local_telemetry(d, t0);
 
 	d->http_fd = open_http_listener(d);
 	if (d->http_fd < 0)
 		say("warning: HTTP API bind failed on %s:%u (%s)",
 		    d->http_listen, (unsigned)d->http_port, strerror(errno));
 
-	uint64_t t0 = now_ms();
-
 	/* Publish initial standalone leader.state & state.json immediately */
 	(void)mesh_cluster_write_leader_state_atomic(&d->cl, d->leader_file);
 	d->cl.leader_file_dirty = 0;
-	if (format_full_state_json(d, t0, d->state_buf, sizeof(d->state_buf)) > 0)
-		(void)mesh_write_file_atomic(d->state_file, d->state_buf, 0644);
+	if (format_full_state_json(d, t0, d->state_buf, sizeof(d->state_buf)) > 0) {
+		if (mesh_write_file_atomic(d->state_file, d->state_buf, 0644) == 0)
+			sync_on_disk_part(d);
+	}
+	if (d->on_disk_part.valid)
+		d->applied_part = d->on_disk_part;
 	d->cl.state_json_dirty = 0;
 	d->last_state_write_ms = t0;
 	d->last_telemetry_ms = t0;
@@ -5594,7 +5888,7 @@ int main(int argc, char **argv)
 
 		if (now >= d->last_telemetry_ms + 1000u) {
 			int new_net = refresh_lan_ifaces(d);
-			int telem_changed = refresh_local_telemetry(d);
+			int telem_changed = refresh_local_telemetry(d, now);
 
 			d->last_telemetry_ms = now;
 			(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
@@ -5614,6 +5908,7 @@ int main(int argc, char **argv)
 		step_coord_failover(d, now);
 		step_role_job(d, now);
 		dispatch_pending_peer_roles(d, now);
+		step_partition_rebalance(d, now);
 
 		if (now >= d->last_beacon_ms + d->cl.beacon_ms)
 			send_beacon(d, now);
@@ -5623,8 +5918,10 @@ int main(int argc, char **argv)
 			d->cl.leader_file_dirty = 0;
 		}
 		if (d->cl.state_json_dirty || now >= d->last_state_write_ms + 2000u) {
-			if (format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf)) > 0)
-				(void)mesh_write_file_atomic(d->state_file, d->state_buf, 0644);
+			if (format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf)) > 0) {
+				if (mesh_write_file_atomic(d->state_file, d->state_buf, 0644) == 0)
+					sync_on_disk_part(d);
+			}
 			d->cl.state_json_dirty = 0;
 			d->last_state_write_ms = now;
 		}

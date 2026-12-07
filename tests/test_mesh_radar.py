@@ -5,6 +5,7 @@ cross-node motion correlation, 2-node AoA triangulation, Hub proxy, and SPA chec
 import http.client
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -17,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MESH_SRC = ROOT / 'services/mesh/src'
 MESH_BIN = ROOT / 'services/mesh/build/host/w1700k-meshd'
 HUB_BIN = ROOT / 'services/hub/build/host/w1700k-hubd'
+SBIN_DIR = ROOT / 'platform/rootfs/overlay/usr/sbin'
+SLICE_BIN = SBIN_DIR / 'w1700k-mesh-slice'
 
 
 def _free_udp_port():
@@ -401,6 +404,117 @@ class MeshRadarE2ETest(unittest.TestCase):
                     f.flush()
                     r = subprocess.run(['node', '--check', f.name], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, f'{svc} script[{idx}] syntax error: {r.stderr}')
+
+    def test_two_node_radar_auto_rebalance_dual_band_and_multistatic_switch(self):
+        """Regression for #140 TC-29: 2-node radar slots 1->2 (5g ch 36 vs 2g4 ch 6) and
+        dual_band -> multistatic ch 44 switch flush state.json BEFORE invoking role_script
+        rebalance once per transition (no flap) and produce exact w1700k-radar args."""
+        p1, p2 = _free_udp_port(), _free_udp_port()
+        rs1 = self.tmp / 'rad-radio1.json'
+        rs2 = self.tmp / 'rad-radio2.json'
+        log1 = self.tmp / 'rad-reb1.log'
+        log2 = self.tmp / 'rad-reb2.log'
+
+        def spawn_rad(nid, mac, uport, peers, rstate, log_path):
+            ndir = self.tmp / f'rad-reb-{nid}'
+            ndir.mkdir(parents=True, exist_ok=True)
+            pf = ndir / 'http.port'
+            state_f = ndir / 'state.json'
+            sc = ndir / 'role-ctl.sh'
+            sc.write_text(
+                '#!/bin/sh\n'
+                'set -u\n'
+                f'STATE_F="{state_f}"\n'
+                f'RSTATE_F="{rstate}"\n'
+                f'LOG_F="{log_path}"\n'
+                f'ARGS_OUT=$(W1700K_MESH_SLICE="{SLICE_BIN}" W1700K_MESH_STATE="$STATE_F" '
+                f'W1700K_NETWORK_CONF="{self.tmp}/no-net.conf" W1700K_RADAR_CONF="{self.tmp}/no-rad.conf" '
+                f'"{SBIN_DIR}/w1700k-radar" args | tr "\\n" " ")\n'
+                'SNAP=$(tr -d "\\n" < "$STATE_F" 2>/dev/null || true)\n'
+                'printf "%s\\t%s\\t%s\\n" "$*" "$ARGS_OUT" "$SNAP" >> "$LOG_F"\n'
+                'if [ "${1:-}" = "rebalance" ]; then\n'
+                '  rm -f "$RSTATE_F"\n'
+                '  sleep 0.15\n'
+                f'  printf \'{{"session":"radar","pid":{os.getpid()}}}\\n\' > "$RSTATE_F"\n'
+                'fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            sc.chmod(0o755)
+            cmd = [
+                str(MESH_BIN),
+                '--conf', str(ndir / 'none.conf'),
+                '--run-dir', str(ndir),
+                '--node-id', nid,
+                '--mac', mac,
+                '--advertise-ip', '127.0.0.1',
+                '--udp-bind', '127.0.0.1',
+                '--udp-port', str(uport),
+                '--no-mcast', '--no-bcast',
+                '--peers', ','.join(f'127.0.0.1:{p}' for p in peers),
+                '--http-listen', '127.0.0.1',
+                '--http-port', '0',
+                '--http-port-file', str(pf),
+                '--net-state', str(ndir / 'no-net.json'),
+                '--radio-state', str(rstate),
+                '--role-script', str(sc),
+                '--role-grace-ms', '4000',
+                '--rebalance-debounce-ms', '350',
+                '--rebalance-cooldown-ms', '900',
+                '--beacon-ms', '150',
+                '--lease-ms', '800',
+                '--allow-open-loopback',
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.procs.append(proc)
+            return {'proc': proc, 'dir': ndir, 'http_port': _wait_for_port_file(pf)}
+
+        n1 = spawn_rad('r01', '02:00:00:00:03:01', p1, [p2], rs1, log1)
+        n2 = spawn_rad('r02', '02:00:00:00:03:02', p2, [p1], rs2, log2)
+
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+
+        # 1. Start radar on r01 alone -> slots==1, no rebalance
+        rs1.write_text(json.dumps({'session': 'radar', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])['self']['active_service'] == 'radar')
+        time.sleep(0.8)
+        self.assertFalse(log1.exists(), 'Standalone radar must not trigger rebalance')
+
+        # 2. Start radar on r02 -> slots 1 -> 2, dual_band rebalance (r01: 5g ch 36, r02: 2g4 ch 6)
+        rs2.write_text(json.dumps({'session': 'radar', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+
+        def read_rebs(lp):
+            if not lp.exists():
+                return []
+            return [ln.split('\t', 2) for ln in lp.read_text(encoding='utf-8').splitlines()
+                    if ln.startswith('rebalance radar\t')]
+
+        _wait_until(lambda: len(read_rebs(log1)) >= 1 and len(read_rebs(log2)) >= 1, timeout=6.0)
+        r1_lines = read_rebs(log1)
+        r2_lines = read_rebs(log2)
+        self.assertIn('--band 5g --channel 36', r1_lines[0][1])
+        self.assertIn('--band 2g4 --channel 6', r2_lines[0][1])
+        self.assertEqual([x['slots'] for x in json.loads(r2_lines[0][2])['partitions'] if x['node_id'] == 'r02'], [2])
+
+        # 3. Switch Leader r01 to multistatic 5G ch 44 -> BOTH nodes rebalance to --band 5g --channel 44!
+        st, _, _ = _http_req(n1['http_port'], 'POST', '/api/radar/mode', {
+            'mode': 'multistatic', 'band': 1, 'channel': 44,
+        })
+        self.assertEqual(st, 200)
+        _wait_until(lambda: len(read_rebs(log1)) >= 2 and len(read_rebs(log2)) >= 2, timeout=6.0)
+        r1_lines = read_rebs(log1)
+        r2_lines = read_rebs(log2)
+        self.assertIn('--band 5g --channel 44', r1_lines[1][1])
+        self.assertIn('--band 5g --channel 44', r2_lines[1][1])
+        p2_multi = [x for x in json.loads(r2_lines[1][2])['partitions'] if x['node_id'] == 'r02'][0]
+        self.assertEqual(p2_multi['band_mode'], 'multistatic')
+        self.assertEqual(p2_multi['chan_start'], 44)
+
+        # Wait past debounce + cooldown -> exact count == 2 (zero flap loop!)
+        time.sleep(1.5)
+        self.assertEqual(len(read_rebs(log1)), 2, f'r01 flapped: {read_rebs(log1)}')
+        self.assertEqual(len(read_rebs(log2)), 2, f'r02 flapped: {read_rebs(log2)}')
 
 
 if __name__ == '__main__':
