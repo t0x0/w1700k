@@ -12,6 +12,7 @@
  */
 #include "tap_parse.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -1057,8 +1058,11 @@ static void parse_dns(struct tap_inventory *inv, const char *iface,
 	char first_qname[128] = "";
 	uint16_t first_qtype = 0;
 
-	/* Parse up to 4 questions */
-	for (uint16_t i = 0; i < qdcount && i < 4u; i++) {
+	/* Advance past ALL questions (capped at 64) so answer offset stays synchronized. */
+	const uint16_t max_q_skip = 64u;
+	uint16_t q_lim = (qdcount < max_q_skip) ? qdcount : max_q_skip;
+
+	for (uint16_t i = 0; i < q_lim; i++) {
 		char qname[128];
 		size_t next = 0;
 
@@ -1073,15 +1077,15 @@ static void parse_dns(struct tap_inventory *inv, const char *iface,
 			snprintf(first_qname, sizeof(first_qname), "%s", qname);
 			first_qtype = qtype;
 		}
-		if (!is_resp) {
+		if (!is_resp && i < 4u) {
 			dns_upsert(inv, iface, is_mdns, 0u, qtype, qname, src_ip_be, 0u, now_ms);
 		}
 	}
 
-	/* Parse answer section for A records or mDNS unsolicited announcements */
+	/* Parse answer section only when every question was skipped cleanly */
 	int recorded_ans = 0;
 
-	if (is_resp && ancount > 0u) {
+	if (is_resp && ancount > 0u && qdcount <= max_q_skip) {
 		for (uint16_t i = 0; i < ancount && i < 8u && off < len; i++) {
 			char rname[128];
 			size_t next = 0;
@@ -1156,19 +1160,14 @@ static int sni_looks_like_ip(const char *s)
 {
 	if (!s || !s[0])
 		return 0;
-	int dots = 0, colons = 0;
+	struct in_addr a4;
+	struct in6_addr a6;
 
-	for (const char *p = s; *p; p++) {
-		unsigned char c = (unsigned char)*p;
-
-		if (c == '.')
-			dots++;
-		else if (c == ':')
-			colons++;
-		else if (!isxdigit(c))
-			return 0;
-	}
-	return (dots == 3 && colons == 0) || (colons >= 2);
+	if (inet_pton(AF_INET, s, &a4) == 1)
+		return 1;
+	if (inet_pton(AF_INET6, s, &a6) == 1)
+		return 1;
+	return 0;
 }
 
 static void sha256_prefix12(const char *str, size_t len, char out[13])
@@ -1275,6 +1274,9 @@ int tap_compute_ja4(const uint8_t *p, size_t len,
 	char sni[128] = "";
 	char alpn_raw[32] = "";
 	size_t alpn_raw_len = 0;
+	uint8_t alpn_wire_first = 0;
+	uint8_t alpn_wire_last = 0;
+	int has_alpn = 0;
 
 	if (off + 2u <= hs_end) {
 		uint16_t ext_total = rd_be16(p + off);
@@ -1317,6 +1319,9 @@ int tap_compute_ja4(const uint8_t *p, size_t len,
 						uint8_t plen = eval[2];
 
 						if (plen > 0u && (size_t)plen + 3u <= elen) {
+							alpn_wire_first = eval[3];
+							alpn_wire_last = eval[3u + (size_t)plen - 1u];
+							has_alpn = 1;
 							alpn_raw_len = plen < sizeof(alpn_raw) - 1u ? plen : sizeof(alpn_raw) - 1u;
 							memcpy(alpn_raw, eval + 3u, alpn_raw_len);
 							alpn_raw[alpn_raw_len] = '\0';
@@ -1365,10 +1370,10 @@ int tap_compute_ja4(const uint8_t *p, size_t len,
 	unsigned ec = (unsigned)(total_exts > 99u ? 99u : total_exts);
 	char alpn_pair[3] = "00";
 
-	if (alpn_raw_len > 0u) {
+	if (has_alpn) {
 		static const char hex[] = "0123456789abcdef";
-		unsigned char first = (unsigned char)alpn_raw[0];
-		unsigned char last = (unsigned char)alpn_raw[alpn_raw_len - 1u];
+		unsigned char first = alpn_wire_first;
+		unsigned char last = alpn_wire_last;
 
 		if (isalnum(first) && isalnum(last)) {
 			alpn_pair[0] = (char)first;

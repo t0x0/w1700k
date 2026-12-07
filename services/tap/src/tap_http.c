@@ -30,11 +30,12 @@
 #define HTTP_REQ_BUF_SZ   4096u
 #define HTTP_MAX_BODY_SZ  2048u
 #define HTTP_OUT_INIT_SZ  16384u
-#define HTTP_OUT_MAX_SZ   262144u
+#define HTTP_OUT_MAX_SZ   524288u
 #define HTTP_IDLE_MS      10000u
 #define HTTP_CLOSE_MS     5000u
 #define SSE_INTERVAL_MS   1000u
 #define STATUS_INTERVAL_MS 2000u
+#define INV_CLOSE_RESERVE 96u
 
 /* --------------------------------------------------------------------------
  * Safe String Builder + JSON Escaper
@@ -44,6 +45,7 @@ struct sb {
 	char  *buf;
 	size_t cap;
 	size_t len;
+	int    truncated;
 };
 
 static void sb_init(struct sb *s, char *buf, size_t cap)
@@ -51,19 +53,29 @@ static void sb_init(struct sb *s, char *buf, size_t cap)
 	s->buf = buf;
 	s->cap = cap;
 	s->len = 0;
+	s->truncated = 0;
 	if (cap > 0u)
 		buf[0] = '\0';
 }
 
 static void sb_puts(struct sb *s, const char *str)
 {
-	if (!str || s->len + 1u >= s->cap)
+	if (!str)
 		return;
 	size_t n = strlen(str);
+
+	if (n == 0u)
+		return;
+	if (s->len + 1u >= s->cap) {
+		s->truncated = 1;
+		return;
+	}
 	size_t avail = s->cap - s->len - 1u;
 
-	if (n > avail)
+	if (n > avail) {
 		n = avail;
+		s->truncated = 1;
+	}
 	memcpy(s->buf + s->len, str, n);
 	s->len += n;
 	s->buf[s->len] = '\0';
@@ -71,8 +83,10 @@ static void sb_puts(struct sb *s, const char *str)
 
 static void sb_printf(struct sb *s, const char *fmt, ...)
 {
-	if (s->len + 1u >= s->cap)
+	if (s->len + 1u >= s->cap) {
+		s->truncated = 1;
 		return;
+	}
 	va_list ap;
 
 	va_start(ap, fmt);
@@ -81,8 +95,12 @@ static void sb_printf(struct sb *s, const char *fmt, ...)
 	va_end(ap);
 	if (w > 0) {
 		size_t avail = s->cap - s->len - 1u;
-		size_t add = ((size_t)w > avail) ? avail : (size_t)w;
+		size_t add = (size_t)w;
 
+		if (add > avail) {
+			add = avail;
+			s->truncated = 1;
+		}
 		s->len += add;
 		s->buf[s->len] = '\0';
 	}
@@ -115,11 +133,24 @@ static void sb_json_str(struct sb *s, const char *str)
 				if (s->len + 2u < s->cap) {
 					s->buf[s->len++] = (char)c;
 					s->buf[s->len] = '\0';
+				} else {
+					s->truncated = 1;
 				}
 			}
 		}
 	}
 	sb_puts(s, "\"");
+}
+
+static int sb_elem_check_or_rollback(struct sb *s, size_t mark, int mark_tr)
+{
+	if (s->truncated || s->cap - s->len < INV_CLOSE_RESERVE) {
+		s->len = mark;
+		s->buf[mark] = '\0';
+		s->truncated = mark_tr;
+		return 0;
+	}
+	return 1;
 }
 
 /* --------------------------------------------------------------------------
@@ -379,7 +410,10 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 
 		if (!sw->in_use)
 			continue;
-		if (n++ > 0u)
+		size_t mark = sb.len;
+		int mark_tr = sb.truncated;
+
+		if (n > 0u)
 			sb_puts(&sb, ",");
 		tap_fmt_mac(sw->src_mac, mac_s, sizeof(mac_s));
 		sb_puts(&sb, "{\"proto\":");
@@ -404,6 +438,9 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 			  (unsigned)sw->ttl, (unsigned)sw->native_vlan,
 			  (unsigned)sw->capabilities, (unsigned)sw->seen_count,
 			  (unsigned long long)sw->last_seen_ms);
+		if (!sb_elem_check_or_rollback(&sb, mark, mark_tr))
+			break;
+		n++;
 	}
 
 	sb_puts(&sb, "],\"vlans\":[");
@@ -413,7 +450,10 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 
 		if (!v->in_use)
 			continue;
-		if (n++ > 0u)
+		size_t mark = sb.len;
+		int mark_tr = sb.truncated;
+
+		if (n > 0u)
 			sb_puts(&sb, ",");
 		sb_printf(&sb, "{\"vid\":%u,\"outer_vid\":%u,\"tpid\":\"0x%04x\",\"iface\":",
 			  (unsigned)v->vid, (unsigned)v->outer_vid, (unsigned)v->tpid);
@@ -422,6 +462,9 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 			  (unsigned long long)v->packets,
 			  (unsigned long long)v->bytes,
 			  (unsigned long long)v->last_seen_ms);
+		if (!sb_elem_check_or_rollback(&sb, mark, mark_tr))
+			break;
+		n++;
 	}
 
 	sb_puts(&sb, "],\"hosts\":[");
@@ -431,7 +474,10 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 
 		if (!h->in_use)
 			continue;
-		if (n++ > 0u)
+		size_t mark = sb.len;
+		int mark_tr = sb.truncated;
+
+		if (n > 0u)
 			sb_puts(&sb, ",");
 		if (h->ip_be)
 			tap_fmt_ipv4(h->ip_be, ip_s, sizeof(ip_s));
@@ -464,6 +510,9 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 		sb_puts(&sb, ",\"dhcp_fpr\":");
 		sb_json_str(&sb, h->dhcp_fpr);
 		sb_printf(&sb, ",\"last_seen_ms\":%llu}", (unsigned long long)h->last_seen_ms);
+		if (!sb_elem_check_or_rollback(&sb, mark, mark_tr))
+			break;
+		n++;
 	}
 
 	sb_puts(&sb, "],\"dhcp_servers\":[");
@@ -473,7 +522,10 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 
 		if (!d->in_use)
 			continue;
-		if (n++ > 0u)
+		size_t mark = sb.len;
+		int mark_tr = sb.truncated;
+
+		if (n > 0u)
 			sb_puts(&sb, ",");
 		tap_fmt_ipv4(d->server_ip_be, ip_s, sizeof(ip_s));
 		tap_fmt_mac(d->mac, mac_s, sizeof(mac_s));
@@ -493,6 +545,9 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 		sb_printf(&sb, ",\"offer_ack_count\":%u,\"iface\":", (unsigned)d->offer_ack_count);
 		sb_json_str(&sb, d->iface);
 		sb_printf(&sb, ",\"last_seen_ms\":%llu}", (unsigned long long)d->last_seen_ms);
+		if (!sb_elem_check_or_rollback(&sb, mark, mark_tr))
+			break;
+		n++;
 	}
 
 	sb_puts(&sb, "],\"dns\":[");
@@ -502,7 +557,10 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 
 		if (!e->in_use)
 			continue;
-		if (n++ > 0u)
+		size_t mark = sb.len;
+		int mark_tr = sb.truncated;
+
+		if (n > 0u)
 			sb_puts(&sb, ",");
 		if (e->src_ip_be) tap_fmt_ipv4(e->src_ip_be, ip_s, sizeof(ip_s)); else ip_s[0] = '\0';
 		if (e->answer_ip_be) tap_fmt_ipv4(e->answer_ip_be, ip2_s, sizeof(ip2_s)); else ip2_s[0] = '\0';
@@ -519,6 +577,9 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 		sb_printf(&sb, ",\"count\":%u,\"iface\":", (unsigned)e->count);
 		sb_json_str(&sb, e->iface);
 		sb_printf(&sb, ",\"last_seen_ms\":%llu}", (unsigned long long)e->last_seen_ms);
+		if (!sb_elem_check_or_rollback(&sb, mark, mark_tr))
+			break;
+		n++;
 	}
 
 	sb_puts(&sb, "],\"ja4\":[");
@@ -528,7 +589,10 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 
 		if (!e->in_use)
 			continue;
-		if (n++ > 0u)
+		size_t mark = sb.len;
+		int mark_tr = sb.truncated;
+
+		if (n > 0u)
 			sb_puts(&sb, ",");
 		if (e->src_ip_be) tap_fmt_ipv4(e->src_ip_be, ip_s, sizeof(ip_s)); else ip_s[0] = '\0';
 		if (e->dst_ip_be) tap_fmt_ipv4(e->dst_ip_be, ip2_s, sizeof(ip2_s)); else ip2_s[0] = '\0';
@@ -549,6 +613,9 @@ size_t tap_build_inventory_json(struct tap_app *app, char *buf, size_t cap)
 			  (unsigned)e->src_port, (unsigned)e->dst_port, (unsigned)e->hits);
 		sb_json_str(&sb, e->iface);
 		sb_printf(&sb, ",\"last_seen_ms\":%llu}", (unsigned long long)e->last_seen_ms);
+		if (!sb_elem_check_or_rollback(&sb, mark, mark_tr))
+			break;
+		n++;
 	}
 
 	sb_puts(&sb, "]}\n");
@@ -715,10 +782,11 @@ static void cli_send_resp(struct http_client *c, int code, const char *reason,
 			    code, reason, ctype, body_len,
 			    extra_hdrs ? extra_hdrs : "");
 
-	if (hlen > 0 && (size_t)hlen < sizeof(hdr)) {
-		(void)cli_append(c, hdr, (size_t)hlen);
-		if (body && body_len > 0u)
-			(void)cli_append(c, body, body_len);
+	if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) ||
+	    cli_append(c, hdr, (size_t)hlen) != 0 ||
+	    (body && body_len > 0u && cli_append(c, body, body_len) != 0)) {
+		cli_close(c);
+		return;
 	}
 	c->closing = 1;
 	c->close_deadline_ms = tap_now_ms() + HTTP_CLOSE_MS;
@@ -786,6 +854,7 @@ static int parse_content_length(const char *hdrs, size_t hdr_len, size_t *out_cl
 {
 	*out_cl = 0;
 	*chunked = 0;
+	int seen_cl = 0;
 	const char *p = hdrs;
 	const char *end = hdrs + hdr_len;
 
@@ -796,18 +865,19 @@ static int parse_content_length(const char *hdrs, size_t hdr_len, size_t *out_cl
 		if (llen > 0u && p[llen - 1u] == '\r')
 			llen--;
 		if (llen > 15u && strncasecmp(p, "Content-Length:", 15u) == 0) {
+			if (seen_cl)
+				return -1;
+			seen_cl = 1;
 			const char *v = p + 15u;
 			const char *ve = p + llen;
 
 			while (v < ve && (*v == ' ' || *v == '\t'))
 				v++;
-			if (v == ve)
+			if (v == ve || !isdigit((unsigned char)*v))
 				return -1;
 			size_t val = 0;
 
-			while (v < ve && *v != ' ' && *v != '\t') {
-				if (!isdigit((unsigned char)*v))
-					return -1;
+			while (v < ve && isdigit((unsigned char)*v)) {
 				size_t d = (size_t)(*v - '0');
 
 				if (val > (HTTP_MAX_BODY_SZ * 10u))
@@ -816,6 +886,10 @@ static int parse_content_length(const char *hdrs, size_t hdr_len, size_t *out_cl
 					val = val * 10u + d;
 				v++;
 			}
+			while (v < ve && (*v == ' ' || *v == '\t'))
+				v++;
+			if (v != ve)
+				return -1;
 			*out_cl = val;
 		} else if (llen > 18u && strncasecmp(p, "Transfer-Encoding:", 18u) == 0) {
 			*chunked = 1;
@@ -873,22 +947,26 @@ static void handle_http_request(struct tap_app *app, struct http_client *c,
 	if (!hdr_end)
 		return;
 	size_t hdr_len = (size_t)(hdr_end - c->req);
-	const char *first_end = memchr(c->req, '\n', hdr_len);
+	const char *first_end = strstr(c->req, "\r\n");
 
-	if (!first_end) {
+	if (!first_end || first_end > hdr_end) {
 		cli_send_json_err(c, 400, "Bad Request", "malformed request line");
 		return;
 	}
 	size_t flen = (size_t)(first_end - c->req);
 
-	if (flen > 0u && c->req[flen - 1u] == '\r')
-		flen--;
-
+	char req_line[512];
 	char method[16] = "";
 	char target[512] = "";
 	char proto[16] = "";
 
-	if (flen >= 512u || sscanf(c->req, "%15s %511s %15s", method, target, proto) != 3) {
+	if (flen == 0u || flen >= sizeof(req_line)) {
+		cli_send_json_err(c, 400, "Bad Request", "malformed request line");
+		return;
+	}
+	memcpy(req_line, c->req, flen);
+	req_line[flen] = '\0';
+	if (sscanf(req_line, "%15s %511s %15s", method, target, proto) != 3) {
 		cli_send_json_err(c, 400, "Bad Request", "malformed request line");
 		return;
 	}
@@ -900,9 +978,14 @@ static void handle_http_request(struct tap_app *app, struct http_client *c,
 	size_t cl = 0;
 	int chunked = 0;
 
-	if (parse_content_length(c->req + flen + 1u, hdr_len - flen, &cl, &chunked) != 0) {
-		cli_send_json_err(c, 400, "Bad Request", "invalid Content-Length");
-		return;
+	if (first_end < hdr_end) {
+		const char *hdr_start = first_end + 2;
+		size_t hdr_slice_len = (size_t)(hdr_end - hdr_start);
+
+		if (parse_content_length(hdr_start, hdr_slice_len, &cl, &chunked) != 0) {
+			cli_send_json_err(c, 400, "Bad Request", "invalid Content-Length");
+			return;
+		}
 	}
 	if (chunked) {
 		cli_send_json_err(c, 501, "Not Implemented", "chunked encoding unsupported");
@@ -1233,7 +1316,7 @@ int tap_http_serve(struct tap_app *app)
 
 	tap_write_status_file(app);
 
-	const size_t scratch_cap = 196608u;
+	const size_t scratch_cap = 393216u;
 	char *scratch = malloc(scratch_cap);
 	struct http_client *clients = calloc(TAP_HTTP_MAX_CLIENTS, sizeof(*clients));
 
@@ -1314,11 +1397,11 @@ int tap_http_serve(struct tap_app *app)
 
 				if (c->fd < 0)
 					continue;
-				if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				if (pfds[k].revents & (POLLERR | POLLNVAL)) {
 					cli_close(c);
 					continue;
 				}
-				if ((pfds[k].revents & POLLIN) && c->kind == CLI_HTTP && !c->closing) {
+				if ((pfds[k].revents & (POLLIN | POLLHUP)) && c->kind == CLI_HTTP && !c->closing) {
 					size_t avail = sizeof(c->req) - 1u - c->req_len;
 
 					if (avail == 0u) {
@@ -1326,8 +1409,14 @@ int tap_http_serve(struct tap_app *app)
 					} else {
 						ssize_t r = recv(c->fd, c->req + c->req_len, avail, 0);
 
-						if (r <= 0) {
-							if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+						if (r < 0) {
+							if (errno != EAGAIN && errno != EWOULDBLOCK)
+								cli_close(c);
+						} else if (r == 0) {
+							/* Peer half-closed or closed before sending full request */
+							if (strstr(c->req, "\r\n\r\n") != NULL)
+								handle_http_request(app, c, scratch, scratch_cap);
+							if (!c->closing && c->out_off == c->out_len)
 								cli_close(c);
 						} else {
 							c->req_len += (size_t)r;
@@ -1337,11 +1426,12 @@ int tap_http_serve(struct tap_app *app)
 								handle_http_request(app, c, scratch, scratch_cap);
 						}
 					}
-				} else if ((pfds[k].revents & POLLIN) && c->kind == CLI_SSE) {
+				} else if ((pfds[k].revents & (POLLIN | POLLHUP)) && c->kind == CLI_SSE) {
 					char drain[64];
 					ssize_t r = recv(c->fd, drain, sizeof(drain), 0);
 
-					if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+					if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
+					    (pfds[k].revents & POLLHUP)) {
 						cli_close(c);
 						continue;
 					}
@@ -1350,6 +1440,11 @@ int tap_http_serve(struct tap_app *app)
 						   c->out_off < c->out_len ||
 						   (c->kind == CLI_FILE && c->dl_rem > 0u))) {
 					cli_pump_write(c, now);
+				}
+				if (c->fd >= 0 && (pfds[k].revents & POLLHUP) &&
+				    c->out_off == c->out_len &&
+				    !(c->kind == CLI_FILE && c->dl_rem > 0u)) {
+					cli_close(c);
 				}
 			}
 		}

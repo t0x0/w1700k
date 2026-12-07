@@ -389,10 +389,13 @@ static int ring_open_segment(struct tap_ring *r)
 		close(r->fd);
 		r->fd = -1;
 	}
+	/* Clear active_file before eviction so the just-closed segment can be evicted. */
+	r->active_file[0] = '\0';
+	r->active_size = 0;
 	if (mkdir_p(r->dir) != 0)
 		return -1;
 
-	ring_evict_to_fit(r, 4096u);
+	ring_evict_to_fit(r, 48u);
 
 	time_t now = time(NULL);
 	struct tm tm_utc;
@@ -400,27 +403,38 @@ static int ring_open_segment(struct tap_ring *r)
 	if (!gmtime_r(&now, &tm_utc))
 		memset(&tm_utc, 0, sizeof(tm_utc));
 
-	char fname[TAP_FILENAME_MAX];
-
-	r->seq++;
-	snprintf(fname, sizeof(fname), "tap-%04d%02d%02d-%02d%02d%02d-%03u.pcapng",
-		 tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-		 tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec,
-		 (unsigned)(r->seq % 1000u));
-
 	int dfd = open(r->dir, O_RDONLY | O_DIRECTORY);
 
 	if (dfd < 0)
 		return -1;
-	int fd = openat(dfd, fname, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
 
-	close(dfd);
-	if (fd < 0)
-		return -1;
-	if (tap_pcapng_write_header(fd) != 0) {
-		close(fd);
+	char fname[TAP_FILENAME_MAX];
+	int fd = -1;
+
+	for (unsigned attempt = 0; attempt < 1000u; attempt++) {
+		r->seq++;
+		snprintf(fname, sizeof(fname), "tap-%04d%02d%02d-%02d%02d%02d-%03u.pcapng",
+			 tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+			 tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec,
+			 (unsigned)(r->seq % 1000u));
+		fd = openat(dfd, fname, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
+			break;
+	}
+	if (fd < 0) {
+		close(dfd);
 		return -1;
 	}
+	if (tap_pcapng_write_header(fd) != 0) {
+		close(fd);
+		(void)unlinkat(dfd, fname, 0);
+		close(dfd);
+		tap_ring_refresh(r);
+		return -1;
+	}
+	close(dfd);
 	r->fd = fd;
 	snprintf(r->active_file, sizeof(r->active_file), "%s", fname);
 	r->active_size = 48u;
@@ -466,6 +480,9 @@ int tap_ring_write_frame(struct tap_ring *r, const uint8_t *frame, size_t len, u
 
 	if (r->active_size + est_blk > r->segment_bytes) {
 		if (ring_open_segment(r) != 0) {
+			r->active = 0;
+			r->active_file[0] = '\0';
+			r->active_size = 0;
 			r->dropped_frames++;
 			return -1;
 		}
@@ -475,6 +492,9 @@ int tap_ring_write_frame(struct tap_ring *r, const uint8_t *frame, size_t len, u
 		if (r->total_used_bytes + est_blk > r->cap_bytes) {
 			/* Active segment itself fills the cap: rotate and evict old active */
 			if (ring_open_segment(r) != 0) {
+				r->active = 0;
+				r->active_file[0] = '\0';
+				r->active_size = 0;
 				r->dropped_frames++;
 				return -1;
 			}

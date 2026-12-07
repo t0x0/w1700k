@@ -317,6 +317,13 @@ class TapUnitAndE2ETest(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertFalse((cap_dir / fname).exists())
 
+                # Regression: rapid same-second start/stop cycles must never fail with 500 EEXIST
+                for _ in range(4):
+                    c1, _, _ = _http_req(port, 'POST', '/api/capture', {'action': 'start'})
+                    self.assertEqual(c1, 200)
+                    c2, _, _ = _http_req(port, 'POST', '/api/capture', {'action': 'stop'})
+                    self.assertEqual(c2, 200)
+
                 # Control: select_iface (valid & invalid) and reset
                 code, _, raw = _http_req(port, 'POST', '/api/control', {'action': 'select_iface', 'ifaces': 'eth2'})
                 self.assertEqual(code, 200)
@@ -409,6 +416,98 @@ class TapUnitAndE2ETest(unittest.TestCase):
                 hub_no_tap.wait(timeout=5)
                 hub_proc.wait(timeout=5)
                 tap_proc.wait(timeout=5)
+
+    def test_full_table_inventory_valid_json_and_http_hardening(self):
+        """Regression tests for full-table /api/inventory JSON and HTTP parser hardening."""
+        frames = []
+        sw_mac = bytes.fromhex('02aabb000101')
+        # Fill 256 hosts (ARP), 128 DNS queries, 128 TLS JA4 flows, 64 VLANs, 32 switches
+        for i in range(256):
+            mac = bytes([0x02, 0xaa, 0xbb, 0x10, (i >> 8) & 0xff, i & 0xff])
+            arp = struct.pack('!HHBBH6s4s6s4s', 1, 0x0800, 6, 4, 2, mac,
+                              bytes([192, 0, 2, (i % 250) + 1]) if i < 250 else bytes([198, 51, 100, (i - 249)]),
+                              bytes(6), bytes([192, 0, 2, 1]))
+            frames.append(_eth(b'\xff' * 6, mac, 0x0806, arp, vlan=(i % 64) + 1))
+        for i in range(128):
+            mac = bytes([0x02, 0xaa, 0xbb, 0x20, 0, i])
+            label = f'host-{i:03d}-longname'.encode('ascii')
+            dns = (bytes([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) +
+                   bytes([len(label)]) + label + b'\x07example\x03com\x00\x00\x01\x00\x01')
+            udp = struct.pack('!HHHH', 50000 + i, 53, 8 + len(dns), 0) + dns
+            ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0,
+                             bytes([192, 0, 2, (i % 250) + 1]), bytes([192, 0, 2, 1])) + udp
+            frames.append(_eth(sw_mac, mac, 0x0800, ip))
+        for i in range(128):
+            mac = bytes([0x02, 0xaa, 0xbb, 0x30, 0, i])
+            sni = f'svc-{i:03d}.sub.example.com'.encode('ascii')
+            sni_ext = struct.pack('!HHHBH', 0x0000, len(sni) + 5, len(sni) + 3, 0, len(sni)) + sni
+            alpn_ext = struct.pack('!HHHB', 0x0010, 5, 3, 2) + b'h2'
+            sv_ext = struct.pack('!HHBHH', 0x002b, 5, 4, 0x0304, 0x0303)
+            exts = sni_ext + alpn_ext + sv_ext
+            ciphers = struct.pack('!HHH', 0x1301, 0x1302, 0xc02f)
+            ch_body = (struct.pack('!H', 0x0303) + bytes(32) + b'\x00' +
+                       struct.pack('!H', len(ciphers)) + ciphers +
+                       b'\x01\x00' + struct.pack('!H', len(exts)) + exts)
+            hs = bytes([0x01, (len(ch_body) >> 16) & 0xff, (len(ch_body) >> 8) & 0xff, len(ch_body) & 0xff]) + ch_body
+            tls = struct.pack('!BHH', 0x16, 0x0301, len(hs)) + hs
+            tcp = struct.pack('!HHIIBBHHH', 40000 + i, 443, 1, 1, 0x50, 0x18, 65535, 0, 0) + tls
+            ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0,
+                             bytes([192, 0, 2, (i % 250) + 1]), bytes([198, 51, 100, 9])) + tcp
+            frames.append(_eth(sw_mac, mac, 0x0800, ip))
+
+        port = _free_port()
+        with tempfile.TemporaryDirectory() as td:
+            pcap_path = Path(td) / 'full.pcapng'
+            pcap_path.write_bytes(_build_pcapng(frames))
+            proc = subprocess.Popen(
+                [str(TAP_BIN), '--listen', '127.0.0.1', '--port', str(port),
+                 '--replay', str(pcap_path), '--captures-dir', str(Path(td) / 'caps')],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                _wait_http(port)
+                # 1. Full tables MUST return valid complete JSON
+                code, _, raw = _http_req(port, 'GET', '/api/inventory')
+                self.assertEqual(code, 200)
+                inv = json.loads(raw.decode('utf-8'))
+                self.assertEqual(len(inv['hosts']), 256)
+                self.assertEqual(len(inv['vlans']), 64)
+                self.assertEqual(len(inv['dns']), 128)
+                self.assertEqual(len(inv['ja4']), 128)
+
+                def _raw_http(payload, half_close=False):
+                    with socket.create_connection(('127.0.0.1', port), timeout=3.0) as s:
+                        s.sendall(payload)
+                        if half_close:
+                            s.shutdown(socket.SHUT_WR)
+                        chunks = []
+                        while True:
+                            d = s.recv(4096)
+                            if not d:
+                                break
+                            chunks.append(d)
+                        return b''.join(chunks)
+
+                # 2. Zero-header HTTP/1.1 request must succeed (200 OK)
+                r0 = _raw_http(b'GET /api/status HTTP/1.1\r\n\r\n')
+                self.assertTrue(r0.startswith(b'HTTP/1.1 200 OK\r\n'), r0[:80])
+                json.loads(r0.split(b'\r\n\r\n', 1)[1].decode('utf-8'))
+
+                # 3. Half-closed client (POLLIN+POLLHUP) must still receive full response
+                rh = _raw_http(b'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n', half_close=True)
+                self.assertTrue(rh.startswith(b'HTTP/1.1 200 OK\r\n'), rh[:80])
+                json.loads(rh.split(b'\r\n\r\n', 1)[1].decode('utf-8'))
+
+                # 4. Trailing garbage in Content-Length -> 400 Bad Request
+                rb1 = _raw_http(b'POST /api/control HTTP/1.1\r\nContent-Length: 5 abc\r\n\r\nhello')
+                self.assertTrue(rb1.startswith(b'HTTP/1.1 400 '), rb1[:80])
+
+                # 5. Duplicate Content-Length headers -> 400 Bad Request
+                rb2 = _raw_http(b'POST /api/control HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
+                self.assertTrue(rb2.startswith(b'HTTP/1.1 400 '), rb2[:80])
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
 
 
 if __name__ == '__main__':

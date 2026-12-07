@@ -256,6 +256,59 @@ static void test_dhcp_dns_mdns(void)
 	/* Must not hang or increment dns count on malformed question */
 	assert(inv->totals.dns == 1u);
 
+	/* Multi-question DNS response (qdcount = 5) must skip all 5 questions and parse real answer */
+	uint8_t mq[320];
+	uint8_t mdns[256];
+	size_t md = 12u;
+
+	memset(mq, 0, sizeof(mq));
+	memset(mdns, 0, sizeof(mdns));
+	mdns[0] = 0x55u; mdns[1] = 0x66u;
+	mdns[2] = 0x81u; mdns[3] = 0x80u; /* response */
+	mdns[5] = 5u;    /* qdcount = 5 */
+	mdns[7] = 1u;    /* ancount = 1 */
+	for (uint8_t qi = 0; qi < 5u; qi++) {
+		mdns[md++] = 2u; mdns[md++] = 'q'; mdns[md++] = (uint8_t)('0' + qi);
+		mdns[md++] = 4u; mdns[md++] = 't'; mdns[md++] = 'e'; mdns[md++] = 's'; mdns[md++] = 't';
+		mdns[md++] = 0u;
+		mdns[md++] = 0u; mdns[md++] = 1u; /* A */
+		mdns[md++] = 0u; mdns[md++] = 1u; /* IN */
+	}
+	/* Real Answer #0: "ans.test" -> 198.51.100.88 */
+	mdns[md++] = 3u; mdns[md++] = 'a'; mdns[md++] = 'n'; mdns[md++] = 's';
+	mdns[md++] = 4u; mdns[md++] = 't'; mdns[md++] = 'e'; mdns[md++] = 's'; mdns[md++] = 't';
+	mdns[md++] = 0u;
+	mdns[md++] = 0u; mdns[md++] = 1u; /* A */
+	mdns[md++] = 0u; mdns[md++] = 1u; /* IN */
+	mdns[md++] = 0u; mdns[md++] = 0u; mdns[md++] = 0u; mdns[md++] = 60u;
+	mdns[md++] = 0u; mdns[md++] = 4u;
+	mdns[md++] = 198u; mdns[md++] = 51u; mdns[md++] = 100u; mdns[md++] = 88u;
+
+	mq[12] = 0x08u; mq[13] = 0x00u;
+	uint16_t mip_tot = (uint16_t)(20u + 8u + md);
+	uint16_t mudp_tot = (uint16_t)(8u + md);
+
+	mq[ip + 0] = 0x45u;
+	mq[ip + 2] = (uint8_t)(mip_tot >> 8); mq[ip + 3] = (uint8_t)mip_tot;
+	mq[ip + 9] = 17u;
+	mq[ip + 12] = 192u; mq[ip + 13] = 0u; mq[ip + 14] = 2u; mq[ip + 15] = 1u;
+	mq[ip + 16] = 192u; mq[ip + 17] = 0u; mq[ip + 18] = 2u; mq[ip + 19] = 42u;
+	mq[u + 0] = 0u; mq[u + 1] = 53u;
+	mq[u + 2] = 0xc0u; mq[u + 3] = 0x02u;
+	mq[u + 4] = (uint8_t)(mudp_tot >> 8); mq[u + 5] = (uint8_t)mudp_tot;
+	memcpy(mq + u + 8u, mdns, md);
+
+	tap_parse_frame(inv, "eth2", mq, u + 8u + md, 2200u);
+	assert(inv->totals.dns == 2u);
+	int found_ans = 0;
+
+	for (size_t i = 0; i < TAP_MAX_DNS; i++) {
+		if (inv->dns[i].in_use && strcmp(inv->dns[i].qname, "ans.test") == 0 &&
+		    inv->dns[i].answer_ip_be == 0xc6336458u)
+			found_ans = 1;
+	}
+	assert(found_ans == 1);
+
 	free(inv);
 }
 
@@ -344,6 +397,79 @@ static void test_ja4_exact(void)
 	hex_of(dc, 32u, hc);
 	snprintf(expected, sizeof(expected), "t13d0404h2_%.12s_%.12s", hb, hc);
 	assert(strcmp(ja4, expected) == 0);
+
+	/* Regression: hex-looking domain "dead.beef.cafe.babe" MUST be 'd' (not IP),
+	 * and >31-byte ALPN must use true wire last byte ('z'), not truncated byte 30. */
+	uint8_t tls2[256];
+	size_t c2 = 9u;
+
+	memset(tls2, 0, sizeof(tls2));
+	tls2[c2++] = 0x03u; tls2[c2++] = 0x03u;
+	c2 += 32u;
+	tls2[c2++] = 0u;
+	tls2[c2++] = 0u; tls2[c2++] = 2u; tls2[c2++] = 0x13u; tls2[c2++] = 0x01u;
+	tls2[c2++] = 1u; tls2[c2++] = 0u;
+	size_t e2_pos = c2;
+
+	c2 += 2u;
+	const char *hex_dom = "dead.beef.cafe.babe";
+	size_t hdlen = strlen(hex_dom);
+
+	tls2[c2++] = 0x00u; tls2[c2++] = 0x00u;
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)(hdlen + 5u);
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)(hdlen + 3u);
+	tls2[c2++] = 0u;
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)hdlen;
+	memcpy(tls2 + c2, hex_dom, hdlen); c2 += hdlen;
+	/* 40-byte ALPN starting with 'p' and ending with 'z' */
+	const char *long_alpn = "proto-0123456789abcdef0123456789abcdef9z";
+	size_t lalen = strlen(long_alpn);
+
+	assert(lalen == 40u);
+	tls2[c2++] = 0x00u; tls2[c2++] = 0x10u;
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)(lalen + 3u);
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)(lalen + 1u);
+	tls2[c2++] = (uint8_t)lalen;
+	memcpy(tls2 + c2, long_alpn, lalen); c2 += lalen;
+
+	uint16_t e2_tot = (uint16_t)(c2 - e2_pos - 2u);
+
+	tls2[e2_pos] = (uint8_t)(e2_tot >> 8);
+	tls2[e2_pos + 1u] = (uint8_t)e2_tot;
+	uint32_t hs2 = (uint32_t)(c2 - 9u);
+	uint16_t r2 = (uint16_t)(c2 - 5u);
+
+	tls2[0] = 0x16u; tls2[1] = 0x03u; tls2[2] = 0x01u;
+	tls2[3] = (uint8_t)(r2 >> 8); tls2[4] = (uint8_t)r2;
+	tls2[5] = 0x01u;
+	tls2[6] = (uint8_t)(hs2 >> 16); tls2[7] = (uint8_t)(hs2 >> 8); tls2[8] = (uint8_t)hs2;
+
+	assert(tap_compute_ja4(tls2, c2, ja4, ver, sni_out, alpn_out, &cc, &ec) == 0);
+	assert(strncmp(ja4, "t12d0102pz_", 11u) == 0);
+
+	/* Real IPv4 SNI "192.0.2.1" MUST still classify as 'i' */
+	const char *ip_sni = "192.0.2.1";
+	size_t ip_sni_pos = e2_pos + 2u + 9u;
+
+	assert(strlen(ip_sni) <= hdlen);
+	/* Rebuild quickly with IP literal SNI */
+	c2 = e2_pos + 2u;
+	tls2[c2++] = 0x00u; tls2[c2++] = 0x00u;
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)(strlen(ip_sni) + 5u);
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)(strlen(ip_sni) + 3u);
+	tls2[c2++] = 0u;
+	tls2[c2++] = 0u; tls2[c2++] = (uint8_t)strlen(ip_sni);
+	memcpy(tls2 + c2, ip_sni, strlen(ip_sni)); c2 += strlen(ip_sni);
+	(void)ip_sni_pos;
+	e2_tot = (uint16_t)(c2 - e2_pos - 2u);
+	tls2[e2_pos] = (uint8_t)(e2_tot >> 8);
+	tls2[e2_pos + 1u] = (uint8_t)e2_tot;
+	hs2 = (uint32_t)(c2 - 9u);
+	r2 = (uint16_t)(c2 - 5u);
+	tls2[3] = (uint8_t)(r2 >> 8); tls2[4] = (uint8_t)r2;
+	tls2[6] = (uint8_t)(hs2 >> 16); tls2[7] = (uint8_t)(hs2 >> 8); tls2[8] = (uint8_t)hs2;
+	assert(tap_compute_ja4(tls2, c2, ja4, ver, sni_out, alpn_out, &cc, &ec) == 0);
+	assert(strncmp(ja4, "t12i010100_", 11u) == 0);
 }
 
 static void test_pcapng_ring_and_validation(void)
@@ -398,6 +524,28 @@ static void test_pcapng_ring_and_validation(void)
 
 	assert(n > 0);
 	assert(inv2->totals.frames == (uint64_t)n);
+
+	/* Regression: same-second restart must retry past EEXIST, and cap == segment evicts old active */
+	for (int r = 0; r < 5; r++) {
+		assert(tap_ring_start(&cap->ring) == 0);
+		tap_ring_stop(&cap->ring);
+	}
+	/* Reset seq to 0 and restart in same second to explicitly hit EEXIST collisions */
+	cap->ring.seq = 0;
+	assert(tap_ring_start(&cap->ring) == 0);
+	tap_ring_stop(&cap->ring);
+
+	/* cap_bytes == segment_bytes eviction test */
+	cap->ring.cap_bytes = 1024u;
+	cap->ring.segment_bytes = 1024u;
+	assert(tap_ring_start(&cap->ring) == 0);
+	uint8_t dummy[128];
+
+	memset(dummy, 0x42, sizeof(dummy));
+	for (int k = 0; k < 16; k++)
+		assert(tap_ring_write_frame(&cap->ring, dummy, sizeof(dummy), 1000000u + (uint64_t)k * 100u) == 0);
+	tap_ring_stop(&cap->ring);
+	assert(cap->ring.total_used_bytes <= 1024u);
 
 	/* Delete all generated files & rmdir */
 	while (cap->ring.file_count > 0u) {
