@@ -402,40 +402,47 @@ static void inspect_mac_frame(struct ism_zb_engine *eng, const struct ism_zb_pkt
 		pan->beacons++;
 		int conflict = 0;
 
-		/* Check Extended PAN ID inside Zigbee Beacon Payload (Superframe(2) + GTS(1) + Pend(1) + Zigbee Beacon(15)) */
-		if (!sec_en && off + 4u < body_len) {
-			/* GTS spec at off+2, Pending Addr spec at off+3 (assuming no GTS/pending lists) */
+		/* IEEE 802.15.4 §5.2.2.1 Beacon Fields:
+		 * Superframe(2) + GTS Spec(1) + [GTS Dir(1) + GTS List(3*cnt) if cnt>0] +
+		 * Pending Addr Spec(1) + Pending Short(2*s) + Pending Ext(8*e) + Beacon Payload */
+		if (!sec_en && off + 4u <= body_len) {
 			uint8_t gts_cnt = f[off + 2u] & 0x07u;
-			uint8_t pend_s = f[off + 3u] & 0x07u;
-			uint8_t pend_e = (f[off + 3u] >> 4) & 0x07u;
-			size_t bpay_off = off + 4u + (size_t)gts_cnt * 3u +
-					  (size_t)pend_s * 2u + (size_t)pend_e * 8u;
+			size_t pend_off = off + 3u + (gts_cnt ? (1u + (size_t)gts_cnt * 3u) : 0u);
 
-			if (bpay_off + 11u <= body_len && f[bpay_off] == 0x00u) {
-				/* Zigbee Beacon payload: [proto=0x00][stack:4|ver:4][flags][ext_pan:8] */
-				const uint8_t *epid = f + bpay_off + 3u;
+			if (pend_off < body_len) {
+				uint8_t pend_spec = f[pend_off];
+				uint8_t pend_s = pend_spec & 0x07u;
+				uint8_t pend_e = (pend_spec >> 4) & 0x07u;
+				size_t bpay_off = pend_off + 1u + (size_t)pend_s * 2u + (size_t)pend_e * 8u;
 
-				snprintf(pan->protocol, sizeof(pan->protocol), "Zigbee");
-				if (pan->has_ext_pan && memcmp(pan->ext_pan_id, epid, 8u) != 0)
-					conflict = 1;
-				if (!pan->has_ext_pan) {
-					memcpy(pan->ext_pan_id, epid, 8u);
-					pan->has_ext_pan = 1;
+				if (bpay_off + 11u <= body_len && f[bpay_off] == 0x00u) {
+					/* Zigbee Beacon payload: [proto=0x00][stack:4|ver:4][flags][ext_pan:8] */
+					const uint8_t *epid = f + bpay_off + 3u;
+
+					snprintf(pan->protocol, sizeof(pan->protocol), "Zigbee");
+					if (pan->has_ext_pan && memcmp(pan->ext_pan_id, epid, 8u) != 0)
+						conflict = 1;
+					if (!pan->has_ext_pan) {
+						memcpy(pan->ext_pan_id, epid, 8u);
+						pan->has_ext_pan = 1;
+					}
 				}
 			}
 		}
 
-		if (have_src_short) {
-			if (pan->has_coord_short &&
-			    (pan->coord_short != src_short || pan->channel != pkt->channel))
-				conflict = 1;
-			if (!pan->has_coord_short) {
-				pan->coord_short = src_short;
-				pan->has_coord_short = 1;
-			}
+		/* Channel conflict for same PAN ID is always a Rogue PAN indicator */
+		if (pan->channel != pkt->channel)
+			conflict = 1;
+
+		/* Track PAN coordinator (short 0x0000 or first beacon sender); avoid false positives
+		 * on normal multi-router Zigbee meshes that share the same Extended PAN ID & channel. */
+		if (have_src_short && !pan->has_coord_short) {
+			pan->coord_short = src_short;
+			pan->has_coord_short = 1;
 		}
 		if (have_src_ext) {
-			if (pan->has_coord_ext && memcmp(pan->coord_ext, src_ext, 8u) != 0)
+			if (pan->has_coord_ext && (!have_src_short || src_short == 0x0000u) &&
+			    memcmp(pan->coord_ext, src_ext, 8u) != 0)
 				conflict = 1;
 			if (!pan->has_coord_ext) {
 				memcpy(pan->coord_ext, src_ext, 8u);

@@ -494,7 +494,7 @@ static void run_demo_tick(struct ism_app *app, uint64_t tick, float *re, float *
 	}
 }
 
-static void run_demo_loop(struct ism_app *app)
+static void run_demo_loop(struct ism_app *app, int no_radio)
 {
 	const size_t cap = 40960u;
 	float *re = malloc(cap * sizeof(float));
@@ -505,15 +505,19 @@ static void run_demo_loop(struct ism_app *app)
 		free(im);
 		return;
 	}
-	pthread_mutex_lock(&app->mu);
-	app->demo_enabled = 1;
-	snprintf(app->radio_state, sizeof(app->radio_state), "demo");
-	pthread_mutex_unlock(&app->mu);
 
 	uint64_t tick = 0;
 
 	while (!atomic_load(&app->stop_flag)) {
-		run_demo_tick(app, tick++, re, im, cap);
+		pthread_mutex_lock(&app->mu);
+		int demo_on = app->demo_enabled;
+
+		snprintf(app->radio_state, sizeof(app->radio_state), "%s",
+			 demo_on ? "demo" : (no_radio ? "no_radio" : "idle"));
+		pthread_mutex_unlock(&app->mu);
+
+		if (demo_on)
+			run_demo_tick(app, tick++, re, im, cap);
 		usleep(120000);
 	}
 	free(re);
@@ -744,12 +748,15 @@ static void *dsp_thread_main(void *arg)
 	struct worker_args *wa = (struct worker_args *)arg;
 
 	if (wa->app->mode == ISM_MODE_DEMO) {
-		run_demo_loop(wa->app);
+		run_demo_loop(wa->app, 0);
 	} else if (wa->app->mode == ISM_MODE_REPLAY) {
 		run_replay_loop(wa->app, &wa->cfg);
 	} else {
-		if (run_radio_loop(wa->app, &wa->cfg) != 0)
-			run_demo_loop(wa->app);
+		if (run_radio_loop(wa->app, &wa->cfg) != 0) {
+			/* Keep HTTP API alive in idle/no_radio state; never emit fake alerts
+			 * unless operator explicitly enables demo via --demo or /api/control. */
+			run_demo_loop(wa->app, 1);
+		}
 	}
 	return NULL;
 }
@@ -892,12 +899,14 @@ int main(int argc, char **argv)
 	app->dual_rx = cfg.dual_rx;
 	app->http_port = cfg.http_port;
 	app->pcap_port = cfg.pcap_port;
-	if (cfg.demo)
+	if (cfg.demo) {
 		app->mode = ISM_MODE_DEMO;
-	else if (cfg.replay_path[0])
+		app->demo_enabled = 1;
+	} else if (cfg.replay_path[0]) {
 		app->mode = ISM_MODE_REPLAY;
-	else
+	} else {
 		app->mode = ISM_MODE_RADIO;
+	}
 
 	g_app = app;
 	signal(SIGPIPE, SIG_IGN);

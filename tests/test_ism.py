@@ -300,6 +300,103 @@ class IsmDaemonDemoE2ETest(unittest.TestCase):
         self.assertIn(0, epb_ifaces, 'missing BLE EPB on live TCP :57035')
         self.assertIn(1, epb_ifaces, 'missing IEEE 802.15.4 EPB on live TCP :57035')
 
+    def test_http_hardening_edge_cases(self):
+        # 1. Oversized URI (>= 256 B) must return 414 URI Too Long
+        long_uri = '/' + ('a' * 260)
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as s:
+            s.sendall(f'GET {long_uri} HTTP/1.1\r\nHost: localhost\r\n\r\n'.encode())
+            resp = s.recv(4096).decode('utf-8', errors='replace')
+        self.assertTrue(resp.startswith('HTTP/1.1 414 '), f'expected 414, got: {resp[:80]}')
+
+        # 2. Duplicate Content-Length header must return 400 Bad Request
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as s:
+            s.sendall(b'POST /api/control HTTP/1.1\r\nHost: localhost\r\n'
+                      b'Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
+            resp = s.recv(4096).decode('utf-8', errors='replace')
+        self.assertTrue(resp.startswith('HTTP/1.1 400 '), f'expected 400, got: {resp[:80]}')
+
+        # 3. Malformed request line (missing HTTP version) must return 400
+        with socket.create_connection(('127.0.0.1', self.http_port), timeout=5) as s:
+            s.sendall(b'GET /api/status\r\nHost: localhost\r\n\r\n')
+            resp = s.recv(4096).decode('utf-8', errors='replace')
+        self.assertTrue(resp.startswith('HTTP/1.1 400 '), f'expected 400, got: {resp[:80]}')
+
+        # 4. Negative add_aa rejected with 400
+        code, _ = _http_json(self.http_port, '/api/control', 'POST', {'add_aa': '-1'})
+        self.assertEqual(code, 400)
+
+        # 5. Substring parameter xfile= must NOT match file=
+        conn = http.client.HTTPConnection('127.0.0.1', self.http_port, timeout=5)
+        conn.request('GET', '/api/capture/download?xfile=foo.pcapng')
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 400)
+
+
+class IsmNoRadioSafetyTest(unittest.TestCase):
+    def test_no_radio_stays_idle_without_fake_alerts(self):
+        http_port = _free_port()
+        pcap_port = _free_port()
+        with tempfile.TemporaryDirectory() as td:
+            ev_path = Path(td) / 'events.sock'
+            ev_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            ev_sock.bind(str(ev_path))
+            ev_sock.setblocking(False)
+            proc = subprocess.Popen(
+                [
+                    str(ISM_BIN),
+                    '--device', str(Path(td) / 'missing-sdr'),
+                    '--bind', '127.0.0.1',
+                    '--port', str(http_port),
+                    '--pcap-port', str(pcap_port),
+                    '--captures-dir', str(Path(td) / 'cap'),
+                    '--events-sock', str(ev_path),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.time() + 5.0
+                st = None
+                while time.time() < deadline:
+                    try:
+                        code, st = _http_json(http_port, '/api/status')
+                        if code == 200 and st.get('state') == 'no_radio':
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+                self.assertIsNotNone(st)
+                self.assertEqual(st['state'], 'no_radio')
+                self.assertFalse(st['demo'])
+                time.sleep(0.6)
+                _, st2 = _http_json(http_port, '/api/status')
+                self.assertEqual(st2['ble_crc_ok'], 0)
+                self.assertEqual(st2['zb_crc_ok'], 0)
+                self.assertEqual(st2['audit_alerts'], 0)
+                with self.assertRaises(BlockingIOError):
+                    ev_sock.recv(4096)
+
+                # Explicit operator toggle {"demo": true} enables demo cleanly
+                code, _ = _http_json(http_port, '/api/control', 'POST', {'demo': True})
+                self.assertEqual(code, 200)
+                time.sleep(0.5)
+                _, st3 = _http_json(http_port, '/api/status')
+                self.assertTrue(st3['demo'])
+                self.assertGreaterEqual(st3['ble_crc_ok'], 1)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+                ev_sock.close()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,8 +14,11 @@
 #define ISM_FFT_MAX         256u
 #define ISM_WB_RING_SAMPLES 262144u   /* 2^18 samples = 1.64 ms @ 160 Msps (1 MiB/path) */
 #define ISM_WB_RING_MASK    (ISM_WB_RING_SAMPLES - 1u)
+#define ISM_BURST_BB_INIT   4096u     /* initial 0.512 ms @ 8 Msps (32 KiB) -> grows dynamically */
 #define ISM_BURST_BB_MAX    40960u    /* 5.12 ms @ 8 Msps (covers full 127B 802.15.4 & 255B BLE) */
-#define ISM_JOB_QUEUE_LEN   32u
+#define ISM_MAX_OPEN_BLE    12u       /* per-protocol open-burst caps prevent cross-protocol starvation */
+#define ISM_MAX_OPEN_ZB     6u
+#define ISM_JOB_QUEUE_LEN   16u
 #define ISM_NUM_WORKERS     2u
 
 enum ism_burst_proto {
@@ -45,6 +48,7 @@ struct ism_ch_open {
 	struct ism_ddc_state ddc0;
 	struct ism_ddc_state ddc1;
 	size_t               bb_len;
+	size_t               bb_cap;
 	float               *bb_re;
 	float               *bb_im;
 };
@@ -73,6 +77,8 @@ struct ism_detector {
 	/* Per-channel open burst trackers */
 	struct ism_ch_open ble_open[ISM_BLE_NCH];
 	struct ism_ch_open zb_open[ISM_ZB_NCH];
+	size_t             open_ble_cnt;
+	size_t             open_zb_cnt;
 
 	/* Bounded sliding-overlap wideband IQ ring (int16 interleaved I,Q) */
 	int16_t *ring0;

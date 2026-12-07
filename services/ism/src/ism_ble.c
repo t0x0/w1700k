@@ -664,21 +664,14 @@ int ism_ble_demod_bb(struct ism_ble_engine *eng,
 	if (!disc)
 		return 0;
 
-	/* Quadrature FM discriminator with DC/CFO offset removal */
-	double mean = 0.0;
-
+	/* Quadrature FM discriminator (avoid global-buffer mean subtraction so adjacent-channel
+	 * energy outside the packet cannot bias the FSK slicer threshold). */
 	for (size_t i = 0; i < n_disc; i++) {
 		float re = iq_re[i] * iq_re[i + 1u] + iq_im[i] * iq_im[i + 1u];
 		float im = iq_re[i] * iq_im[i + 1u] - iq_im[i] * iq_re[i + 1u];
-		float df = atan2f(im, re);
 
-		disc[i] = df;
-		mean += (double)df;
+		disc[i] = atan2f(im, re);
 	}
-	float dc = (float)(mean / (double)n_disc);
-
-	for (size_t i = 0; i < n_disc; i++)
-		disc[i] -= dc;
 
 	int total = 0;
 	int sps_1m = (int)(fs_hz / 1000000u);

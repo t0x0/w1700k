@@ -525,6 +525,132 @@ static void test_wideband_160msps_detector(void)
 	printf("[PASS] test_wideband_160msps_detector\n");
 }
 
+/* ---- Test 4b: Long Multi-Chunk (>=100B 802.15.4 + >=120B BLE) Wideband 160 Msps Regression --- */
+
+static void test_wideband_160msps_long_multichunk(void)
+{
+	struct ism_ble_engine *ble = calloc(1u, sizeof(*ble));
+	struct ism_zb_engine *zb = calloc(1u, sizeof(*zb));
+	struct ism_detector *det = calloc(1u, sizeof(*det));
+	struct ble_cap_ctx bcap = { 0 };
+	struct zb_cap_ctx zcap = { 0 };
+
+	assert(ble && zb && det);
+	ism_ble_init(ble, on_ble_pkt, &bcap);
+	ism_zb_init(zb, on_zb_pkt, &zcap);
+	const uint32_t long_aa = 0x5a3c96a5u;
+	const uint32_t long_crc = 0x334455u;
+
+	assert(ism_ble_add_conn(ble, long_aa, long_crc, 1u, 1, 100u) == 0);
+	assert(ism_detector_init(det, 160000000u, 2440u, 1, 0, NULL, ble, zb) == 0);
+
+	/* 1. Prime noise floor */
+	const size_t prime_n = 80000u;
+	int16_t *iq0 = calloc(prime_n * 2u, sizeof(int16_t));
+	int16_t *iq1 = calloc(prime_n * 2u, sizeof(int16_t));
+
+	assert(iq0 && iq1);
+	for (size_t i = 0; i < prime_n; i++) {
+		iq0[i * 2u] = (int16_t)lroundf(rng_gauss(10.0f));
+		iq0[i * 2u + 1u] = (int16_t)lroundf(rng_gauss(10.0f));
+		iq1[i * 2u] = (int16_t)lroundf(rng_gauss(10.0f));
+		iq1[i * 2u + 1u] = (int16_t)lroundf(rng_gauss(10.0f));
+	}
+	ism_detector_feed_i16(det, iq0, iq1, prime_n, 1000u, 1000000u);
+	free(iq0);
+	free(iq1);
+
+	/* 2. Build 130-byte BLE 1M data PDU (ch 14 = 2434 MHz -> -6 MHz off LO) and
+	 *    108-byte IEEE 802.15.4 PSDU (ch 22 = 2460 MHz -> +20 MHz off LO) */
+	uint8_t ble_pdu[130];
+
+	ble_pdu[0] = 0x02u;
+	ble_pdu[1] = 128u;
+	for (size_t i = 2; i < sizeof(ble_pdu); i++)
+		ble_pdu[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+
+	uint8_t zb_psdu[108];
+
+	memset(zb_psdu, 0, sizeof(zb_psdu));
+	wr_le16(zb_psdu + 0, 0x8841u);
+	zb_psdu[2] = 0x99u;
+	wr_le16(zb_psdu + 3, 0x2468u);
+	wr_le16(zb_psdu + 5, 0x0102u);
+	wr_le16(zb_psdu + 7, 0x0304u);
+	for (size_t i = 9; i < sizeof(zb_psdu) - 2u; i++)
+		zb_psdu[i] = (uint8_t)((i * 53u + 7u) & 0xffu);
+	wr_le16(zb_psdu + sizeof(zb_psdu) - 2u, ism_zb_crc16(zb_psdu, sizeof(zb_psdu) - 2u));
+
+	const size_t bb_cap = 38000u;
+	float *ble_re = calloc(bb_cap, sizeof(float));
+	float *ble_im = calloc(bb_cap, sizeof(float));
+	float *zb_re = calloc(bb_cap, sizeof(float));
+	float *zb_im = calloc(bb_cap, sizeof(float));
+
+	assert(ble_re && ble_im && zb_re && zb_im);
+	size_t n_ble = ism_ble_synth_iq(ble_re, ble_im, bb_cap, ISM_BB_RATE_HZ,
+					long_aa, long_crc, 14u, 1u,
+					ble_pdu, sizeof(ble_pdu), 1.0f, 0.0f);
+	size_t n_zb = ism_zb_synth_iq(zb_re, zb_im, bb_cap, ISM_BB_RATE_HZ,
+				      zb_psdu, sizeof(zb_psdu), 1.0f, 0.0f, 0.5f);
+	assert(n_ble > 8000u && n_zb > 25000u);
+
+	/* Stream wideband 160 Msps directly in 1024-sample slices (no huge contiguous allocation) */
+	size_t max_bb = (n_ble > n_zb ? n_ble : n_zb) + 200u;
+	size_t wb_n = max_bb * 20u + 40000u;
+	int16_t s0[ISM_SLICE_SAMPLES_2RX * 2u];
+	int16_t s1[ISM_SLICE_SAMPLES_2RX * 2u];
+	double dphi_ble = 2.0 * M_PI * (-6.0e6) / 160.0e6;
+	double dphi_zb  = 2.0 * M_PI * (+20.0e6) / 160.0e6;
+	double c1 = cos(-0.8), s1_sin = sin(-0.8);
+
+	for (size_t off = 0; off < wb_n; off += ISM_SLICE_SAMPLES_2RX) {
+		size_t chunk = (wb_n - off > ISM_SLICE_SAMPLES_2RX) ? ISM_SLICE_SAMPLES_2RX : (wb_n - off);
+
+		for (size_t j = 0; j < chunk; j++) {
+			size_t i = off + j;
+			size_t bi = i / 20u;
+			double sr = 0.0, si = 0.0;
+
+			if (bi < n_ble) {
+				double c = cos(dphi_ble * (double)i);
+				double s = sin(dphi_ble * (double)i);
+
+				sr += 2000.0 * ((double)ble_re[bi] * c - (double)ble_im[bi] * s);
+				si += 2000.0 * ((double)ble_re[bi] * s + (double)ble_im[bi] * c);
+			}
+			if (bi < n_zb) {
+				double c = cos(dphi_zb * (double)i);
+				double s = sin(dphi_zb * (double)i);
+
+				sr += 2000.0 * ((double)zb_re[bi] * c - (double)zb_im[bi] * s);
+				si += 2000.0 * ((double)zb_re[bi] * s + (double)zb_im[bi] * c);
+			}
+			s0[j * 2u]      = (int16_t)lround(sr + rng_gauss(10.0f));
+			s0[j * 2u + 1u] = (int16_t)lround(si + rng_gauss(10.0f));
+			s1[j * 2u]      = (int16_t)lround((sr * c1 - si * s1_sin) + rng_gauss(10.0f));
+			s1[j * 2u + 1u] = (int16_t)lround((sr * s1_sin + si * c1) + rng_gauss(10.0f));
+		}
+		ism_detector_feed_i16(det, s0, s1, chunk, 3000u, 3000000u);
+	}
+	ism_detector_flush(det, 3001u, 3001000u);
+
+	assert(bcap.count == 1 && bcap.last.raw_len == 4u + sizeof(ble_pdu) + 3u);
+	assert(memcmp(bcap.last.raw + 4u, ble_pdu, sizeof(ble_pdu)) == 0);
+	assert(zcap.count == 1 && zcap.last.psdu_len == sizeof(zb_psdu));
+	assert(memcmp(zcap.last.psdu, zb_psdu, sizeof(zb_psdu)) == 0);
+
+	free(ble_re);
+	free(ble_im);
+	free(zb_re);
+	free(zb_im);
+	ism_detector_destroy(det);
+	free(det);
+	free(ble);
+	free(zb);
+	printf("[PASS] test_wideband_160msps_long_multichunk\n");
+}
+
 /* ---- Test 5: Dual-IDB PCAPng Structural Verification ---------------------------------------- */
 
 static void test_pcapng_dual_idb(void)
@@ -655,6 +781,7 @@ int main(void)
 	test_ble_end_to_end();
 	test_zigbee_end_to_end();
 	test_wideband_160msps_detector();
+	test_wideband_160msps_long_multichunk();
 	test_pcapng_dual_idb();
 	test_awgn_zero_false_positives();
 	printf("ALL ISM_CHECK TESTS PASSED!\n");

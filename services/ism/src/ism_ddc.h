@@ -16,12 +16,24 @@ void ism_unpack_mt7996_1rx(const uint32_t *words, size_t n_words, int16_t *out0_
 void ism_unpack_mt7996_2rx(const uint32_t *words, size_t n_words,
 			   int16_t *out0_iq, int16_t *out1_iq);
 
-/* Stateful frequency-translating DDC from fs_in_hz to ISM_BB_RATE_HZ (8 Msps). */
+/* Stateful frequency-translating DDC from fs_in_hz to ISM_BB_RATE_HZ (8 Msps).
+ * Persists NCO phase, stage-1 boxcar accumulator, and stage-2 9-tap FIR history
+ * across arbitrary chunk boundaries so multi-chunk frames suffer zero sample drop. */
 struct ism_ddc_state {
 	uint32_t fs_in_hz;
+	uint32_t decim;
+	uint32_t d1;
+	uint32_t d2;
 	double   freq_off_hz;
 	double   phase;
 	double   phase_step;
+	float    hist_r[9];
+	float    hist_i[9];
+	size_t   h_idx;
+	size_t   s1_cnt;
+	float    acc_r;
+	float    acc_i;
+	uint32_t acc_k;
 };
 
 void ism_ddc_init(struct ism_ddc_state *st, uint32_t fs_in_hz, double freq_off_hz);

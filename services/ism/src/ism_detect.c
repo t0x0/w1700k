@@ -110,13 +110,15 @@ static int freq_to_fft_bin(uint32_t freq_mhz, uint32_t lo_mhz, uint32_t fs_hz, u
 static float power_to_dbm(float pwr, uint32_t n_fft)
 {
 	/* Approximate dBm calibration for 14-bit MT7996 scale (full-scale ~ -10 dBm) */
+	if (!isfinite(pwr) || pwr <= 0.0f || n_fft == 0u)
+		return -110.0f;
 	double norm = (double)pwr / ((double)n_fft * (double)n_fft * 8192.0 * 8192.0);
 
-	if (norm < 1e-12)
+	if (!isfinite(norm) || norm < 1e-12)
 		return -110.0f;
 	float db = (float)(10.0 * log10(norm) - 10.0);
 
-	if (db < -115.0f)
+	if (!isfinite(db) || db < -115.0f)
 		db = -115.0f;
 	if (db > 0.0f)
 		db = 0.0f;
@@ -216,6 +218,32 @@ static void copy_ring_segment(const int16_t *ring, uint64_t abs_start,
 		memcpy(dst + first * 2u, ring, (count - first) * 2u * sizeof(int16_t));
 }
 
+static int ensure_bb_space(struct ism_ch_open *op, size_t need_more)
+{
+	if (op->bb_len + need_more <= op->bb_cap)
+		return 0;
+	size_t ncap = op->bb_cap ? op->bb_cap : ISM_BURST_BB_INIT;
+
+	while (ncap < op->bb_len + need_more && ncap < ISM_BURST_BB_MAX)
+		ncap *= 2u;
+	if (ncap > ISM_BURST_BB_MAX)
+		ncap = ISM_BURST_BB_MAX;
+	if (ncap <= op->bb_cap)
+		return 0;
+	float *nre = realloc(op->bb_re, ncap * sizeof(float));
+
+	if (!nre)
+		return -1;
+	op->bb_re = nre;
+	float *nim = realloc(op->bb_im, ncap * sizeof(float));
+
+	if (!nim)
+		return -1;
+	op->bb_im = nim;
+	op->bb_cap = ncap;
+	return 0;
+}
+
 static void flush_open_segment(struct ism_detector *det, struct ism_ch_open *op,
 			       uint64_t upto_abs)
 {
@@ -233,7 +261,14 @@ static void flush_open_segment(struct ism_detector *det, struct ism_ch_open *op,
 	while (op->flushed_abs < upto_abs && op->bb_len < ISM_BURST_BB_MAX) {
 		uint64_t rem = upto_abs - op->flushed_abs;
 		size_t chunk = (rem > ISM_DDC_CHUNK_IN) ? ISM_DDC_CHUNK_IN : (size_t)rem;
-		size_t space = ISM_BURST_BB_MAX - op->bb_len;
+		size_t est_out = chunk / (op->ddc0.decim ? op->ddc0.decim : 1u) + 8u;
+
+		if (ensure_bb_space(op, est_out) != 0)
+			break;
+		size_t space = op->bb_cap - op->bb_len;
+
+		if (space == 0)
+			break;
 
 		copy_ring_segment(det->ring0, op->flushed_abs, chunk, det->ddc_tmp0);
 		size_t got = ism_ddc_process_i16(&op->ddc0, det->ddc_tmp0, chunk,
@@ -253,7 +288,7 @@ static void flush_open_segment(struct ism_detector *det, struct ism_ch_open *op,
 		}
 		op->bb_len += got;
 		op->flushed_abs += chunk;
-		if (got == 0)
+		if (got == 0 && chunk >= op->ddc0.decim)
 			break;
 	}
 }
@@ -265,7 +300,19 @@ static void close_and_dispatch(struct ism_detector *det, struct ism_ch_open *op,
 	if (!op->open)
 		return;
 	flush_open_segment(det, op, end_abs);
+	if (proto == ISM_PROTO_BLE && det->open_ble_cnt > 0)
+		det->open_ble_cnt--;
+	else if (proto == ISM_PROTO_ZIGBEE && det->open_zb_cnt > 0)
+		det->open_zb_cnt--;
 	if (op->bb_re && op->bb_im && op->bb_len >= 128u) {
+		/* Shrink baseband arrays to exact captured length before queuing to bound RAM */
+		float *shr_re = realloc(op->bb_re, op->bb_len * sizeof(float));
+		float *shr_im = realloc(op->bb_im, op->bb_len * sizeof(float));
+
+		if (shr_re)
+			op->bb_re = shr_re;
+		if (shr_im)
+			op->bb_im = shr_im;
 		struct ism_burst_job job;
 
 		memset(&job, 0, sizeof(job));
@@ -281,6 +328,7 @@ static void close_and_dispatch(struct ism_detector *det, struct ism_ch_open *op,
 		op->bb_re = NULL;
 		op->bb_im = NULL;
 		op->bb_len = 0;
+		op->bb_cap = 0;
 		op->open = 0;
 		atomic_fetch_add(&det->bursts_detected, 1u);
 		submit_job(det, &job);
@@ -290,6 +338,7 @@ static void close_and_dispatch(struct ism_detector *det, struct ism_ch_open *op,
 		op->bb_re = NULL;
 		op->bb_im = NULL;
 		op->bb_len = 0;
+		op->bb_cap = 0;
 		op->open = 0;
 	}
 }
@@ -313,9 +362,16 @@ static void update_channel_burst(struct ism_detector *det, struct ism_ch_open *o
 		flr = 1e-3f;
 
 	if (!op->open) {
-		if (pwr > flr * ISM_OPEN_RATIO) {
-			op->bb_re = malloc(ISM_BURST_BB_MAX * sizeof(float));
-			op->bb_im = malloc(ISM_BURST_BB_MAX * sizeof(float));
+		int center_ok = (proto == ISM_PROTO_ZIGBEE) || (det->fft_pwr[b1] >= 0.20f * pwr);
+
+		if (pwr > flr * ISM_OPEN_RATIO && center_ok) {
+			if ((proto == ISM_PROTO_BLE && det->open_ble_cnt >= ISM_MAX_OPEN_BLE) ||
+			    (proto == ISM_PROTO_ZIGBEE && det->open_zb_cnt >= ISM_MAX_OPEN_ZB)) {
+				atomic_fetch_add(&det->bursts_dropped, 1u);
+				return;
+			}
+			op->bb_re = malloc(ISM_BURST_BB_INIT * sizeof(float));
+			op->bb_im = malloc(ISM_BURST_BB_INIT * sizeof(float));
 			if (!op->bb_re || !op->bb_im) {
 				free(op->bb_re);
 				free(op->bb_im);
@@ -324,6 +380,11 @@ static void update_channel_burst(struct ism_detector *det, struct ism_ch_open *o
 				return;
 			}
 			op->open = 1;
+			op->bb_cap = ISM_BURST_BB_INIT;
+			if (proto == ISM_PROTO_BLE)
+				det->open_ble_cnt++;
+			else
+				det->open_zb_cnt++;
 			op->quiet_cnt = 0;
 			op->bb_len = 0;
 			op->peak_pwr = pwr;
@@ -543,18 +604,96 @@ static void run_fft_look(struct ism_detector *det, uint64_t look_end_abs,
 	uint32_t fmask = atomic_load(&det->filter_mask);
 
 	if (fmask & ISM_FILTER_BLE) {
+		/* First update already-open BLE channels; then open highest-SNR new candidates first
+		 * so strong real bursts are never starved by weaker adjacent spillover. */
+		uint8_t cand_ch[ISM_BLE_NCH];
+		float cand_snr[ISM_BLE_NCH];
+		size_t n_cand = 0;
+
 		for (uint8_t ch = 0; ch < ISM_BLE_NCH; ch++) {
+			if (det->ble_open[ch].open) {
+				update_channel_burst(det, &det->ble_open[ch], ISM_PROTO_BLE, ch,
+						     ism_ble_ch_to_freq_mhz(ch), det->ble_bin[ch],
+						     look_end_abs, now_ms, ts_ns);
+			} else if (det->ble_bin[ch] >= 0) {
+				uint32_t b1 = (uint32_t)det->ble_bin[ch];
+				uint32_t b0 = (b1 + n - 1u) & (n - 1u);
+				uint32_t b2 = (b1 + 1u) & (n - 1u);
+				float pwr = det->fft_pwr[b0] + det->fft_pwr[b1] + det->fft_pwr[b2];
+				float flr = det->bin_floor[b0] + det->bin_floor[b1] + det->bin_floor[b2];
+
+				if (flr < 1e-3f)
+					flr = 1e-3f;
+				if (pwr > flr * ISM_OPEN_RATIO) {
+					cand_ch[n_cand] = ch;
+					cand_snr[n_cand] = pwr / flr;
+					n_cand++;
+				}
+			}
+		}
+		for (size_t i = 0; i < n_cand && det->open_ble_cnt < ISM_MAX_OPEN_BLE; i++) {
+			size_t best = i;
+
+			for (size_t j = i + 1u; j < n_cand; j++)
+				if (cand_snr[j] > cand_snr[best])
+					best = j;
+			uint8_t ch = cand_ch[best];
+			float sn = cand_snr[best];
+
+			cand_ch[best] = cand_ch[i];
+			cand_snr[best] = cand_snr[i];
+			cand_ch[i] = ch;
+			cand_snr[i] = sn;
 			update_channel_burst(det, &det->ble_open[ch], ISM_PROTO_BLE, ch,
 					     ism_ble_ch_to_freq_mhz(ch), det->ble_bin[ch],
 					     look_end_abs, now_ms, ts_ns);
 		}
 	}
 	if (fmask & ISM_FILTER_ZIGBEE) {
+		uint8_t cand_i[ISM_ZB_NCH];
+		float cand_snr[ISM_ZB_NCH];
+		size_t n_cand = 0;
+
 		for (uint8_t i = 0; i < ISM_ZB_NCH; i++) {
 			uint8_t zch = (uint8_t)(ISM_ZB_CH_MIN + i);
 
-			update_channel_burst(det, &det->zb_open[i], ISM_PROTO_ZIGBEE, zch,
-					     ism_zb_ch_to_freq_mhz(zch), det->zb_bin[i],
+			if (det->zb_open[i].open) {
+				update_channel_burst(det, &det->zb_open[i], ISM_PROTO_ZIGBEE, zch,
+						     ism_zb_ch_to_freq_mhz(zch), det->zb_bin[i],
+						     look_end_abs, now_ms, ts_ns);
+			} else if (det->zb_bin[i] >= 0) {
+				uint32_t b1 = (uint32_t)det->zb_bin[i];
+				uint32_t b0 = (b1 + n - 1u) & (n - 1u);
+				uint32_t b2 = (b1 + 1u) & (n - 1u);
+				float pwr = det->fft_pwr[b0] + det->fft_pwr[b1] + det->fft_pwr[b2];
+				float flr = det->bin_floor[b0] + det->bin_floor[b1] + det->bin_floor[b2];
+
+				if (flr < 1e-3f)
+					flr = 1e-3f;
+				if (pwr > flr * ISM_OPEN_RATIO) {
+					cand_i[n_cand] = i;
+					cand_snr[n_cand] = pwr / flr;
+					n_cand++;
+				}
+			}
+		}
+		for (size_t k = 0; k < n_cand && det->open_zb_cnt < ISM_MAX_OPEN_ZB; k++) {
+			size_t best = k;
+
+			for (size_t j = k + 1u; j < n_cand; j++)
+				if (cand_snr[j] > cand_snr[best])
+					best = j;
+			uint8_t idx = cand_i[best];
+			float sn = cand_snr[best];
+
+			cand_i[best] = cand_i[k];
+			cand_snr[best] = cand_snr[k];
+			cand_i[k] = idx;
+			cand_snr[k] = sn;
+			uint8_t zch = (uint8_t)(ISM_ZB_CH_MIN + idx);
+
+			update_channel_burst(det, &det->zb_open[idx], ISM_PROTO_ZIGBEE, zch,
+					     ism_zb_ch_to_freq_mhz(zch), det->zb_bin[idx],
 					     look_end_abs, now_ms, ts_ns);
 		}
 	}

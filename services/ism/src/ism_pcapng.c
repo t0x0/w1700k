@@ -38,6 +38,8 @@ static void wr_le64(uint8_t *p, uint64_t v)
 
 static int8_t clamp_dbm_i8(float v)
 {
+	if (!isfinite(v))
+		return -127;
 	long x = lroundf(v);
 
 	if (x < -127)
@@ -241,8 +243,14 @@ void ism_cap_init(struct ism_cap_recorder *rec, const char *dir, uint64_t max_di
 		 (dir && dir[0]) ? dir : ISM_DEFAULT_CAP_DIR);
 	rec->max_dir_bytes = max_dir_bytes ? max_dir_bytes : (ISM_DEFAULT_CAP_MAX_MB * 1024ull * 1024ull);
 	rec->max_file_bytes = 16ull * 1024ull * 1024ull;
-	if (rec->max_file_bytes > rec->max_dir_bytes)
+	if (rec->max_dir_bytes >= 2ull * 1024ull * 1024ull) {
+		uint64_t half = rec->max_dir_bytes / 2ull;
+
+		if (rec->max_file_bytes > half)
+			rec->max_file_bytes = half;
+	} else if (rec->max_file_bytes > rec->max_dir_bytes) {
 		rec->max_file_bytes = rec->max_dir_bytes;
+	}
 }
 
 void ism_cap_close(struct ism_cap_recorder *rec)
@@ -267,11 +275,14 @@ static void enforce_dir_cap(struct ism_cap_recorder *rec)
 	struct ism_cap_file_info files[ISM_CAP_MAX_FILES];
 	uint64_t total = 0;
 	size_t n = ism_cap_list(rec, files, ISM_CAP_MAX_FILES, &total);
+	uint64_t target = (rec->max_dir_bytes > rec->max_file_bytes)
+				  ? (rec->max_dir_bytes - rec->max_file_bytes)
+				  : 0u;
 
-	if (total <= rec->max_dir_bytes || n == 0)
+	if (total <= target || n == 0)
 		return;
 	qsort(files, n, sizeof(files[0]), cmp_cap_mtime_asc);
-	for (size_t i = 0; i < n && total > rec->max_dir_bytes; i++) {
+	for (size_t i = 0; i < n && total > target; i++) {
 		if (rec->active && strcmp(files[i].name, rec->cur_name) == 0)
 			continue;
 		char full[512];

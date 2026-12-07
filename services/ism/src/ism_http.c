@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -35,6 +36,8 @@ struct http_client {
 	int      fd;
 	int      closing;
 	int      dl_fd;              /* open capture file fd for streaming download */
+	uint64_t dl_remaining;       /* exact st_size cap so growing captures never overflow Content-Length */
+	uint64_t connected_ms;       /* absolute arrival timestamp for Slowloris header+body deadline */
 	uint64_t last_activity_ms;
 	uint64_t close_deadline_ms;
 
@@ -117,13 +120,22 @@ static void sb_json_str(struct sb *s, const char *str)
 	sb_puts(s, "\"");
 }
 
-static int set_nonblock(int fd)
+static int set_nonblock_cloexec(int fd)
 {
 	int fl = fcntl(fd, F_GETFL, 0);
 
-	if (fl < 0)
+	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)
 		return -1;
-	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	int fdfl = fcntl(fd, F_GETFD, 0);
+
+	if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0)
+		return -1;
+	return 0;
+}
+
+static double safe_dbm(float v)
+{
+	return isfinite(v) ? (double)v : -110.0;
 }
 
 static void wake_server(struct ism_app *app)
@@ -169,7 +181,7 @@ static void emit_sigwatch_event(struct ism_app *app, const char *sev, const char
 
 	if (fd < 0)
 		return;
-	(void)set_nonblock(fd);
+	(void)set_nonblock_cloexec(fd);
 	struct sockaddr_un su;
 
 	memset(&su, 0, sizeof(su));
@@ -286,8 +298,8 @@ int ism_app_init(struct ism_app *app, const char *cap_dir, uint64_t cap_max_byte
 		pthread_mutex_destroy(&app->mu);
 		return -1;
 	}
-	(void)set_nonblock(app->wake_pipe[0]);
-	(void)set_nonblock(app->wake_pipe[1]);
+	(void)set_nonblock_cloexec(app->wake_pipe[0]);
+	(void)set_nonblock_cloexec(app->wake_pipe[1]);
 
 	ism_ble_init(&app->ble, ism_app_on_ble_pkt, app);
 	app->ble.alert_cb = ism_app_on_alert;
@@ -337,7 +349,7 @@ int ism_tcp_listen(const char *bind_addr, uint16_t port)
 	int one = 1;
 
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	if (set_nonblock(fd) < 0) {
+	if (set_nonblock_cloexec(fd) < 0) {
 		close(fd);
 		return -1;
 	}
@@ -471,7 +483,7 @@ static size_t build_status_json(struct ism_app *app, char *buf, size_t cap)
 			  ch >= 37u ? "true" : "false",
 			  (unsigned long long)cs->packets,
 			  (unsigned long long)cs->bursts,
-			  (double)cs->last_rssi_dbm);
+			  safe_dbm(cs->last_rssi_dbm));
 	}
 	sb_puts(&s, "],\"zb_channels\":[");
 	for (uint8_t i = 0; i < ISM_ZB_NCH; i++) {
@@ -482,7 +494,7 @@ static size_t build_status_json(struct ism_app *app, char *buf, size_t cap)
 			  i ? "," : "", (unsigned)ch, (unsigned)ism_zb_ch_to_freq_mhz(ch),
 			  (unsigned long long)cs->packets,
 			  (unsigned long long)cs->bursts,
-			  (double)cs->last_rssi_dbm);
+			  safe_dbm(cs->last_rssi_dbm));
 	}
 	sb_puts(&s, "]}\n");
 	pthread_mutex_unlock(&app->mu);
@@ -532,7 +544,7 @@ static size_t build_ble_json(struct ism_app *app, char *buf, size_t cap)
 			  (unsigned)c->last_att_handle,
 			  (unsigned long long)c->pkts,
 			  (unsigned)c->last_ch,
-			  (double)c->last_rssi_dbm,
+			  safe_dbm(c->last_rssi_dbm),
 			  (unsigned long long)age);
 		first = 0;
 	}
@@ -555,7 +567,7 @@ static size_t build_ble_json(struct ism_app *app, char *buf, size_t cap)
 		sb_puts(&s, ",\"tracker\":");
 		sb_json_str(&s, d->tracker);
 		sb_printf(&s, ",\"rssi\":%.1f,\"pkts\":%llu,\"age_ms\":%llu}",
-			  (double)d->last_rssi_dbm, (unsigned long long)d->pkts,
+			  safe_dbm(d->last_rssi_dbm), (unsigned long long)d->pkts,
 			  (unsigned long long)age);
 		first = 0;
 	}
@@ -601,7 +613,7 @@ static size_t build_zigbee_json(struct ism_app *app, char *buf, size_t cap)
 			  p->rogue_pan ? "true" : "false",
 			  (unsigned long long)p->pkts,
 			  (unsigned long long)p->beacons,
-			  (double)p->last_rssi_dbm,
+			  safe_dbm(p->last_rssi_dbm),
 			  (unsigned long long)age);
 		first = 0;
 	}
@@ -622,7 +634,7 @@ static size_t build_zigbee_json(struct ism_app *app, char *buf, size_t cap)
 			  "\"rssi\":%.1f,\"pkts\":%llu}",
 			  first ? "" : ",", (unsigned)n->pan_id, (unsigned)n->short_addr,
 			  ext_s, (unsigned)n->channel, (unsigned)n->last_frame_type,
-			  (double)n->last_rssi_dbm, (unsigned long long)n->pkts);
+			  safe_dbm(n->last_rssi_dbm), (unsigned long long)n->pkts);
 		first = 0;
 	}
 	sb_puts(&s, "],\"alerts\":[");
@@ -751,10 +763,14 @@ static int parse_hex_u32(const char *s, uint32_t *out)
 {
 	if (!s || !s[0] || !out)
 		return 0;
+	/* Reject leading whitespace, '-', or '+' so negative numbers fail strictly */
+	if (!isdigit((unsigned char)s[0]))
+		return 0;
+	errno = 0;
 	char *end = NULL;
 	unsigned long v = strtoul(s, &end, 0);
 
-	if (!end || *end != '\0' || v > 0xfffffffful)
+	if (errno != 0 || !end || *end != '\0' || v > 0xfffffffful)
 		return 0;
 	*out = (uint32_t)v;
 	return 1;
@@ -800,6 +816,7 @@ static void client_close(struct http_client *c)
 		close(c->dl_fd);
 		c->dl_fd = -1;
 	}
+	c->dl_remaining = 0;
 	free(c->out);
 	c->out = NULL;
 	c->out_cap = 0;
@@ -822,6 +839,10 @@ static void client_send_resp(struct http_client *c, int code, const char *reason
 			    "Connection: close\r\n"
 			    "%s\r\n",
 			    code, reason, ctype, blen, extra_hdr ? extra_hdr : "");
+	if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) {
+		client_close(c);
+		return;
+	}
 	size_t total = (size_t)hlen + blen;
 
 	free(c->out);
@@ -872,7 +893,7 @@ static void handle_download(struct ism_app *app, struct http_client *c,
 		client_send_json_err(c, 400, "Bad Request", "invalid capture path", now_ms);
 		return;
 	}
-	int dfd = open(path, O_RDONLY);
+	int dfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 
 	if (dfd < 0) {
 		client_send_json_err(c, 404, "Not Found", "capture file not found", now_ms);
@@ -880,7 +901,7 @@ static void handle_download(struct ism_app *app, struct http_client *c,
 	}
 	struct stat st;
 
-	if (fstat(dfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+	if (fstat(dfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
 		close(dfd);
 		client_send_json_err(c, 404, "Not Found", "capture file not found", now_ms);
 		return;
@@ -894,6 +915,11 @@ static void handle_download(struct ism_app *app, struct http_client *c,
 			    "Cache-Control: no-store\r\n"
 			    "Connection: close\r\n\r\n",
 			    name, (unsigned long long)st.st_size);
+	if (hlen < 0 || (size_t)hlen >= sizeof(hdr) || (size_t)hlen > ISM_OUT_BUF_SZ) {
+		close(dfd);
+		client_close(c);
+		return;
+	}
 	free(c->out);
 	c->out = malloc(ISM_OUT_BUF_SZ);
 	if (!c->out) {
@@ -906,6 +932,7 @@ static void handle_download(struct ism_app *app, struct http_client *c,
 	c->out_len = (size_t)hlen;
 	c->out_off = 0;
 	c->dl_fd = dfd;
+	c->dl_remaining = (uint64_t)st.st_size;
 	c->closing = 1;
 	c->close_deadline_ms = now_ms + 30000u;
 }
@@ -965,13 +992,27 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 			return;
 		}
 		if (strcmp(path, "/api/capture/download") == 0) {
-			const char *fp = q ? strstr(q + 1, "file=") : NULL;
+			const char *fp = NULL;
 
+			if (q) {
+				const char *cur = q + 1;
+
+				while (*cur) {
+					if (strncmp(cur, "file=", 5) == 0) {
+						fp = cur + 5;
+						break;
+					}
+					const char *next = strchr(cur, '&');
+
+					if (!next)
+						break;
+					cur = next + 1;
+				}
+			}
 			if (!fp) {
 				client_send_json_err(c, 400, "Bad Request", "missing file parameter", now_ms);
 				return;
 			}
-			fp += 5;
 			char raw_name[256];
 			const char *amp = strchr(fp, '&');
 			size_t rlen = amp ? (size_t)(amp - fp) : strlen(fp);
@@ -1177,15 +1218,44 @@ static void process_http_read(struct ism_app *app, struct http_client *c,
 		return;
 	}
 
-	char method[16] = "", target[256] = "";
+	/* Strictly parse request line within [c->req, line_end): METHOD SP TARGET SP HTTP/1.x */
+	const char *sp1 = memchr(c->req, ' ', (size_t)(line_end - c->req));
 
-	if (sscanf(c->req, "%15s %255s", method, target) != 2) {
+	if (!sp1 || sp1 == c->req) {
 		client_send_json_err(c, 400, "Bad Request", "malformed request line", now_ms);
 		return;
 	}
+	const char *t_start = sp1 + 1;
+	const char *sp2 = memchr(t_start, ' ', (size_t)(line_end - t_start));
 
-	/* Parse headers strictly: Content-Length / Transfer-Encoding */
+	if (!sp2 || sp2 == t_start) {
+		client_send_json_err(c, 400, "Bad Request", "malformed request line", now_ms);
+		return;
+	}
+	const char *v_start = sp2 + 1;
+	size_t mlen = (size_t)(sp1 - c->req);
+	size_t tlen = (size_t)(sp2 - t_start);
+	size_t vlen = (size_t)(line_end - v_start);
+
+	if (mlen >= 16u || memchr(v_start, ' ', vlen) != NULL ||
+	    (vlen != 8u || (strncmp(v_start, "HTTP/1.1", 8) != 0 && strncmp(v_start, "HTTP/1.0", 8) != 0))) {
+		client_send_json_err(c, 400, "Bad Request", "malformed request line", now_ms);
+		return;
+	}
+	if (tlen >= 256u) {
+		client_send_json_err(c, 414, "URI Too Long", "URI too long", now_ms);
+		return;
+	}
+	char method[16], target[256];
+
+	memcpy(method, c->req, mlen);
+	method[mlen] = '\0';
+	memcpy(target, t_start, tlen);
+	target[tlen] = '\0';
+
+	/* Parse headers strictly: Content-Length (reject duplicates) / Transfer-Encoding */
 	size_t content_len = 0;
+	int seen_cl = 0;
 	const char *hp = line_end + 2;
 
 	while (hp < hdr_end) {
@@ -1199,6 +1269,12 @@ static void process_http_read(struct ism_app *app, struct http_client *c,
 			return;
 		}
 		if (strncasecmp(hp, "Content-Length:", 15) == 0) {
+			if (seen_cl) {
+				client_send_json_err(c, 400, "Bad Request",
+						     "duplicate Content-Length", now_ms);
+				return;
+			}
+			seen_cl = 1;
 			const char *vp = hp + 15;
 
 			while (vp < nl && (*vp == ' ' || *vp == '\t'))
@@ -1251,15 +1327,21 @@ static void process_http_write(struct http_client *c, uint64_t now_ms)
 
 	if (c->out_off >= c->out_len) {
 		if (c->dl_fd >= 0) {
-			ssize_t r = read(c->dl_fd, c->out, c->out_cap);
+			size_t want = c->out_cap;
+
+			if ((uint64_t)want > c->dl_remaining)
+				want = (size_t)c->dl_remaining;
+			ssize_t r = want > 0 ? read(c->dl_fd, c->out, want) : 0;
 
 			if (r > 0) {
 				c->out_len = (size_t)r;
 				c->out_off = 0;
+				c->dl_remaining -= (uint64_t)r;
 				return;
 			}
 			close(c->dl_fd);
 			c->dl_fd = -1;
+			c->dl_remaining = 0;
 		}
 		if (c->closing)
 			client_close(c);
@@ -1462,7 +1544,7 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 					int cfd = accept(http_fd, NULL, NULL);
 
 					if (cfd >= 0) {
-						(void)set_nonblock(cfd);
+						(void)set_nonblock_cloexec(cfd);
 						int slot = -1;
 
 						for (int i = 0; i < ISM_MAX_HTTP_CLIENTS; i++) {
@@ -1476,10 +1558,12 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 						} else {
 							hcli[slot].fd = cfd;
 							hcli[slot].dl_fd = -1;
+							hcli[slot].dl_remaining = 0;
 							hcli[slot].closing = 0;
 							hcli[slot].req_len = 0;
 							hcli[slot].out_len = 0;
 							hcli[slot].out_off = 0;
+							hcli[slot].connected_ms = now_ms;
 							hcli[slot].last_activity_ms = now_ms;
 							hcli[slot].close_deadline_ms = 0;
 						}
@@ -1488,7 +1572,11 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 					int cfd = accept(pcap_fd, NULL, NULL);
 
 					if (cfd >= 0) {
-						(void)set_nonblock(cfd);
+						int one = 1;
+
+						(void)set_nonblock_cloexec(cfd);
+						(void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE,
+								 &one, sizeof(one));
 						int slot = -1;
 
 						for (int i = 0; i < ISM_MAX_PCAP_CLIENTS; i++) {
@@ -1543,11 +1631,11 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 			}
 		}
 
-		/* Enforce Slowloris header timeout & closing deadlines */
+		/* Enforce absolute Slowloris request deadline & closing deadlines */
 		for (int i = 0; i < ISM_MAX_HTTP_CLIENTS; i++) {
 			if (hcli[i].fd < 0)
 				continue;
-			if (!hcli[i].closing && now_ms > hcli[i].last_activity_ms + ISM_HTTP_IDLE_MS)
+			if (!hcli[i].closing && now_ms > hcli[i].connected_ms + ISM_HTTP_IDLE_MS)
 				client_close(&hcli[i]);
 			else if (hcli[i].closing && hcli[i].close_deadline_ms &&
 				 now_ms > hcli[i].close_deadline_ms)
