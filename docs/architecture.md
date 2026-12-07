@@ -27,6 +27,7 @@ receiver controls. The MT7996 runs only our firmware.
 | Host | `sdr-recv` | records the served stream to raw `ci16` + JSON or GPS-tagged SigMF v1.x (`.sigmf-data` + `.sigmf-meta`) |
 | Host | `libw1700kSupport.so` | the SoapySDR module (`host/soapy`): the served stream and the controller as a SoapySDR device |
 | Host (dev/CI) | `tools/dev_sandbox.py` | hardware-free local multi-service dev sandbox (0 B NAND): launches real host-built `w1700k-hubd`, `w1700k-radard --demo`, `w1700k-ddcd --synth-tone-hz`, `w1700k-meshd` (1–4 nodes), `w1700k-sigwatchd`, `w1700k-esb-videod`, and `w1700k-gpsd` on loopback (`127.0.0.1`) with synthetic 802.11/BLE/ESB/GNSS feeds, single-radio mock wrappers, and `--smoke` CI checks |
+| Host (authorized lab, 0 B SDR rootfs) | `tools/lab_compliance.py` & `platform/lab-ap/` | opt-in host-side shielded-lab RF compliance suite (`T3-10`): generates & verifies FCC Part 15.407 / ETSI EN 301 893 DFS radar (incl. LFM chirp & staggered PRI) and CW/OFDM/AWGN adjacent-channel blocker IQ + SigMF v1.2 waveforms for `--with-tx` with fail-closed `--i-confirm-shielded-chamber` + `>= 30 dB` attenuation interlocks, plus a completely separate dual-boot/RAM-boot `mt76`/`hostapd` lab AP recipe (`platform/lab-ap/`, 0 B impact on default blob-free SDR rootfs) |
 
 ## Bring-up
 

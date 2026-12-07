@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Standalone Dual-Boot Authorized Lab-AP Kernel Kconfig Fragment (T3-10).
+#
+# Layer strictly on top of platform/linux/receiver.config ONLY when building a
+# separate RAM-boot or alternate-slot mt76/hostapd lab image.
+# NEVER merge into platform/linux/receiver.config (default SDR image stays
+# 100% blob-free with # CONFIG_WLAN is not set).
+
+# Wireless core & MediaTek MT7996E (mt76) AP driver
+CONFIG_WLAN=y
+CONFIG_WLAN_VENDOR_MEDIATEK=y
+CONFIG_CFG80211=m
+CONFIG_CFG80211_WEXT=y
+CONFIG_NL80211_TESTMODE=y
+CONFIG_MAC80211=m
+CONFIG_MAC80211_LEDS=y
+CONFIG_MT76_CORE=m
+CONFIG_MT76_CONNAC_LIB=m
+CONFIG_MT7996E=m
+
+# Isolated lab bridge & optional VLAN tagging
+CONFIG_BRIDGE=y
+CONFIG_VLAN_8021Q=y
+
+# WPA2/WPA3-SAE, 802.11w PMF (BIP-CMAC), and GCMP/CCMP crypto primitives
+CONFIG_CRYPTO_AES=y
+CONFIG_CRYPTO_CCM=y
+CONFIG_CRYPTO_GCM=y
+CONFIG_CRYPTO_CMAC=y
+CONFIG_CRYPTO_CCMP=y
+CONFIG_CRYPTO_GCMP=y
+CONFIG_CRYPTO_HMAC=y
+CONFIG_CRYPTO_SHA256=y
+CONFIG_CRYPTO_ARC4=y
+
+# Keep AN7581 NPU disabled by default (preserve A53 0x1e900000..0x1ebfffff safety)
+# CONFIG_NET_AIROHA_NPU is not set
