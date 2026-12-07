@@ -237,14 +237,32 @@ static void test_ble_end_to_end(void)
 	exp_crc[1] ^= 0x08u; /* flip 1 bit */
 	assert(ism_ble_crc24_check(gatt, sizeof(gatt), exp_crc, conn_crc) == 0);
 
-	/* Flip 1 bit inside synthesized GFSK IQ waveform -> must fail CRC-24! */
+	/* Flip 1 bit cleanly (phase-continuous frequency inversion across symbol 50) -> must fail CRC-24! */
 	n = ism_ble_synth_iq(re, im, iq_cap, ISM_BB_RATE_HZ,
 			     conn_aa, conn_crc, 5u, 1u, gatt, sizeof(gatt), 1.0f, 0.0f);
-	/* Invert frequency deviation across one payload symbol (symbol 50) */
 	size_t bad_start = 64u + 50u * 8u;
+	double ph = atan2((double)im[bad_start - 1u], (double)re[bad_start - 1u]);
+	double prev_orig = ph;
 
-	for (size_t k = bad_start; k < bad_start + 8u && k < n; k++)
-		im[k] = -im[k];
+	for (size_t k = bad_start; k < n; k++) {
+		double cur_orig = atan2((double)im[k], (double)re[k]);
+		double dphi = cur_orig - prev_orig;
+
+		while (dphi > M_PI)
+			dphi -= 2.0 * M_PI;
+		while (dphi < -M_PI)
+			dphi += 2.0 * M_PI;
+		prev_orig = cur_orig;
+		/* Invert instantaneous frequency over symbol 50 (8 samples = 1 bit) */
+		if (k < bad_start + 8u)
+			ph -= dphi;
+		else
+			ph += dphi;
+		double amp = hypot((double)re[k], (double)im[k]);
+
+		re[k] = (float)(amp * cos(ph));
+		im[k] = (float)(amp * sin(ph));
+	}
 	int bad_dec = ism_ble_demod_bb(eng, re, im, n, ISM_BB_RATE_HZ, 5u, -52.0f, -95.0f, 500u, 5000u);
 
 	assert(bad_dec == 0);
@@ -415,8 +433,8 @@ static void test_wideband_160msps_detector(void)
 	/* Synchronous single-thread mode for deterministic verification, Dual-RX MRC enabled */
 	assert(ism_detector_init(det, 160000000u, 2440u, 1, 0, NULL, ble, zb) == 0);
 
-	/* 1. Prime noise floor with 80,000 samples (0.5 ms @ 160 Msps) of low-level noise */
-	const size_t prime_n = 80000u;
+	/* 1. Prime noise floor with 110,000 samples (~0.69 ms @ 160 Msps, >= 16 looks) of low-level noise */
+	const size_t prime_n = 110000u;
 	int16_t *iq0 = calloc(prime_n * 2u, sizeof(int16_t));
 	int16_t *iq1 = calloc(prime_n * 2u, sizeof(int16_t));
 
@@ -544,8 +562,8 @@ static void test_wideband_160msps_long_multichunk(void)
 	assert(ism_ble_add_conn(ble, long_aa, long_crc, 1u, 1, 100u) == 0);
 	assert(ism_detector_init(det, 160000000u, 2440u, 1, 0, NULL, ble, zb) == 0);
 
-	/* 1. Prime noise floor */
-	const size_t prime_n = 80000u;
+	/* 1. Prime noise floor (>= 16 looks @ 6144 stride) */
+	const size_t prime_n = 110000u;
 	int16_t *iq0 = calloc(prime_n * 2u, sizeof(int16_t));
 	int16_t *iq1 = calloc(prime_n * 2u, sizeof(int16_t));
 
@@ -775,6 +793,143 @@ static void test_awgn_zero_false_positives(void)
 	printf("[PASS] test_awgn_zero_false_positives\n");
 }
 
+/* ---- Test 7: Real-Silicon Regressions (CFO + PA Ramp-Up, Pre-Trigger Lookback, Overrun Reset) - */
+
+static void test_real_silicon_regressions(void)
+{
+	/* 7a. BLE 1M with +80 kHz crystal CFO + corrupted first 4 preamble bits (PA ramp-up) */
+	struct ism_ble_engine *ble = calloc(1u, sizeof(*ble));
+	struct ble_cap_ctx bcap = { 0 };
+
+	assert(ble);
+	ism_ble_init(ble, on_ble_pkt, &bcap);
+
+	uint8_t adv_pdu[22];
+
+	adv_pdu[0] = 0x40u; /* ADV_IND, TxAdd=1 */
+	adv_pdu[1] = 20u;
+	adv_pdu[2] = 0x02u; adv_pdu[3] = 0x00u; adv_pdu[4] = 0x5eu;
+	adv_pdu[5] = 0x10u; adv_pdu[6] = 0x20u; adv_pdu[7] = 0x30u;
+	for (size_t i = 8; i < sizeof(adv_pdu); i++)
+		adv_pdu[i] = (uint8_t)(0x30u + i);
+
+	float re[8192], im[8192];
+	size_t n = ism_ble_synth_iq(re, im, 8192u, ISM_BB_RATE_HZ,
+				    ISM_BLE_ADV_AA, ISM_BLE_ADV_CRC_INIT, 37u, 1u,
+				    adv_pdu, sizeof(adv_pdu), 1.0f, +80000.0f);
+
+	assert(n > 0);
+	/* Simulate PA ramp-up zeroing out first 4 preamble bits (guard=64 + 4*8 = 96 samples) */
+	for (size_t i = 0; i < 96u && i < n; i++) {
+		re[i] = 0.0f;
+		im[i] = 0.0f;
+	}
+	int dec = ism_ble_demod_bb(ble, re, im, n, ISM_BB_RATE_HZ, 37u, -58.0f, -92.0f, 100u, 1000u);
+
+	assert(dec == 1 && bcap.count == 1 && ble->crc_ok_pkts == 1u);
+
+	/* 7b. Wideband 160 Msps short-preamble ADV_IND starting right after an FFT stride boundary
+	 *     + mid-burst DMA ring overrun skip via ism_detector_reset_open() (no cross-gap splice!) */
+	struct ism_zb_engine *zb = calloc(1u, sizeof(*zb));
+	struct ism_detector *det = calloc(1u, sizeof(*det));
+
+	assert(zb && det);
+	ism_ble_reset(ble);
+	bcap.count = 0;
+	ism_zb_init(zb, NULL, NULL);
+	assert(ism_detector_init(det, 160000000u, 2440u, 1, 0, NULL, ble, zb) == 0);
+
+	/* Prime noise floor (16+ looks @ 6144 stride -> 120k samples) */
+	const size_t prime_n = 122880u;
+	int16_t s0[ISM_SLICE_SAMPLES_2RX * 2u];
+	int16_t s1[ISM_SLICE_SAMPLES_2RX * 2u];
+
+	for (size_t off = 0; off < prime_n; off += ISM_SLICE_SAMPLES_2RX) {
+		for (size_t j = 0; j < ISM_SLICE_SAMPLES_2RX; j++) {
+			s0[j * 2u] = (int16_t)lroundf(rng_gauss(10.0f));
+			s0[j * 2u + 1u] = (int16_t)lroundf(rng_gauss(10.0f));
+			s1[j * 2u] = (int16_t)lroundf(rng_gauss(10.0f));
+			s1[j * 2u + 1u] = (int16_t)lroundf(rng_gauss(10.0f));
+		}
+		ism_detector_feed_i16(det, s0, s1, ISM_SLICE_SAMPLES_2RX, 1000u, 1000000u);
+	}
+
+	/* Synthesize fresh ADV_IND on ch 37 (2402 MHz -> -38 MHz off LO 2440) with zero guard before preamble */
+	size_t n_adv = ism_ble_synth_iq(re, im, 8192u, ISM_BB_RATE_HZ,
+					ISM_BLE_ADV_AA, ISM_BLE_ADV_CRC_INIT, 37u, 1u,
+					adv_pdu, sizeof(adv_pdu), 1.0f, +45000.0f);
+	assert(n_adv > 200u);
+	/* Strip the 64-sample synthetic leading silence so packet starts abruptly at offset 1200
+	 * (~7.5 us after last FFT look, triggering 31 us later -> requires pre-trigger lookback!) */
+	const size_t trim_lead = 64u;
+	const size_t pkt_bb = n_adv - trim_lead;
+	const size_t start_off = 1200u;
+	const size_t wb_pkt = pkt_bb * 20u;
+	const size_t total_wb = start_off + wb_pkt + 49152u;
+	double dphi = 2.0 * M_PI * (-38.0e6) / 160.0e6;
+
+	/* First, start a partial burst and call ism_detector_reset_open() mid-burst (overrun skip!) */
+	for (size_t off = 0; off < start_off + wb_pkt / 2u; off += ISM_SLICE_SAMPLES_2RX) {
+		size_t chunk = ISM_SLICE_SAMPLES_2RX;
+
+		for (size_t j = 0; j < chunk; j++) {
+			size_t i = off + j;
+			double sr = 0.0, si = 0.0;
+
+			if (i >= start_off && i < start_off + wb_pkt) {
+				size_t bi = trim_lead + (i - start_off) / 20u;
+				double c = cos(dphi * (double)i);
+				double s = sin(dphi * (double)i);
+
+				sr = 2200.0 * ((double)re[bi] * c - (double)im[bi] * s);
+				si = 2200.0 * ((double)re[bi] * s + (double)im[bi] * c);
+			}
+			s0[j * 2u] = (int16_t)lround(sr + rng_gauss(10.0f));
+			s0[j * 2u + 1u] = (int16_t)lround(si + rng_gauss(10.0f));
+			s1[j * 2u] = s0[j * 2u];
+			s1[j * 2u + 1u] = s0[j * 2u + 1u];
+		}
+		ism_detector_feed_i16(det, s0, s1, chunk, 1500u, 1500000u);
+	}
+	assert(det->open_ble_cnt >= 1u);
+	ism_detector_reset_open(det);
+	assert(det->open_ble_cnt == 0u && det->open_zb_cnt == 0u);
+	assert(ble->crc_ok_pkts == 0u); /* partial burst discarded cleanly, zero corrupt decode */
+
+	/* Now feed a complete abrupt-onset ADV_IND right after the overrun reset */
+	for (size_t off = 0; off < total_wb; off += ISM_SLICE_SAMPLES_2RX) {
+		size_t chunk = (total_wb - off > ISM_SLICE_SAMPLES_2RX) ? ISM_SLICE_SAMPLES_2RX : (total_wb - off);
+
+		for (size_t j = 0; j < chunk; j++) {
+			size_t i = off + j;
+			double sr = 0.0, si = 0.0;
+
+			if (i >= start_off && i < start_off + wb_pkt) {
+				size_t bi = trim_lead + (i - start_off) / 20u;
+				double c = cos(dphi * (double)i);
+				double s = sin(dphi * (double)i);
+
+				sr = 2200.0 * ((double)re[bi] * c - (double)im[bi] * s);
+				si = 2200.0 * ((double)re[bi] * s + (double)im[bi] * c);
+			}
+			s0[j * 2u] = (int16_t)lround(sr + rng_gauss(10.0f));
+			s0[j * 2u + 1u] = (int16_t)lround(si + rng_gauss(10.0f));
+			s1[j * 2u] = s0[j * 2u];
+			s1[j * 2u + 1u] = s0[j * 2u + 1u];
+		}
+		ism_detector_feed_i16(det, s0, s1, chunk, 2000u, 2000000u);
+	}
+	ism_detector_flush(det, 2001u, 2001000u);
+	assert(ble->crc_ok_pkts == 1u && bcap.count == 1);
+	assert(memcmp(bcap.last.raw + 4u, adv_pdu, sizeof(adv_pdu)) == 0);
+
+	ism_detector_destroy(det);
+	free(det);
+	free(ble);
+	free(zb);
+	printf("[PASS] test_real_silicon_regressions\n");
+}
+
 int main(void)
 {
 	test_mt7996_iq_unpack();
@@ -784,6 +939,7 @@ int main(void)
 	test_wideband_160msps_long_multichunk();
 	test_pcapng_dual_idb();
 	test_awgn_zero_false_positives();
+	test_real_silicon_regressions();
 	printf("ALL ISM_CHECK TESTS PASSED!\n");
 	return 0;
 }

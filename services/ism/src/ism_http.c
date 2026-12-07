@@ -435,6 +435,7 @@ static size_t build_status_json(struct ism_app *app, char *buf, size_t cap)
 		  ",\"mode\":\"%s\",\"demo\":%s,\"lo_mhz\":%u,\"sample_rate\":%u,"
 		  "\"dual_rx\":%s,\"filter\":\"%s\",\"port\":%u,\"pcap_port\":%u,"
 		  "\"pcap_clients\":%d,\"uptime_ms\":%llu,"
+		  "\"slices\":%llu,\"slices_lost\":%llu,"
 		  "\"ble_pkts\":%llu,\"ble_crc_ok\":%llu,\"ble_crc_err\":%llu,"
 		  "\"ble_adv_pkts\":%llu,\"ble_data_pkts\":%llu,\"ble_phy2m_pkts\":%llu,"
 		  "\"ble_conns\":%zu,\"ble_devs\":%zu,"
@@ -453,6 +454,8 @@ static size_t build_status_json(struct ism_app *app, char *buf, size_t cap)
 		  (unsigned)app->pcap_port,
 		  app->pcap_clients,
 		  (unsigned long long)(now >= app->start_ms ? now - app->start_ms : 0u),
+		  (unsigned long long)atomic_load(&app->slices),
+		  (unsigned long long)atomic_load(&app->slices_lost),
 		  (unsigned long long)app->ble.total_pkts,
 		  (unsigned long long)app->ble.crc_ok_pkts,
 		  (unsigned long long)app->ble.crc_err_pkts,

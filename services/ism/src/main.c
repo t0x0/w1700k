@@ -69,6 +69,7 @@ struct radio_dev {
 	const uint64_t *completed;
 	const uint8_t  *slices;
 	uint32_t        n_slices;
+	uint32_t        slots;
 	struct w1700k_sdr_stream_rx rx;
 	pthread_t       pump;
 	atomic_int      done;
@@ -637,6 +638,7 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	dev.completed = (const uint64_t *)&ring->completed;
 	dev.slices = (const uint8_t *)dev.map + g.header_bytes;
 	dev.n_slices = g.slices;
+	dev.slots = g.slots;
 
 	const uint32_t sargs[4] = {
 		RADIO_PACKING_RAW,
@@ -700,29 +702,47 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 	write_radio_state(cfg->state_file, cfg->lo_mhz, cfg->rate_hz);
 
 	uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
+	/* Use the full DMA ring window (~800 ms at 160 Msps) minus in-flight DMA slots so
+	 * contiguous BLE (376 us) & 802.15.4 (up to 4.3 ms) packets are never chopped by small lag. */
+	uint64_t max_lag = (dev.n_slices > dev.slots + 64u)
+				   ? (uint64_t)(dev.n_slices - dev.slots - 64u)
+				   : 64u;
+	uint64_t last_now_ms = ism_now_ms();
+	uint64_t last_ts_ns = ism_realtime_ns();
+	uint32_t clk_tick = 0;
 
 	while (!atomic_load(&app->stop_flag) && !atomic_load(&dev.done)) {
 		uint64_t comp = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
 
 		if (comp <= seq) {
-			usleep(500);
+			usleep(200);
 			continue;
 		}
-		if (comp - seq > 64u)
-			seq = comp - 8u;
+		if (comp - seq > max_lag) {
+			uint64_t skip = (comp - seq) - 16u;
+
+			atomic_fetch_add(&app->slices_lost, skip);
+			seq = comp - 16u;
+			ism_detector_reset_open(det);
+		}
+
+		/* Refresh timestamps every 64 slices (~410 us) to avoid 312k syscalls/sec on A53 */
+		if ((clk_tick++ & 63u) == 0u) {
+			last_now_ms = ism_now_ms();
+			last_ts_ns = ism_realtime_ns();
+		}
 
 		uint32_t idx = (uint32_t)(seq % dev.n_slices);
 		const uint32_t *w = (const uint32_t *)(dev.slices + (size_t)idx * ISM_SLICE_BYTES);
-		uint64_t now_ms = ism_now_ms();
-		uint64_t ts_ns = ism_realtime_ns();
 
 		if (cfg->dual_rx) {
 			ism_unpack_mt7996_2rx(w, ISM_SLICE_SAMPLES_1RX, iq0, iq1);
-			ism_detector_feed_i16(det, iq0, iq1, ISM_SLICE_SAMPLES_2RX, now_ms, ts_ns);
+			ism_detector_feed_i16(det, iq0, iq1, ISM_SLICE_SAMPLES_2RX, last_now_ms, last_ts_ns);
 		} else {
 			ism_unpack_mt7996_1rx(w, ISM_SLICE_SAMPLES_1RX, iq0);
-			ism_detector_feed_i16(det, iq0, NULL, ISM_SLICE_SAMPLES_1RX, now_ms, ts_ns);
+			ism_detector_feed_i16(det, iq0, NULL, ISM_SLICE_SAMPLES_1RX, last_now_ms, last_ts_ns);
 		}
+		atomic_fetch_add(&app->slices, 1u);
 		seq++;
 	}
 

@@ -45,6 +45,8 @@ struct ism_app {
 	char                   radio_state[32];
 	char                   events_sock_path[256];
 	uint64_t               start_ms;
+	_Atomic uint64_t       slices;
+	_Atomic uint64_t       slices_lost;
 
 	/* SigWatch event rate limiter */
 	uint64_t               sw_win_ms;

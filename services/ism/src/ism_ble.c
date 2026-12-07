@@ -473,16 +473,88 @@ static int lookup_expected_aa(const struct ism_ble_engine *eng, uint32_t aa,
 	return 0;
 }
 
+/* 19-tap symmetric Blackman-windowed low-pass FIR @ 8 Msps:
+ *   BLE 1M (fc=0.90 MHz): -0.25 dB @ +-250 kHz, -1.26 dB @ +-500 kHz, -74.8 dB @ +-2 MHz
+ *   BLE 2M (fc=1.50 MHz): -0.01 dB @ +-500 kHz, -0.80 dB @ +-1.0 MHz, -60.1 dB @ +-2.5 MHz */
+static const float BLE_LPF_1M_8M[19] = {
+	 0.000026f, -0.000948f, -0.004517f, -0.009563f, -0.008346f,
+	 0.012632f,  0.062823f,  0.134513f,  0.200022f,  0.226716f,
+	 0.200022f,  0.134513f,  0.062823f,  0.012632f, -0.008346f,
+	-0.009563f, -0.004517f, -0.000948f,  0.000026f
+};
+
+static const float BLE_LPF_2M_8M[19] = {
+	-0.000300f,  0.000000f,  0.004258f,  0.007530f, -0.008281f,
+	-0.040558f, -0.027976f,  0.095549f,  0.282323f,  0.374911f,
+	 0.282323f,  0.095549f, -0.027976f, -0.040558f, -0.008281f,
+	 0.007530f,  0.004258f,  0.000000f, -0.000300f
+};
+
+static void compute_disc_filtered(const float *iq_re, const float *iq_im, size_t n_samples,
+				  const float *taps19, float *disc_out,
+				  float *filt_re, float *filt_im)
+{
+	const float *src_re = iq_re;
+	const float *src_im = iq_im;
+
+	if (taps19 && filt_re && filt_im && n_samples >= 19u) {
+		const size_t half = 9u;
+
+		for (size_t i = 0; i < n_samples; i++) {
+			float yr = 0.0f, yi = 0.0f;
+
+			if (i >= half && i + half < n_samples) {
+				/* Exploits even symmetry: 10 multiplies instead of 19 */
+				yr = taps19[half] * iq_re[i];
+				yi = taps19[half] * iq_im[i];
+				for (size_t k = 1u; k <= half; k++) {
+					float h = taps19[half - k];
+
+					yr += h * (iq_re[i - k] + iq_re[i + k]);
+					yi += h * (iq_im[i - k] + iq_im[i + k]);
+				}
+			} else {
+				yr = iq_re[i];
+				yi = iq_im[i];
+			}
+			filt_re[i] = yr;
+			filt_im[i] = yi;
+		}
+		src_re = filt_re;
+		src_im = filt_im;
+	}
+
+	size_t n_disc = n_samples - 1u;
+
+	for (size_t i = 0; i < n_disc; i++) {
+		float re = src_re[i] * src_re[i + 1u] + src_im[i] * src_im[i + 1u];
+		float im = src_re[i] * src_im[i + 1u] - src_im[i] * src_re[i + 1u];
+
+		disc_out[i] = atan2f(im, re);
+	}
+}
+
+static inline float sym_eye_sum(const float *disc, size_t n_disc, size_t idx, int sps)
+{
+	/* Integrate over inner 50% of symbol eye to reject GFSK BT=0.5 transition edges */
+	int k0 = (sps >= 4) ? (sps / 4) : 0;
+	int k1 = (sps >= 4) ? (sps - k0) : sps;
+	float acc = 0.0f;
+
+	for (int k = k0; k < k1 && idx + (size_t)k < n_disc; k++)
+		acc += disc[idx + (size_t)k];
+	return acc;
+}
+
 static int demod_ble_phy(struct ism_ble_engine *eng,
 			 const float *disc, size_t n_disc,
 			 int sps, uint8_t phy, uint8_t ch,
 			 float rssi_dbm, float noise_dbm,
 			 uint64_t now_ms, uint64_t ts_ns)
 {
-	if (sps < 2 || n_disc < (size_t)sps * 80u)
+	if (sps < 2 || n_disc < (size_t)sps * 72u)
 		return 0;
 
-	/* Simple 1-symbol boxcar matched filter of instantaneous frequency */
 	int decoded = 0;
 	/* Track end sample of last decoded packet to avoid duplicate hits across adjacent phases */
 	size_t decoded_ends[32];
@@ -491,37 +563,21 @@ static int demod_ble_phy(struct ism_ble_engine *eng,
 	for (int phase = 0; phase < sps; phase++) {
 		size_t n_syms = (n_disc - (size_t)phase) / (size_t)sps;
 
-		if (n_syms < 80u)
+		if (n_syms < 72u)
 			continue;
 
-		uint64_t shift = 0;
-		/* Preamble length: 8 bits for 1M, 16 bits for 2M */
-		const size_t pre_bits = (phy == 2u) ? 16u : 8u;
-		const size_t sync_bits = pre_bits + 32u;
+		uint32_t shift = 0;
 
 		for (size_t sym = 0; sym < n_syms; sym++) {
 			size_t idx = (size_t)phase + sym * (size_t)sps;
-			float acc = 0.0f;
+			float acc = sym_eye_sum(disc, n_disc, idx, sps);
+			uint32_t bit = (acc >= 0.0f) ? 1u : 0u;
 
-			for (int k = 0; k < sps && idx + (size_t)k < n_disc; k++)
-				acc += disc[idx + (size_t)k];
-			uint64_t bit = (acc >= 0.0f) ? 1ull : 0ull;
-
-			shift = (shift >> 1) | (bit << (sync_bits - 1u));
-			if (sym + 1u < sync_bits)
+			shift = (shift >> 1) | (bit << 31);
+			if (sym < 31u)
 				continue;
 
-			uint32_t aa = (uint32_t)((shift >> pre_bits) & 0xffffffffull);
-			uint32_t pre = (uint32_t)(shift & ((1ull << pre_bits) - 1ull));
-			uint32_t exp_pre = (phy == 2u) ? ((aa & 1u) ? 0x5555u : 0xaaaau)
-						       : ((aa & 1u) ? 0x55u : 0xaau);
-			/* Allow up to 1 bit error in preamble */
-			uint32_t pre_diff = pre ^ exp_pre;
-			int pre_errs = __builtin_popcount(pre_diff);
-
-			if (pre_errs > 1)
-				continue;
-
+			uint32_t aa = shift;
 			uint32_t crc_init = 0;
 
 			if (!lookup_expected_aa(eng, aa, ch, &crc_init))
@@ -530,6 +586,35 @@ static int demod_ble_phy(struct ism_ble_engine *eng,
 			/* Need at least 2 header bytes + 3 CRC bytes = 40 more symbols */
 			if (sym + 1u + 40u > n_syms)
 				continue;
+
+			/* Estimate unbiased per-packet CFO threshold directly from the 32-bit matched
+			 * Access Address (immune to PA ramp-up on preamble & adjacent-channel tones). */
+			size_t aa_sym0 = sym - 31u;
+			float sum1 = 0.0f, sum0 = 0.0f;
+			int cnt1 = 0, cnt0 = 0;
+
+			for (uint32_t ab = 0; ab < 32u; ab++) {
+				size_t a_idx = (size_t)phase + (aa_sym0 + (size_t)ab) * (size_t)sps;
+				float aval = sym_eye_sum(disc, n_disc, a_idx, sps);
+
+				if ((aa >> ab) & 1u) {
+					sum1 += aval;
+					cnt1++;
+				} else {
+					sum0 += aval;
+					cnt0++;
+				}
+			}
+			float cfo_thr = 0.0f;
+
+			if (cnt1 > 0 && cnt0 > 0) {
+				float m1 = sum1 / (float)cnt1;
+				float m0 = sum0 / (float)cnt0;
+
+				if (m1 <= m0)
+					continue;
+				cfo_thr = 0.5f * (m1 + m0);
+			}
 
 			/* Read whitened 2-byte PDU header */
 			uint8_t hdr_w[2] = { 0, 0 };
@@ -540,11 +625,8 @@ static int demod_ble_phy(struct ism_ble_engine *eng,
 				for (int b = 0; b < 8; b++) {
 					size_t s2 = sym + 1u + bi * 8u + (size_t)b;
 					size_t p2 = (size_t)phase + s2 * (size_t)sps;
-					float a2 = 0.0f;
 
-					for (int k = 0; k < sps && p2 + (size_t)k < n_disc; k++)
-						a2 += disc[p2 + (size_t)k];
-					if (a2 >= 0.0f)
+					if (sym_eye_sum(disc, n_disc, p2, sps) >= cfo_thr)
 						bv |= (uint8_t)(1u << b);
 				}
 				hdr_w[bi] = bv;
@@ -570,11 +652,8 @@ static int demod_ble_phy(struct ism_ble_engine *eng,
 				for (int b = 0; b < 8; b++) {
 					size_t s2 = sym + 1u + bi * 8u + (size_t)b;
 					size_t p2 = (size_t)phase + s2 * (size_t)sps;
-					float a2 = 0.0f;
 
-					for (int k = 0; k < sps && p2 + (size_t)k < n_disc; k++)
-						a2 += disc[p2 + (size_t)k];
-					if (a2 >= 0.0f)
+					if (sym_eye_sum(disc, n_disc, p2, sps) >= cfo_thr)
 						bv |= (uint8_t)(1u << b);
 				}
 				buf[bi] = bv;
@@ -660,35 +739,42 @@ int ism_ble_demod_bb(struct ism_ble_engine *eng,
 
 	size_t n_disc = n_samples - 1u;
 	float *disc = malloc(n_disc * sizeof(float));
+	float *filt_re = (fs_hz == 8000000u) ? malloc(n_samples * sizeof(float)) : NULL;
+	float *filt_im = (fs_hz == 8000000u) ? malloc(n_samples * sizeof(float)) : NULL;
 
-	if (!disc)
+	if (!disc) {
+		free(filt_re);
+		free(filt_im);
 		return 0;
-
-	/* Quadrature FM discriminator (avoid global-buffer mean subtraction so adjacent-channel
-	 * energy outside the packet cannot bias the FSK slicer threshold). */
-	for (size_t i = 0; i < n_disc; i++) {
-		float re = iq_re[i] * iq_re[i + 1u] + iq_im[i] * iq_im[i + 1u];
-		float im = iq_re[i] * iq_im[i + 1u] - iq_im[i] * iq_re[i + 1u];
-
-		disc[i] = atan2f(im, re);
 	}
 
 	int total = 0;
 	int sps_1m = (int)(fs_hz / 1000000u);
 
-	if (sps_1m >= 2)
+	if (sps_1m >= 2) {
+		compute_disc_filtered(iq_re, iq_im, n_samples,
+				      (fs_hz == 8000000u) ? BLE_LPF_1M_8M : NULL,
+				      disc, filt_re, filt_im);
 		total += demod_ble_phy(eng, disc, n_disc, sps_1m, 1u, ch,
 				       rssi_dbm, noise_dbm, now_ms, ts_ns);
+	}
 
 	/* Also attempt BLE 2M PHY on data channels 0..36 when fs_hz >= 4 Msps */
 	if (ch < 37u && fs_hz >= 4000000u && (fs_hz % 2000000u) == 0u) {
 		int sps_2m = (int)(fs_hz / 2000000u);
 
-		if (sps_2m >= 2)
+		if (sps_2m >= 2) {
+			if (fs_hz == 8000000u) {
+				compute_disc_filtered(iq_re, iq_im, n_samples, BLE_LPF_2M_8M,
+						      disc, filt_re, filt_im);
+			}
 			total += demod_ble_phy(eng, disc, n_disc, sps_2m, 2u, ch,
 					       rssi_dbm, noise_dbm, now_ms, ts_ns);
+		}
 	}
 
+	free(filt_re);
+	free(filt_im);
 	free(disc);
 	return total;
 }

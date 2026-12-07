@@ -14,9 +14,11 @@
 
 #define ISM_OPEN_RATIO      6.3f   /* +8.0 dB above bin noise floor to open burst */
 #define ISM_KEEP_RATIO      2.5f   /* +4.0 dB to keep burst open */
-#define ISM_QUIET_CLOSE     6      /* consecutive quiet looks before closing burst */
-#define ISM_GUARD_SAMPLES   1024u  /* 6.4 us pre-burst guard @ 160 Msps */
+#define ISM_QUIET_CLOSE     5      /* consecutive quiet looks before closing burst */
 #define ISM_PRIME_LOOKS     16
+#define ISM_WIDE_WIN        10u    /* 10 consecutive BLE channels = 20 MHz Wi-Fi OFDM span */
+#define ISM_WIDE_MIN_CNT    8u     /* >= 8/10 active channels in 20 MHz -> wideband Wi-Fi */
+#define ISM_WIDE_SPIKE_MUL  10.0f  /* allow narrowband burst >= +10 dB above Wi-Fi median */
 #define ISM_DDC_CHUNK_IN    32768u /* max wideband samples per incremental DDC flush */
 #define ISM_DDC_CHUNK_OUT   (ISM_DDC_CHUNK_IN / 4u + 16u)
 
@@ -127,6 +129,16 @@ static float power_to_dbm(float pwr, uint32_t n_fft)
 
 /* ---- Burst Job Execution & Worker Pool ------------------------------------------------------ */
 
+static size_t detector_stride(const struct ism_detector *det)
+{
+	/* ~38.4 us @ 160 Msps (26k FFTs/s, matches esb_detect.c); ~25.6 us @ 80/40 Msps */
+	if (det->fs_hz >= 120000000u)
+		return 6144u;
+	if (det->fs_hz >= 60000000u)
+		return 2048u;
+	return 1024u;
+}
+
 static void execute_job(struct ism_detector *det, struct ism_burst_job *job)
 {
 	if (!job || !job->bb_re || !job->bb_im || job->n_bb == 0)
@@ -136,11 +148,21 @@ static void execute_job(struct ism_detector *det, struct ism_burst_job *job)
 		pthread_mutex_lock(det->engine_mu);
 
 	if (job->proto == ISM_PROTO_BLE && det->ble) {
+		if (job->channel < ISM_BLE_NCH) {
+			det->ble->ch_stats[job->channel].bursts++;
+			det->ble->ch_stats[job->channel].noise_dbm = job->noise_dbm;
+		}
 		ism_ble_demod_bb(det->ble, job->bb_re, job->bb_im, job->n_bb,
 				 ISM_BB_RATE_HZ, job->channel,
 				 job->rssi_dbm, job->noise_dbm,
 				 job->now_ms, job->ts_ns);
 	} else if (job->proto == ISM_PROTO_ZIGBEE && det->zb) {
+		if (job->channel >= ISM_ZB_CH_MIN && job->channel <= ISM_ZB_CH_MAX) {
+			size_t zi = (size_t)(job->channel - ISM_ZB_CH_MIN);
+
+			det->zb->ch_stats[zi].bursts++;
+			det->zb->ch_stats[zi].noise_dbm = job->noise_dbm;
+		}
 		ism_zb_demod_bb(det->zb, job->bb_re, job->bb_im, job->n_bb,
 				ISM_BB_RATE_HZ, job->channel,
 				job->rssi_dbm, job->noise_dbm,
@@ -389,7 +411,9 @@ static void update_channel_burst(struct ism_detector *det, struct ism_ch_open *o
 			op->bb_len = 0;
 			op->peak_pwr = pwr;
 			op->noise_pwr = flr;
-			uint64_t guard = ISM_GUARD_SAMPLES;
+			/* Pre-trigger lookback strictly exceeds FFT stride (51.2 us @ 160M, 51.2 us @ 80M,
+			 * 76.8 us @ 40M) so full BLE preamble + Access Address are never clipped. */
+			uint64_t guard = (uint64_t)detector_stride(det) + 2048u;
 
 			op->start_abs = (cur_abs > guard) ? (cur_abs - guard) : 0u;
 			op->flushed_abs = op->start_abs;
@@ -397,19 +421,6 @@ static void update_channel_burst(struct ism_detector *det, struct ism_ch_open *o
 
 			ism_ddc_init(&op->ddc0, det->fs_hz, off_hz);
 			ism_ddc_init(&op->ddc1, det->fs_hz, off_hz);
-
-			if (det->engine_mu)
-				pthread_mutex_lock(det->engine_mu);
-			if (proto == ISM_PROTO_BLE && det->ble && ch < ISM_BLE_NCH) {
-				det->ble->ch_stats[ch].bursts++;
-				det->ble->ch_stats[ch].noise_dbm = power_to_dbm(flr, det->n_fft);
-			} else if (proto == ISM_PROTO_ZIGBEE && det->zb &&
-				   ch >= ISM_ZB_CH_MIN && ch <= ISM_ZB_CH_MAX) {
-				det->zb->ch_stats[ch - ISM_ZB_CH_MIN].bursts++;
-				det->zb->ch_stats[ch - ISM_ZB_CH_MIN].noise_dbm = power_to_dbm(flr, det->n_fft);
-			}
-			if (det->engine_mu)
-				pthread_mutex_unlock(det->engine_mu);
 		}
 	} else {
 		if (pwr > op->peak_pwr)
@@ -601,6 +612,62 @@ static void run_fft_look(struct ism_detector *det, uint64_t look_end_abs,
 		return;
 	}
 
+	/* Detect flat 20 MHz Wi-Fi OFDM spans across the 40 RF-ordered 2 MHz BLE slots
+	 * (2402..2480 MHz) so wideband Wi-Fi does not open bogus narrowband DDC bursts. */
+	float rf_snr[ISM_BLE_NCH];
+	uint8_t rf_wide[ISM_BLE_NCH];
+	float rf_wide_lvl[ISM_BLE_NCH];
+
+	memset(rf_snr, 0, sizeof(rf_snr));
+	memset(rf_wide, 0, sizeof(rf_wide));
+	memset(rf_wide_lvl, 0, sizeof(rf_wide_lvl));
+	for (uint8_t ch = 0; ch < ISM_BLE_NCH; ch++) {
+		if (det->ble_bin[ch] < 0)
+			continue;
+		uint32_t b1 = (uint32_t)det->ble_bin[ch];
+		uint32_t b0 = (b1 + n - 1u) & (n - 1u);
+		uint32_t b2 = (b1 + 1u) & (n - 1u);
+		float pwr = det->fft_pwr[b0] + det->fft_pwr[b1] + det->fft_pwr[b2];
+		float flr = det->bin_floor[b0] + det->bin_floor[b1] + det->bin_floor[b2];
+
+		if (flr < 1e-3f)
+			flr = 1e-3f;
+		uint8_t rfi = ism_ble_ch_to_rf_index(ch);
+
+		if (rfi < ISM_BLE_NCH)
+			rf_snr[rfi] = pwr / flr;
+	}
+	for (size_t s = 0; s + ISM_WIDE_WIN <= ISM_BLE_NCH; s++) {
+		float vals[ISM_WIDE_WIN];
+		size_t act = 0;
+
+		for (size_t k = 0; k < ISM_WIDE_WIN; k++) {
+			if (rf_snr[s + k] > ISM_OPEN_RATIO)
+				vals[act++] = rf_snr[s + k];
+		}
+		if (act >= ISM_WIDE_MIN_CNT) {
+			/* Insertion-sort to get exact median (unlike mean, a strong narrowband BLE/Zigbee
+			 * spike inside the 20 MHz span cannot pull the median up and suppress itself!). */
+			for (size_t a = 1u; a < act; a++) {
+				float key = vals[a];
+				size_t b = a;
+
+				while (b > 0u && vals[b - 1u] > key) {
+					vals[b] = vals[b - 1u];
+					b--;
+				}
+				vals[b] = key;
+			}
+			float med = vals[act / 2u];
+
+			for (size_t k = 0; k < ISM_WIDE_WIN; k++) {
+				rf_wide[s + k] = 1u;
+				if (med > rf_wide_lvl[s + k])
+					rf_wide_lvl[s + k] = med;
+			}
+		}
+	}
+
 	uint32_t fmask = atomic_load(&det->filter_mask);
 
 	if (fmask & ISM_FILTER_BLE) {
@@ -616,17 +683,16 @@ static void run_fft_look(struct ism_detector *det, uint64_t look_end_abs,
 						     ism_ble_ch_to_freq_mhz(ch), det->ble_bin[ch],
 						     look_end_abs, now_ms, ts_ns);
 			} else if (det->ble_bin[ch] >= 0) {
-				uint32_t b1 = (uint32_t)det->ble_bin[ch];
-				uint32_t b0 = (b1 + n - 1u) & (n - 1u);
-				uint32_t b2 = (b1 + 1u) & (n - 1u);
-				float pwr = det->fft_pwr[b0] + det->fft_pwr[b1] + det->fft_pwr[b2];
-				float flr = det->bin_floor[b0] + det->bin_floor[b1] + det->bin_floor[b2];
+				uint8_t rfi = ism_ble_ch_to_rf_index(ch);
+				float snr = (rfi < ISM_BLE_NCH) ? rf_snr[rfi] : 0.0f;
 
-				if (flr < 1e-3f)
-					flr = 1e-3f;
-				if (pwr > flr * ISM_OPEN_RATIO) {
+				if (snr > ISM_OPEN_RATIO) {
+					/* Skip flat 20 MHz Wi-Fi unless narrowband spike >= +10 dB above Wi-Fi */
+					if (rfi < ISM_BLE_NCH && rf_wide[rfi] &&
+					    snr < rf_wide_lvl[rfi] * ISM_WIDE_SPIKE_MUL)
+						continue;
 					cand_ch[n_cand] = ch;
-					cand_snr[n_cand] = pwr / flr;
+					cand_snr[n_cand] = snr;
 					n_cand++;
 				}
 			}
@@ -670,9 +736,17 @@ static void run_fft_look(struct ism_detector *det, uint64_t look_end_abs,
 
 				if (flr < 1e-3f)
 					flr = 1e-3f;
-				if (pwr > flr * ISM_OPEN_RATIO) {
+				float snr = pwr / flr;
+
+				if (snr > ISM_OPEN_RATIO) {
+					uint32_t f_mhz = ism_zb_ch_to_freq_mhz(zch);
+					size_t rfi = (f_mhz >= 2402u) ? (size_t)((f_mhz - 2402u) / 2u) : 0u;
+
+					if (rfi < ISM_BLE_NCH && rf_wide[rfi] &&
+					    snr < rf_wide_lvl[rfi] * ISM_WIDE_SPIKE_MUL)
+						continue;
 					cand_i[n_cand] = i;
-					cand_snr[n_cand] = pwr / flr;
+					cand_snr[n_cand] = snr;
 					n_cand++;
 				}
 			}
@@ -706,9 +780,7 @@ void ism_detector_feed_i16(struct ism_detector *det,
 	if (!det || !det->ring0 || !iq0 || n_samples == 0)
 		return;
 
-	/* Look stride: ~25.6 us (4096 samples @ 160M, 2048 @ 80M, 1024 @ 40M) */
-	size_t stride = (det->fs_hz >= 120000000u) ? 4096u
-			: (det->fs_hz >= 60000000u ? 2048u : 1024u);
+	size_t stride = detector_stride(det);
 	size_t pos = 0;
 
 	while (pos < n_samples) {
@@ -735,10 +807,33 @@ void ism_detector_feed_i16(struct ism_detector *det,
 		det->total_samples += step;
 		pos += step;
 
-		if ((det->total_samples % stride) < step || step >= det->n_fft)
+		/* Run 1 FFT look per stride (~38.4 us @ 160M, ~25.6 us @ 80M/40M) */
+		if ((det->total_samples % stride) < step && det->total_samples >= det->n_fft)
 			run_fft_look(det, det->total_samples, now_ms, ts_ns);
 	}
 	atomic_fetch_add(&det->slices_processed, 1u);
+}
+
+void ism_detector_reset_open(struct ism_detector *det)
+{
+	if (!det)
+		return;
+	for (uint8_t ch = 0; ch < ISM_BLE_NCH; ch++) {
+		if (det->ble_open[ch].open) {
+			free(det->ble_open[ch].bb_re);
+			free(det->ble_open[ch].bb_im);
+			memset(&det->ble_open[ch], 0, sizeof(det->ble_open[ch]));
+		}
+	}
+	for (uint8_t i = 0; i < ISM_ZB_NCH; i++) {
+		if (det->zb_open[i].open) {
+			free(det->zb_open[i].bb_re);
+			free(det->zb_open[i].bb_im);
+			memset(&det->zb_open[i], 0, sizeof(det->zb_open[i]));
+		}
+	}
+	det->open_ble_cnt = 0;
+	det->open_zb_cnt = 0;
 }
 
 void ism_detector_flush(struct ism_detector *det, uint64_t now_ms, uint64_t ts_ns)

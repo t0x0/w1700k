@@ -16,8 +16,8 @@
 #define ISM_WB_RING_MASK    (ISM_WB_RING_SAMPLES - 1u)
 #define ISM_BURST_BB_INIT   4096u     /* initial 0.512 ms @ 8 Msps (32 KiB) -> grows dynamically */
 #define ISM_BURST_BB_MAX    40960u    /* 5.12 ms @ 8 Msps (covers full 127B 802.15.4 & 255B BLE) */
-#define ISM_MAX_OPEN_BLE    12u       /* per-protocol open-burst caps prevent cross-protocol starvation */
-#define ISM_MAX_OPEN_ZB     6u
+#define ISM_MAX_OPEN_BLE    8u        /* per-protocol open-burst caps bound reader-thread DDC CPU */
+#define ISM_MAX_OPEN_ZB     4u
 #define ISM_JOB_QUEUE_LEN   16u
 #define ISM_NUM_WORKERS     2u
 
@@ -134,5 +134,8 @@ void ism_detector_feed_i16(struct ism_detector *det,
 
 /* Flush all currently open bursts (useful at end of replay / unit test). */
 void ism_detector_flush(struct ism_detector *det, uint64_t now_ms, uint64_t ts_ns);
+
+/* Discard all open bursts cleanly on DMA ring overrun (prevents corrupt cross-gap decodes). */
+void ism_detector_reset_open(struct ism_detector *det);
 
 #endif /* ISM_DETECT_H */
