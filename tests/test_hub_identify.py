@@ -135,13 +135,15 @@ class HubIdentifyAndMeshE2ETest(unittest.TestCase):
             if p.stderr:
                 p.stderr.close()
 
-    def _spawn_hub(self, tag, *, serial_file, identify_file, mesh_state=None, mesh_port=0):
+    def _spawn_hub(self, tag, *, serial_file, identify_file, mesh_state=None, mesh_port=0, extra_env=None):
         ndir = self.tmp / f'hub-{tag}'
         ndir.mkdir(parents=True, exist_ok=True)
         pf = ndir / 'hub.port'
         env = dict(os.environ)
         env['W1700K_LED_IDENTIFY_FILE'] = str(identify_file)
         env['W1700K_SERIAL_FILE'] = str(serial_file)
+        if extra_env:
+            env.update(extra_env)
         cmd = [
             str(HUB_BIN),
             '--listen', '127.0.0.1',
@@ -284,12 +286,66 @@ class HubIdentifyAndMeshE2ETest(unittest.TestCase):
             'noserial',
             serial_file=self.tmp / 'does-not-exist-serial',
             identify_file=self.tmp / 'noserial-id',
+            extra_env={'W1700K_PROC_MTD': str(self.tmp / 'no-proc-mtd')},
         )
         st, _, raw = _http_req(hub['port'], 'GET', '/api/services')
         self.assertEqual(st, 200)
         svc = json.loads(raw)
         self.assertEqual(svc['system']['serial'], '')
         self.assertEqual(svc['system']['identify_remaining_s'], 0)
+
+    def test_calibration_mtd_readonly_serial_fallback_and_startup_cache(self):
+        proc_mtd = self.tmp / 'proc_mtd'
+        mtd_dir = self.tmp / 'mtd_dev'
+        mtd_dir.mkdir()
+        proc_mtd.write_text(
+            'dev:    size   erasesize  name\n'
+            'mtd0: 00100000 00040000 "loader"\n'
+            'mtd1: 00100000 00040000 "u-boot-env"\n'
+            'mtd2: 00200000 00040000 "calibration"\n'
+            'mtd3: 04000000 00040000 "system"\n',
+            encoding='utf-8',
+        )
+        mtd2ro = mtd_dir / 'mtd2ro'
+        payload = (
+            b'board_rev=1\n'
+            b'serial_number=W1700KTEST000001\x00'
+            b'extra_field=ignored\n'
+            + b'\xff' * 1024
+        )
+        mtd2ro.write_bytes(payload)
+        mtd2ro.chmod(0o444)  # Strictly read-only: any O_RDWR/O_WRONLY open fails
+
+        mtd_env = {
+            'W1700K_PROC_MTD': str(proc_mtd),
+            'W1700K_MTD_DIR': str(mtd_dir),
+        }
+        # 1. w1700k-hubd falls back to /dev/mtd2ro when DT serial file is absent
+        hub = self._spawn_hub(
+            'mtd-fallback',
+            serial_file=self.tmp / 'absent-dt-serial',
+            identify_file=self.tmp / 'mtd-id',
+            extra_env=mtd_env,
+        )
+        st, _, raw = _http_req(hub['port'], 'GET', '/api/services')
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['system']['serial'], 'W1700KTEST000001')
+
+        # Remove mock mtd2ro while hubd is live: cached-once-at-startup serial remains intact (0 poll reads!)
+        mtd2ro.unlink()
+        st, _, raw = _http_req(hub['port'], 'GET', '/api/services')
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['system']['serial'], 'W1700KTEST000001')
+
+        # 2. w1700k-meshd ALSO resolves the same read-only calibration MTD serial
+        mtd2ro.write_bytes(payload)
+        mtd2ro.chmod(0o444)
+        mesh_env = dict(os.environ, W1700K_SERIAL_FILE=str(self.tmp / 'absent-dt-serial'), **mtd_env)
+        dr = subprocess.run(
+            [str(MESH_BIN), '--conf', str(self.tmp / 'no-mesh.conf'), '--dry-run'],
+            capture_output=True, text=True, check=True, env=mesh_env,
+        )
+        self.assertEqual(json.loads(dr.stdout)['serial'], 'W1700KTEST000001')
 
     def test_two_node_mesh_serial_propagation_and_peer_identify_proxy(self):
         ser_a = self.tmp / 'ser-a'

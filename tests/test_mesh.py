@@ -817,7 +817,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 data, ancdata, _, _ = obs.recvmsg(512, 256)
             except socket.timeout:
                 continue
-            if len(data) == 160 and data[:4] == b'W17M':
+            if len(data) in (160, 192) and data[:4] == b'W17M':
                 sender_id = data[8:16].split(b'\x00', 1)[0].decode('ascii', errors='ignore')
                 seen_senders.add(sender_id)
                 for level, ctype, cdata in ancdata:

@@ -433,24 +433,129 @@ static int read_sysfs_mac(uint8_t out[6])
 	return 0;
 }
 
+/* Fallback for physical W1700K units: scan /proc/mtd for "calibration", open /dev/mtdXro
+ * strictly O_RDONLY (zero NAND writes), read up to 2048 B (0x800), and parse serial_number=. */
+static void read_mtd_calibration_serial(char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	const char *env_proc = getenv("W1700K_PROC_MTD");
+	const char *env_dir = getenv("W1700K_MTD_DIR");
+	const char *proc_mtd = (env_proc && env_proc[0]) ? env_proc : "/proc/mtd";
+	const char *mtd_dir = (env_dir && env_dir[0]) ? env_dir : "/dev";
+	FILE *f = fopen(proc_mtd, "r");
+
+	if (!f)
+		return;
+	char line[256];
+	char mtd_name[16] = "";
+
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "mtd", 3) != 0 || !isdigit((unsigned char)line[3]))
+			continue;
+		const char *p = line + 3;
+
+		while (isdigit((unsigned char)*p))
+			p++;
+		if (*p != ':' || (size_t)(p - line) >= sizeof(mtd_name))
+			continue;
+		const char *q = strchr(p, '"');
+
+		if (!q)
+			continue;
+		size_t qlen = strlen(q);
+
+		while (qlen > 0 && (q[qlen - 1] == '\n' || q[qlen - 1] == '\r' || q[qlen - 1] == ' '))
+			qlen--;
+		if (qlen == 13 && memcmp(q, "\"calibration\"", 13) == 0) {
+			size_t nlen = (size_t)(p - line);
+
+			memcpy(mtd_name, line, nlen);
+			mtd_name[nlen] = '\0';
+			break;
+		}
+	}
+	fclose(f);
+	if (!mtd_name[0])
+		return;
+
+	char dev_path[512];
+	int dn = snprintf(dev_path, sizeof(dev_path), "%s/%sro", mtd_dir, mtd_name);
+
+	if (dn <= 0 || (size_t)dn >= sizeof(dev_path))
+		return;
+	int fd = open(dev_path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return;
+	uint8_t buf[2049];
+	size_t total = 0;
+
+	while (total < 2048u) {
+		ssize_t r = read(fd, buf + total, 2048u - total);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (r == 0)
+			break;
+		total += (size_t)r;
+	}
+	close(fd);
+	buf[total] = '\0';
+
+	size_t i = 0;
+
+	while (i < total) {
+		while (i < total && (buf[i] == '\r' || buf[i] == '\n' || buf[i] == '\0' ||
+				     buf[i] == ' ' || buf[i] == '\t' || buf[i] == 0xffu))
+			i++;
+		size_t ls = i;
+
+		while (i < total && buf[i] != '\r' && buf[i] != '\n' &&
+		       buf[i] != '\0' && buf[i] != 0xffu)
+			i++;
+		size_t llen = i - ls;
+
+		if (llen > 14u && memcmp(buf + ls, "serial_number=", 14u) == 0) {
+			char tmp[64];
+			size_t vlen = llen - 14u;
+
+			if (vlen >= sizeof(tmp))
+				vlen = sizeof(tmp) - 1u;
+			memcpy(tmp, buf + ls + 14u, vlen);
+			tmp[vlen] = '\0';
+			mesh_sanitize_serial(tmp, out, cap);
+			if (out[0])
+				return;
+		}
+	}
+}
+
 static void read_unit_serial(const char *path, char *out, size_t cap)
 {
 	if (!out || cap == 0)
 		return;
 	out[0] = '\0';
-	if (!path || !path[0])
-		return;
-	FILE *f = fopen(path, "rb");
+	if (path && path[0]) {
+		FILE *f = fopen(path, "rb");
 
-	if (!f)
-		return;
-	char raw[64];
-	size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+		if (f) {
+			char raw[64];
+			size_t n = fread(raw, 1, sizeof(raw) - 1, f);
 
-	fclose(f);
-	raw[n] = '\0';
-	/* Device-tree string properties are NUL-terminated; mesh_sanitize_serial trims/sanitizes. */
-	mesh_sanitize_serial(raw, out, cap);
+			fclose(f);
+			raw[n] = '\0';
+			/* Device-tree string properties are NUL-terminated; mesh_sanitize_serial trims/sanitizes. */
+			mesh_sanitize_serial(raw, out, cap);
+			if (out[0])
+				return;
+		}
+	}
+	read_mtd_calibration_serial(out, cap);
 }
 
 static int ip_shares_online_peer_subnet(const struct mesh_daemon *d,
