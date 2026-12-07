@@ -553,7 +553,8 @@
 #define MT7996_PROBE_TXBR_DROPS           (MT7996_PROBE_TXBR_BASE + 0x34u)	/* WM: malformed/oversized frames */
 #define MT7996_PROBE_TXBR_WORDS           16u
 
-/* Free in the probe page: 0x0090fe90..0x0090feff and 0x0090ff40..0x0090ffff. */
+/* 0x0090ff40..0x0090ff7f: WM_WITH_TX MEM_DMA TX/RX descriptor rings (tx_bridge.h).
+ * Free in the probe page: 0x0090fe90..0x0090feff and 0x0090ff80..0x0090ffff. */
 
 /* ------------------------------------------------------------------------
  * WA blob slots (WA ILM tail; MCU and WA see the same addresses)

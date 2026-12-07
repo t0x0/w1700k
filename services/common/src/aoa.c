@@ -280,7 +280,11 @@ int aoa_cal_from_json(struct aoa_cal *cal, const char *json)
 		int in_str = 0;
 
 		while (obj_end < end) {
-			if (*obj_end == '"' && (obj_end == obj_start || obj_end[-1] != '\\'))
+			if (in_str && *obj_end == '\\' && obj_end + 1 < end) {
+				obj_end += 2;
+				continue;
+			}
+			if (*obj_end == '"')
 				in_str = !in_str;
 			else if (!in_str && *obj_end == '}')
 				break;
@@ -292,6 +296,8 @@ int aoa_cal_from_json(struct aoa_cal *cal, const char *json)
 		double b_d = -1.0;
 
 		if (!parse_double_in(obj_start, obj_end, "band", &b_d))
+			return -1;
+		if (!isfinite(b_d) || b_d < -0.5 || b_d >= (double)AOA_BAND_COUNT)
 			return -1;
 		int b = (int)llround(b_d);
 

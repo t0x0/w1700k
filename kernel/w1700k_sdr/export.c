@@ -222,8 +222,12 @@ static int sdr_export_pump(struct sdr_export *x, u64 completed)
 			 * 62 % of every slice after it missing). Pass over what the device
 			 * may be rewriting, count it, and go on from the newest.
 			 */
-			x->skipped += lag - SDR_EXPORT_RESUME;
-			x->next = completed - SDR_EXPORT_RESUME;
+			{
+				u64 resume = min_t(u64, x->safe, SDR_EXPORT_RESUME);
+
+				x->skipped += lag - resume;
+				x->next = completed - resume;
+			}
 			x->max_lag = max_t(u32, x->max_lag, x->safe);
 			continue;
 		}

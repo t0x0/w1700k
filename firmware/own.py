@@ -121,8 +121,11 @@ def wa_code():
     return blob.compile_blob([str(HERE / 'wa' / 'start.S'), str(HERE / 'wa' / 'wa.c')], {}, WA_ENTRY, blob.WA_CODE)
 
 
-def producer():
-    return blob.compile_blob(['lead.S', 'producer.c', 'pack.S', 'reduce14.S'], blob.schedule_defines(), PRODUCER_BASE,
+def producer(with_tx=False):
+    defines = dict(blob.schedule_defines())
+    if with_tx:
+        defines['WM_WITH_TX'] = '1'
+    return blob.compile_blob(['lead.S', 'producer.c', 'pack.S', 'reduce14.S'], defines, PRODUCER_BASE,
                              PRODUCER_BASE + PRODUCER_SIZE)
 
 
@@ -194,7 +197,7 @@ def wm_container(with_tx=False, elf_dir=None):
     keep = (Path(elf_dir) / 'w1700k_wm.elf') if elf_dir is not None else None
     ulm1, cram = wm_code(keep, with_tx=with_tx)
     regions = [(WM_ENTRY, ulm1, ENTRY)]
-    regions.append((PRODUCER_BASE, producer(), container.FEATURE_ENCRYPT))
+    regions.append((PRODUCER_BASE, producer(with_tx=with_tx), container.FEATURE_ENCRYPT))
     regions.append((WM_CRAM, cram, container.FEATURE_ENCRYPT))
     return container.ram_container(regions, VERSION, BUILD_DATE)
 

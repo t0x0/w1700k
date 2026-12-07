@@ -451,7 +451,9 @@ int gps_open(const char *path, long baud)
 		goto fail;
 	}
 	if (flock(fd, LOCK_EX | LOCK_NB)) {
-		if (errno == EWOULDBLOCK && strcmp(path, "/dev/ttyS2") == 0) {
+		int flock_err = errno;
+
+		if (flock_err == EWOULDBLOCK && strcmp(path, "/dev/ttyS2") == 0) {
 			int mirror = gps_open_local_mirror();
 
 			if (mirror >= 0) {
@@ -459,7 +461,7 @@ int gps_open(const char *path, long baud)
 				return mirror;
 			}
 		}
-		err = errno == EWOULDBLOCK ? EBUSY : errno;
+		err = flock_err == EWOULDBLOCK ? EBUSY : flock_err;
 		goto fail;
 	}
 	if (!isatty(fd))

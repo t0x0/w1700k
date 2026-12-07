@@ -118,6 +118,28 @@ class Durable(unittest.TestCase):
             images.normalize_ubifs(bytes(superblock) + bytes(inode))
 
 
+class FdtReservationsTest(unittest.TestCase):
+    def test_reservations_parses_valid_and_rejects_malformed(self):
+        # Minimal valid FDT header with 1 reservation entry + (0, 0) terminator.
+        hdr = struct.pack('>10I', fdt.MAGIC, 72, 72, 72, 40, 17, 16, 0, 0, 0)
+        valid = hdr + struct.pack('>QQQQ', 0x80000000, 0x200000, 0, 0)
+        self.assertEqual(fdt.reservations(valid), [(0x80000000, 0x200000)])
+
+        with self.assertRaises(fdt.FdtError):
+            fdt.reservations(b'\x00' * 12)
+        # Unterminated reservation block (missing trailing (0, 0))
+        unterm = struct.pack('>10I', fdt.MAGIC, 56, 56, 56, 40, 17, 16, 0, 0, 0) + struct.pack('>QQ', 0x80000000, 0x1000)
+        with self.assertRaises(fdt.FdtError):
+            fdt.reservations(unterm)
+        # Bad offset (misaligned or out of bounds)
+        bad_off = struct.pack('>10I', fdt.MAGIC, 72, 72, 72, 44, 17, 16, 0, 0, 0) + bytes(32)
+        with self.assertRaises(fdt.FdtError):
+            fdt.reservations(bad_off)
+        oob_off = struct.pack('>10I', fdt.MAGIC, 72, 72, 72, 96, 17, 16, 0, 0, 0) + bytes(32)
+        with self.assertRaises(fdt.FdtError):
+            fdt.reservations(oob_off)
+
+
 def built(*names):
     paths = [IMAGES / name for name in names]
     return unittest.skipUnless(all(path.is_file() for path in paths),

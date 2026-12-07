@@ -39,7 +39,7 @@ ENTRY_POINTS = sorted(
      and re.search(r"^if __name__ == '__main__':", p.read_text(encoding='utf-8'), re.M)]
     + [p for p in [ROOT / 'host/bin/w1700k', *(ROOT / 'init').iterdir()] if p.is_file() and p.read_bytes().startswith(b'#!/usr/bin/env python3')])
 # The build's own: these are started through uv.
-BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py', 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py', 'services/spectrum/build.py', 'services/radar/build.py', 'services/tap/build.py', 'services/hub/build.py', 'services/netd/build.py', 'services/mesh/build.py', 'services/tx/build.py', 'firmware/build.py', 'platform/linux/sdr.py',
+BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py', 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py', 'services/spectrum/build.py', 'services/radar/build.py', 'services/ddc/build.py', 'services/fpv/build.py', 'services/wfb/build.py', 'services/auracast/build.py', 'services/tap/build.py', 'services/ism/build.py', 'services/hub/build.py', 'services/netd/build.py', 'services/mesh/build.py', 'services/tx/build.py', 'firmware/build.py', 'firmware/npu/build.py', 'platform/linux/sdr.py',
                  'platform/linux/build.py', 'platform/rootfs/build.py', 'platform/loader/build.py', 'platform/dumper/build.py',
                  'platform/restorer/build.py', 'platform/images.py', 'tools/test_report.py', 'tools/check_hw_names.py',
                  'tools/r8152-rtl8159/build.py', 'services/sniffer/tools/design_filters.py'}
@@ -801,6 +801,44 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         m_cont.assert_not_called()
         m_local.assert_called_once()
+
+    def test_docker_clean_runs_before_contained_build_and_covers_npu_build(self):
+        from unittest import mock
+
+        self.assertIn('firmware/npu/build', build.CLEAN)
+        self.assertIn('firmware/npu/build', build.DISTCLEAN)
+
+        events = []
+
+        def fake_in_container(targets, *args, **kwargs):
+            events.append(('container', list(targets)))
+
+        def fake_build(targets, *args, **kwargs):
+            events.append(('host', list(targets)))
+
+        with mock.patch.object(build, 'engine', return_value='docker'), \
+             mock.patch.object(build, 'volume_exists', return_value=True), \
+             mock.patch.object(build, 'in_container', side_effect=fake_in_container), \
+             mock.patch.object(build, 'build', side_effect=fake_build):
+            rc = build.main(['--docker', 'clean', 'images'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [
+            ('container', ['clean']),
+            ('host', ['clean']),
+            ('container', ['images']),
+        ])
+
+        events.clear()
+        with mock.patch.object(build, 'engine', return_value='docker'), \
+             mock.patch.object(build, 'volume_exists', return_value=False), \
+             mock.patch.object(build, 'in_container', side_effect=fake_in_container), \
+             mock.patch.object(build, 'build', side_effect=fake_build):
+            rc = build.main(['--docker', 'distclean', 'images'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [
+            ('host', ['distclean']),
+            ('container', ['images']),
+        ])
 
 
 if __name__ == '__main__':

@@ -158,12 +158,19 @@ stage)
 	room=$(($(cat "$sys/reserved_ebs") * $(cat "$sys/usable_eb_size")))
 	size=$(wc -c < "$image")
 	[ "$size" -le "$room" ] || fail "$image ($size bytes) does not fit the root volume ($room)"
+	old_size=0
+	if [ -r "$sys/data_bytes" ]; then
+		old_size=$(cat "$sys/data_bytes" 2>/dev/null || echo 0)
+	fi
+	if [ "${old_size:-0}" -le 0 ]; then
+		old_size=$(wc -c < "$root")
+	fi
 	old=$(running)
 	[ "$old" != "$want" ] || { echo "system-update: this root already runs"; exit 0; }
 	request=$(request)
 	unwritten "$request" "not staged" root
 	/usr/sbin/durable-run sh -eu -c '
-		staged=$1 image=$2 want=$3 root=$4 old=$5 size=$6 no_rollback=$7
+		staged=$1 image=$2 want=$3 root=$4 old=$5 size=$6 old_size=$7 no_rollback=$8
 		mkdir -p "$staged"
 		# A loader staged beside it stays; the request goes first, so nothing half is acted on.
 		keep=$(sed -n "/^loader_new=/p" "$staged/request" 2>/dev/null || :)
@@ -174,7 +181,7 @@ stage)
 			need=$((size + 1048576))
 			[ "$free" -gt "$need" ] || { echo "durable storage has $free bytes free (need $need)" >&2; exit 1; }
 		else
-			need=$((2 * size + 1048576))
+			need=$((size + old_size + 1048576))
 			[ "$free" -gt "$need" ] || { echo "durable storage has $free bytes free (need $need for rollback; pass --no-rollback to omit rootfs.old)" >&2; exit 1; }
 		fi
 		cp "$image" "$staged/rootfs.new"
@@ -191,7 +198,7 @@ stage)
 		sync
 		mv "$staged/request.part" "$staged/request"
 		sync
-	' sh "$STAGED" "$image" "$want" "$root" "$old" "$size" "$no_rollback" || fail "nothing is staged"
+	' sh "$STAGED" "$image" "$want" "$root" "$old" "$size" "$old_size" "$no_rollback" || fail "nothing is staged"
 	if [ "$no_rollback" = 1 ]; then
 		echo "system-update: staged $want over $old (no rollback copy); reboot to have the loader write it"
 	else

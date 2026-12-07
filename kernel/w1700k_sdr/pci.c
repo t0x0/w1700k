@@ -586,7 +586,7 @@ static void sdr_ctl_service(struct sdr_device *sdr)
 		return;
 	spin_lock(&sdr->ctl_lock);
 	c = sdr->ctl_req;
-	sdr->ctl_req = NULL;
+	WRITE_ONCE(sdr->ctl_req, NULL);
 	spin_unlock(&sdr->ctl_lock);
 	if (!c)
 		return;
@@ -633,7 +633,7 @@ static int sdr_ctl_via_pump(struct sdr_device *sdr, struct w1700k_sdr_ctl *c,
 	long left;
 
 	reinit_completion(&sdr->ctl_done);
-	sdr->ctl_req = c;
+	WRITE_ONCE(sdr->ctl_req, c);
 	spin_unlock(&sdr->ctl_lock);
 	left = wait_for_completion_interruptible_timeout(&sdr->ctl_done,
 		time_after(deadline, jiffies) ? deadline - jiffies : 1);
@@ -641,7 +641,7 @@ static int sdr_ctl_via_pump(struct sdr_device *sdr, struct w1700k_sdr_ctl *c,
 		return c->result;
 	spin_lock(&sdr->ctl_lock);
 	if (sdr->ctl_req == c) {
-		sdr->ctl_req = NULL;
+		WRITE_ONCE(sdr->ctl_req, NULL);
 		spin_unlock(&sdr->ctl_lock);
 		return left < 0 ? (int)left : -ETIMEDOUT;
 	}
@@ -874,6 +874,7 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 	req.bytes_sent = 0;
 	req.result = 0;
 	if (!req.data || !req.bytes || req.bytes > W1700K_SDR_STREAM_TX_MAX ||
+	    req.data > U64_MAX - req.bytes ||
 	    req.chunk_bytes > W1700K_SDR_STREAM_TX_CHUNK_MAX ||
 	    !req.timeout_ms || req.timeout_ms > SDR_CTL_TIMEOUT_MAX ||
 	    (req.flags & ~W1700K_SDR_STREAM_TX_FLAGS)) {
@@ -908,8 +909,12 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 		}
 		for (;;) {
 			rc = sdr_dma_tx_reap(tx);
-			if (rc > 0)
+			if (rc > 0) {
 				req.completed += (u32)rc;
+			} else if (rc < 0) {
+				ret = rc;
+				break;
+			}
 			rc = sdr_dma_tx_submit(tx, buf, chunk);
 			if (!rc) {
 				req.submitted++;
@@ -917,7 +922,7 @@ static long sdr_do_stream_tx(struct sdr_device *sdr, void __user *user)
 				off += chunk;
 				break;
 			}
-			if (rc != -EAGAIN) {
+			if (rc != -ENOSPC && rc != -EAGAIN) {
 				ret = rc;
 				break;
 			}

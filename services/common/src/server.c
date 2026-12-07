@@ -212,10 +212,13 @@ static int feed(struct server *s, struct client *c)
 	uint8_t scrap[256];
 	ssize_t n;
 
-	/* It has nothing to say; what it says is taken off the socket, and its end noticed. */
-	while ((n = recv(c->fd, scrap, sizeof(scrap), 0)) > 0)
-		;
-	if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+	/* It has nothing to say; drain up to 4 KiB per tick so a noisy peer cannot starve others. */
+	for (int drain = 0; drain < 16; drain++) {
+		n = recv(c->fd, scrap, sizeof(scrap), 0);
+		if (n <= 0)
+			break;
+	}
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 		drop(s, c);
 		return 0;
 	}
@@ -324,9 +327,10 @@ static void *serve(void *arg)
 
 			if (c->fd < 0)
 				continue;
-			fds[n++] = (struct pollfd){ .fd = c->fd, .events = (short)(POLLIN | (feed(s, c) ? POLLOUT : 0)) };
+			int want_out = feed(s, c);
 			if (c->fd < 0)
-				n--;
+				continue;
+			fds[n++] = (struct pollfd){ .fd = c->fd, .events = (short)(POLLIN | (want_out ? POLLOUT : 0)) };
 		}
 		/* Asked to stop: the connections get the chance to take what is still in the ring,
 		 * for as long as whoever asked allows, and nothing more is written to it. */

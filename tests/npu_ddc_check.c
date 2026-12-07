@@ -244,6 +244,12 @@ static void test_silicon_hazard_guard(void)
 	      "wrapping fw_phys + fw_bytes not rejected");
 	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4096u, 0xfffff000u, 0) == -EINVAL,
 	      "wrapping ring_phys + sizeof(ring) not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, NPU_DDC_DEFAULT_RING_PHYS, 4096u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
+	      "identical fw_phys and ring_phys overlap not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, NPU_DDC_DEFAULT_RING_PHYS - 1024u, 2048u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
+	      "partial fw_phys / ring_phys overlap not rejected");
+	CHECK(npu_ddc_hw_boot(&ctx, NPU_DDC_DEFAULT_RING_PHYS + 1024u, 2048u, NPU_DDC_DEFAULT_RING_PHYS, 0) == -EINVAL,
+	      "fw_phys inside ring_phys not rejected");
 
 	/* npu_ddc_init() must also reject hazardous, ATF, unaligned, out-of-window, & wrapping ring_phys. */
 	{
@@ -308,6 +314,15 @@ static void test_silicon_hazard_guard(void)
 	      val == AN7581_NPU_BOOT_CONFIG_ALL, "BOOT_CONFIG mismatch: 0x%x", val);
 	CHECK(npu_ddc_mmio_read32(&ctx, AN7581_NPU_BOOT_TRIGGER, &val) == 0 &&
 	      val == AN7581_NPU_BOOT_TRIGGER_GO, "BOOT_TRIGGER mismatch: 0x%x", val);
+	uint32_t tok1 = 0u, tok2 = 0u;
+	CHECK(npu_ddc_mmio_read32(&ctx, AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN), &tok1) == 0 &&
+	      tok1 != 0u && tok1 != NPU_DDC_POOL_BSS_DONE_MAGIC,
+	      "MIB(12) boot token 1 invalid: 0x%x", tok1);
+	CHECK(npu_ddc_hw_boot(&ctx, AN7581_RSV_NPU_BIN_BASE, 4652u, NPU_DDC_DEFAULT_RING_PHYS, 0) == 0,
+	      "second valid hw_boot failed");
+	CHECK(npu_ddc_mmio_read32(&ctx, AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN), &tok2) == 0 &&
+	      tok2 != 0u && tok2 != NPU_DDC_POOL_BSS_DONE_MAGIC && tok2 != tok1,
+	      "MIB(12) boot token 2 not distinct from boot 1: 0x%x vs 0x%x", tok2, tok1);
 
 	npu_ddc_destroy(&ctx);
 	free(mock_regs);
@@ -912,6 +927,52 @@ static void test_cpu_fallback_api(void)
 	npu_ddc_destroy(&ctx);
 }
 
+static void test_batch_abort_and_timeout(void)
+{
+	struct npu_ddc_ring *ring = NULL;
+	CHECK(posix_memalign((void **)&ring, NPU_DDC_CACHE_LINE, sizeof(*ring)) == 0 && ring != NULL,
+	      "posix_memalign abort ring");
+
+	npu_ddc_config_t cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.mock_ring = ring;
+	cfg.dram_base = NPU_DDC_DEFAULT_DRAM_BASE;
+	cfg.dram_limit = NPU_DDC_DEFAULT_DRAM_LIMIT;
+	cfg.batch_timeout_ms = 25u;
+
+	npu_ddc_job_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.in_phys = NPU_DDC_DEFAULT_DRAM_BASE;
+	req.out_phys = NPU_DDC_DEFAULT_DRAM_BASE + 4096u;
+	req.n_samples = 64u;
+	req.decim_stage_mask = NPU_DDC_DECIM_2;
+
+	/* 1. Hart trapped -> immediate -EIO instead of hanging forever. */
+	npu_ddc_ring_init(ring, cfg.dram_base, cfg.dram_limit, NPU_DDC_CTRL_RUN);
+	ring->harts[3].state = NPU_DDC_HART_TRAPPED;
+	npu_ddc_ctx_t ctx;
+	CHECK(npu_ddc_init(&ctx, &cfg) == 0, "abort ctx init");
+	CHECK(npu_ddc_exec_batch(&ctx, &req, 1u, NULL) == -EIO,
+	      "expected -EIO when a hart is trapped");
+	npu_ddc_destroy(&ctx);
+
+	/* 2. CTRL_STOP -> immediate -ECANCELED. */
+	npu_ddc_ring_init(ring, cfg.dram_base, cfg.dram_limit, NPU_DDC_CTRL_RUN | NPU_DDC_CTRL_STOP);
+	CHECK(npu_ddc_init(&ctx, &cfg) == 0, "stop ctx init");
+	CHECK(npu_ddc_exec_batch(&ctx, &req, 1u, NULL) == -ECANCELED,
+	      "expected -ECANCELED when CTRL_STOP set");
+	npu_ddc_destroy(&ctx);
+
+	/* 3. Stalled ring with no workers -> -ETIMEDOUT within batch_timeout_ms. */
+	npu_ddc_ring_init(ring, cfg.dram_base, cfg.dram_limit, NPU_DDC_CTRL_RUN);
+	CHECK(npu_ddc_init(&ctx, &cfg) == 0, "timeout ctx init");
+	CHECK(npu_ddc_exec_batch(&ctx, &req, 1u, NULL) == -ETIMEDOUT,
+	      "expected -ETIMEDOUT on stalled ring");
+	npu_ddc_destroy(&ctx);
+
+	free(ring);
+}
+
 int main(void)
 {
 	printf("Running T3-08 AN7581 8-Core NPU Q15 DDC verification harness...\n");
@@ -921,6 +982,7 @@ int main(void)
 	test_mt7996_unpack_and_sign();
 	test_multistage_decimation();
 	test_cpu_fallback_api();
+	test_batch_abort_and_timeout();
 	run_8hart_mode_test(0, 160u); /* MPMC atomic CAS mode across 2.5x ring wrap */
 	run_8hart_mode_test(1, 128u); /* Per-hart partitioned mode across 2x ring wrap */
 

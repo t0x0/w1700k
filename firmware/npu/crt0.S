@@ -10,10 +10,12 @@
  * RAM (0x3e800000 + (mhartid + 1) * 0x8000), eliminating bank contention across
  * all 8 cores (npu.h).
  */
-#define POOL_BASE        0x3e800000
-#define HART_POOL_STRIDE 0x00008000
-#define POOL_SYNC_BASE   0x3e870000
-#define BSS_DONE_MAGIC   0x52445931
+#define POOL_BASE              0x3e800000
+#define HART_POOL_STRIDE       0x00008000
+#define POOL_SYNC_BASE         0x3e870000
+#define BSS_DONE_MAGIC         0x52445931
+/* AN7581_NPU_BASE (0x1e900000) + AN7581_NPU_MIB(12) (0x30c170) */
+#define NPU_MIB_BOOT_TOKEN_ADDR 0x1ec0c170
 
 .section .text.entry,"ax"
 .global _start
@@ -37,6 +39,16 @@ _start:
 	slli t1, t1, 15
 	li t2, POOL_BASE
 	add sp, t2, t1
+
+	/* Load per-boot synchronization token from MIB(12); default to BSS_DONE_MAGIC
+	 * when an external loader leaves MIB(12) == 0. A fresh nonzero token written by
+	 * A53 before BOOT_TRIGGER guarantees harts 1..7 never pass on a stale pool SRAM
+	 * word left behind after a trap or abnormal warm reset. */
+	li t0, NPU_MIB_BOOT_TOKEN_ADDR
+	lw t3, 0(t0)
+	bnez t3, 0f
+	li t3, BSS_DONE_MAGIC
+0:
 
 	/* Hart 0 zeroes .bss and pool sync words, then releases harts 1..7. */
 	bnez a0, 3f
@@ -67,19 +79,18 @@ _start:
 	li t0, POOL_SYNC_BASE
 	sw zero, 0x40(t0)       /* claim_tail = 0 */
 	sw zero, 0x80(t0)       /* mbq8_seq = 0 */
+	sw zero, 0xc0(t0)       /* mbq8_lock = 0 */
 	fence rw, rw
-	li t1, BSS_DONE_MAGIC
-	sw t1, 0x00(t0)         /* publish BSS ready */
+	sw t3, 0x00(t0)         /* publish BSS ready token */
 	fence rw, rw
 	j 4f
 
 3:
 	/* Secondary harts wait for hart 0 to finish .bss initialization. */
 	li t0, POOL_SYNC_BASE
-	li t1, BSS_DONE_MAGIC
 31:
 	lw t2, 0x00(t0)
-	bne t2, t1, 31b
+	bne t2, t3, 31b
 	fence rw, rw
 
 4:

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../firmware/npu/ddc_q15.h"
@@ -134,6 +135,16 @@ int npu_ddc_hw_boot(npu_ddc_ctx_t *ctx, uint32_t fw_phys, size_t fw_bytes,
 	if (!npu_ddc_dram_phys_range_is_safe(ring_phys, (uint32_t)sizeof(struct npu_ddc_ring),
 					     NPU_DDC_PAGE_SIZE))
 		return -EINVAL;
+	/* Reject overlapping firmware image and shared descriptor ring regions. */
+	{
+		uint64_t fw_start = (uint64_t)fw_phys;
+		uint64_t fw_end = fw_start + (uint64_t)fw_bytes;
+		uint64_t ring_start = (uint64_t)ring_phys;
+		uint64_t ring_end = ring_start + (uint64_t)sizeof(struct npu_ddc_ring);
+
+		if (fw_start < ring_end && ring_start < fw_end)
+			return -EINVAL;
+	}
 
 	int rc = npu_ddc_mmio_write32(ctx, AN7581_NPU_MIB(AN7581_NPU_MIB_DRAM_SCRATCH), ring_phys);
 	if (rc != 0)
@@ -142,6 +153,24 @@ int npu_ddc_hw_boot(npu_ddc_ctx_t *ctx, uint32_t fw_phys, size_t fw_bytes,
 				  AN7581_NPU_MIB_SRAM_SIZE_VAL);
 	if (rc != 0)
 		return rc;
+	/* Publish a fresh nonzero boot token in MIB(12) so crt0.S secondary harts
+	 * never pass on a stale pool SRAM word after a trap or abnormal warm reset. */
+	{
+		static uint32_t boot_seq = 0u;
+		uint32_t prev_token = 0u;
+		struct timespec ts;
+		uint32_t token = 0u;
+
+		(void)npu_ddc_mmio_read32(ctx, AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN), &prev_token);
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+			token = (uint32_t)ts.tv_nsec ^ ((uint32_t)ts.tv_sec * 2654435761u);
+		token ^= ((uint32_t)getpid() << 16u) ^ (++boot_seq * 0x9e3779b9u);
+		while (token == 0u || token == NPU_DDC_POOL_BSS_DONE_MAGIC || token == prev_token)
+			token++;
+		rc = npu_ddc_mmio_write32(ctx, AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN), token);
+		if (rc != 0)
+			return rc;
+	}
 
 	if (enable_l2c) {
 		rc = npu_ddc_mmio_write32(ctx, AN7581_NPU_L2C_EN, AN7581_NPU_L2C_EN_EN);
@@ -175,7 +204,12 @@ void npu_ddc_ring_init(struct npu_ddc_ring *ring, uint32_t dram_base, uint32_t d
 {
 	if (!ring)
 		return;
-	memset(ring, 0, sizeof(*ring));
+	/* Zero with volatile 32-bit stores instead of memset() so AArch64 libc DC ZVA
+	 * never triggers SIGBUS on O_SYNC /dev/mem Device mappings. */
+	volatile uint32_t *words = (volatile uint32_t *)(void *)ring;
+	size_t nwords = sizeof(*ring) / sizeof(uint32_t);
+	for (size_t i = 0u; i < nwords; i++)
+		words[i] = 0u;
 	ring->ctrl.magic = NPU_DDC_ABI_MAGIC;
 	ring->ctrl.version = NPU_DDC_ABI_VERSION;
 	ring->ctrl.ring_size = NPU_DDC_MAX_JOBS;
@@ -250,6 +284,9 @@ int npu_ddc_init(npu_ddc_ctx_t *ctx, const npu_ddc_config_t *cfg)
 		ctx->ring_phys = ctx->dram_base;
 	}
 	ctx->partitioned_mode = cfg ? cfg->partitioned_mode : 1;
+	ctx->batch_timeout_ms = (cfg && cfg->batch_timeout_ms)
+					? cfg->batch_timeout_ms
+					: NPU_DDC_DEFAULT_BATCH_TIMEOUT_MS;
 
 	/* Unconditionally validate DRAM & ring physical bounds so a hazardous
 	 * 0x1e900000..0x1ebfffff, BL31 ATF, misaligned, or wrapping address can
@@ -446,12 +483,44 @@ int npu_ddc_poll(npu_ddc_ctx_t *ctx, uint32_t job_seq, npu_ddc_job_result_t *out
 	return 1;
 }
 
+static uint64_t npu_ddc_now_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0u;
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int npu_ddc_ring_check_abort(const npu_ddc_ctx_t *ctx)
+{
+	if (!ctx || !ctx->ring || ctx->backend == NPU_DDC_BACKEND_CPU_Q15)
+		return 0;
+	uint32_t hf = __atomic_load_n(&ctx->ring->ctrl.host_flags, __ATOMIC_ACQUIRE);
+	if (hf & NPU_DDC_CTRL_STOP)
+		return -ECANCELED;
+	uint32_t stopped = 0u;
+	for (uint32_t h = 0u; h < NPU_DDC_NUM_HARTS; h++) {
+		uint32_t st = __atomic_load_n(&ctx->ring->harts[h].state, __ATOMIC_ACQUIRE);
+		if (st == NPU_DDC_HART_TRAPPED)
+			return -EIO;
+		if (st == NPU_DDC_HART_STOPPED)
+			stopped++;
+	}
+	if (stopped == NPU_DDC_NUM_HARTS)
+		return -ECANCELED;
+	return 0;
+}
+
 int npu_ddc_exec_batch(npu_ddc_ctx_t *ctx, const npu_ddc_job_req_t *reqs, size_t count,
 		       npu_ddc_job_result_t *results)
 {
 	if (!ctx || (!reqs && count > 0u))
 		return -EINVAL;
 
+	uint32_t timeout_ms = ctx->batch_timeout_ms ? ctx->batch_timeout_ms
+						    : NPU_DDC_DEFAULT_BATCH_TIMEOUT_MS;
+	uint64_t start_ms = npu_ddc_now_ms();
 	size_t idx = 0u;
 	while (idx < count) {
 		size_t chunk = count - idx;
@@ -461,8 +530,17 @@ int npu_ddc_exec_batch(npu_ddc_ctx_t *ctx, const npu_ddc_job_req_t *reqs, size_t
 		uint32_t seqs[NPU_DDC_MAX_JOBS];
 		for (size_t k = 0u; k < chunk; k++) {
 			int rc;
+			uint32_t spins = 0u;
 			do {
 				rc = npu_ddc_submit(ctx, &reqs[idx + k], &seqs[k]);
+				if (rc == -EAGAIN) {
+					int abort_rc = npu_ddc_ring_check_abort(ctx);
+					if (abort_rc != 0)
+						return abort_rc;
+					if ((++spins & 255u) == 0u &&
+					    npu_ddc_now_ms() - start_ms >= (uint64_t)timeout_ms)
+						return -ETIMEDOUT;
+				}
 			} while (rc == -EAGAIN);
 			if (rc != 0)
 				return rc;
@@ -470,8 +548,17 @@ int npu_ddc_exec_batch(npu_ddc_ctx_t *ctx, const npu_ddc_job_req_t *reqs, size_t
 		for (size_t k = 0u; k < chunk; k++) {
 			npu_ddc_job_result_t r;
 			int ready;
+			uint32_t spins = 0u;
 			do {
 				ready = npu_ddc_poll(ctx, seqs[k], &r);
+				if (ready == 0) {
+					int abort_rc = npu_ddc_ring_check_abort(ctx);
+					if (abort_rc != 0)
+						return abort_rc;
+					if ((++spins & 255u) == 0u &&
+					    npu_ddc_now_ms() - start_ms >= (uint64_t)timeout_ms)
+						return -ETIMEDOUT;
+				}
 			} while (ready == 0);
 			if (ready < 0)
 				return ready;

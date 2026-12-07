@@ -263,6 +263,12 @@ static void test_json_and_atomic_file_roundtrip(void)
 	assert(aoa_cal_from_json(&c2, "{\"bands\":[]}") != 0);
 	assert(aoa_cal_from_json(&c2, "{\"bands\":[{\"band\":0,\"d_mm\":-5}]}") != 0);
 	assert(aoa_cal_from_json(&c2, "{\"bands\":[{\"band\":7,\"d_mm\":50}]}") != 0);
+	assert(aoa_cal_from_json(&c2, "{\"bands\":[{\"band\":1e30,\"d_mm\":50}]}") != 0);
+	assert(aoa_cal_from_json(&c2, "{\"bands\":[{\"band\":-1e30,\"d_mm\":50}]}") != 0);
+	/* Escaped backslash before closing quote inside a string field must not confuse brace scan */
+	assert(aoa_cal_from_json(&c2, "{\"bands\":[{\"note\":\"a\\\\\",\"band\":0,\"d_mm\":60.0,\"calibrated\":true}]}") == 0);
+	assert(fabs(c2.band[0].d_mm - 60.0) < 0.01);
+	assert(c2.band[0].calibrated == 1);
 
 	/* Atomic file save + load + primary/fallback priority */
 	char dir_tmpl[] = "/tmp/aoa_check_XXXXXX";

@@ -19,10 +19,11 @@
 #include "hw/mt7996/probe_page.h"
 
 #define TXBR_DESC_BYTES 16u
-/* Fixed uncached ULM1 addresses in the free probe-page tail (0x0090ff40..0x0090ff5f):
- * keeps ULM1 wm.c free of .bss sections and avoids any D-cache coherency hazard for MEM_DMA. */
+/* Fixed uncached ULM1 addresses in the free probe-page tail (0x0090ff40..0x0090ff7f):
+ * 2 TX descriptors (+0x40..+0x5f) and 2 RX descriptors (+0x60..+0x7f).
+ * Keeps ULM1 wm.c free of .bss sections and avoids any D-cache coherency hazard for MEM_DMA. */
 #define TXBR_MEM_TX_DESC ((volatile uint32_t *)(uintptr_t)(MT7996_PROBE_TXBR_BASE + 0x40u))
-#define TXBR_MEM_RX_DESC ((volatile uint32_t *)(uintptr_t)(MT7996_PROBE_TXBR_BASE + 0x50u))
+#define TXBR_MEM_RX_DESC ((volatile uint32_t *)(uintptr_t)(MT7996_PROBE_TXBR_BASE + 0x60u))
 
 static uint32_t txbr_mem_dma_copy(uint32_t src, uint32_t dst, uint32_t bytes)
 {
@@ -51,11 +52,19 @@ static uint32_t txbr_mem_dma_copy(uint32_t src, uint32_t dst, uint32_t bytes)
 	tx_desc[1] = (bytes << 16) | (1u << 30);	/* SDL0 | LS0 */
 	tx_desc[2] = 0u;
 	tx_desc[3] = 0u;
+	tx_desc[4] = 0u;
+	tx_desc[5] = 0u;
+	tx_desc[6] = 0u;
+	tx_desc[7] = 0u;
 
 	rx_desc[0] = dst;
 	rx_desc[1] = (bytes << 16);
 	rx_desc[2] = 0u;
 	rx_desc[3] = 0u;
+	rx_desc[4] = 0u;
+	rx_desc[5] = 0u;
+	rx_desc[6] = 0u;
+	rx_desc[7] = 0u;
 	asm volatile("fence" ::: "memory");
 
 	R32(MT7996_MCU_DMA_TX_BASE(base, 0)) = (uint32_t)(uintptr_t)tx_desc;
@@ -105,6 +114,11 @@ static void tx_bridge_drain_rx0(void)
 
 	if (!rx_base || !rx_cnt || !ring_base || !ring_mask || !head_addr || !tail_addr)
 		return;
+	if (ring_mask == 0xffffffffu || (ring_mask & (ring_mask + 1u)) != 0u)
+		return;
+	uint32_t ring_words = ring_mask + 1u;
+	if (ring_words <= 16u)
+		return;
 
 	uint32_t next = (cidx + 1u) % rx_cnt;
 	if (next == didx)
@@ -118,7 +132,7 @@ static void tx_bridge_drain_rx0(void)
 	uint32_t buf_addr = desc[0];
 	uint32_t len = (ctrl >> 16) & 0x3fffu;
 	uint32_t words = len >> 2;
-	if (!words || (len & 3u) || words > ring_mask) {
+	if (!words || (len & 3u) || words >= ring_words - 16u) {
 		R32(MT7996_PROBE_TXBR_DROPS) = R32(MT7996_PROBE_TXBR_DROPS) + 1u;
 		desc[1] = (4096u << 16);
 		asm volatile("fence" ::: "memory");
@@ -128,8 +142,8 @@ static void tx_bridge_drain_rx0(void)
 
 	uint32_t head = R32(head_addr);
 	uint32_t tail = R32(tail_addr);
-	uint32_t ring_words = ring_mask + 1u;
-	if ((ring_words - (head - tail)) <= words + 16u)
+	uint32_t used = head - tail;
+	if (used >= ring_words || (ring_words - used) <= words + 16u)
 		return;		/* backpressure: leave descriptor for next poll */
 
 	uint32_t pos = head & ring_mask;
@@ -145,6 +159,8 @@ static void tx_bridge_drain_rx0(void)
 		R32(head_addr) = head + words;
 		R32(MT7996_PROBE_TXBR_FRAMES) = R32(MT7996_PROBE_TXBR_FRAMES) + 1u;
 		R32(MT7996_PROBE_TXBR_BYTES) = R32(MT7996_PROBE_TXBR_BYTES) + words * 4u;
+	} else {
+		R32(MT7996_PROBE_TXBR_DROPS) = R32(MT7996_PROBE_TXBR_DROPS) + 1u;
 	}
 	R32(MT7996_PROBE_TXBR_STATUS) = err;
 

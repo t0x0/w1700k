@@ -135,6 +135,29 @@ class Staging(Unit):
                                          f'loader_new={digest(LOADER)}\n')
         self.assertEqual(self.state()['loader_staged'], digest(LOADER))
 
+    def test_rollback_space_check_uses_running_root_size_not_double_new_size(self):
+        # Running root is 3 MiB, new root is 1 MiB, durable has 3.5 MiB free:
+        # 2 * new + 1 MiB = 3 MiB would falsely pass, while new + old + 1 MiB = 5 MiB must fail.
+        old_big = b'hsqs' + (b'O' * (3 * 1024 * 1024 - 4))
+        new_small = b'hsqs' + (b'N' * (1 * 1024 * 1024 - 4))
+        (self.dir / 'dev/ubi0_1').write_bytes(old_big)
+        (self.dir / 'sys/ubi/ubi0_1/data_bytes').write_text(f'{len(old_big)}\n')
+        (self.dir / 'sys/ubi/ubi0_1/reserved_ebs').write_text('60\n')
+        fake_df = self.dir / 'bin/df'
+        fake_df.write_text('#!/bin/sh\necho "Filesystem 1K-blocks Used Available Use% Mounted"\necho "ubi 10000 6416 3584 64% /durable"\n')
+        fake_df.chmod(0o755)
+        res = self.stage(data=new_small)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(f'need {len(new_small) + len(old_big) + 1048576}', res.stderr)
+        self.assertIsNone(self.request())
+        # With --no-rollback, only new + 1 MiB (2 MiB) is needed, so staging succeeds.
+        path = self.dir / 'work/image'
+        path.write_bytes(new_small)
+        res_nr = self.update('stage', '--no-rollback', path, digest(new_small))
+        self.assertEqual(res_nr.returncode, 0, res_nr.stderr)
+        self.assertTrue((self.staged / 'rootfs.new').is_file())
+        self.assertFalse((self.staged / 'rootfs.old').exists())
+
 
 class ReadsThatWereNotMade(Unit):
     """Durable storage is open elsewhere now and then: the reset button's service and the tools

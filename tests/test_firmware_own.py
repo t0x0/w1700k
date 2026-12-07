@@ -65,6 +65,106 @@ class Sealing(unittest.TestCase):
                 container.read_ram_container(bytes(bad))
         with self.assertRaises(ValueError):
             container.read_ram_container(image[:60])
+        for bad_count in (0, 15, 255):
+            bad = bytearray(image)
+            bad[-36 + 2] = bad_count
+            struct.pack_into('<I', bad, len(bad) - 4, zlib.crc32(bad[:-4]))
+            with self.assertRaises(ValueError):
+                container.read_ram_container(bytes(bad))
+        # Valid count=10 but image too short for 10*40-byte descriptor table -> table < 0.
+        bad = bytearray(image)
+        bad[-36 + 2] = 10
+        struct.pack_into('<I', bad, len(bad) - 4, zlib.crc32(bad[:-4]))
+        with self.assertRaises(ValueError):
+            container.read_ram_container(bytes(bad))
+
+    def test_producer_propagates_wm_with_tx_define(self):
+        from unittest import mock
+
+        seen = []
+
+        def fake_compile(sources, defines, base, limit):
+            seen.append(dict(defines))
+            return b'\x00' * 16
+
+        with mock.patch.object(own.blob, 'compile_blob', side_effect=fake_compile):
+            own.producer(with_tx=False)
+            own.producer(with_tx=True)
+        self.assertNotIn('WM_WITH_TX', seen[0])
+        self.assertEqual(seen[1].get('WM_WITH_TX'), '1')
+
+    def test_dsp_tx_header_bounds_and_invalid_cmds(self):
+        import os
+        import subprocess
+        import tempfile
+
+        cc = shutil.which(os.environ.get('CC', 'cc'))
+        if not cc:
+            self.skipTest('no C compiler')
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+static uint8_t fake_dtcm[65536] __attribute__((aligned(16)));
+#define DTCM ((uintptr_t)fake_dtcm)
+#define W(off) (*(volatile uint32_t *)(DTCM + (off)))
+static uint32_t fake_cyc = 0;
+static inline uint32_t cycles(void) { return fake_cyc += 100u; }
+#include "dsp/dsp_tx.h"
+int main(void) {
+    uint32_t target_reg = 0;
+    dsp_tx_init();
+    assert(W(DSP_TX_CAP_OFFSET) == DSP_TX_CAP_MAGIC);
+    assert(UTX_BOX->state == UTX_STATE_IDLE);
+
+    /* 1. reg_addr == 0 and misaligned reg_addr rejected with UTX_STATE_ERR */
+    UTX_BOX->reg_addr = 0u;
+    UTX_BOX->buf_len = 4u;
+    UTX_BOX->cmd = UTX_CMD_PLAY_ONCE;
+    dsp_tx_poll();
+    assert(UTX_BOX->cmd == UTX_CMD_IDLE && UTX_BOX->state == UTX_STATE_ERR);
+
+    UTX_BOX->reg_addr = 0x1001u;
+    UTX_BOX->cmd = UTX_CMD_BENCH;
+    dsp_tx_poll();
+    assert(UTX_BOX->cmd == UTX_CMD_IDLE && UTX_BOX->state == UTX_STATE_ERR);
+
+    UTX_BOX->reg_addr = 0u;
+    UTX_BOX->ring_mask = 0x1ffffu;
+    UTX_BOX->cmd = UTX_CMD_PLAY_RING;
+    dsp_tx_poll();
+    assert(UTX_BOX->cmd == UTX_CMD_IDLE && UTX_BOX->state == UTX_STATE_ERR);
+
+    /* 2. Reserved unimplemented GFSK / LORA commands report UTX_STATE_ERR */
+    UTX_BOX->cmd = UTX_CMD_MOD_GFSK;
+    dsp_tx_poll();
+    assert(UTX_BOX->cmd == UTX_CMD_IDLE && UTX_BOX->state == UTX_STATE_ERR);
+    UTX_BOX->cmd = UTX_CMD_MOD_LORA;
+    dsp_tx_poll();
+    assert(UTX_BOX->cmd == UTX_CMD_IDLE && UTX_BOX->state == UTX_STATE_ERR);
+
+    (void)target_reg;
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'dsp_tx_check.c'
+            exe = Path(tmp) / 'dsp_tx_check'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run(
+                [cc, '-std=c11', '-Os', '-Wall', '-Wextra', '-Werror',
+                 f'-I{FIRMWARE}', str(src), '-o', str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+        tx_bridge = (FIRMWARE / 'wm/tx_bridge.h').read_text(encoding='utf-8')
+        self.assertIn('MT7996_PROBE_TXBR_BASE + 0x40u', tx_bridge)
+        self.assertIn('MT7996_PROBE_TXBR_BASE + 0x60u', tx_bridge)
+        self.assertIn('tx_desc[7] = 0u', tx_bridge)
+        self.assertIn('rx_desc[7] = 0u', tx_bridge)
+        mac_mon = (FIRMWARE / 'stream/mac_mon.h').read_text(encoding='utf-8')
+        self.assertIn('if (wr < rd || rd <= need)', mac_mon)
 
 
 @unittest.skipUnless(TOOLS, 'clang, ld.lld and llvm-objcopy are needed to build the images')

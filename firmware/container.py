@@ -62,7 +62,11 @@ def read_ram_container(image):
     if len(image) < 36 + 40 or zlib.crc32(image[:-4]) != struct.unpack_from('<I', image, len(image) - 4)[0]:
         raise ValueError('not a RAM container: short, or its CRC does not hold')
     count = image[-36 + 2]
+    if not (1 <= count <= 14):
+        raise ValueError(f'invalid RAM container region count: {count}')
     table = len(image) - 36 - 40 * count
+    if table < 0:
+        raise ValueError('not a RAM container: descriptor table extends before image start')
     out, offset = [], 0
     for i in range(count):
         address, length, feature = struct.unpack_from('<IIB', image, table + 40 * i + 0x10)

@@ -23,6 +23,9 @@
 
 #define NPU_DDC_FW_VERSION 0x00010000u /* v1.0.0 */
 
+NPU_DDC_STATIC_ASSERT((AN7581_NPU_BASE + AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN)) == 0x1ec0c170u,
+		      "crt0.S NPU_MIB_BOOT_TOKEN_ADDR must match AN7581_NPU_MIB(NPU_DDC_MIB_BOOT_TOKEN)");
+
 extern void npu_cflush_line(void *addr);
 extern void npu_cdiscard_line(void *addr);
 
@@ -126,11 +129,32 @@ static int npu_phys_range_valid(uint32_t addr, uint32_t len, uint32_t dram_base,
 	return 1;
 }
 
+/* RV32A spinlock on uncached pool RAM to serialize 4-word MBQ8 doorbell writes. */
+static inline void npu_spin_lock(volatile uint32_t *lock)
+{
+	uint32_t prev;
+
+	do {
+		__asm__ volatile("amoswap.w.aq %0, %2, (%1)"
+				 : "=&r"(prev)
+				 : "r"(lock), "r"(1u)
+				 : "memory");
+	} while (prev != 0u);
+}
+
+static inline void npu_spin_unlock(volatile uint32_t *lock)
+{
+	__asm__ volatile("amoswap.w.rl zero, zero, (%0)" :: "r"(lock) : "memory");
+}
+
 static void npu_ring_mbq8(uint32_t ring_phys, uint32_t job_seq)
 {
+	volatile uint32_t *lock_ptr = (volatile uint32_t *)(uintptr_t)NPU_DDC_POOL_MBQ8_LOCK_ADDR;
 	volatile uint32_t *seq_ptr = (volatile uint32_t *)(uintptr_t)NPU_DDC_POOL_MBQ8_SEQ_ADDR;
-	uint32_t mbq_seq = npu_amoadd_u32(seq_ptr, 1u) + 1u;
 	uint32_t msg = AN7581_NPU_MBOX_MSG_DONE | (1u << 2u); /* DONE | STATUS=1 */
+
+	npu_spin_lock(lock_ptr);
+	uint32_t mbq_seq = npu_amoadd_u32(seq_ptr, 1u) + 1u;
 
 	npu_mmio_write32(AN7581_NPU_MBQ8_CTRL(0u), ring_phys);
 	npu_mmio_write32(AN7581_NPU_MBQ8_CTRL(1u), job_seq);
@@ -138,6 +162,7 @@ static void npu_ring_mbq8(uint32_t ring_phys, uint32_t job_seq)
 	npu_fence();
 	npu_mmio_write32(AN7581_NPU_MBQ8_CTRL(3u), msg);
 	npu_fence();
+	npu_spin_unlock(lock_ptr);
 }
 
 void npu_ddc_on_trap(uint32_t hart_id, uint32_t mcause, uint32_t mepc, uint32_t mtval)

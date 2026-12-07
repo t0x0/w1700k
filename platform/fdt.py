@@ -67,9 +67,13 @@ def nodes(data):
 
 def reservations(data):
     """The memory reservation block as [(address, size)]."""
-    offset = struct.unpack_from('>I', data, 16)[0]
+    _require(len(data) >= 40, 'truncated FDT header')
+    magic, total, _, _, offset = struct.unpack_from('>5I', data, 0)
+    _require(magic == MAGIC and total <= len(data) and 40 <= offset <= total and offset % 8 == 0,
+             'invalid FDT memory reservation bounds')
     found = []
     while True:
+        _require(offset + 16 <= total, 'unterminated FDT memory reservation block')
         pair = struct.unpack_from('>QQ', data, offset)
         offset += 16
         if pair == (0, 0):

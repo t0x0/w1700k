@@ -283,8 +283,8 @@ static __attribute__((noinline)) void mac_mon_push_fid(struct mac_mon *m, uint32
 		rd = 0u;
 
 	if (wr + need > MT7996_PROBE_MACMON_RING_SIZE) {
-		/* Wrap to 0: need rd > need so [0, need) leaves >= 4B before rd. */
-		if (rd <= need) {
+		/* Wrap to 0: only safe when wr >= rd and rd > need (leaving >= 4B before rd). */
+		if (wr < rd || rd <= need) {
 			R32(MT7996_PROBE_MACMON_RING_DROPS) = R32(MT7996_PROBE_MACMON_RING_DROPS) + 1u;
 			return;
 		}
