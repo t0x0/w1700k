@@ -337,6 +337,7 @@ class MeshtasticTests(unittest.TestCase):
         self.assertIn('./api/meshtastic', full)
         self.assertIn('./api/meshtastic/psk', full)
         self.assertIn("EventSource('./events')", full)
+        self.assertIn('value="AUTO"', full)
         if shutil.which('node'):
             scripts = re.findall(r'<script[^>]*>(.*?)</script>', full, re.S)
             self.assertGreaterEqual(len(scripts), 3)
@@ -569,6 +570,114 @@ class MeshtasticTests(unittest.TestCase):
         events = [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
         self.assertTrue(any(e.get('event') == 'lock' and e.get('seed') == f'{seed:08x}' for e in events))
         self.assertTrue(any(e.get('event') == 'meshtastic' and e.get('text') == 'Coexist OK!' for e in events))
+
+    @NEEDS_BOTH
+    def test_auto_preset_demodulates_all_five_presets(self):
+        """Default AUTO preset demodulates LONG_FAST, MEDIUM_FAST, SHORT_FAST, SHORT_TURBO,
+        and LONG_MODERATE bursts simultaneously in one wideband recording, tagging each
+        decoded event, node, and message with its true concrete preset name (not AUTO),
+        while /api/status and /api/meshtastic top-level report AUTO."""
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-mesh-auto-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        elrsd = build_elrsd()
+
+        # All 5 presets placed on distinct non-overlapping 2.4 GHz frequencies inside one 0.405 s scene!
+        # (LONG_MODERATE SF11/406.25k/CR4/8 is ~384 ms for an 8-byte text packet.)
+        cases = [
+            ('SHORT_TURBO',   7, 1, 3250000.0, 2410.4e6, 0.005, 0x10000001, 9001, b'Auto ST!'),
+            ('SHORT_FAST',    7, 1, 1625000.0, 2420.4e6, 0.005, 0x10000002, 9002, b'Auto SF!'),
+            ('MEDIUM_FAST',   9, 1, 1625000.0, 2430.4e6, 0.005, 0x10000003, 9003, b'Auto MF!'),
+            ('LONG_FAST',    11, 1, 1625000.0, 2440.4e6, 0.005, 0x10000004, 9004, b'Auto LF!'),
+            ('LONG_MODERATE', 11, 4, 812500.0, 2450.4e6, 0.005, 0x10000005, 9005, b'Auto LM!'),
+        ]
+        scene = WidebandMeshScene(0.405, seed=4090)
+        for _name, sf, cr, bb_fs, freq_hz, t0, node_num, pkt_id, msg in cases:
+            frame = make_meshtastic_frame(node_num, 0xFFFFFFFF, pkt_id, 1, msg)
+            bb = mesh_lora_modulate(frame, sf=sf, cr=cr, sync_word=0x2B, pre=16)
+            scene.add_freq(bb, bb_fs, freq_hz, t0, snr_db=22.0)
+
+        iq = scene.write(tmp / 'mesh_auto_all5.iq')
+        jsonl = tmp / 'mesh_auto_all5.jsonl'
+        port = self._free_port()
+
+        # Run WITHOUT --mesh-preset so we verify AUTO is the default!
+        with subprocess.Popen(
+            [elrsd, '--replay', str(iq), '--mode', 'meshtastic', '--listen', '127.0.0.1',
+             '--port', str(port), '--serve-clients', '1', '--write', str(jsonl), '--workers', '2'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                for _ in range(60):
+                    try:
+                        code, st_body = self._http(port, 'GET', '/api/status')
+                        if code == 200:
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    self.fail('w1700k-elrsd HTTP server did not start')
+
+                status = json.loads(st_body)
+                self.assertEqual(status['mesh_preset'], 'AUTO')
+
+                sse_chunks = []
+                snap_box = {}
+                with socket.create_connection(('127.0.0.1', port), timeout=30) as s:
+                    s.sendall(b'GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+                    s.settimeout(25)
+
+                    def grab_snap():
+                        for _ in range(400):
+                            try:
+                                c, b = self._http(port, 'GET', '/api/meshtastic')
+                                if c == 200:
+                                    j = json.loads(b)
+                                    if len(j.get('messages', [])) >= 5:
+                                        snap_box['json'] = j
+                                        return
+                            except OSError:
+                                return
+                            time.sleep(0.005)
+
+                    th = threading.Thread(target=grab_snap, daemon=True)
+                    th.start()
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        sse_chunks.append(chunk)
+                    th.join(timeout=2)
+
+                stdout, stderr = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 0, stderr)
+                summary = json.loads(stdout.strip().splitlines()[-1])
+                self.assertEqual(summary['mesh_packets'], 5, summary)
+                self.assertEqual(summary['mesh_text_msgs'], 5, summary)
+
+                events = [json.loads(ln) for ln in jsonl.read_text().splitlines() if ln.strip()]
+                mesh_evs = [e for e in events if e.get('event') == 'meshtastic']
+                by_text = {e['text']: e for e in mesh_evs if 'text' in e}
+                for expected_preset, _sf, _cr, _fs, _f, _t0, node_num, _pid, msg in cases:
+                    txt = msg.decode()
+                    self.assertIn(txt, by_text, f'missing {expected_preset} packet in {by_text}')
+                    self.assertEqual(by_text[txt]['preset'], expected_preset)
+                    self.assertNotEqual(by_text[txt]['preset'], 'AUTO')
+                    self.assertEqual(by_text[txt]['from'], f'!{node_num:08x}')
+
+                self.assertIn('json', snap_box, 'did not capture /api/meshtastic snapshot with 5 messages')
+                snap = snap_box['json']
+                self.assertEqual(snap['preset'], 'AUTO')
+                nodes_by_id = {n['node_id']: n for n in snap['nodes']}
+                msgs_by_text = {m['text']: m for m in snap['messages']}
+                for expected_preset, _sf, _cr, _fs, _f, _t0, node_num, _pid, msg in cases:
+                    nid = f'!{node_num:08x}'
+                    self.assertIn(nid, nodes_by_id)
+                    self.assertEqual(nodes_by_id[nid]['preset'], expected_preset)
+                    self.assertEqual(msgs_by_text[msg.decode()]['preset'], expected_preset)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
 
 if __name__ == '__main__':

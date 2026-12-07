@@ -181,6 +181,7 @@ th{color:var(--soft);font-size:11px;text-transform:uppercase;border-top:none}
         </label>
         <label>LoRa Preset
           <select id="meshPresetSel">
+            <option value="AUTO" selected>AUTO (All Presets)</option>
             <option value="LONG_FAST">LONG_FAST (SF11 / 812.5 kHz)</option>
             <option value="SHORT_FAST">SHORT_FAST (SF7 / 812.5 kHz)</option>
             <option value="SHORT_TURBO">SHORT_TURBO (SF7 / 1625 kHz)</option>
@@ -230,7 +231,7 @@ th{color:var(--soft);font-size:11px;text-transform:uppercase;border-top:none}
         <table>
           <thead>
             <tr>
-              <th>Node ID</th><th>Short</th><th>Long Name</th><th>Battery</th><th>Voltage</th>
+              <th>Node ID</th><th>Short</th><th>Long Name</th><th>Preset</th><th>Battery</th><th>Voltage</th>
               <th>ChUtil / AirTx</th><th>Env</th><th>Position</th><th>RSSI / SNR</th><th>Hops</th><th>Pkts</th>
             </tr>
           </thead>
@@ -539,7 +540,7 @@ function renderMeshChat(msgs){
     const who = m.from_name ? `${m.from_name} (${m.from})` : m.from;
     const dst = m.to === '!ffffffff' ? 'broadcast' : m.to;
     meta.appendChild(el('span', `${who} -> ${dst}`, 'chat-from'));
-    meta.appendChild(el('span', `ch#${m.channel_hash} · ${m.hops_away}h · ${m.rssi_dbm.toFixed(1)} dBm / ${m.snr_db.toFixed(1)} dB`));
+    meta.appendChild(el('span', `${m.preset ? m.preset + ' · ' : ''}ch#${m.channel_hash} · ${m.hops_away}h · ${m.rssi_dbm.toFixed(1)} dBm / ${m.snr_db.toFixed(1)} dB`));
     item.appendChild(meta);
     item.appendChild(el('div', m.text, 'chat-body'));
     box.appendChild(item);
@@ -553,7 +554,7 @@ function renderMeshNodes(nodes){
   if(!nodes.length){
     const tr = document.createElement('tr');
     const td = el('td', 'No Meshtastic 2.4 GHz nodes heard yet');
-    td.colSpan = 11;
+    td.colSpan = 12;
     td.style.color = 'var(--soft)';
     tr.appendChild(td);
     tb.appendChild(tr);
@@ -566,6 +567,7 @@ function renderMeshNodes(nodes){
     tr.appendChild(tdId);
     tr.appendChild(el('td', n.short_name || '--'));
     tr.appendChild(el('td', n.long_name || '--'));
+    tr.appendChild(el('td', n.preset || '--'));
     tr.appendChild(el('td', n.battery_pct != null ? (n.battery_pct > 100 ? 'PWR' : `${n.battery_pct}%`) : '--'));
     tr.appendChild(el('td', n.voltage_v != null ? `${n.voltage_v.toFixed(2)}V` : '--'));
     tr.appendChild(el('td', (n.ch_util != null || n.air_util_tx != null) ? `${n.ch_util != null ? n.ch_util.toFixed(1) + '%' : '--'} / ${n.air_util_tx != null ? n.air_util_tx.toFixed(1) + '%' : '--'}` : '--'));

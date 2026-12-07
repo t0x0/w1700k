@@ -247,7 +247,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-elrsd [--device DEV] [--listen ADDRESS] [--port N] [--rate 40|80|160] [--lo HZ]\n"
 		"       [--filter MHZ] [--gain auto|agc|LNA,LPF] [--mode all|tlm|elrs|meshtastic|both]\n"
-		"       [--mesh-preset LONG_FAST|SHORT_FAST|SHORT_TURBO|LONG_MODERATE|MEDIUM_FAST] [--workers N]\n"
+		"       [--mesh-preset AUTO|LONG_FAST|SHORT_FAST|SHORT_TURBO|LONG_MODERATE|MEDIUM_FAST] [--workers N]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--shed-ms MS] [--drop-ms MS]\n"
 		"       [--li-table FILE] [--pump-cpu N] [--gps PORT] [--gps-baud 115200|230400|460800|921600]\n"
 		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
@@ -374,7 +374,7 @@ static int parse(int argc, char **argv, struct options *o)
 			enum mesh_preset_id mp;
 
 			if (mesh_preset_from_name(v, &mp) != 0) {
-				say("--mesh-preset: LONG_FAST, SHORT_FAST, SHORT_TURBO, LONG_MODERATE, or MEDIUM_FAST");
+				say("--mesh-preset: AUTO, LONG_FAST, SHORT_FAST, SHORT_TURBO, LONG_MODERATE, or MEDIUM_FAST");
 				return -1;
 			}
 			o->pipe.mesh_preset = (int)mp;
@@ -847,7 +847,7 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	int mode_is_proto = 0;
 	int have_mode = 0, new_mode = 0, set_elrs_mode = 0, new_pm = 0;
 	int have_mp = 0;
-	enum mesh_preset_id new_mp = MESH_PRESET_LONG_FAST;
+	enum mesh_preset_id new_mp = MESH_PRESET_AUTO;
 	int have_gain = 0, new_gm = GAIN_AUTO, new_lna = 0, new_lpf = 0;
 	int have_filter = 0, new_filter = 0;
 	int have_prio_uid = 0;
@@ -1097,19 +1097,32 @@ static int on_http_route(void *ctx, const char *method, const char *path,
 		} else if (app->last_mesh_json) {
 			n = snprintf(resp, resp_cap, "%s", app->last_mesh_json);
 		} else {
-			const struct mesh_preset_spec *sp =
-				mesh_preset_get((enum mesh_preset_id)app->o->pipe.mesh_preset);
+			enum mesh_preset_id cur_mp = (enum mesh_preset_id)app->o->pipe.mesh_preset;
 
-			n = snprintf(resp, resp_cap,
-				     "{\"mode\":\"%s\",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,"
-				     "\"cr\":\"4/%d\",\"psk_custom\":%s,"
-				     "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
-				     "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
-				     "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
-				     "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
-				     proto_mode_str(app->o->pipe.proto_mode), sp->name, sp->sf,
-				     sp->bw_hz / 1e3, 4 + sp->cr,
-				     app->has_pending_psk ? "true" : "false");
+			if (cur_mp == MESH_PRESET_AUTO) {
+				n = snprintf(resp, resp_cap,
+					     "{\"mode\":\"%s\",\"preset\":\"AUTO\",\"sf\":0,\"bw_khz\":0.00,"
+					     "\"cr\":\"auto\",\"psk_custom\":%s,"
+					     "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
+					     "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
+					     "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
+					     "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
+					     proto_mode_str(app->o->pipe.proto_mode),
+					     app->has_pending_psk ? "true" : "false");
+			} else {
+				const struct mesh_preset_spec *sp = mesh_preset_get(cur_mp);
+
+				n = snprintf(resp, resp_cap,
+					     "{\"mode\":\"%s\",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,"
+					     "\"cr\":\"4/%d\",\"psk_custom\":%s,"
+					     "\"stats\":{\"bursts_scanned\":0,\"phy_pkts\":0,\"crc_fail\":0,"
+					     "\"decrypt_fail\":0,\"packets\":0,\"text_msgs\":0,"
+					     "\"positions\":0,\"nodeinfos\":0,\"telemetries\":0},"
+					     "\"nodes\":[],\"messages\":[],\"truncated\":false}\n",
+					     proto_mode_str(app->o->pipe.proto_mode), sp->name, sp->sf,
+					     sp->bw_hz / 1e3, 4 + sp->cr,
+					     app->has_pending_psk ? "true" : "false");
+			}
 		}
 		pthread_mutex_unlock(&app->lock);
 		if (n < 0 || (size_t)n >= resp_cap) {
@@ -2148,6 +2161,7 @@ int main(int argc, char **argv)
 			.lo_hz = ELRS_DEFAULT_LO_HZ,
 			.workers = 3,
 			.mode = ELRS_MODE_TLM,
+			.mesh_preset = MESH_PRESET_AUTO,
 			.have_noise = 1,
 			.noise_dbm = -95.0f,
 			.open_db = 5.5f,

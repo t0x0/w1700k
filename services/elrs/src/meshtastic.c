@@ -87,6 +87,10 @@ int mesh_preset_from_name(const char *name, enum mesh_preset_id *out)
 {
 	if (!name || !out)
 		return -1;
+	if (!strcmp(name, "AUTO")) {
+		*out = MESH_PRESET_AUTO;
+		return 0;
+	}
 	for (int i = 0; i < MESH_PRESET_COUNT; i++) {
 		if (!strcmp(name, mesh_presets[i].name)) {
 			*out = (enum mesh_preset_id)i;
@@ -98,8 +102,10 @@ int mesh_preset_from_name(const char *name, enum mesh_preset_id *out)
 
 const char *mesh_preset_name(enum mesh_preset_id id)
 {
+	if (id == MESH_PRESET_AUTO)
+		return "AUTO";
 	if (id < 0 || id >= MESH_PRESET_COUNT)
-		return "LONG_FAST";
+		return "AUTO";
 	return mesh_presets[id].name;
 }
 
@@ -764,6 +770,8 @@ int mesh_rx_demod(struct mesh_rx *rx, enum mesh_preset_id preset,
 		  const cf *samples, int n_samples,
 		  struct mesh_phy_pkt *out, int max_out)
 {
+	if (preset < 0 || preset >= MESH_PRESET_COUNT)
+		return 0;
 	const struct mesh_preset_spec *spec = mesh_preset_get(preset);
 	int slot = sf_to_slot(spec->sf);
 
@@ -1544,6 +1552,7 @@ struct mesh_node {
 	float snr_db;
 	int hops_away;
 	uint8_t channel_hash;
+	enum mesh_preset_id preset;
 	uint32_t packets;
 	uint64_t last_seen_ns;
 };
@@ -1554,6 +1563,7 @@ struct mesh_msg {
 	uint32_t from;
 	uint32_t to;
 	uint8_t channel_hash;
+	enum mesh_preset_id preset;
 	int hops_away;
 	int want_ack;
 	int via_mqtt;
@@ -1596,7 +1606,9 @@ struct mesh_state *mesh_state_new(enum mesh_preset_id preset, elrs_event_fn emit
 	if (!st)
 		return NULL;
 	pthread_mutex_init(&st->lock, NULL);
-	st->preset = (preset >= 0 && preset < MESH_PRESET_COUNT) ? preset : MESH_PRESET_LONG_FAST;
+	st->preset = (preset == MESH_PRESET_AUTO || (preset >= 0 && preset < MESH_PRESET_COUNT))
+			 ? preset
+			 : MESH_PRESET_AUTO;
 	st->emit = emit;
 	st->emit_ctx = emit_ctx;
 	return st;
@@ -1627,7 +1639,7 @@ void mesh_state_clear(struct mesh_state *st)
 
 void mesh_state_set_preset(struct mesh_state *st, enum mesh_preset_id preset)
 {
-	if (!st || preset < 0 || preset >= MESH_PRESET_COUNT)
+	if (!st || (preset != MESH_PRESET_AUTO && (preset < 0 || preset >= MESH_PRESET_COUNT)))
 		return;
 	pthread_mutex_lock(&st->lock);
 	st->preset = preset;
@@ -1637,7 +1649,7 @@ void mesh_state_set_preset(struct mesh_state *st, enum mesh_preset_id preset)
 enum mesh_preset_id mesh_state_get_preset(const struct mesh_state *st)
 {
 	if (!st)
-		return MESH_PRESET_LONG_FAST;
+		return MESH_PRESET_AUTO;
 	struct mesh_state *ms = (struct mesh_state *)st;
 	enum mesh_preset_id p;
 
@@ -1821,12 +1833,16 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 	st->stats.packets++;
 	struct mesh_node *node = find_or_alloc_node_locked(st, dec.hdr.from);
 
+	enum mesh_preset_id concrete_preset =
+		(phy->preset >= 0 && phy->preset < MESH_PRESET_COUNT) ? phy->preset : MESH_PRESET_LONG_FAST;
+
 	node->packets++;
 	node->last_seen_ns = t_ns;
 	node->rssi_dbm = rssi_dbm;
 	node->snr_db = phy->snr_db;
 	node->hops_away = hops_away;
 	node->channel_hash = dec.hdr.channel_hash;
+	node->preset = concrete_preset;
 
 	if (dec.has_nodeinfo) {
 		st->stats.nodeinfos++;
@@ -1893,6 +1909,7 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 		m->from = dec.hdr.from;
 		m->to = dec.hdr.to;
 		m->channel_hash = dec.hdr.channel_hash;
+		m->preset = concrete_preset;
 		m->hops_away = hops_away;
 		m->want_ack = dec.hdr.want_ack;
 		m->via_mqtt = dec.hdr.via_mqtt;
@@ -1916,7 +1933,7 @@ int mesh_state_feed(struct mesh_state *st, const struct mesh_phy_pkt *phy,
 			       "\"channel_hash\":%u,\"hops_away\":%d,\"hop_limit\":%u,\"hop_start\":%u,"
 			       "\"want_ack\":%s,\"via_mqtt\":%s,"
 			       "\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"portnum\":%u,\"port_name\":\"%s\"",
-			       (unsigned long long)t_ns, mesh_preset_name(phy->preset),
+			       (unsigned long long)t_ns, mesh_preset_name(concrete_preset),
 			       mesh_fin(freq_hz), phy->sf, 4 + phy->cr,
 			       dec.hdr.id, dec.hdr.from, dec.hdr.to,
 			       (unsigned)dec.hdr.channel_hash, hops_away,
@@ -2023,25 +2040,31 @@ size_t mesh_state_json(const struct mesh_state *st, const char *mode_str, char *
 
 	elrs_sb_init(&sb, buf, cap);
 	if (!st || cap < 256) {
-		elrs_sb_puts(&sb, "{\"mode\":\"elrs\",\"preset\":\"LONG_FAST\",\"nodes\":[],\"messages\":[],\"truncated\":false}\n");
+		elrs_sb_puts(&sb, "{\"mode\":\"elrs\",\"preset\":\"AUTO\",\"nodes\":[],\"messages\":[],\"truncated\":false}\n");
 		return sb.len;
 	}
 	struct mesh_state *ms = (struct mesh_state *)st;
 	int truncated = 0;
 
 	pthread_mutex_lock(&ms->lock);
-	const struct mesh_preset_spec *sp = mesh_preset_get(ms->preset);
-
 	elrs_sb_puts(&sb, "{\"mode\":");
 	elrs_sb_put_json_str(&sb, mode_str ? mode_str : "elrs");
+	if (ms->preset == MESH_PRESET_AUTO) {
+		elrs_sb_printf(&sb,
+			       ",\"preset\":\"AUTO\",\"sf\":0,\"bw_khz\":0.00,\"cr\":\"auto\",");
+	} else {
+		const struct mesh_preset_spec *sp = mesh_preset_get(ms->preset);
+
+		elrs_sb_printf(&sb,
+			       ",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,\"cr\":\"4/%d\",",
+			       sp->name, sp->sf, sp->bw_hz / 1e3, 4 + sp->cr);
+	}
 	elrs_sb_printf(&sb,
-		       ",\"preset\":\"%s\",\"sf\":%d,\"bw_khz\":%.2f,\"cr\":\"4/%d\","
 		       "\"psk_custom\":%s,"
 		       "\"stats\":{\"bursts_scanned\":%llu,\"phy_pkts\":%llu,\"crc_fail\":%llu,"
 		       "\"decrypt_fail\":%llu,\"packets\":%llu,\"text_msgs\":%llu,"
 		       "\"positions\":%llu,\"nodeinfos\":%llu,\"telemetries\":%llu},"
 		       "\"nodes\":[",
-		       sp->name, sp->sf, sp->bw_hz / 1e3, 4 + sp->cr,
 		       ms->has_custom_psk ? "true" : "false",
 		       (unsigned long long)ms->stats.bursts_scanned,
 		       (unsigned long long)ms->stats.phy_pkts,
@@ -2091,9 +2114,9 @@ size_t mesh_state_json(const struct mesh_state *st, const char *mode_str, char *
 			elrs_sb_printf(&sb, ",\"pressure_hpa\":%.1f", mesh_fin((double)n->pressure_hpa));
 		elrs_sb_printf(&sb,
 			       ",\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"hops_away\":%d,"
-			       "\"channel_hash\":%u,\"packets\":%u,\"last_seen_ns\":%llu}",
+			       "\"channel_hash\":%u,\"preset\":\"%s\",\"packets\":%u,\"last_seen_ns\":%llu}",
 			       mesh_fin((double)n->rssi_dbm), mesh_fin((double)n->snr_db), n->hops_away,
-			       (unsigned)n->channel_hash, n->packets,
+			       (unsigned)n->channel_hash, mesh_preset_name(n->preset), n->packets,
 			       (unsigned long long)n->last_seen_ns);
 
 		if (sb.truncated || sb.len + reserve >= sb.cap) {
@@ -2123,10 +2146,10 @@ size_t mesh_state_json(const struct mesh_state *st, const char *mode_str, char *
 			       first_msg ? "" : ",", m->id, m->from);
 		elrs_sb_put_json_str(&sb, sname);
 		elrs_sb_printf(&sb,
-			       ",\"to\":\"!%08x\",\"channel_hash\":%u,\"hops_away\":%d,"
+			       ",\"to\":\"!%08x\",\"channel_hash\":%u,\"preset\":\"%s\",\"hops_away\":%d,"
 			       "\"want_ack\":%s,\"via_mqtt\":%s,"
 			       "\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"t_ns\":%llu,\"text\":",
-			       m->to, (unsigned)m->channel_hash, m->hops_away,
+			       m->to, (unsigned)m->channel_hash, mesh_preset_name(m->preset), m->hops_away,
 			       m->want_ack ? "true" : "false",
 			       m->via_mqtt ? "true" : "false",
 			       mesh_fin((double)m->rssi_dbm), mesh_fin((double)m->snr_db),

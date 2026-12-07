@@ -252,6 +252,55 @@ static void maybe_schedule_tlm(struct elrs_pipe *p, const struct elrs_job *orig,
 	enqueue_job(p, &follow);
 }
 
+static double mesh_preset_min_dur_s(const struct mesh_preset_spec *sp)
+{
+	double d = (double)(14 * (1 << sp->sf)) / sp->bw_hz;
+
+	if (d > 0.002)
+		d *= 0.8;
+	return d;
+}
+
+static int mesh_decim2_halfband_inplace(cf *buf, int n)
+{
+	int out_n = n / 2;
+
+	if (out_n <= 0)
+		return 0;
+	if (n < 8) {
+		for (int i = 0; i < out_n; i++)
+			buf[i] = 0.5f * (buf[2 * i] + buf[2 * i + 1]);
+		return out_n;
+	}
+	/* 7-tap half-band FIR: [-1, 0, 9, 16, 9, 0, -1] / 32.
+	 * Save buf[0..3] so early in-place writes never clobber unread inputs. */
+	cf s0 = buf[0], s1 = buf[1], s2 = buf[2], s3 = buf[3];
+	const float c0 = -1.0f / 32.0f;
+	const float c1 =  9.0f / 32.0f;
+	const float c2 = 16.0f / 32.0f;
+
+	for (int i = 0; i < out_n; i++) {
+		int k = 2 * i;
+		cf xm3, xm1, x0, xp1, xp3;
+
+		if (i == 0) {
+			xm3 = s0; xm1 = s0; x0 = s0; xp1 = s1; xp3 = s3;
+		} else if (i == 1) {
+			xm3 = s0; xm1 = s1; x0 = s2; xp1 = s3; xp3 = buf[5];
+		} else if (i == 2) {
+			xm3 = s1; xm1 = s3; x0 = buf[4]; xp1 = buf[5]; xp3 = buf[7];
+		} else {
+			xm3 = buf[k - 3];
+			xm1 = buf[k - 1];
+			x0  = buf[k];
+			xp1 = (k + 1 < n) ? buf[k + 1] : buf[n - 1];
+			xp3 = (k + 3 < n) ? buf[k + 3] : buf[n - 1];
+		}
+		buf[i] = c0 * (xm3 + xp3) + c1 * (xm1 + xp1) + c2 * x0;
+	}
+	return out_n;
+}
+
 static void work(struct elrs_worker *w, const struct elrs_job *job)
 {
 	struct elrs_pipe *p = w->p;
@@ -435,63 +484,183 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	if (want_mesh && !on_locked && !job->is_tlm_win && !job->is_sync_scan && p->mesh) {
 		double dur_s = (double)(job->b.last - job->b.first) / p->cfg.fs;
 		enum mesh_preset_id preset = mesh_state_get_preset(p->mesh);
-		const struct mesh_preset_spec *sp = mesh_preset_get(preset);
-		double min_dur_s = (double)(14 * (1 << sp->sf)) / sp->bw_hz;
-
-		if (min_dur_s > 0.002)
-			min_dur_s *= 0.8;
 		int backpressured = !p->view.final && (auto_shed || (want_elrs && behind > 0.15));
 
-		if (dur_s >= min_dur_s && !backpressured) {
-			if (!w->mesh)
-				w->mesh = mesh_rx_new();
-			int need = (int)llround((dur_s + 0.01) * sp->sample_rate_hz) + 4096;
+		if (preset == MESH_PRESET_AUTO) {
+			const double min_st = mesh_preset_min_dur_s(&mesh_presets[MESH_PRESET_SHORT_TURBO]);
+			const double min_sf = mesh_preset_min_dur_s(&mesh_presets[MESH_PRESET_SHORT_FAST]);
+			const double min_mf = mesh_preset_min_dur_s(&mesh_presets[MESH_PRESET_MEDIUM_FAST]);
+			const double min_lf = mesh_preset_min_dur_s(&mesh_presets[MESH_PRESET_LONG_FAST]);
+			const double min_lm = mesh_preset_min_dur_s(&mesh_presets[MESH_PRESET_LONG_MODERATE]);
+			const double turbo_max_s = mesh_presets[MESH_PRESET_SHORT_TURBO].max_toa_s + 0.04;
+			const double mid_max_s = mesh_presets[MESH_PRESET_LONG_FAST].max_toa_s + 0.04;
 
-			if (need > MESH_BUF_MAX_SAMPLES)
-				need = MESH_BUF_MAX_SAMPLES;
-			if (need > w->mesh_buf_cap) {
-				cf *nb = realloc(w->mesh_buf, (size_t)need * sizeof(cf));
+			if (dur_s >= min_st && !backpressured) {
+				double init_fs, max_span_s;
 
-				if (nb) {
-					w->mesh_buf = nb;
-					w->mesh_buf_cap = need;
+				if (dur_s <= turbo_max_s) {
+					init_fs = 3250000.0;
+					max_span_s = turbo_max_s + 0.02;
+				} else if (dur_s <= mid_max_s) {
+					init_fs = 1625000.0;
+					max_span_s = mid_max_s + 0.02;
+				} else {
+					init_fs = 812500.0;
+					max_span_s = mesh_presets[MESH_PRESET_LONG_MODERATE].max_toa_s + 0.05;
+				}
+
+				if (!w->mesh)
+					w->mesh = mesh_rx_new();
+				int need = (int)llround((dur_s + 0.01) * init_fs) + 4096;
+
+				if (need > MESH_BUF_MAX_SAMPLES)
+					need = MESH_BUF_MAX_SAMPLES;
+				if (need > w->mesh_buf_cap) {
+					cf *nb = realloc(w->mesh_buf, (size_t)need * sizeof(cf));
+
+					if (nb) {
+						w->mesh_buf = nb;
+						w->mesh_buf_cap = need;
+					}
+				}
+				if (w->mesh && w->mesh_buf && w->mesh_buf_cap >= 4096) {
+					int64_t out_start = 0;
+					double freq_hz = elrs_channel_hz(job->b.channel);
+					int n = elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first, job->b.last,
+								      job->dc_i, job->dc_q, init_fs, max_span_s,
+								      w->mesh_buf, w->mesh_buf_cap, &out_start,
+								      &freq_hz);
+
+					atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
+					if (elrs_ddc_lapped(w->ddc)) {
+						atomic_fetch_add(&p->n_bursts_lapped, 1);
+						return;
+					}
+					if (n > 0) {
+						struct mesh_phy_pkt mpkts[4];
+						double cur_fs = init_fs;
+						int cur_n = n;
+						int np = 0;
+						enum mesh_preset_id matched_preset = MESH_PRESET_LONG_FAST;
+
+						mesh_state_note_scan(p->mesh);
+						if (cur_fs > 2.5e6) {
+							np = mesh_rx_demod(w->mesh, MESH_PRESET_SHORT_TURBO,
+									   w->mesh_buf, cur_n, mpkts, 4);
+							if (np > 0) {
+								matched_preset = MESH_PRESET_SHORT_TURBO;
+							} else if (dur_s >= min_sf) {
+								cur_n = mesh_decim2_halfband_inplace(w->mesh_buf, cur_n);
+								cur_fs = 1625000.0;
+							}
+						}
+						if (np == 0 && cur_fs > 1.2e6 && cur_fs < 2.5e6) {
+							static const enum mesh_preset_id mid_order[3] = {
+								MESH_PRESET_SHORT_FAST,
+								MESH_PRESET_MEDIUM_FAST,
+								MESH_PRESET_LONG_FAST,
+							};
+							const double mid_mins[3] = { min_sf, min_mf, min_lf };
+
+							for (int pi = 0; pi < 3 && np == 0; pi++) {
+								if (dur_s < mid_mins[pi])
+									continue;
+								np = mesh_rx_demod(w->mesh, mid_order[pi],
+										   w->mesh_buf, cur_n, mpkts, 4);
+								if (np > 0)
+									matched_preset = mid_order[pi];
+							}
+							if (np == 0 && dur_s >= min_lm) {
+								cur_n = mesh_decim2_halfband_inplace(w->mesh_buf, cur_n);
+								cur_fs = 812500.0;
+							}
+						}
+						if (np == 0 && cur_fs < 1.2e6 && dur_s >= min_lm) {
+							np = mesh_rx_demod(w->mesh, MESH_PRESET_LONG_MODERATE,
+									   w->mesh_buf, cur_n, mpkts, 4);
+							if (np > 0)
+								matched_preset = MESH_PRESET_LONG_MODERATE;
+						}
+
+						if (np > 0) {
+							double matched_fs = mesh_preset_get(matched_preset)->sample_rate_hz;
+
+							for (int i = 0; i < np; i++) {
+								struct elrs_rx_meta m;
+								int64_t s0 = out_start +
+									     (int64_t)llround((double)mpkts[i].sample_offset *
+											      (p->cfg.fs / matched_fs));
+								int64_t s1 = out_start +
+									     (int64_t)llround((double)mpkts[i].end_offset *
+											      (p->cfg.fs / matched_fs));
+
+								fill_meta(p, &job->b, s0, s1, 0, mpkts[i].power,
+									  mpkts[i].snr_db, mpkts[i].cfo_hz, &m);
+								mesh_state_feed(p->mesh, &mpkts[i],
+										freq_hz + (double)mpkts[i].cfo_hz,
+										m.have_dbm ? m.rssi_dbm : m.rssi_dbfs,
+										m.t_ns);
+								got_mesh = 1;
+							}
+						}
+					}
 				}
 			}
-			if (w->mesh && w->mesh_buf && w->mesh_buf_cap >= 4096) {
-				int64_t out_start = 0;
-				double freq_hz = elrs_channel_hz(job->b.channel);
-				int n = elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first, job->b.last,
-							      job->dc_i, job->dc_q, sp->sample_rate_hz,
-							      sp->max_toa_s + 0.05, w->mesh_buf, w->mesh_buf_cap,
-							      &out_start, &freq_hz);
+		} else {
+			const struct mesh_preset_spec *sp = mesh_preset_get(preset);
+			double min_dur_s = mesh_preset_min_dur_s(sp);
 
-				atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
-				if (elrs_ddc_lapped(w->ddc)) {
-					atomic_fetch_add(&p->n_bursts_lapped, 1);
-					return;
+			if (dur_s >= min_dur_s && !backpressured) {
+				if (!w->mesh)
+					w->mesh = mesh_rx_new();
+				int need = (int)llround((dur_s + 0.01) * sp->sample_rate_hz) + 4096;
+
+				if (need > MESH_BUF_MAX_SAMPLES)
+					need = MESH_BUF_MAX_SAMPLES;
+				if (need > w->mesh_buf_cap) {
+					cf *nb = realloc(w->mesh_buf, (size_t)need * sizeof(cf));
+
+					if (nb) {
+						w->mesh_buf = nb;
+						w->mesh_buf_cap = need;
+					}
 				}
-				if (n > 0) {
-					struct mesh_phy_pkt mpkts[4];
+				if (w->mesh && w->mesh_buf && w->mesh_buf_cap >= 4096) {
+					int64_t out_start = 0;
+					double freq_hz = elrs_channel_hz(job->b.channel);
+					int n = elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first, job->b.last,
+								      job->dc_i, job->dc_q, sp->sample_rate_hz,
+								      sp->max_toa_s + 0.05, w->mesh_buf, w->mesh_buf_cap,
+								      &out_start, &freq_hz);
 
-					mesh_state_note_scan(p->mesh);
-					int np = mesh_rx_demod(w->mesh, preset, w->mesh_buf, n, mpkts, 4);
+					atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
+					if (elrs_ddc_lapped(w->ddc)) {
+						atomic_fetch_add(&p->n_bursts_lapped, 1);
+						return;
+					}
+					if (n > 0) {
+						struct mesh_phy_pkt mpkts[4];
 
-					for (int i = 0; i < np; i++) {
-						struct elrs_rx_meta m;
-						int64_t s0 = out_start +
-							     (int64_t)llround((double)mpkts[i].sample_offset *
-									      (p->cfg.fs / sp->sample_rate_hz));
-						int64_t s1 = out_start +
-							     (int64_t)llround((double)mpkts[i].end_offset *
-									      (p->cfg.fs / sp->sample_rate_hz));
+						mesh_state_note_scan(p->mesh);
+						int np = mesh_rx_demod(w->mesh, preset, w->mesh_buf, n, mpkts, 4);
 
-						fill_meta(p, &job->b, s0, s1, 0, mpkts[i].power,
-							  mpkts[i].snr_db, mpkts[i].cfo_hz, &m);
-						mesh_state_feed(p->mesh, &mpkts[i],
-								freq_hz + (double)mpkts[i].cfo_hz,
-								m.have_dbm ? m.rssi_dbm : m.rssi_dbfs,
-								m.t_ns);
-						got_mesh = 1;
+						for (int i = 0; i < np; i++) {
+							struct elrs_rx_meta m;
+							int64_t s0 = out_start +
+								     (int64_t)llround((double)mpkts[i].sample_offset *
+										      (p->cfg.fs / sp->sample_rate_hz));
+							int64_t s1 = out_start +
+								     (int64_t)llround((double)mpkts[i].end_offset *
+										      (p->cfg.fs / sp->sample_rate_hz));
+
+							fill_meta(p, &job->b, s0, s1, 0, mpkts[i].power,
+								  mpkts[i].snr_db, mpkts[i].cfo_hz, &m);
+							mesh_state_feed(p->mesh, &mpkts[i],
+									freq_hz + (double)mpkts[i].cfo_hz,
+									m.have_dbm ? m.rssi_dbm : m.rssi_dbfs,
+									m.t_ns);
+							got_mesh = 1;
+						}
 					}
 				}
 			}
