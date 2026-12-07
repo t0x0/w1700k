@@ -324,6 +324,7 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 		"role", "partition", "plan", "stepdown", "config",
 		"esb", "tracks", "spectrum", "events",
 		"cue", "policy", "telemetry",
+		"geoloc", "aoa", "tdoa", "rtk", "ota",
 		"ingest/esb", "ingest/track", "ingest/spectrum"
 	};
 

@@ -256,6 +256,19 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
         </div>
         <div id="mesh-cues-list" class="dim" style="font-size:11px"></div>
       </div>
+      <div class="mesh-subcard">
+        <div class="mesh-subcard-head">
+          <strong>Precision Geolocation, RTK &amp; Rolling OTA</strong>
+          <span id="mesh-geoloc-pill" class="pill dim">0 fixes</span>
+        </div>
+        <div id="mesh-geoloc-list" class="mesh-track-list"></div>
+        <div class="mesh-cue-bar">
+          <span id="mesh-rtk-pill" class="pill dim">RTK: off</span>
+          <button type="button" id="btn-mesh-rtk-toggle">Toggle RTK Base</button>
+        </div>
+        <div id="mesh-rtk-info" class="dim" style="font-size:11px">RTCM3 base inactive</div>
+        <div id="mesh-ota-seq" class="dim" style="font-size:11px">Rolling OTA: —</div>
+      </div>
     </div>
     <div class="pair-bar" id="mesh-trust-bar">
       <label for="mesh-trust-sel" style="display:inline-flex;align-items:center;gap:8px;color:var(--dim)">
@@ -1870,21 +1883,95 @@ function renderMergedTracks(tracksData, esbData) {
   }
 }
 
+let lastMeshRtkEnabled = false;
+function renderGeolocRtkOta(geoData, rtkData, otaData) {
+  const gPill = $('mesh-geoloc-pill');
+  const gList = $('mesh-geoloc-list');
+  const fixes = (geoData && Array.isArray(geoData.fixes)) ? geoData.fixes : [];
+  if (gPill) gPill.textContent = fixes.length + ' fix(es)';
+  if (gList) {
+    gList.textContent = '';
+    if (fixes.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'dim';
+      empty.textContent = 'Awaiting AoA (>=2 nodes), TDOA (>=3 nodes), or RSSI (>=3 nodes) fixes.';
+      gList.appendChild(empty);
+    } else {
+      for (const f of fixes.slice(0, 8)) {
+        const b = f.best;
+        if (!b || !b.valid) continue;
+        const row = document.createElement('div');
+        row.className = 'mesh-track-row';
+        const line = document.createElement('div');
+        line.style.display = 'flex';
+        line.style.justifyContent = 'space-between';
+        line.style.gap = '6px';
+        const lbl = document.createElement('strong');
+        lbl.textContent = '[' + String(b.method || '?').toUpperCase() + '] ' + (f.key || '?');
+        const badge = document.createElement('span');
+        badge.className = b.method === 'tdoa' ? 'pill ok' : (b.method === 'aoa' ? 'pill ok' : 'pill dim');
+        badge.textContent = b.lat.toFixed(5) + ', ' + b.lon.toFixed(5) + ' (±' + Number(b.err_m || 0).toFixed(1) + 'm · ' + (b.nodes_used || 0) + 'n)';
+        line.appendChild(lbl);
+        line.appendChild(badge);
+        row.appendChild(line);
+        gList.appendChild(row);
+      }
+    }
+  }
+  const rtkPill = $('mesh-rtk-pill');
+  const rtkInfo = $('mesh-rtk-info');
+  if (rtkData && rtkData.ok) {
+    lastMeshRtkEnabled = !!rtkData.enabled;
+    if (rtkPill) {
+      rtkPill.className = rtkData.enabled ? 'pill ok' : 'pill dim';
+      rtkPill.textContent = rtkData.enabled ? ('RTK Base: ' + (rtkData.base_node_id || '?')) : 'RTK: off';
+    }
+    if (rtkInfo) {
+      const rovers = Array.isArray(rtkData.nodes) ? rtkData.nodes.filter(n => n.rtk_role === 'rtk_msm7') : [];
+      const bstr = rovers.map(r => r.node_id + (typeof r.baseline_m === 'number' ? (' ' + r.baseline_m.toFixed(1) + 'm') : '')).join(', ');
+      rtkInfo.textContent = (rtkData.rtcm3_endpoint ? ('RTCM3 ' + rtkData.rtcm3_endpoint) : 'RTCM3 awaiting IP') + (bstr ? (' · Rovers: ' + bstr) : '');
+    }
+  }
+  const otaEl = $('mesh-ota-seq');
+  if (otaEl && otaData && Array.isArray(otaData.order)) {
+    const seq = otaData.order.map(n => n.step + ':' + n.node_id + (n.is_leader ? '(L)' : '(F)')).join(' -> ');
+    otaEl.textContent = 'Rolling OTA (leader last): ' + (seq || '—');
+  }
+}
+
+if ($('btn-mesh-rtk-toggle')) {
+  $('btn-mesh-rtk-toggle').addEventListener('click', async () => {
+    const res = await meshPost('rtk', {enabled: !lastMeshRtkEnabled});
+    if (res) {
+      showToast('RTK Base ' + (res.enabled ? ('enabled on ' + res.base_node_id) : 'disabled'), true);
+      lastMeshFedPoll = 0;
+      pollMeshFederation();
+    }
+  });
+}
+
 async function pollMeshFederation() {
   const now = Date.now();
   if (now - lastMeshFedPoll < 2500) return;
   lastMeshFedPoll = now;
   try {
-    const [trR, esbR, spR] = await Promise.all([
+    const [trR, esbR, spR, geoR, rtkR, otaR] = await Promise.all([
       fetch('./api/mesh/tracks', {cache: 'no-store'}),
       fetch('./api/mesh/esb', {cache: 'no-store'}),
       fetch('./api/mesh/spectrum', {cache: 'no-store'}),
+      fetch('./api/mesh/geoloc', {cache: 'no-store'}),
+      fetch('./api/mesh/rtk', {cache: 'no-store'}),
+      fetch('./api/mesh/ota', {cache: 'no-store'}),
     ]);
     const tr = trR.ok ? await trR.json() : null;
     const esb = esbR.ok ? await esbR.json() : null;
     const sp = spR.ok ? await spR.json() : null;
+    const geo = geoR.ok ? await geoR.json() : null;
+    const rtk = rtkR.ok ? await rtkR.json() : null;
+    const ota = otaR.ok ? await otaR.json() : null;
     renderMergedTracks(tr, esb);
     renderStitchedSpectrum(sp);
+    renderGeolocRtkOta(geo, rtk, ota);
   } catch (_) {}
 }
 

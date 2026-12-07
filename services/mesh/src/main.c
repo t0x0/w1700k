@@ -14,6 +14,8 @@
 #include "partition.h"
 #include "federate.h"
 #include "coord.h"
+#include "tdoa.h"
+#include "geoloc.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -41,6 +43,7 @@
 #define HTTP_CLIENTS_MAX 16
 #define SSE_CLIENTS_MAX 4
 #define HTTP_REQ_MAX 8192
+#define HTTP_TDOA_REQ_MAX 131072u
 #define SSE_BUF_MAX 8192
 #define ESB_RELAY_CLIENTS_MAX 4
 #define STATE_JSON_CAP 32768
@@ -64,6 +67,8 @@ struct static_peer {
 struct http_cli {
 	int fd;
 	char req[HTTP_REQ_MAX];
+	char *req_dyn;
+	size_t req_dyn_cap;
 	size_t req_len;
 	uint64_t start_ms;
 	uint8_t *resp;
@@ -125,9 +130,10 @@ struct mesh_daemon {
 	struct static_peer static_peers[MESH_MAX_STATIC_PEERS];
 	int static_peer_count;
 
-	/* T3-02 coordination, federation & band partitioning */
+	/* T3-02/T3-03 coordination, federation, band partitioning & precision geolocation */
 	struct mesh_federate fed;
 	struct mesh_coord coord;
+	struct mesh_geoloc_mgr geoloc;
 	struct mesh_partition_plan part_plan;
 	char part_role_filter[MESH_ROLE_MAX];
 
@@ -1690,6 +1696,7 @@ static void close_http_cli(struct http_cli *c)
 {
 	if (c->fd >= 0)
 		close(c->fd);
+	free(c->req_dyn);
 	free(c->resp);
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
@@ -1932,6 +1939,359 @@ static int gps_coord_valid(double lat, double lon)
 	return isfinite(lat) && isfinite(lon) &&
 	       lat >= -90.0 && lat <= 90.0 &&
 	       lon >= -180.0 && lon <= 180.0;
+}
+
+/* Iterate next {...} object inside a JSON array; returns pointer right after '}' or NULL when done/malformed.
+ * Sets *obj_start and *obj_len to the exact object slice. */
+static const char *json_next_obj(const char *p, const char **obj_start, size_t *obj_len)
+{
+	if (!p || !obj_start || !obj_len)
+		return NULL;
+	while (*p && (isspace((unsigned char)*p) || *p == ','))
+		p++;
+	if (*p != '{')
+		return NULL;
+	const char *start = p;
+	int depth = 0;
+	int in_str = 0;
+
+	while (*p) {
+		if (in_str) {
+			if (*p == '\\' && p[1])
+				p += 2;
+			else {
+				if (*p == '"')
+					in_str = 0;
+				p++;
+			}
+			continue;
+		}
+		if (*p == '"')
+			in_str = 1;
+		else if (*p == '{')
+			depth++;
+		else if (*p == '}') {
+			depth--;
+			if (depth == 0) {
+				p++;
+				*obj_start = start;
+				*obj_len = (size_t)(p - start);
+				return p;
+			}
+		}
+		p++;
+	}
+	return NULL;
+}
+
+static int parse_aoa_obj(const char *obj, const struct mesh_cluster *cl, uint64_t now,
+			 struct mesh_aoa_obs *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!json_get_str(obj, "node_id", out->node_id, sizeof(out->node_id)))
+		snprintf(out->node_id, sizeof(out->node_id), "%s", cl->node_id);
+	if (!mesh_node_id_valid(out->node_id))
+		return -1;
+	double bearing = 0.0, heading = 0.0, coh = 0.9, lat = 0.0, lon = 0.0;
+	int mirror = 1;
+	int64_t ts = (int64_t)now;
+
+	if (!json_get_f64(obj, "bearing_deg", &bearing) ||
+	    !isfinite(bearing) || fabs(bearing) > 360.0)
+		return -1;
+	(void)json_get_f64(obj, "heading_deg", &heading);
+	if (!isfinite(heading) || fabs(heading) > 360.0)
+		return -1;
+	(void)json_get_f64(obj, "coherence", &coh);
+	if (!isfinite(coh) || coh < 0.0 || coh > 1.0)
+		return -1;
+	(void)json_get_bool(obj, "mirror_ambiguous", &mirror);
+	(void)json_get_i64(obj, "ts_ms", &ts);
+
+	int have_lat = json_get_f64(obj, "lat", &lat);
+	int have_lon = json_get_f64(obj, "lon", &lon);
+
+	if (have_lat || have_lon) {
+		if (!have_lat || !have_lon || !gps_coord_valid(lat, lon))
+			return -1;
+		out->lat = lat;
+		out->lon = lon;
+	}
+	out->bearing_deg = bearing;
+	out->heading_deg = heading;
+	out->coherence = (float)coh;
+	out->mirror_ambiguous = mirror ? 1 : 0;
+	out->ts_ms = ts >= 0 ? (uint64_t)ts : now;
+	return 0;
+}
+
+static void handle_tdoa_post(struct mesh_daemon *d, struct http_cli *c,
+			     const char *body, uint64_t now)
+{
+	char cat[16] = "sigwatch";
+	char key[48] = "";
+	char label[48] = "";
+	char fmt_s[16] = "";
+	double fs_hz = 160e6;
+	double ref_lat = 0.0, ref_lon = 0.0;
+
+	(void)json_get_str(body, "category", cat, sizeof(cat));
+	if (!json_get_str(body, "key", key, sizeof(key)) || !key[0]) {
+		send_http_json_str(c, 400, "Bad Request",
+				   "{\"ok\":false,\"error\":\"missing key\"}\n");
+		return;
+	}
+	(void)json_get_str(body, "label", label, sizeof(label));
+	(void)json_get_f64(body, "fs_hz", &fs_hz);
+	if (!isfinite(fs_hz) || fs_hz < 1e5 || fs_hz > 1e9) {
+		send_http_json_str(c, 400, "Bad Request",
+				   "{\"ok\":false,\"error\":\"fs_hz out of range\"}\n");
+		return;
+	}
+
+	enum mesh_tdoa_iq_fmt iq_fmt = MESH_TDOA_IQ_NONE;
+
+	if (json_get_str(body, "iq_fmt", fmt_s, sizeof(fmt_s)) && fmt_s[0]) {
+		if (strcmp(fmt_s, "cs16") == 0)
+			iq_fmt = MESH_TDOA_IQ_CS16;
+		else if (strcmp(fmt_s, "cf32") == 0)
+			iq_fmt = MESH_TDOA_IQ_CF32;
+		else {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"iq_fmt must be cs16 or cf32\"}\n");
+			return;
+		}
+	}
+
+	struct mesh_tdoa_req *req = calloc(1, sizeof(*req));
+	float *ref_iq_bufs[MESH_TDOA_MAX_NODES];
+	float *tgt_iq_bufs[MESH_TDOA_MAX_NODES];
+	uint8_t *raw_scratch = NULL;
+	char *b64_scratch = NULL;
+	char *obj_scratch = NULL;
+
+	memset(ref_iq_bufs, 0, sizeof(ref_iq_bufs));
+	memset(tgt_iq_bufs, 0, sizeof(tgt_iq_bufs));
+	if (!req) {
+		send_http_json_str(c, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"oom\"}\n");
+		return;
+	}
+
+	req->fs_hz = fs_hz;
+	int have_rlat = json_get_f64(body, "ref_lat", &ref_lat);
+	int have_rlon = json_get_f64(body, "ref_lon", &ref_lon);
+
+	if (have_rlat || have_rlon) {
+		if (!have_rlat || !have_rlon || !gps_coord_valid(ref_lat, ref_lon)) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"invalid ref_lat/ref_lon\"}\n");
+			goto cleanup;
+		}
+		req->has_ref_emitter = 1;
+		req->ref_lat = ref_lat;
+		req->ref_lon = ref_lon;
+	}
+
+	const char *arr = json_find_val(body, "nodes");
+
+	if (!arr || *arr != '[') {
+		send_http_json_str(c, 400, "Bad Request",
+				   "{\"ok\":false,\"error\":\"expected nodes array\"}\n");
+		goto cleanup;
+	}
+
+	size_t max_raw = (size_t)MESH_TDOA_MAX_SAMPLES * 8u;
+	size_t max_b64 = ((max_raw + 2u) / 3u) * 4u + 4u;
+	size_t max_obj = max_b64 * 2u + 512u;
+
+	raw_scratch = malloc(max_raw);
+	b64_scratch = malloc(max_b64);
+	obj_scratch = malloc(max_obj);
+	if (!raw_scratch || !b64_scratch || !obj_scratch) {
+		send_http_json_str(c, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"oom\"}\n");
+		goto cleanup;
+	}
+
+	const char *p = arr + 1;
+	const char *os = NULL;
+	size_t olen = 0;
+
+	while (req->node_count < MESH_TDOA_MAX_NODES &&
+	       (p = json_next_obj(p, &os, &olen)) != NULL) {
+		if (olen >= max_obj) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"tdoa node object too large\"}\n");
+			goto cleanup;
+		}
+		memcpy(obj_scratch, os, olen);
+		obj_scratch[olen] = '\0';
+
+		int idx = req->node_count;
+		struct mesh_tdoa_node_in *ni = &req->nodes[idx];
+
+		if (!json_get_str(obj_scratch, "node_id", ni->node_id, sizeof(ni->node_id)) ||
+		    !mesh_node_id_valid(ni->node_id)) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"invalid node_id in tdoa\"}\n");
+			goto cleanup;
+		}
+		double lat = 0.0, lon = 0.0;
+
+		if (!json_get_f64(obj_scratch, "lat", &lat) ||
+		    !json_get_f64(obj_scratch, "lon", &lon) ||
+		    !gps_coord_valid(lat, lon)) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"invalid node lat/lon in tdoa\"}\n");
+			goto cleanup;
+		}
+		ni->lat = lat;
+		ni->lon = lon;
+
+		double rlag = 0.0, tlag = 0.0;
+		int have_tlag = json_get_f64(obj_scratch, "target_lag_ns", &tlag);
+		int have_rlag = json_get_f64(obj_scratch, "ref_lag_ns", &rlag);
+		int have_tiq = json_get_str(obj_scratch, "target_iq_b64", b64_scratch, max_b64);
+
+		if (have_tiq && b64_scratch[0]) {
+			enum mesh_tdoa_iq_fmt use_fmt = (iq_fmt != MESH_TDOA_IQ_NONE) ? iq_fmt : MESH_TDOA_IQ_CS16;
+			int rbytes = mesh_tdoa_b64_decode(b64_scratch, raw_scratch, max_raw);
+
+			if (rbytes <= 0) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid target_iq_b64\"}\n");
+				goto cleanup;
+			}
+			tgt_iq_bufs[idx] = malloc((size_t)MESH_TDOA_MAX_SAMPLES * 2u * sizeof(float));
+			if (!tgt_iq_bufs[idx]) {
+				send_http_json_str(c, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"oom\"}\n");
+				goto cleanup;
+			}
+			int ns = mesh_tdoa_unpack_iq(use_fmt, raw_scratch, (size_t)rbytes,
+						     tgt_iq_bufs[idx], MESH_TDOA_MAX_SAMPLES);
+
+			if (ns < MESH_TDOA_MIN_SAMPLES) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid target IQ samples\"}\n");
+				goto cleanup;
+			}
+			ni->tgt_iq = tgt_iq_bufs[idx];
+			ni->n_tgt_samples = ns;
+
+			if (json_get_str(obj_scratch, "ref_iq_b64", b64_scratch, max_b64) && b64_scratch[0]) {
+				int rrb = mesh_tdoa_b64_decode(b64_scratch, raw_scratch, max_raw);
+
+				if (rrb <= 0) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid ref_iq_b64\"}\n");
+					goto cleanup;
+				}
+				ref_iq_bufs[idx] = malloc((size_t)MESH_TDOA_MAX_SAMPLES * 2u * sizeof(float));
+				if (!ref_iq_bufs[idx]) {
+					send_http_json_str(c, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"oom\"}\n");
+					goto cleanup;
+				}
+				int rns = mesh_tdoa_unpack_iq(use_fmt, raw_scratch, (size_t)rrb,
+							      ref_iq_bufs[idx], MESH_TDOA_MAX_SAMPLES);
+
+				if (rns < MESH_TDOA_MIN_SAMPLES) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid ref IQ samples\"}\n");
+					goto cleanup;
+				}
+				ni->ref_iq = ref_iq_bufs[idx];
+				ni->n_ref_samples = rns;
+			}
+		} else if (have_tlag || idx == 0) {
+			if (have_tlag && (!isfinite(tlag) || fabs(tlag) > 1e7)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"target_lag_ns out of range\"}\n");
+				goto cleanup;
+			}
+			if (have_rlag && (!isfinite(rlag) || fabs(rlag) > 1e7)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"ref_lag_ns out of range\"}\n");
+				goto cleanup;
+			}
+			ni->has_lags = 1;
+			ni->target_lag_ns = tlag;
+			ni->ref_lag_ns = rlag;
+		} else {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"tdoa node needs target_lag_ns or target_iq_b64\"}\n");
+			goto cleanup;
+		}
+		req->node_count++;
+	}
+
+	if (req->node_count < 3) {
+		send_http_json_str(c, 400, "Bad Request",
+				   "{\"ok\":false,\"error\":\"tdoa requires at least 3 nodes\"}\n");
+		goto cleanup;
+	}
+
+	struct mesh_tdoa_fix tfix;
+
+	if (mesh_tdoa_solve(req, &tfix) != 0 || !tfix.valid) {
+		send_http_json_str(c, 422, "Unprocessable Entity",
+				   "{\"ok\":false,\"error\":\"tdoa geometry or correlation failed\"}\n");
+		goto cleanup;
+	}
+
+	if (mesh_geoloc_store_tdoa(&d->geoloc, cat, key, label, &tfix, now) < 0) {
+		send_http_json_str(c, 400, "Bad Request",
+				   "{\"ok\":false,\"error\":\"invalid category or key\"}\n");
+		goto cleanup;
+	}
+
+	int n = snprintf(d->api_buf, sizeof(d->api_buf),
+			 "{\"ok\":true,\"fix\":{\"valid\":true,\"method\":\"tdoa\","
+			 "\"lat\":%.6f,\"lon\":%.6f,\"err_m\":%.2f,\"nodes_used\":%d,"
+			 "\"iq_calibrated\":%s},\"clk_offset_ns\":[",
+			 tfix.lat, tfix.lon, tfix.err_m, tfix.nodes_used,
+			 tfix.iq_calibrated ? "true" : "false");
+
+	if (n > 0 && (size_t)n < sizeof(d->api_buf)) {
+		size_t pos = (size_t)n;
+
+		for (int i = 0; i < tfix.nodes_used && pos + 32 < sizeof(d->api_buf); i++) {
+			int w = snprintf(d->api_buf + pos, sizeof(d->api_buf) - pos,
+					 "%s%.2f", i ? "," : "", tfix.clk_offset_ns[i]);
+			if (w > 0)
+				pos += (size_t)w;
+		}
+		int w2 = snprintf(d->api_buf + pos, sizeof(d->api_buf) - pos, "],\"tdoa_ns\":[");
+
+		if (w2 > 0)
+			pos += (size_t)w2;
+		for (int i = 0; i < tfix.nodes_used && pos + 32 < sizeof(d->api_buf); i++) {
+			int w = snprintf(d->api_buf + pos, sizeof(d->api_buf) - pos,
+					 "%s%.2f", i ? "," : "", tfix.tdoa_ns[i]);
+			if (w > 0)
+				pos += (size_t)w;
+		}
+		if (pos + 4 < sizeof(d->api_buf)) {
+			d->api_buf[pos++] = ']';
+			d->api_buf[pos++] = '}';
+			d->api_buf[pos++] = '\n';
+			d->api_buf[pos] = '\0';
+			sse_broadcast(d, "geoloc", d->api_buf);
+			send_http_json(c, 200, "OK", d->api_buf, pos);
+		} else {
+			send_http_json_str(c, 500, "Internal Server Error", "{\"ok\":false}\n");
+		}
+	} else {
+		send_http_json_str(c, 500, "Internal Server Error", "{\"ok\":false}\n");
+	}
+
+cleanup:
+	for (int i = 0; i < MESH_TDOA_MAX_NODES; i++) {
+		free(ref_iq_bufs[i]);
+		free(tgt_iq_bufs[i]);
+	}
+	free(raw_scratch);
+	free(b64_scratch);
+	free(obj_scratch);
+	free(req);
 }
 
 static int format_full_state_json(struct mesh_daemon *d, uint64_t now, char *buf, size_t cap)
@@ -2220,11 +2580,194 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tracks") == 0) {
 		int len = mesh_fed_format_tracks_json(&d->fed, d->api_buf, sizeof(d->api_buf));
 
+		if (len > 3 && d->api_buf[len - 2] == '}' && d->api_buf[len - 1] == '\n') {
+			/* Embed fused TDOA/AoA/RSSI geoloc fixes alongside tracks[] */
+			int glen = mesh_geoloc_format_json(&d->geoloc, &d->fed, d->ext_buf, sizeof(d->ext_buf));
+			const char *fp = (glen > 0) ? strstr(d->ext_buf, "\"fixes\":[") : NULL;
+
+			if (fp) {
+				size_t pos = (size_t)(len - 2);
+				const char *arr = fp + 8; /* starts at '[' */
+				size_t alen = strlen(arr);
+
+				while (alen > 0 && (arr[alen - 1] == '\n' || arr[alen - 1] == '}'))
+					alen--;
+				if (pos + 12 + alen + 3 < sizeof(d->api_buf)) {
+					memcpy(d->api_buf + pos, ",\"geoloc\":", 10);
+					pos += 10;
+					memcpy(d->api_buf + pos, arr, alen);
+					pos += alen;
+					d->api_buf[pos++] = '}';
+					d->api_buf[pos++] = '\n';
+					d->api_buf[pos] = '\0';
+					len = (int)pos;
+				}
+			}
+			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
+		} else {
+			send_http_json_str(c, 500, "Internal Server Error",
+					   "{\"ok\":false,\"error\":\"tracks overflow\"}\n");
+		}
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/geoloc") == 0) {
+		int len = mesh_geoloc_format_json(&d->geoloc, &d->fed, d->api_buf, sizeof(d->api_buf));
+
 		if (len > 0)
 			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
 		else
 			send_http_json_str(c, 500, "Internal Server Error",
-					   "{\"ok\":false,\"error\":\"tracks overflow\"}\n");
+					   "{\"ok\":false,\"error\":\"geoloc overflow\"}\n");
+		return;
+	}
+
+	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/aoa") == 0) {
+		char cat[16] = "sigwatch";
+		char key[48] = "";
+		char label[48] = "";
+
+		(void)json_get_str(body, "category", cat, sizeof(cat));
+		if (!json_get_str(body, "key", key, sizeof(key)) || !key[0]) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"missing key\"}\n");
+			return;
+		}
+		(void)json_get_str(body, "label", label, sizeof(label));
+
+		const char *obs_arr = json_find_val(body, "obs");
+		int ingested = 0;
+		int last_slot = -1;
+
+		if (obs_arr && *obs_arr == '[') {
+			const char *p = obs_arr + 1;
+			const char *os = NULL;
+			size_t olen = 0;
+			char obj[512];
+
+			while ((p = json_next_obj(p, &os, &olen)) != NULL) {
+				if (olen >= sizeof(obj)) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"aoa obs too large\"}\n");
+					return;
+				}
+				memcpy(obj, os, olen);
+				obj[olen] = '\0';
+				struct mesh_aoa_obs aobs;
+
+				if (parse_aoa_obj(obj, &d->cl, now, &aobs) != 0) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid aoa observation\"}\n");
+					return;
+				}
+				int sl = mesh_geoloc_ingest_aoa(&d->geoloc, &d->cl, cat, key, label, &aobs);
+
+				if (sl < 0) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid aoa category or coordinates\"}\n");
+					return;
+				}
+				last_slot = sl;
+				ingested++;
+			}
+			if (ingested == 0) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"empty aoa obs array\"}\n");
+				return;
+			}
+		} else {
+			struct mesh_aoa_obs aobs;
+
+			if (parse_aoa_obj(body, &d->cl, now, &aobs) != 0) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid aoa observation\"}\n");
+				return;
+			}
+			last_slot = mesh_geoloc_ingest_aoa(&d->geoloc, &d->cl, cat, key, label, &aobs);
+			if (last_slot < 0) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid aoa category or coordinates\"}\n");
+				return;
+			}
+			ingested = 1;
+		}
+
+		struct mesh_geoloc_fix fx;
+		int has_fix = (last_slot >= 0 && d->geoloc.tracks[last_slot].aoa_fix.valid);
+
+		if (has_fix)
+			fx = d->geoloc.tracks[last_slot].aoa_fix;
+		char out[320];
+		int n;
+
+		if (has_fix) {
+			n = snprintf(out, sizeof(out),
+				     "{\"ok\":true,\"ingested\":%d,\"fix\":{\"valid\":true,\"method\":\"aoa\","
+				     "\"lat\":%.6f,\"lon\":%.6f,\"err_m\":%.2f,\"gdop\":%.2f,"
+				     "\"nodes_used\":%d,\"mirror_mask\":%u}}\n",
+				     ingested, fx.lat, fx.lon, fx.err_m, fx.gdop,
+				     fx.nodes_used, (unsigned)fx.mirror_mask);
+			if (n > 0 && (size_t)n < sizeof(out))
+				sse_broadcast(d, "geoloc", out);
+		} else {
+			n = snprintf(out, sizeof(out),
+				     "{\"ok\":true,\"ingested\":%d,\"fix\":null}\n", ingested);
+		}
+		send_http_json(c, 200, "OK", out, (size_t)(n > 0 ? n : 0));
+		return;
+	}
+
+	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tdoa") == 0) {
+		handle_tdoa_post(d, c, body, now);
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/rtk") == 0) {
+		int len = mesh_geoloc_format_rtk_json(&d->geoloc, &d->cl, d->api_buf, sizeof(d->api_buf));
+
+		if (len > 0)
+			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
+		else
+			send_http_json_str(c, 500, "Internal Server Error",
+					   "{\"ok\":false,\"error\":\"rtk overflow\"}\n");
+		return;
+	}
+
+	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/rtk") == 0) {
+		char base_id[MESH_NODE_ID_MAX] = "";
+		int enabled = d->geoloc.rtk_enabled;
+
+		if (json_find_val(body, "base_node_id") != NULL) {
+			if (!json_get_str(body, "base_node_id", base_id, sizeof(base_id)) ||
+			    (base_id[0] && !mesh_node_id_valid(base_id))) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid base_node_id\"}\n");
+				return;
+			}
+		}
+		(void)json_get_bool(body, "enabled", &enabled);
+		if (mesh_geoloc_set_rtk(&d->geoloc, &d->cl, base_id, enabled) != 0) {
+			send_http_json_str(c, 404, "Not Found",
+					   "{\"ok\":false,\"error\":\"unknown base_node_id in cluster\"}\n");
+			return;
+		}
+		int len = mesh_geoloc_format_rtk_json(&d->geoloc, &d->cl, d->api_buf, sizeof(d->api_buf));
+
+		if (len > 0)
+			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
+		else
+			send_http_json_str(c, 200, "OK", "{\"ok\":true}\n");
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/ota") == 0) {
+		int len = mesh_geoloc_format_ota_json(&d->cl, d->api_buf, sizeof(d->api_buf));
+
+		if (len > 0)
+			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
+		else
+			send_http_json_str(c, 500, "Internal Server Error",
+					   "{\"ok\":false,\"error\":\"ota overflow\"}\n");
 		return;
 	}
 
@@ -2290,6 +2833,18 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			send_http_json_str(c, 400, "Bad Request",
 					   "{\"ok\":false,\"error\":\"invalid track observation\"}\n");
 			return;
+		}
+		/* Optional coherent 2-ch AoA bearing co-ingestion on unified POST /api/tracks */
+		if (json_find_val(body, "bearing_deg") != NULL) {
+			struct mesh_aoa_obs aobs;
+
+			if (parse_aoa_obj(body, &d->cl, now, &aobs) != 0) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid bearing_deg/aoa fields\"}\n");
+				return;
+			}
+			(void)mesh_geoloc_ingest_aoa(&d->geoloc, &d->cl, obs.category,
+						     obs.key, obs.label, &aobs);
 		}
 		int tlen = mesh_fed_format_single_track_json(&d->fed.tracks[slot],
 							     d->api_buf, sizeof(d->api_buf) - 32);
@@ -2913,7 +3468,7 @@ static int parse_content_length(const char *req, const char *hdr_end, size_t *ou
 			size_t val = 0;
 
 			while (v < eol && isdigit((unsigned char)*v)) {
-				if (val <= HTTP_REQ_MAX)
+				if (val <= HTTP_TDOA_REQ_MAX)
 					val = val * 10u + (size_t)(*v - '0');
 				v++;
 			}
@@ -2961,17 +3516,22 @@ static void step_http_cli(struct mesh_daemon *d, struct http_cli *c, uint64_t no
 		return;
 	}
 	if (!c->sending) {
-		ssize_t n = recv(c->fd, c->req + c->req_len, sizeof(c->req) - 1 - c->req_len, 0);
+		char *dst = c->req_dyn ? c->req_dyn : c->req;
+		size_t dcap = c->req_dyn ? c->req_dyn_cap : sizeof(c->req);
+		ssize_t n = recv(c->fd, dst + c->req_len, dcap - 1 - c->req_len, 0);
 
 		if (n > 0) {
 			c->req_len += (size_t)n;
-			c->req[c->req_len] = '\0';
-			const char *hdr_end = strstr(c->req, "\r\n\r\n");
+			dst[c->req_len] = '\0';
+			const char *hdr_end = strstr(dst, "\r\n\r\n");
 
 			if (hdr_end) {
 				size_t clen = 0;
-				size_t hlen = (size_t)((hdr_end + 4) - c->req);
-				int rc = parse_content_length(c->req, hdr_end, &clen);
+				size_t hlen = (size_t)((hdr_end + 4) - dst);
+				int rc = parse_content_length(dst, hdr_end, &clen);
+				int is_tdoa = (strncmp(dst, "POST /api/tdoa ", 15) == 0 ||
+					       strncmp(dst, "POST /api/tdoa?", 15) == 0);
+				size_t max_total = is_tdoa ? HTTP_TDOA_REQ_MAX : sizeof(c->req);
 
 				if (rc == -2) {
 					send_http_json(c, 501, "Not Implemented",
@@ -2979,25 +3539,41 @@ static void step_http_cli(struct mesh_daemon *d, struct http_cli *c, uint64_t no
 				} else if (rc < 0) {
 					send_http_json(c, 400, "Bad Request",
 						       "{\"ok\":false,\"error\":\"bad content-length\"}\n", 43);
-				} else if (clen > sizeof(c->req) - 1 - hlen) {
+				} else if (clen > max_total - 1 - hlen) {
 					send_http_json(c, 413, "Payload Too Large",
 						       "{\"ok\":false,\"error\":\"payload too large\"}\n", 42);
-				} else if (c->req_len - hlen >= clen) {
-					c->req[hlen + clen] = '\0';
-					char method[16] = "", path[128] = "";
+				} else {
+					if (!c->req_dyn && hlen + clen >= sizeof(c->req)) {
+						size_t need = hlen + clen + 1;
+						char *nb = malloc(need);
 
-					if (sscanf(c->req, "%15s %127s", method, path) == 2) {
-						const char *query = "";
-						char *q = strchr(path, '?');
-
-						if (q) {
-							*q = '\0';
-							query = q + 1;
+						if (!nb) {
+							send_http_json_str(c, 503, "Service Unavailable",
+									   "{\"ok\":false,\"error\":\"oom\"}\n");
+							goto maybe_send;
 						}
-						handle_http_req(d, c, method, path, query, c->req + hlen, now);
-					} else {
-						send_http_json(c, 400, "Bad Request",
-							       "{\"ok\":false,\"error\":\"bad request\"}\n", 36);
+						memcpy(nb, c->req, c->req_len + 1);
+						c->req_dyn = nb;
+						c->req_dyn_cap = need;
+						dst = nb;
+					}
+					if (c->req_len - hlen >= clen) {
+						dst[hlen + clen] = '\0';
+						char method[16] = "", path[128] = "";
+
+						if (sscanf(dst, "%15s %127s", method, path) == 2) {
+							const char *query = "";
+							char *q = strchr(path, '?');
+
+							if (q) {
+								*q = '\0';
+								query = q + 1;
+							}
+							handle_http_req(d, c, method, path, query, dst + hlen, now);
+						} else {
+							send_http_json(c, 400, "Bad Request",
+								       "{\"ok\":false,\"error\":\"bad request\"}\n", 36);
+						}
 					}
 				}
 			} else if (c->req_len >= sizeof(c->req) - 1) {
@@ -3009,6 +3585,7 @@ static void step_http_cli(struct mesh_daemon *d, struct http_cli *c, uint64_t no
 			return;
 		}
 	}
+maybe_send:
 	if (c->is_sse && c->sse_len > 0) {
 		ssize_t n = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
@@ -3124,6 +3701,7 @@ int main(int argc, char **argv)
 		d->esb_cli_fds[i] = -1;
 	mesh_fed_init(&d->fed);
 	mesh_coord_init(&d->coord);
+	mesh_geoloc_init(&d->geoloc);
 
 	snprintf(d->conf_path, sizeof(d->conf_path), "/etc/w1700k/mesh.conf");
 	snprintf(d->run_dir, sizeof(d->run_dir), "/run/w1700k-mesh");

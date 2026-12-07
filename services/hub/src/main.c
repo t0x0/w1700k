@@ -56,6 +56,7 @@ extern const size_t hub_web_index_html_len;
 #define REQ_TIMEOUT_MS 5000
 #define RESP_TIMEOUT_MS 15000
 #define REQ_BUF_MAX 4096
+#define REQ_TDOA_MAX 131072u
 #define SVC_JSON_MAX 131072
 #define RESP_BUF_MAX 524288
 #define SCRIPT_TIMEOUT_MS 35000
@@ -133,6 +134,8 @@ struct http_client {
 	int fd;
 	enum client_mode mode;
 	char req[REQ_BUF_MAX];
+	char *req_dyn;
+	size_t req_dyn_cap;
 	size_t req_len;
 	size_t body_len;
 	uint64_t mode_start_ms;
@@ -1276,6 +1279,9 @@ static void close_client(struct hub_server *h, int idx)
 
 	if (h->job.active && h->job.client_idx == idx)
 		h->job.client_idx = -1;
+	free(c->req_dyn);
+	c->req_dyn = NULL;
+	c->req_dyn_cap = 0;
 	free(c->resp_heap);
 	c->resp_heap = NULL;
 	free(c->up_tx);
@@ -2377,7 +2383,7 @@ static int parse_headers(const char *req, const char *hdr_end, size_t *out_len)
 			size_t val = 0;
 
 			while (v < eol && isdigit((unsigned char)*v)) {
-				if (val <= REQ_BUF_MAX)
+				if (val <= REQ_TDOA_MAX)
 					val = val * 10u + (size_t)(*v - '0');
 				v++;
 			}
@@ -2660,10 +2666,11 @@ static int start_proxy(struct hub_server *h, struct http_client *c,
 			     (const uint8_t *)err, strlen(err));
 		return 0;
 	}
-	size_t orig_hdr_len = (size_t)(hdr_end - c->req);
+	const char *rbuf = c->req_dyn ? c->req_dyn : c->req;
+	size_t orig_hdr_len = (size_t)(hdr_end - rbuf);
 	const char *body = hdr_end + 4;
 	size_t tx_len = 0;
-	uint8_t *tx = hub_proxy_build_request(method, tgt, c->req, orig_hdr_len,
+	uint8_t *tx = hub_proxy_build_request(method, tgt, rbuf, orig_hdr_len,
 					      body, c->body_len, &tx_len);
 
 	if (!tx) {
@@ -2726,7 +2733,7 @@ static int start_proxy(struct hub_server *h, struct http_client *c,
 	c->dn_len = 0;
 	c->dn_sent = 0;
 	c->up_eof = 0;
-	c->up_is_ws = (strcmp(method, "GET") == 0) && hub_proxy_is_ws_upgrade(c->req, orig_hdr_len);
+	c->up_is_ws = (strcmp(method, "GET") == 0) && hub_proxy_is_ws_upgrade(rbuf, orig_hdr_len);
 	c->ws_up_len = 0;
 	c->ws_up_sent = 0;
 	c->mode = (r == 0) ? CLI_PROXY_STREAM : CLI_PROXY_CONNECT;
@@ -3609,12 +3616,13 @@ static int try_handle_identify(struct hub_server *h, struct http_client *c,
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
+	const char *rbuf = c->req_dyn ? c->req_dyn : c->req;
 	char method[16] = "", raw_target[512] = "", path[512] = "";
-	const char *hdr_end = strstr(c->req, "\r\n\r\n");
+	const char *hdr_end = strstr(rbuf, "\r\n\r\n");
 
 	if (!hdr_end)
 		return;
-	if (sscanf(c->req, "%15s %511s", method, raw_target) != 2) {
+	if (sscanf(rbuf, "%15s %511s", method, raw_target) != 2) {
 		set_response(c, 400, "Bad Request", "text/plain", (const uint8_t *)"bad request\n", 12);
 		return;
 	}
@@ -3735,18 +3743,23 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 			close_client(h, cidx);
 			return 0;
 		}
-		ssize_t n = recv(c->fd, c->req + c->req_len, sizeof(c->req) - 1 - c->req_len, 0);
+		char *dst = c->req_dyn ? c->req_dyn : c->req;
+		size_t dcap = c->req_dyn ? c->req_dyn_cap : sizeof(c->req);
+		ssize_t n = recv(c->fd, dst + c->req_len, dcap - 1 - c->req_len, 0);
 
 		if (n > 0) {
 			c->req_len += (size_t)n;
-			c->req[c->req_len] = '\0';
-			const char *hdr_end = strstr(c->req, "\r\n\r\n");
+			dst[c->req_len] = '\0';
+			const char *hdr_end = strstr(dst, "\r\n\r\n");
 
 			if (hdr_end) {
 				size_t content_len = 0;
-				size_t hdr_len = (size_t)((hdr_end + 4) - c->req);
+				size_t hdr_len = (size_t)((hdr_end + 4) - dst);
 				size_t have_body = c->req_len - hdr_len;
-				int hrc = parse_headers(c->req, hdr_end, &content_len);
+				int hrc = parse_headers(dst, hdr_end, &content_len);
+				int is_tdoa = (strncmp(dst, "POST /api/mesh/tdoa ", 20) == 0 ||
+					       strncmp(dst, "POST /api/mesh/tdoa?", 20) == 0);
+				size_t max_total = is_tdoa ? REQ_TDOA_MAX : sizeof(c->req);
 
 				if (hrc == -2) {
 					set_response(c, 501, "Not Implemented", "text/plain",
@@ -3754,14 +3767,30 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now, short *up
 				} else if (hrc < 0) {
 					set_response(c, 400, "Bad Request", "text/plain",
 						     (const uint8_t *)"bad content-length\n", 19);
-				} else if (content_len > sizeof(c->req) - 1 - hdr_len) {
+				} else if (content_len > max_total - 1 - hdr_len) {
 					set_response(c, 413, "Payload Too Large", "text/plain",
 						     (const uint8_t *)"too large\n", 10);
-				} else if (have_body >= content_len) {
-					/* NUL-terminate strictly at Content-Length boundary (no pipelined bleed). */
-					c->req[hdr_len + content_len] = '\0';
-					c->body_len = content_len;
-					handle_request(h, cidx);
+				} else {
+					if (!c->req_dyn && hdr_len + content_len >= sizeof(c->req)) {
+						size_t need = hdr_len + content_len + 1;
+						char *nb = malloc(need);
+
+						if (!nb) {
+							set_response(c, 503, "Service Unavailable", "text/plain",
+								     (const uint8_t *)"oom\n", 4);
+							return POLLOUT;
+						}
+						memcpy(nb, c->req, c->req_len + 1);
+						c->req_dyn = nb;
+						c->req_dyn_cap = need;
+						dst = nb;
+					}
+					if (have_body >= content_len) {
+						/* NUL-terminate strictly at Content-Length boundary (no pipelined bleed). */
+						dst[hdr_len + content_len] = '\0';
+						c->body_len = content_len;
+						handle_request(h, cidx);
+					}
 				}
 			} else if (c->req_len >= sizeof(c->req) - 1) {
 				set_response(c, 413, "Payload Too Large", "text/plain",

@@ -24,7 +24,8 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-meshd'
 SOURCES = ('main.c', 'crypto.c', 'proto.c', 'cluster.c',
-           'partition.c', 'trilat.c', 'federate.c', 'coord.c')
+           'partition.c', 'trilat.c', 'federate.c', 'coord.c',
+           'tdoa.c', 'geoloc.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
           '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
