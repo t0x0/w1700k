@@ -63,7 +63,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 16
+#define NUM_SERVICES 17
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -80,8 +80,9 @@ enum svc_idx {
 	SVC_WFB = 11,
 	SVC_AURACAST = 12,
 	SVC_TAP = 13,
-	SVC_SDR = 14,
-	SVC_TX = 15
+	SVC_ISM = 14,
+	SVC_SDR = 15,
+	SVC_TX = 16
 };
 
 struct service_cfg {
@@ -1771,8 +1772,8 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
-		/* Optional --with-tx, wfb, auracast, and tap services are omitted when their wrapper is absent. */
-		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST || i == SVC_TAP) &&
+		/* Optional --with-tx, wfb, auracast, tap, and ism services are omitted when their wrapper is absent. */
+		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST || i == SVC_TAP || i == SVC_ISM) &&
 		    (!sc->script || access(sc->script, X_OK) != 0))
 			continue;
 		char status_path[PATH_MAX];
@@ -2549,7 +2550,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, auracast, tap, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, auracast, tap, ism, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2574,6 +2575,12 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	}
 	if (idx == SVC_TAP && (!h->cfg.svcs[SVC_TAP].script || access(h->cfg.svcs[SVC_TAP].script, X_OK) != 0)) {
 		const char *err = "{\"ok\":false,\"error\":\"tap service is not installed (select profile netops/full or package tap)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (idx == SVC_ISM && (!h->cfg.svcs[SVC_ISM].script || access(h->cfg.svcs[SVC_ISM].script, X_OK) != 0)) {
+		const char *err = "{\"ok\":false,\"error\":\"ism service is not installed (select profile ism-esb/full or package ism)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -4115,6 +4122,7 @@ static int usage(void)
 		"       [--wfb-script PATH] [--wfb-run DIR] [--wfb-port N]\n"
 		"       [--auracast-script PATH] [--auracast-run DIR] [--auracast-port N]\n"
 		"       [--tap-script PATH] [--tap-run DIR] [--tap-port N]\n"
+		"       [--ism-script PATH] [--ism-run DIR] [--ism-port N] [--ism-pcap-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
@@ -4285,6 +4293,16 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_TAP].run_dir = v;
 		} else if (!strcmp(a, "--tap-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_TAP].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--ism-script")) {
+			c->svcs[SVC_ISM].script = v;
+		} else if (!strcmp(a, "--ism-run")) {
+			c->svcs[SVC_ISM].run_dir = v;
+		} else if (!strcmp(a, "--ism-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_ISM].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--ism-pcap-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_ISM].pcap_port))
 				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
@@ -4519,6 +4537,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-tap",
 				.spa_port = 57033,
 				.pcap_port = 0,
+			},
+			[SVC_ISM] = {
+				.id = "ism",
+				.name = "2.4 GHz Multi-Protocol ISM Sniffer",
+				.daemon = "w1700k-ismd",
+				.description = "Wideband 160 Msps 40-ch BLE 1M/2M (Adv + Data) & 16-ch IEEE 802.15.4 Zigbee/Thread/Matter sniffer with Dual-LinkType PCAPng (:57035) and passive security audit SPA (:57034)",
+				.script = "/usr/sbin/w1700k-ism",
+				.run_dir = "/run/w1700k-ism",
+				.spa_port = 57034,
+				.pcap_port = 57035,
 			},
 			[SVC_SDR] = {
 				.id = "sdr",

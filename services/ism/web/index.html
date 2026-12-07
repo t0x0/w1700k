@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W1700K — 2.4 GHz Multi-Protocol ISM Sniffer</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--ble:#388bfd;--zb:#a371f7}
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:var(--bg);color:var(--text);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--border);margin-bottom:14px}
+h1{margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
+h2{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px}
+.pill{display:inline-block;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:600;border:1px solid var(--border);background:#21262d;color:var(--text)}
+.pill.ok{color:var(--ok);border-color:#238636}
+.pill.warn{color:var(--warn);border-color:#9e6a03}
+.pill.err{color:var(--err);border-color:#da3633}
+.pill.ble{color:var(--ble);border-color:#1f6feb}
+.pill.zb{color:var(--zb);border-color:#8957e5}
+button,input,select{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font:inherit}
+button{cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.active{background:#1f6feb;border-color:#58a6ff;color:#fff}
+button.danger{border-color:#da3633;color:#ff7b72}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;margin-bottom:12px}
+.stat{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+.stat .k{font-size:11px;color:var(--muted)}
+.stat .v{font-size:18px;font-weight:700;margin-top:2px}
+.hmap{display:grid;gap:3px;margin-top:6px}
+.hmap.ble{grid-template-columns:repeat(20,1fr)}
+.hmap.zb{grid-template-columns:repeat(16,1fr)}
+.cell{padding:4px 2px;border-radius:4px;text-align:center;font-size:10px;border:1px solid #262c36;background:#10151c;color:var(--muted)}
+.cell.adv{border-color:#1f6feb}
+.cell .n{display:block;font-weight:700;color:var(--text)}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{padding:5px 6px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle}
+th{color:var(--muted);font-weight:600}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.alert-item{padding:6px 8px;border-radius:6px;margin-bottom:6px;border:1px solid #da3633;background:#291418;font-size:12px}
+.alert-item.med{border-color:#9e6a03;background:#272011}
+.muted{color:var(--muted);font-size:12px}
+.cap-list{max-height:180px;overflow:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>
+    <span>W1700K 2.4 GHz Multi-Protocol ISM Sniffer</span>
+    <span id="state-pill" class="pill">connecting</span>
+    <span id="mode-pill" class="pill">radio</span>
+  </h1>
+  <div class="row">
+    <button id="flt-all" type="button" class="active">All</button>
+    <button id="flt-ble" type="button">BLE (40 ch)</button>
+    <button id="flt-zb" type="button">802.15.4 (16 ch)</button>
+    <button id="btn-reset" type="button">Reset</button>
+  </div>
+</header>
+
+<div class="stats">
+  <div class="stat"><div class="k">BLE Packets (CRC OK)</div><div id="st-ble" class="v">0</div></div>
+  <div class="stat"><div class="k">BLE Adv / Data / 2M</div><div id="st-ble-split" class="v">0 / 0 / 0</div></div>
+  <div class="stat"><div class="k">Active BLE Conns</div><div id="st-conns" class="v">0</div></div>
+  <div class="stat"><div class="k">802.15.4 Packets</div><div id="st-zb" class="v">0</div></div>
+  <div class="stat"><div class="k">Zigbee / Thread PANs</div><div id="st-pans" class="v">0</div></div>
+  <div class="stat"><div class="k">Security Audit Alerts</div><div id="st-alerts" class="v">0</div></div>
+  <div class="stat"><div class="k">Wireshark TCP (:57035)</div><div id="st-pcap" class="v">0 clients</div></div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>40-Channel BLE Activity Heatmap (2402–2480 MHz)</h2>
+    <div id="ble-heatmap" class="hmap ble"></div>
+  </div>
+  <div class="card">
+    <h2>16-Channel IEEE 802.15.4 Activity Heatmap (ch 11–26, 2405–2480 MHz)</h2>
+    <div id="zb-heatmap" class="hmap zb"></div>
+    <p id="rf-meta" class="muted" style="margin:8px 0 0">LO: 2440 MHz · 160 Msps · Dual-RX MRC · Passive RX Only (Zero TX)</p>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:12px">
+  <h2>Passive Security Audit Alerts</h2>
+  <div id="alerts-box"><div class="muted">No security findings yet.</div></div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>Active BLE Connections (Auto CONNECT_IND + Manual AA)</h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="in-aa" class="mono" placeholder="AA (0x50655723)" size="14">
+      <input id="in-crc" class="mono" placeholder="CRCInit (0x123456)" size="14">
+      <select id="in-phy"><option value="1M">1M</option><option value="2M">2M</option></select>
+      <button id="btn-add-aa" type="button">Track AA</button>
+    </div>
+    <table>
+      <thead><tr><th>AA</th><th>CRCInit</th><th>PHY</th><th>Pkts</th><th>Ch</th><th>Audit</th></tr></thead>
+      <tbody id="ble-conns-tb"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Zigbee / Thread / 802.15.4 PANs</h2>
+    <table>
+      <thead><tr><th>PAN ID</th><th>Ch</th><th>Protocol</th><th>Pkts</th><th>RSSI</th><th>Audit</th></tr></thead>
+      <tbody id="zb-pans-tb"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>BLE Advertising Beacons &amp; Trackers</h2>
+    <table>
+      <thead><tr><th>Address</th><th>Ch</th><th>Name / Tracker</th><th>RSSI</th><th>Pkts</th></tr></thead>
+      <tbody id="ble-devs-tb"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Dual-LinkType PCAPng Capture (/work/captures/ism/ · DLT 256 + DLT 195)</h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="cap-label" placeholder="optional label" size="14">
+      <button id="btn-cap-start" type="button">Start Recording</button>
+      <button id="btn-cap-stop" type="button">Stop</button>
+      <span id="cap-status" class="pill">idle</span>
+    </div>
+    <p id="ws-hint" class="muted" style="margin:4px 0 8px">Live Wireshark stream: tcp://&lt;unit&gt;:57035 (IDB 0 = BLE DLT 256, IDB 1 = 802.15.4 DLT 195)</p>
+    <div class="cap-list">
+      <table>
+        <thead><tr><th>Capture File</th><th>Size</th><th>Actions</th></tr></thead>
+        <tbody id="cap-files-tb"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function clearNode(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function heatBg(pkts, isZb) {
+  if (!pkts) return '#10151c';
+  const lvl = Math.min(1, Math.log10(pkts + 1) / 3);
+  if (isZb) return 'rgba(163,113,247,' + (0.18 + 0.65 * lvl).toFixed(2) + ')';
+  return 'rgba(56,139,253,' + (0.18 + 0.65 * lvl).toFixed(2) + ')';
+}
+
+function renderStatus(st) {
+  const sp = document.getElementById('state-pill');
+  sp.textContent = st.state || 'idle';
+  sp.className = 'pill ' + (st.state === 'streaming' || st.state === 'demo' ? 'ok' : 'warn');
+  document.getElementById('mode-pill').textContent = (st.mode || 'radio') + (st.dual_rx ? ' · 2RX' : ' · 1RX');
+  document.getElementById('st-ble').textContent = String(st.ble_crc_ok || 0);
+  document.getElementById('st-ble-split').textContent =
+    (st.ble_adv_pkts || 0) + ' / ' + (st.ble_data_pkts || 0) + ' / ' + (st.ble_phy2m_pkts || 0);
+  document.getElementById('st-conns').textContent = String(st.ble_conns || 0);
+  document.getElementById('st-zb').textContent = String(st.zb_crc_ok || 0);
+  document.getElementById('st-pans').textContent = String(st.zb_pans || 0);
+  document.getElementById('st-alerts').textContent = String(st.audit_alerts || 0);
+  document.getElementById('st-pcap').textContent = (st.pcap_clients || 0) + ' clients (:' + (st.pcap_port || 57035) + ')';
+  document.getElementById('rf-meta').textContent =
+    'LO: ' + (st.lo_mhz || 2440) + ' MHz · ' + Math.round((st.sample_rate || 160000000) / 1e6) +
+    ' Msps · ' + (st.dual_rx ? 'Dual-RX MRC' : 'Single-RX') + ' · Passive RX Only';
+
+  ['all', 'ble', 'zigbee'].forEach(function(f) {
+    const id = f === 'zigbee' ? 'flt-zb' : ('flt-' + f);
+    const btn = document.getElementById(id);
+    if (btn) btn.className = (st.filter === f) ? 'active' : '';
+  });
+
+  const bleMap = document.getElementById('ble-heatmap');
+  clearNode(bleMap);
+  (st.ble_channels || []).forEach(function(c) {
+    const d = el('div', 'cell' + (c.adv ? ' adv' : ''));
+    d.style.background = heatBg(c.pkts, false);
+    d.title = 'BLE ch ' + c.ch + ' (' + c.freq_mhz + ' MHz): ' + c.pkts + ' pkts, ' + c.rssi + ' dBm';
+    d.appendChild(el('span', 'n', c.ch));
+    d.appendChild(el('span', '', c.pkts));
+    bleMap.appendChild(d);
+  });
+
+  const zbMap = document.getElementById('zb-heatmap');
+  clearNode(zbMap);
+  (st.zb_channels || []).forEach(function(c) {
+    const d = el('div', 'cell');
+    d.style.background = heatBg(c.pkts, true);
+    d.title = '802.15.4 ch ' + c.ch + ' (' + c.freq_mhz + ' MHz): ' + c.pkts + ' pkts, ' + c.rssi + ' dBm';
+    d.appendChild(el('span', 'n', c.ch));
+    d.appendChild(el('span', '', c.pkts));
+    zbMap.appendChild(d);
+  });
+}
+
+function renderBle(data) {
+  const ctb = document.getElementById('ble-conns-tb');
+  clearNode(ctb);
+  const conns = data.connections || [];
+  if (!conns.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No tracked BLE connections yet.');
+    td.colSpan = 6;
+    tr.appendChild(td);
+    ctb.appendChild(tr);
+  } else {
+    conns.forEach(function(c) {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'mono', c.aa));
+      tr.appendChild(el('td', 'mono', c.crc_init));
+      tr.appendChild(el('td', '', c.phy));
+      tr.appendChild(el('td', '', c.pkts));
+      tr.appendChild(el('td', '', c.last_ch));
+      const tdA = el('td');
+      if (c.cleartext_gatt) tdA.appendChild(el('span', 'pill warn', 'CLEARTEXT GATT (' + c.cleartext_gatt_pkts + ')'));
+      else if (c.encrypted) tdA.appendChild(el('span', 'pill ok', 'ENCRYPTED'));
+      else tdA.appendChild(el('span', 'pill', 'UNENCRYPTED'));
+      tr.appendChild(tdA);
+      ctb.appendChild(tr);
+    });
+  }
+
+  const dtb = document.getElementById('ble-devs-tb');
+  clearNode(dtb);
+  const devs = data.devices || [];
+  if (!devs.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No BLE advertisements decoded yet.');
+    td.colSpan = 5;
+    tr.appendChild(td);
+    dtb.appendChild(tr);
+  } else {
+    devs.slice(0, 32).forEach(function(d) {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'mono', d.addr));
+      tr.appendChild(el('td', '', d.ch));
+      const tdN = el('td');
+      if (d.name) tdN.appendChild(el('span', '', d.name + ' '));
+      if (d.tracker) tdN.appendChild(el('span', 'pill warn', d.tracker));
+      if (!d.name && !d.tracker) tdN.appendChild(el('span', 'muted', 'adv'));
+      tr.appendChild(tdN);
+      tr.appendChild(el('td', '', d.rssi + ' dBm'));
+      tr.appendChild(el('td', '', d.pkts));
+      dtb.appendChild(tr);
+    });
+  }
+}
+
+function renderZigbee(data) {
+  const ptb = document.getElementById('zb-pans-tb');
+  clearNode(ptb);
+  const pans = data.pans || [];
+  if (!pans.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No IEEE 802.15.4 PANs detected yet.');
+    td.colSpan = 6;
+    tr.appendChild(td);
+    ptb.appendChild(tr);
+  } else {
+    pans.forEach(function(p) {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'mono', p.pan_id));
+      tr.appendChild(el('td', '', p.channel));
+      tr.appendChild(el('td', '', p.protocol));
+      tr.appendChild(el('td', '', p.pkts));
+      tr.appendChild(el('td', '', p.rssi + ' dBm'));
+      const tdA = el('td');
+      if (p.key_in_clear) tdA.appendChild(el('span', 'pill err', 'KEY IN CLEAR '));
+      if (p.rogue_pan) tdA.appendChild(el('span', 'pill err', 'ROGUE PAN '));
+      if (p.unencrypted_nwk && !p.key_in_clear) tdA.appendChild(el('span', 'pill warn', 'UNENC NWK'));
+      if (!p.key_in_clear && !p.rogue_pan && !p.unencrypted_nwk) tdA.appendChild(el('span', 'pill ok', 'OK'));
+      tr.appendChild(tdA);
+      ptb.appendChild(tr);
+    });
+  }
+
+  const abox = document.getElementById('alerts-box');
+  clearNode(abox);
+  const alerts = data.alerts || [];
+  if (!alerts.length) {
+    abox.appendChild(el('div', 'muted', 'No security findings yet.'));
+  } else {
+    alerts.slice(0, 12).forEach(function(a) {
+      const div = el('div', 'alert-item' + (a.severity === 'medium' ? ' med' : ''));
+      div.appendChild(el('span', 'pill ' + (a.severity === 'high' ? 'err' : 'warn'), a.code));
+      div.appendChild(document.createTextNode(' ' + a.summary));
+      abox.appendChild(div);
+    });
+  }
+}
+
+function renderCapture(data) {
+  const cs = document.getElementById('cap-status');
+  cs.textContent = data.active ? ('REC: ' + data.file + ' (' + data.bytes + ' B)') : 'idle';
+  cs.className = 'pill ' + (data.active ? 'err' : '');
+  const tb = document.getElementById('cap-files-tb');
+  clearNode(tb);
+  const files = data.files || [];
+  if (!files.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No PCAPng files recorded.');
+    td.colSpan = 3;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  files.forEach(function(f) {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'mono', f.name));
+    tr.appendChild(el('td', '', f.bytes + ' B'));
+    const tdAct = el('td');
+    const dl = el('a', '', 'Download');
+    dl.href = './api/capture/download?file=' + encodeURIComponent(f.name);
+    dl.style.color = '#58a6ff';
+    dl.style.marginRight = '8px';
+    tdAct.appendChild(dl);
+    const delBtn = el('button', 'danger', 'Delete');
+    delBtn.type = 'button';
+    delBtn.addEventListener('click', function() {
+      fetch('./api/capture/' + encodeURIComponent(f.name), { method: 'DELETE' }).then(pollAll);
+    });
+    tdAct.appendChild(delBtn);
+    tr.appendChild(tdAct);
+    tb.appendChild(tr);
+  });
+}
+
+function postControl(payload) {
+  return fetch('./api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }).then(pollAll);
+}
+
+function pollAll() {
+  Promise.all([
+    fetch('./api/status').then(function(r) { return r.json(); }),
+    fetch('./api/ble').then(function(r) { return r.json(); }),
+    fetch('./api/zigbee').then(function(r) { return r.json(); }),
+    fetch('./api/capture').then(function(r) { return r.json(); })
+  ]).then(function(res) {
+    renderStatus(res[0]);
+    renderBle(res[1]);
+    renderZigbee(res[2]);
+    renderCapture(res[3]);
+  }).catch(function() {
+    const sp = document.getElementById('state-pill');
+    sp.textContent = 'offline';
+    sp.className = 'pill err';
+  });
+}
+
+document.getElementById('flt-all').addEventListener('click', function() { postControl({ filter: 'all' }); });
+document.getElementById('flt-ble').addEventListener('click', function() { postControl({ filter: 'ble' }); });
+document.getElementById('flt-zb').addEventListener('click', function() { postControl({ filter: 'zigbee' }); });
+document.getElementById('btn-reset').addEventListener('click', function() { postControl({ reset: true }); });
+document.getElementById('btn-add-aa').addEventListener('click', function() {
+  const aa = document.getElementById('in-aa').value.trim();
+  const crc = document.getElementById('in-crc').value.trim() || '0x555555';
+  const phy = document.getElementById('in-phy').value;
+  if (aa) postControl({ add_aa: aa, crc_init: crc, phy: phy });
+});
+document.getElementById('btn-cap-start').addEventListener('click', function() {
+  const label = document.getElementById('cap-label').value.trim();
+  fetch('./api/capture/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: label })
+  }).then(pollAll);
+});
+document.getElementById('btn-cap-stop').addEventListener('click', function() {
+  fetch('./api/capture/stop', { method: 'POST', body: '{}' }).then(pollAll);
+});
+
+pollAll();
+setInterval(pollAll, 1000);
+</script>
+</body>
+</html>

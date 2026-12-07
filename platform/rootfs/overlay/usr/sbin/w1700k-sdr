@@ -24,6 +24,7 @@ TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
 FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
+ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
 STREAM_BIN=${W1700K_STREAM_BIN:-/usr/sbin/mt7996-stream}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
@@ -116,7 +117,7 @@ arguments() {
 running() { pidof "$DAEMON" > /dev/null 2>&1 || pidof mt7996-stream > /dev/null 2>&1; }
 
 radio_busy_other() {
-	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-txd w1700k-ddcd w1700k-fpvd w1700k-auracastd mt7996-download mt7996-stream > /dev/null 2>&1 && return 0
+	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-txd w1700k-ddcd w1700k-fpvd w1700k-auracastd w1700k-ismd mt7996-download mt7996-stream > /dev/null 2>&1 && return 0
 	if [ -r "$STATE" ]; then
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
@@ -128,6 +129,7 @@ radio_busy_other() {
 		grep -q '"session"[[:space:]]*:[[:space:]]*"ddc"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"fpv"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"auracast"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"ism"' "$STATE" 2>/dev/null && return 0
 	fi
 	return 1
 }
@@ -216,6 +218,9 @@ start() {
 	fi
 	if [ -x "$AURACAST" ]; then
 		"$AURACAST" stop || die "could not stop $AURACAST"
+	fi
+	if [ -x "$ISM" ]; then
+		"$ISM" stop || die "could not stop $ISM"
 	fi
 	# Stop any previous SDR stream before starting with (possibly updated) settings.
 	if running; then

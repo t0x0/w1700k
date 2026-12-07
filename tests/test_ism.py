@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""End-to-end verification for w1700k-ismd (T3-05: 40-ch BLE + 16-ch IEEE 802.15.4 ISM Sniffer)."""
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+ISM_DIR = ROOT / 'services/ism'
+ISM_BIN = ISM_DIR / 'build/host/w1700k-ismd'
+ISM_SPA = ISM_DIR / 'web/index.html'
+ISM_SCRIPT = ROOT / 'platform/rootfs/overlay/usr/sbin/w1700k-ism'
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+
+
+def _http_json(port: int, path: str, method: str = 'GET', body=None):
+    data = None
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', errors='replace')
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw
+
+
+def _parse_pcapng_blocks(data: bytes):
+    blocks = []
+    pos = 0
+    while pos + 12 <= len(data):
+        btype, blen = struct.unpack_from('<II', data, pos)
+        if blen < 12 or (blen & 3) != 0 or pos + blen > len(data):
+            break
+        trail = struct.unpack_from('<I', data, pos + blen - 4)[0]
+        if trail != blen:
+            break
+        blocks.append((btype, data[pos:pos + blen]))
+        pos += blen
+    return blocks
+
+
+class IsmCheckCTest(unittest.TestCase):
+    def test_c_harness_asan_ubsan(self):
+        out = ROOT / 'tests/build/ism_check'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            'gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+            '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+            f'-I{ISM_DIR / "src"}', f'-I{ROOT / "include"}', f'-I{ROOT / "include/uapi"}',
+            f'-I{ROOT / "firmware"}', f'-I{ROOT / "services/common/src"}',
+            str(ROOT / 'tests/ism_check.c'),
+            str(ISM_DIR / 'src/ism_ble.c'),
+            str(ISM_DIR / 'src/ism_zigbee.c'),
+            str(ISM_DIR / 'src/ism_ddc.c'),
+            str(ISM_DIR / 'src/ism_detect.c'),
+            str(ISM_DIR / 'src/ism_pcapng.c'),
+            '-lm', '-lpthread', '-o', str(out),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f'compile failed:\n{r.stderr}')
+        run = subprocess.run([str(out)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, f'ism_check failed:\n{run.stdout}\n{run.stderr}')
+        self.assertIn('ALL ISM_CHECK TESTS PASSED!', run.stdout)
+
+
+class IsmHygieneTest(unittest.TestCase):
+    def test_spa_security_and_js_syntax(self):
+        html = ISM_SPA.read_text(encoding='utf-8')
+        # Zero unsafe DOM sinks, zero external CDNs
+        self.assertNotIn('innerHTML', html)
+        self.assertNotIn('outerHTML', html)
+        self.assertNotIn('document.write', html)
+        self.assertNotRegex(html, r'https?://')
+        # Check JS syntax with node --check
+        m = re.search(r'<script>(.*?)</script>', html, re.S)
+        self.assertIsNotNone(m)
+        with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as f:
+            f.write(m.group(1))
+            js_path = f.name
+        try:
+            r = subprocess.run(['node', '--check', js_path], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f'node --check failed:\n{r.stderr}')
+        finally:
+            os.unlink(js_path)
+
+    def test_wrapper_shell_syntax(self):
+        r = subprocess.run(['sh', '-n', str(ISM_SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Zero boot-time /durable access
+        self.assertNotIn('/durable', ISM_SCRIPT.read_text(encoding='utf-8'))
+
+
+class IsmDaemonDemoE2ETest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        r = subprocess.run([sys.executable, str(ISM_DIR / 'build.py'), 'host'],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f'host build failed: {r.stderr}')
+        cls.td = tempfile.TemporaryDirectory()
+        cls.cap_dir = Path(cls.td.name) / 'captures'
+        cls.status_file = Path(cls.td.name) / 'status.json'
+        cls.events_sock = Path(cls.td.name) / 'events.sock'
+        cls.http_port = _free_port()
+        cls.pcap_port = _free_port()
+
+        # Optional Unix DGRAM listener to verify SigWatch event bus emission
+        cls.ev_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        cls.ev_sock.bind(str(cls.events_sock))
+        cls.ev_sock.setblocking(False)
+
+        cls.proc = subprocess.Popen(
+            [
+                str(ISM_BIN), '--demo',
+                '--bind', '127.0.0.1',
+                '--port', str(cls.http_port),
+                '--pcap-port', str(cls.pcap_port),
+                '--captures-dir', str(cls.cap_dir),
+                '--status', str(cls.status_file),
+                '--events-sock', str(cls.events_sock),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # Wait until both BLE and Zigbee demo packets have decoded
+        deadline = time.time() + 10.0
+        ready = False
+        while time.time() < deadline:
+            try:
+                code, st = _http_json(cls.http_port, '/api/status')
+                if code == 200 and st.get('ble_crc_ok', 0) >= 3 and st.get('zb_crc_ok', 0) >= 2:
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        if not ready:
+            cls.tearDownClass()
+            raise RuntimeError('w1700k-ismd --demo did not become ready with BLE + Zigbee packets')
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, 'proc', None):
+            cls.proc.terminate()
+            try:
+                cls.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cls.proc.kill()
+        if getattr(cls, 'ev_sock', None):
+            cls.ev_sock.close()
+        if getattr(cls, 'td', None):
+            cls.td.cleanup()
+
+    def test_spa_and_api_endpoints(self):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.http_port}/', timeout=5) as r:
+            self.assertEqual(r.status, 200)
+            body = r.read().decode('utf-8')
+            self.assertIn('W1700K 2.4 GHz Multi-Protocol ISM Sniffer', body)
+
+        code, st = _http_json(self.http_port, '/api/status')
+        self.assertEqual(code, 200)
+        self.assertEqual(st['mode'], 'demo')
+        self.assertEqual(len(st['ble_channels']), 40)
+        self.assertEqual(len(st['zb_channels']), 16)
+        self.assertGreaterEqual(st['ble_crc_ok'], 3)
+        self.assertGreaterEqual(st['zb_crc_ok'], 2)
+
+        code, ble = _http_json(self.http_port, '/api/ble')
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(ble['connections']), 1)
+        self.assertTrue(any(c['cleartext_gatt'] for c in ble['connections']))
+        self.assertTrue(any(d['tracker'] == 'AirTag/FindMy' for d in ble['devices']))
+
+        code, zb = _http_json(self.http_port, '/api/zigbee')
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(zb['pans']), 1)
+        self.assertTrue(any(p['key_in_clear'] for p in zb['pans']))
+        self.assertGreaterEqual(len(zb['alerts']), 1)
+
+        # Verify SigWatch Unix datagram events were emitted
+        events = []
+        while True:
+            try:
+                pkt = self.ev_sock.recv(4096)
+                events.append(json.loads(pkt.decode('utf-8')))
+            except BlockingIOError:
+                break
+        self.assertGreaterEqual(len(events), 1)
+        self.assertTrue(all(e.get('source') == 'ism' for e in events))
+
+    def test_control_filter_and_custom_aa(self):
+        code, res = _http_json(self.http_port, '/api/control', 'POST', {
+            'filter': 'ble',
+            'add_aa': '0x11223344',
+            'crc_init': '0xabcdef',
+            'phy': '2M',
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(res['filter'], 'ble')
+        _, ble = _http_json(self.http_port, '/api/ble')
+        self.assertTrue(any(c['aa'] == '0x11223344' and c['phy'] == '2M' for c in ble['connections']))
+
+        # Restore filter to all
+        code, res = _http_json(self.http_port, '/api/control', 'POST', {'filter': 'all'})
+        self.assertEqual(code, 200)
+        self.assertEqual(res['filter'], 'all')
+
+    def test_capture_lifecycle_and_traversal_rejected(self):
+        # Start recording
+        code, st = _http_json(self.http_port, '/api/capture/start', 'POST', {'label': 'unit_test'})
+        self.assertEqual(code, 200)
+        self.assertTrue(st['active'])
+        fname = st['file']
+        self.assertTrue(fname.endswith('.pcapng'))
+
+        time.sleep(1.2)
+        code, st = _http_json(self.http_port, '/api/capture/stop', 'POST', {})
+        self.assertEqual(code, 200)
+        self.assertFalse(st['active'])
+        self.assertTrue(any(f['name'] == fname for f in st['files']))
+
+        # Download and validate Dual-IDB PCAPng blocks
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.http_port}/api/capture/download?file={fname}', timeout=5) as r:
+            self.assertEqual(r.status, 200)
+            pcap_bytes = r.read()
+        blocks = _parse_pcapng_blocks(pcap_bytes)
+        self.assertGreaterEqual(len(blocks), 4)  # SHB + IDB0 + IDB1 + >=1 EPB
+        self.assertEqual(blocks[0][0], 0x0A0D0D0A)
+        self.assertEqual(blocks[1][0], 0x00000001)
+        self.assertEqual(struct.unpack_from('<H', blocks[1][1], 8)[0], 256)
+        self.assertEqual(blocks[2][0], 0x00000001)
+        self.assertEqual(struct.unpack_from('<H', blocks[2][1], 8)[0], 195)
+        self.assertTrue(any(b[0] == 0x00000006 for b in blocks[3:]))
+
+        # Path traversal MUST return 400 (raw http.client so URL isn't normalized client-side)
+        for bad in ('/api/capture/download?file=../etc/passwd',
+                    '/api/capture/download?file=%2e%2e%2fetc%2fpasswd',
+                    '/api/capture/..%2fsecret.pcapng'):
+            conn = http.client.HTTPConnection('127.0.0.1', self.http_port, timeout=5)
+            conn.request('GET', bad)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 400, f'{bad} returned {resp.status}, expected 400')
+
+        # Delete capture file
+        code, st = _http_json(self.http_port, f'/api/capture/{fname}', 'DELETE')
+        self.assertEqual(code, 200)
+        self.assertFalse(any(f['name'] == fname for f in st['files']))
+
+    def test_live_pcapng_tcp_stream(self):
+        buf = bytearray()
+        with socket.create_connection(('127.0.0.1', self.pcap_port), timeout=5) as s:
+            s.settimeout(2.5)
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                try:
+                    chunk = s.recv(8192)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    blocks = _parse_pcapng_blocks(bytes(buf))
+                    epb_ifaces = {
+                        struct.unpack_from('<I', b[1], 8)[0]
+                        for b in blocks if b[0] == 0x00000006
+                    }
+                    if 0 in epb_ifaces and 1 in epb_ifaces:
+                        break
+                except socket.timeout:
+                    break
+        blocks = _parse_pcapng_blocks(bytes(buf))
+        self.assertGreaterEqual(len(blocks), 5)
+        self.assertEqual(blocks[0][0], 0x0A0D0D0A)  # SHB
+        self.assertEqual(struct.unpack_from('<H', blocks[1][1], 8)[0], 256)  # IDB 0 = BLE
+        self.assertEqual(struct.unpack_from('<H', blocks[2][1], 8)[0], 195)  # IDB 1 = 802.15.4
+        epb_ifaces = {struct.unpack_from('<I', b[1], 8)[0] for b in blocks if b[0] == 0x00000006}
+        self.assertIn(0, epb_ifaces, 'missing BLE EPB on live TCP :57035')
+        self.assertIn(1, epb_ifaces, 'missing IEEE 802.15.4 EPB on live TCP :57035')
+
+
+if __name__ == '__main__':
+    unittest.main()

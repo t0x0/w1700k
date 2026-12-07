@@ -39,7 +39,7 @@ class ManifestValidationTest(unittest.TestCase):
 
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
-            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'auracast', 'tap', 'tx',
+            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'auracast', 'tap', 'ism', 'tx',
         }
         expected_planned = set()
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
@@ -136,6 +136,7 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertNotIn('tx', res.resolved)
         self.assertNotIn('auracast', res.resolved)
         self.assertNotIn('tap', res.resolved)
+        self.assertNotIn('ism', res.resolved)
         self.assertIn('fpvd', res.resolved)
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
@@ -173,6 +174,10 @@ class SelectionResolutionTest(unittest.TestCase):
         res_tap = pm.resolve_selection(['tap'])
         self.assertEqual(res_tap.resolved, ('base', 'hub', 'netd', 'tap'))
         self.assertFalse(any('planned' in w for w in res_tap.warnings))
+
+        res_ism = pm.resolve_selection(['ism'])
+        self.assertEqual(res_ism.resolved, ('base', 'hub', 'netd', 'ism'))
+        self.assertFalse(any('planned' in w for w in res_ism.warnings))
 
         with tempfile.TemporaryDirectory() as td:
             syn_path = Path(td) / 'planned.json'

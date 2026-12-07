@@ -214,6 +214,14 @@ def tap():
     return ROOT / 'services/tap/build/unit/w1700k-tapd'
 
 
+def ism():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/ism/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the 2.4 GHz ISM sniffer daemon did not build')
+    return ROOT / 'services/ism/build/unit/w1700k-ismd'
+
+
 def tx():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -222,7 +230,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'fpv': fpv, 'wfb': wfb, 'auracast': auracast, 'tap': tap, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'fpv': fpv, 'wfb': wfb, 'auracast': auracast, 'tap': tap, 'ism': ism, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 TARGET_TO_STEP = {'esb-video': 'esb_video', 'ddcd': 'ddc', 'fpvd': 'fpv'}

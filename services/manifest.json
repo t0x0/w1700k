@@ -661,6 +661,38 @@
       "recommends": [],
       "conflicts_with": [],
       "est_squashfs_bytes": 75000
+    },
+    {
+      "id": "ism",
+      "name": "2.4 GHz Multi-Protocol ISM Sniffer (BLE + 802.15.4)",
+      "description": "Wideband 160 Msps 2.4 GHz sniffer decoding all 40 BLE 1M/2M channels (Adv 37-39 + Data 0-36) and all 16 IEEE 802.15.4 Zigbee/Thread/Matter channels simultaneously with Dual-LinkType PCAPng (:57035) and SPA (:57034) (T3-05).",
+      "category": "ism",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": "T3-05",
+      "ports": [57034, 57035],
+      "binaries": [
+        "usr/sbin/w1700k-ismd"
+      ],
+      "built_artifacts": [
+        "services/ism/build/unit/w1700k-ismd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-ism",
+        "etc/w1700k/ism.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-ism run"
+      ],
+      "build_target": "ism",
+      "build_script": "services/ism/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 95000
     }
   ],
   "profiles": [
@@ -713,12 +745,13 @@
     {
       "id": "ism-esb",
       "name": "2.4 GHz ISM & ESB Video",
-      "description": "nRF24/ESB/XN297 sniffer, ESB Video monitor, Spectrum Analyzer, and GNSS viewer.",
+      "description": "Wideband 2.4 GHz BLE + IEEE 802.15.4 ISM sniffer, nRF24/ESB/XN297 sniffer, ESB Video monitor, Spectrum Analyzer, and GNSS viewer.",
       "packages": [
         "base",
         "hub",
         "netd",
         "sdr",
+        "ism",
         "esb",
         "esb-video",
         "spectrum",
@@ -815,6 +848,7 @@
         "wfb",
         "auracast",
         "tap",
+        "ism",
         "tx"
       ]
     }

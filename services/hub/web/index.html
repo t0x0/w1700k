@@ -522,6 +522,14 @@ function serviceMetrics(s, radio) {
         ['SPA / Ring', ':' + (s.spa_port || 57033)],
       ];
     }
+    if (s.id === 'ism') {
+      return [
+        ['State', s.state],
+        ['Band', '2.4 GHz 40-ch BLE + 16-ch 802.15.4'],
+        ['Protocols', 'BLE 1M/2M · Zigbee · Thread'],
+        ['SPA / PCAPng', ':' + (s.spa_port || 57034) + ' · :' + (s.pcap_port || 57035)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -679,6 +687,14 @@ function serviceMetrics(s, radio) {
       ['Mode', st.mode || 'passive'],
       ['Frames', String(st.frames ?? 0)],
       ['Spoof / Ring', (st.arp_spoof_anomalies ?? 0) + ' · ' + (st.capture_active ? 'REC' : 'idle')],
+    ];
+  }
+  if (s.id === 'ism') {
+    return [
+      ['Mode / Filter', (st.mode || 'radio') + ' · ' + (st.filter || 'all')],
+      ['BLE / 802.15.4', (st.ble_crc_ok ?? 0) + ' BLE · ' + (st.zb_crc_ok ?? 0) + ' 802.15.4'],
+      ['Conns / PANs', (st.ble_conns ?? 0) + ' BLE conns · ' + (st.zb_pans ?? 0) + ' PANs'],
+      ['Alerts / PCAPng', (st.audit_alerts ?? 0) + ' alerts · ' + (st.pcap_clients ?? 0) + ' TCP (:' + (st.pcap_port || s.pcap_port || 57035) + ')'],
     ];
   }
   if (s.id === 'tx') {
