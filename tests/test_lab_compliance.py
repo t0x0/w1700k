@@ -16,6 +16,7 @@ Verifies:
      tmpfs isolation, 0 B default SDR rootfs impact (pkg_manager.py validate),
      and zero-private-data hygiene.
 """
+import hashlib
 import importlib.util
 import json
 import math
@@ -92,7 +93,18 @@ class DfsComplianceWaveformTest(unittest.TestCase):
                     sigmf = json.loads(meta_path.read_text(encoding='utf-8'))
                     self.assertEqual(sigmf['global']['core:version'], '1.2.0')
                     self.assertEqual(sigmf['global']['core:sample_rate'], fs_hz)
+                    self.assertEqual(
+                        sigmf['global']['core:datatype'],
+                        'ci16_le' if fmt == 'cs16' else 'ru32_le',
+                    )
+                    sha512 = sigmf['global']['core:sha512']
+                    self.assertIsInstance(sha512, str)
+                    self.assertRegex(sha512, r'^[0-9a-f]{128}$')
+                    self.assertEqual(sha512, hashlib.sha512(iq_path.read_bytes()).hexdigest())
                     self.assertEqual(len(sigmf['annotations']), pulses)
+                    total_samples = iq_path.stat().st_size // 4
+                    for ann in sigmf['annotations']:
+                        self.assertLessEqual(ann['core:sample_start'] + ann['core:sample_count'], total_samples)
 
     def test_fcc_type5_lfm_chirp_frequency_sweep(self):
         # Verify instantaneous frequency sweeps linearly from -B/2 to +B/2 across the 70 us pulse.
@@ -122,14 +134,15 @@ class DfsComplianceWaveformTest(unittest.TestCase):
 class BlockerComplianceWaveformTest(unittest.TestCase):
     def test_cw_ofdm_awgn_blockers_offset_and_victim_isolation(self):
         cases = [
-            ('cw', +20.0, 0.0, 80_000_000.0, 'cs16'),
-            ('ofdm', -20.0, 14.0, 80_000_000.0, 'cs16'),
-            ('awgn', +20.0, 12.0, 80_000_000.0, 'raw14'),
+            ('cw', +20.0, 0.0, 80_000_000.0, 'cs16', 0.70),
+            ('ofdm', -20.0, 14.0, 80_000_000.0, 'cs16', 0.70),
+            ('ofdm', +20.0, 20.0, 80_000_000.0, 'raw14', 0.10),
+            ('awgn', +20.0, 12.0, 80_000_000.0, 'raw14', 0.70),
         ]
         with tempfile.TemporaryDirectory(prefix='w1700k-t310-blk-') as tmp:
-            for wf, off_mhz, bw_mhz, fs_hz, fmt in cases:
-                with self.subTest(waveform=wf, offset=off_mhz, fmt=fmt):
-                    out_dir = Path(tmp) / f'{wf}_{fmt}'
+            for idx, (wf, off_mhz, bw_mhz, fs_hz, fmt, amp) in enumerate(cases):
+                with self.subTest(waveform=wf, offset=off_mhz, bw=bw_mhz, fmt=fmt, amp=amp):
+                    out_dir = Path(tmp) / f'{idx}_{wf}_{fmt}'
                     r = subprocess.run(
                         [
                             sys.executable, str(COMPLIANCE_SCRIPT), 'blocker',
@@ -138,6 +151,7 @@ class BlockerComplianceWaveformTest(unittest.TestCase):
                             '--bw-mhz', str(bw_mhz),
                             '--sample-rate-hz', str(fs_hz),
                             '--samples', '4096',
+                            '--amplitude', str(amp),
                             '--format', fmt,
                             '--out-dir', str(out_dir),
                             '--json',
@@ -151,9 +165,26 @@ class BlockerComplianceWaveformTest(unittest.TestCase):
                     self.assertGreaterEqual(ver['victim_isolation_db'], 25.0)
                     self.assertEqual(audit['safety']['mode'], 'dry-run')
 
-    def test_blocker_rejects_nyquist_overflow(self):
+    def test_blocker_rejects_nyquist_overflow_and_zero_bw(self):
         with self.assertRaises(ValueError):
             lc.generate_blocker_waveform('cw', offset_mhz=45.0, sample_rate_hz=80_000_000.0)
+        with tempfile.TemporaryDirectory(prefix='w1700k-t310-bw0-') as tmp:
+            for wf in ('ofdm', 'awgn'):
+                with self.subTest(waveform=wf):
+                    out_dir = Path(tmp) / wf
+                    r = subprocess.run(
+                        [
+                            sys.executable, str(COMPLIANCE_SCRIPT), 'blocker',
+                            '--waveform', wf,
+                            '--offset-mhz', '20',
+                            '--bw-mhz', '0',
+                            '--samples', '512',
+                            '--out-dir', str(out_dir),
+                        ],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertFalse(out_dir.exists())
 
 
 class ShieldedChamberInterlockTest(unittest.TestCase):
@@ -197,6 +228,8 @@ class ShieldedChamberInterlockTest(unittest.TestCase):
             bad_invocations = [
                 ['dfs', '--profile', 'fcc-type0', '--pulses', '2', '--pri-us', '200', '--name', '../escape'],
                 ['dfs', '--profile', 'fcc-type0', '--pulses', '2', '--pri-us', '200', '--center-freq-mhz', 'nan'],
+                ['dfs', '--profile', 'fcc-type0', '--pulses', '2', '--pri-us', '200', '--mode', 'dry-run', '--attenuation-db', 'nan'],
+                ['dfs', '--profile', 'fcc-type0', '--pulses', '2', '--pri-us', '200', '--mode', 'loopback', '--attenuation-db', 'inf'],
                 ['blocker', '--waveform', 'cw', '--offset-mhz', 'inf', '--samples', '512'],
             ]
             for argv in bad_invocations:
@@ -269,6 +302,16 @@ class SeparateLabApRecipeTest(unittest.TestCase):
                 r_start = subprocess.run([sh_bin, str(ctl), 'start'], capture_output=True, text=True, env=env)
                 self.assertNotEqual(r_start.returncode, 0)
                 self.assertIn('REFUSED', r_start.stderr)
+
+            # build_lab_ap.py must refuse writing into default SDR platform/rootfs or platform/linux.
+            for forbidden in (ROOT / 'platform/rootfs/lab-ap-forbidden', ROOT / 'platform/linux/lab-ap-forbidden'):
+                r_forbid = subprocess.run(
+                    [sys.executable, str(LAB_AP_SCRIPT), '--output', str(forbidden)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(r_forbid.returncode, 2, r_forbid.stderr)
+                self.assertIn('REFUSED', r_forbid.stderr)
+                self.assertFalse(forbidden.exists())
 
     def test_zero_impact_on_default_sdr_rootfs_and_zero_private_data(self):
         # 1. Default Linux SDR kernel config remains WLAN-free & bridge-free.

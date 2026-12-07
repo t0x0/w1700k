@@ -6,9 +6,10 @@
 # ///
 """Authorized Shielded-Lab RF Compliance Waveform Generator & Bench Suite (T3-10).
 
-Generates mathematically exact baseband IQ waveforms (.iq + SigMF v1.2 .sigmf-meta
-+ .audit.json) for opt-in `--with-tx` (`w1700k-txd` / `PLAY_RING`) laboratory
-testing inside an authorized 50-ohm cabled testbench or shielded RF chamber:
+Generates mathematically exact baseband IQ waveforms (.sigmf-data + SigMF v1.2
+.sigmf-meta + .audit.json) for opt-in `--with-tx` (`w1700k-txd` / `PLAY_RING`)
+laboratory testing inside an authorized 50-ohm cabled testbench or shielded RF
+chamber:
 
   1. FCC Part 15.407 (Types 0-5) & ETSI EN 301 893 (Types 1-6) DFS radar pulse
      waveforms (exact PRI, pulse width, burst count, and LFM chirp for FCC Type 5
@@ -34,10 +35,10 @@ import math
 from pathlib import Path
 import random
 import re
-import struct
 import sys
 
 SAFE_STEM_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$')
+MAX_DFS_PULSES = 10_000
 
 # Default MT7996 MRV5 DSP TX direct-IQ DAC rate (160 MHz / 9 ~= 17.777778 Msps).
 DEFAULT_DSP_TX_RATE_HZ = 17_777_778.0
@@ -187,7 +188,9 @@ def check_safety_interlock(
     if mode not in ('dry-run', 'loopback', 'cabled'):
         raise SafetyInterlockError(f'unsupported mode {mode!r}; expected dry-run, loopback, or cabled')
     if not math.isfinite(tx_power_dbm):
-        raise SafetyInterlockError('tx_power_dbm must be finite')
+        raise SafetyInterlockError('REFUSED: tx_power_dbm must be finite')
+    if attenuation_db is not None and not math.isfinite(attenuation_db):
+        raise SafetyInterlockError('REFUSED: attenuation_db must be finite when provided')
 
     if mode in ('dry-run', 'loopback'):
         return {
@@ -195,7 +198,7 @@ def check_safety_interlock(
             'external_rf_enabled': False,
             'epa_off': True,
             'shielded_chamber_confirmed': bool(confirm_shielded),
-            'attenuation_db': attenuation_db,
+            'attenuation_db': round(attenuation_db, 2) if attenuation_db is not None else None,
             'tx_power_dbm': None if mode == 'dry-run' else -99.0,
             'delivered_power_dbm': None,
         }
@@ -318,6 +321,8 @@ def generate_dfs_waveform(
         raise ValueError('amplitude must be finite and in (0, 1]')
     if not (math.isfinite(freq_offset_mhz) and math.isfinite(lead_us) and math.isfinite(tail_us)):
         raise ValueError('freq_offset_mhz, lead_us, and tail_us must be finite')
+    if not (math.isfinite(noise_floor) and noise_floor >= 0.0):
+        raise ValueError('noise_floor must be finite and >= 0')
     if lead_us < 0.0 or tail_us < 0.0:
         raise ValueError('lead_us and tail_us must be >= 0')
 
@@ -329,8 +334,8 @@ def generate_dfs_waveform(
 
     if not (math.isfinite(eff_pw_us) and math.isfinite(eff_chirp_mhz) and all(math.isfinite(p) for p in eff_pri_seq)):
         raise ValueError('DFS timing and chirp parameters must be finite')
-    if eff_pw_us <= 0.0 or eff_pulses < 1 or any(p <= eff_pw_us for p in eff_pri_seq):
-        raise ValueError('invalid DFS timing: require pulses >= 1 and every PRI > PW > 0')
+    if eff_pw_us <= 0.0 or eff_pulses < 1 or eff_pulses > MAX_DFS_PULSES or any(p <= eff_pw_us for p in eff_pri_seq):
+        raise ValueError(f'invalid DFS timing: require 1 <= pulses <= {MAX_DFS_PULSES} and every PRI > PW > 0')
     max_edge_hz = abs(freq_offset_mhz) * 1e6 + 0.5 * abs(eff_chirp_mhz) * 1e6
     if max_edge_hz >= 0.49 * sample_rate_hz:
         raise ValueError(
@@ -532,8 +537,8 @@ def generate_blocker_waveform(
         raise ValueError('amplitude must be in (0, 1]')
 
     eff_bw_mhz = 0.0 if waveform == 'cw' else float(bw_mhz)
-    if eff_bw_mhz < 0.0:
-        raise ValueError('bw_mhz must be >= 0')
+    if waveform != 'cw' and eff_bw_mhz <= 0.0:
+        raise ValueError(f'{waveform} blocker requires bw_mhz > 0')
     edge_hz = abs(offset_mhz) * 1e6 + 0.5 * eff_bw_mhz * 1e6
     if edge_hz >= 0.48 * sample_rate_hz:
         raise ValueError(
@@ -577,9 +582,9 @@ def generate_blocker_waveform(
             si[k] = xi * c - xq * s
             sq[k] = xi * s + xq * c
     else:
-        # 52-subcarrier QPSK OFDM-like multitone blocker spanning eff_bw_mhz around offset_mhz.
-        n_sub = 52
-        sub_spacing_hz = (eff_bw_mhz * 1e6) / n_sub
+        # 52-subcarrier QPSK OFDM-like multitone blocker using IEEE 802.11 64-pt spacing
+        # (subcarriers -26..-1, +1..+26 span +-0.40625*bw_mhz, preserving real channel guard bands).
+        sub_spacing_hz = (eff_bw_mhz * 1e6) / 64.0
         # Precompute subcarrier frequencies & deterministic QPSK phases.
         subs = []
         for idx in range(-26, 27):
@@ -618,27 +623,43 @@ def generate_blocker_waveform(
     return si, sq, meta
 
 
-def _tone_power_at_freq(samples_i: list[float], samples_q: list[float], freq_hz: float, fs_hz: float) -> float:
-    """Hann-windowed coherent DFT power at freq_hz (exact O(N) probe)."""
-    n = len(samples_i)
-    if n == 0:
-        return 0.0
+def _fft_radix2(re: list[float], im: list[float]) -> None:
+    """In-place iterative Cooley-Tukey radix-2 complex FFT (N must be a power of 2)."""
+    n = len(re)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            re[i], re[j] = re[j], re[i]
+            im[i], im[j] = im[j], im[i]
+
+    length = 2
     two_pi = 2.0 * math.pi
-    w = -two_pi * (freq_hz / fs_hz)
-    re = 0.0
-    im = 0.0
-    win_sum = 0.0
-    for k in range(n):
-        hw = 0.5 - 0.5 * math.cos(two_pi * k / max(1, n - 1))
-        win_sum += hw
-        c = math.cos(w * k)
-        s = math.sin(w * k)
-        xi = samples_i[k] * hw
-        xq = samples_q[k] * hw
-        re += xi * c - xq * s
-        im += xi * s + xq * c
-    norm = max(win_sum, 1e-12)
-    return (re * re + im * im) / (norm * norm)
+    while length <= n:
+        half = length >> 1
+        ang = -two_pi / length
+        wlen_re = math.cos(ang)
+        wlen_im = math.sin(ang)
+        for i in range(0, n, length):
+            w_re = 1.0
+            w_im = 0.0
+            for k in range(half):
+                u_re = re[i + k]
+                u_im = im[i + k]
+                v_re = re[i + k + half] * w_re - im[i + k + half] * w_im
+                v_im = re[i + k + half] * w_im + im[i + k + half] * w_re
+                re[i + k] = u_re + v_re
+                im[i + k] = u_im + v_im
+                re[i + k + half] = u_re - v_re
+                im[i + k + half] = u_im - v_im
+                nw_re = w_re * wlen_re - w_im * wlen_im
+                w_im = w_re * wlen_im + w_im * wlen_re
+                w_re = nw_re
+        length <<= 1
 
 
 def verify_blocker_iq(
@@ -648,27 +669,50 @@ def verify_blocker_iq(
     target_offset_mhz: float,
     bw_mhz: float,
 ) -> dict:
-    """Verify blocker RMS power, PAPR, and spectral concentration at target_offset_mhz vs DC victim."""
-    n = min(len(samples_i), 4096)
+    """Verify blocker RMS power, PAPR, and true FFT integrated band power vs DC victim."""
+    max_n = min(len(samples_i), 4096)
+    n = 1 << (max_n.bit_length() - 1)
+    if n < 256:
+        raise ValueError('blocker IQ buffer too short for FFT verification (need >= 256 samples)')
+
     si = samples_i[:n]
     sq = samples_q[:n]
     pwrs = [si[k] * si[k] + sq[k] * sq[k] for k in range(n)]
-    rms_pwr = sum(pwrs) / max(1, n)
+    rms_pwr = sum(pwrs) / n
     peak_pwr = max(pwrs)
     papr_db = 10.0 * math.log10(peak_pwr / max(rms_pwr, 1e-12))
 
-    # Measure integrated power across 5 probe points in the blocker band vs 5 points in victim DC band.
-    span_hz = max(0.0, 0.35 * bw_mhz * 1e6)
-    offsets = (-span_hz, -0.5 * span_hz, 0.0, 0.5 * span_hz, span_hz) if span_hz > 0.0 else (0.0,)
-    target_pwr = sum(
-        _tone_power_at_freq(si, sq, target_offset_mhz * 1e6 + df, sample_rate_hz) for df in offsets
-    ) / len(offsets)
-    victim_pwr = sum(
-        _tone_power_at_freq(si, sq, df, sample_rate_hz) for df in offsets
-    ) / len(offsets)
+    # Hann-windowed radix-2 FFT to integrate true band power across all in-band bins
+    # (avoids subcarrier nulls in OFDM and resolves CW/AWGN accurately at all BWs).
+    two_pi = 2.0 * math.pi
+    re = [0.0] * n
+    im = [0.0] * n
+    for k in range(n):
+        hw = 0.5 - 0.5 * math.cos(two_pi * k / (n - 1))
+        re[k] = si[k] * hw
+        im[k] = sq[k] * hw
+    _fft_radix2(re, im)
 
-    aclr_db = 10.0 * math.log10(target_pwr / max(victim_pwr, 1e-15))
-    # Require >= 25 dB isolation whenever blocker does not overlap DC victim channel.
+    bin_hz = sample_rate_hz / n
+    target_hz = target_offset_mhz * 1e6
+    # Integration half-bandwidth: occupied passband (~0.42 * bw_mhz, leaving IEEE 802.11
+    # adjacent-channel guard bands; at least 3 FFT bins for CW Hann mainlobe).
+    half_bw_hz = max(0.42 * bw_mhz * 1e6, 3.0 * bin_hz)
+
+    def _band_power(center_hz: float) -> float:
+        total = 0.0
+        for b in range(n):
+            f_hz = b * bin_hz if b < (n // 2) else (b - n) * bin_hz
+            # Signed wrapped frequency distance in [-fs/2, +fs/2)
+            df = ((f_hz - center_hz + 0.5 * sample_rate_hz) % sample_rate_hz) - 0.5 * sample_rate_hz
+            if abs(df) <= half_bw_hz:
+                total += re[b] * re[b] + im[b] * im[b]
+        return total
+
+    target_pwr = _band_power(target_hz)
+    victim_pwr = _band_power(0.0)
+    aclr_db = 10.0 * math.log10(target_pwr / max(victim_pwr, 1e-18))
+
     non_overlapping = abs(target_offset_mhz) > (0.6 * bw_mhz + 1.0)
     passed = (rms_pwr > 1e-4) and ((not non_overlapping) or (aclr_db >= 25.0))
     return {
@@ -683,19 +727,21 @@ def verify_blocker_iq(
 def build_sigmf_meta(
     iq_filename: str,
     iq_sha256: str,
+    iq_sha512: str,
     fmt: str,
     meta: dict,
     safety: dict,
     center_freq_hz: float,
 ) -> dict:
     """Build a compliant SigMF v1.2 metadata document."""
-    datatype = 'ci16_le' if fmt == 'cs16' else 'cu32_le'
+    # ci16_le = 4 B/sample (2 x int16); ru32_le = 4 B/sample (1 packed MT7996_IQ_WORD).
+    datatype = 'ci16_le' if fmt == 'cs16' else 'ru32_le'
     return {
         'global': {
             'core:datatype': datatype,
             'core:sample_rate': meta['sample_rate_hz'],
             'core:version': '1.2.0',
-            'core:sha512': None,
+            'core:sha512': iq_sha512,
             'core:description': (
                 f"W1700K T3-10 shielded-lab compliance waveform ({meta['kind']}); "
                 f"mode={safety['mode']}"
@@ -731,30 +777,35 @@ def write_outputs(
         raise ValueError(f'unsafe output file stem {stem!r}')
     if not (math.isfinite(center_freq_hz) and center_freq_hz > 0.0):
         raise ValueError('center_freq_hz must be finite and > 0')
-    out_dir.mkdir(parents=True, exist_ok=True)
+
     iq_path = out_dir / f'{stem}.sigmf-data'
     meta_path = out_dir / f'{stem}.sigmf-meta'
     audit_path = out_dir / f'{stem}.audit.json'
 
-    iq_path.write_bytes(iq_bytes)
     iq_sha256 = hashlib.sha256(iq_bytes).hexdigest()
-    sigmf = build_sigmf_meta(iq_path.name, iq_sha256, fmt, meta, safety, center_freq_hz)
+    iq_sha512 = hashlib.sha512(iq_bytes).hexdigest()
+    sigmf = build_sigmf_meta(iq_path.name, iq_sha256, iq_sha512, fmt, meta, safety, center_freq_hz)
+    # Serialize strictly with allow_nan=False BEFORE touching disk so failures leave 0 files.
     meta_text = json.dumps(sigmf, indent=2, allow_nan=False) + '\n'
-    meta_path.write_text(meta_text, encoding='utf-8', newline='\n')
-
     audit = {
         'tool': 'tools/lab_compliance.py',
         'iq_file': str(iq_path),
         'sigmf_meta_file': str(meta_path),
         'iq_bytes': len(iq_bytes),
         'iq_sha256': iq_sha256,
+        'iq_sha512': iq_sha512,
         'sigmf_meta_sha256': hashlib.sha256(meta_text.encode('utf-8')).hexdigest(),
         'format': fmt,
         'safety': safety,
         'profile': {k: v for k, v in meta.items() if k != 'annotations'},
         'verification': verification,
     }
-    audit_path.write_text(json.dumps(audit, indent=2, allow_nan=False) + '\n', encoding='utf-8', newline='\n')
+    audit_text = json.dumps(audit, indent=2, allow_nan=False) + '\n'
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    iq_path.write_bytes(iq_bytes)
+    meta_path.write_text(meta_text, encoding='utf-8', newline='\n')
+    audit_path.write_text(audit_text, encoding='utf-8', newline='\n')
     return audit
 
 

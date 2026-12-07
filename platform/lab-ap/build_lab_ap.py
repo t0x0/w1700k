@@ -45,11 +45,14 @@ REQUIRED_KCONFIG_SYMBOLS = (
     'CONFIG_MAC80211',
     'CONFIG_MT7996E',
     'CONFIG_BRIDGE',
+    'CONFIG_CRYPTO_AES',
     'CONFIG_CRYPTO_CCM',
     'CONFIG_CRYPTO_GCM',
     'CONFIG_CRYPTO_CMAC',
-    'CONFIG_CRYPTO_CCMP',
-    'CONFIG_CRYPTO_GCMP',
+    'CONFIG_CRYPTO_CTR',
+    'CONFIG_CRYPTO_GHASH',
+    'CONFIG_CRYPTO_SHA256',
+    'CONFIG_CRYPTO_LIB_ARC4',
 )
 
 FORBIDDEN_NAND_TOKENS = re.compile(
@@ -209,9 +212,13 @@ def render_lab_ap_ctl() -> str:
         '    require_authorized\n'
         '    conf="$(profile_conf)"\n'
         '    [ -f "$conf" ] || die "missing hostapd config: $conf"\n'
+        '    [ -f "$LAB_CONF_DIR/dnsmasq-lab.conf" ] || die "missing dnsmasq config: $LAB_CONF_DIR/dnsmasq-lab.conf"\n'
         '    setup_bridge\n'
         '    dnsmasq -C "$LAB_CONF_DIR/dnsmasq-lab.conf"\n'
-        '    hostapd -B -P "$LAB_RUN_DIR/hostapd.pid" -f "$LAB_WORK_DIR/hostapd.log" "$conf"\n'
+        '    if ! hostapd -B -P "$LAB_RUN_DIR/hostapd.pid" -f "$LAB_WORK_DIR/hostapd.log" "$conf"; then\n'
+        '        cmd_stop\n'
+        '        die "hostapd failed to start (cleaned up dnsmasq and $LAB_BRIDGE)"\n'
+        '    fi\n'
         '    printf "lab-ap-ctl: started profile=%s bridge=%s ip=%s\\n" "$LAB_PROFILE" "$LAB_BRIDGE" "$LAB_SUBNET_IP"\n'
         '}\n'
         '\n'
@@ -372,10 +379,16 @@ def validate_all(overlay_map: dict[str, tuple[str, int]]) -> dict:
 
 
 def write_overlay(out_dir: Path, overlay_map: dict[str, tuple[str, int]]) -> dict:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    resolved = out_dir.resolve()
+    for forbidden in ((REPO_ROOT / 'platform/rootfs').resolve(), (REPO_ROOT / 'platform/linux').resolve()):
+        if resolved == forbidden or forbidden in resolved.parents:
+            raise ValueError(
+                f'REFUSED: --output {resolved} must never target default SDR tree {forbidden}'
+            )
+    resolved.mkdir(parents=True, exist_ok=True)
     written = {}
     for rel, (content, mode) in overlay_map.items():
-        dst = out_dir / rel
+        dst = resolved / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         raw = content.encode('utf-8')
         dst.write_bytes(raw)
@@ -385,7 +398,7 @@ def write_overlay(out_dir: Path, overlay_map: dict[str, tuple[str, int]]) -> dic
             'mode': oct(mode),
             'sha256': hashlib.sha256(raw).hexdigest(),
         }
-    shutil.copyfile(FRAGMENT_PATH, out_dir / 'kernel-lab-ap.fragment')
+    shutil.copyfile(FRAGMENT_PATH, resolved / 'kernel-lab-ap.fragment')
     manifest = {
         'target': 'w1700k-lab-ap-standalone',
         'host_side_only': True,
@@ -394,7 +407,7 @@ def write_overlay(out_dir: Path, overlay_map: dict[str, tuple[str, int]]) -> dic
         'rootfs_hard_cap_bytes': ROOTFS_HARD_CAP_BYTES,
         'files': written,
     }
-    (out_dir / 'lab-ap-manifest.json').write_text(
+    (resolved / 'lab-ap-manifest.json').write_text(
         json.dumps(manifest, indent=2) + '\n', encoding='utf-8', newline='\n'
     )
     return manifest
@@ -421,7 +434,11 @@ def main(argv=None) -> int:
         return 1
 
     if args.output is not None and not args.dry_run:
-        manifest = write_overlay(args.output.resolve(), overlay_map)
+        try:
+            manifest = write_overlay(args.output.resolve(), overlay_map)
+        except ValueError as exc:
+            print(f'ERROR: {exc}', file=sys.stderr)
+            return 2
         report['written'] = manifest
 
     if args.json:
