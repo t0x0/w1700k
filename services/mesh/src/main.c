@@ -86,6 +86,7 @@ struct mesh_daemon {
 	char radio_state_file[256];
 	char role_script[256];
 	char http_port_file[256];
+	char serial_file[256];
 
 	char udp_bind[32];
 	uint16_t udp_port;
@@ -430,6 +431,26 @@ static int read_sysfs_mac(uint8_t out[6])
 	if (!mac_is_valid_local(out))
 		out[5] = 0x01u;
 	return 0;
+}
+
+static void read_unit_serial(const char *path, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	if (!path || !path[0])
+		return;
+	FILE *f = fopen(path, "rb");
+
+	if (!f)
+		return;
+	char raw[64];
+	size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+
+	fclose(f);
+	raw[n] = '\0';
+	/* Device-tree string properties are NUL-terminated; mesh_sanitize_serial trims/sanitizes. */
+	mesh_sanitize_serial(raw, out, cap);
 }
 
 static int ip_shares_online_peer_subnet(const struct mesh_daemon *d,
@@ -1281,7 +1302,7 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 
 		if (n <= 0)
 			break;
-		if ((size_t)n != MESH_PACKET_SIZE)
+		if ((size_t)n != MESH_PACKET_SIZE && (size_t)n != MESH_PACKET_V1_SIZE)
 			continue;
 		uint32_t src_ip = ntohl(src.sin_addr.s_addr);
 		uint16_t src_port = ntohs(src.sin_port);
@@ -1918,7 +1939,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-meshd [--conf FILE] [--run-dir DIR] [--leader-file FILE]\n"
 		"       [--state-file FILE] [--key-file FILE] [--fallback-key-file FILE]\n"
-		"       [--net-state FILE] [--radio-state FILE] [--role-script PATH]\n"
+		"       [--net-state FILE] [--radio-state FILE] [--role-script PATH] [--serial-file FILE]\n"
 		"       [--node-id ID] [--mac AA:BB:CC:DD:EE:FF] [--alias NAME]\n"
 		"       [--advertise-ip IP] [--hub-port PORT]\n"
 		"       [--udp-bind IP] [--udp-port PORT] [--mcast-addr IP] [--no-mcast] [--no-bcast] [--peers CSV]\n"
@@ -1933,13 +1954,13 @@ static int dry_run_dump(const struct mesh_daemon *d)
 	char adv_ip[20];
 
 	mesh_format_ipv4(d->cl.own_ip, adv_ip, sizeof(adv_ip));
-	printf("{\"node_id\":\"%s\",\"perm_host\":\"%s\",\"floating_alias\":\"%s\","
+	printf("{\"node_id\":\"%s\",\"serial\":\"%s\",\"perm_host\":\"%s\",\"floating_alias\":\"%s\","
 	       "\"advertise_ip\":\"%s\",\"hub_port\":%u,\"udp_bind\":\"%s\",\"udp_port\":%u,"
 	       "\"mcast_addr\":\"%s\",\"use_mcast\":%s,\"use_bcast\":%s,\"http_listen\":\"%s\",\"http_port\":%u,"
 	       "\"trust_mode\":\"%s\",\"leader_prio\":%u,\"beacon_ms\":%u,\"lease_ms\":%u,"
 	       "\"leader_file\":\"%s\",\"state_file\":\"%s\",\"key_file\":\"%s\","
 	       "\"static_peers\":%d}\n",
-	       d->cl.node_id, d->cl.perm_host, d->cl.floating_alias,
+	       d->cl.node_id, d->cl.serial, d->cl.perm_host, d->cl.floating_alias,
 	       d->cl.own_ip ? adv_ip : "", (unsigned)d->cl.hub_port,
 	       d->udp_bind, (unsigned)d->udp_port,
 	       d->mcast_addr, d->use_mcast ? "true" : "false",
@@ -1971,6 +1992,10 @@ int main(int argc, char **argv)
 	snprintf(d->net_state_file, sizeof(d->net_state_file), "/run/w1700k-net/state.json");
 	snprintf(d->radio_state_file, sizeof(d->radio_state_file), "/tmp/w1700k-state.json");
 	snprintf(d->role_script, sizeof(d->role_script), "/usr/sbin/w1700k-mesh");
+	const char *env_serial = getenv("W1700K_SERIAL_FILE");
+
+	snprintf(d->serial_file, sizeof(d->serial_file), "%s",
+		 (env_serial && env_serial[0]) ? env_serial : "/proc/device-tree/chosen/w1700k,serial");
 	snprintf(d->udp_bind, sizeof(d->udp_bind), "0.0.0.0");
 	d->udp_port = MESH_UDP_PORT_DEFAULT;
 	snprintf(d->mcast_addr, sizeof(d->mcast_addr), "%s", MESH_MCAST_ADDR_DEFAULT);
@@ -2021,6 +2046,8 @@ int main(int argc, char **argv)
 			snprintf(d->radio_state_file, sizeof(d->radio_state_file), "%s", argv[++i]);
 		} else if (strcmp(a, "--role-script") == 0 && i + 1 < argc) {
 			snprintf(d->role_script, sizeof(d->role_script), "%s", argv[++i]);
+		} else if (strcmp(a, "--serial-file") == 0 && i + 1 < argc) {
+			snprintf(d->serial_file, sizeof(d->serial_file), "%s", argv[++i]);
 		} else if (strcmp(a, "--node-id") == 0 && i + 1 < argc) {
 			snprintf(opt_node_id, sizeof(opt_node_id), "%s", argv[++i]);
 			if (!mesh_node_id_valid(opt_node_id)) {
@@ -2168,6 +2195,8 @@ int main(int argc, char **argv)
 		d->cl.lease_ms = saved_lease;
 		d->cl.stepdown_hold_ms = saved_step;
 	}
+	read_unit_serial(d->serial_file, d->cl.serial, sizeof(d->cl.serial));
+	snprintf(d->cl.leader_serial, sizeof(d->cl.leader_serial), "%s", d->cl.serial);
 	d->cl.mesh_port = d->udp_port;
 
 	snprintf(d->override_file, sizeof(d->override_file), "%.255s/override.conf", d->run_dir);

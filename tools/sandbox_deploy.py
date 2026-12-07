@@ -47,6 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+import cbuild  # noqa: E402
 import pkg_manager  # noqa: E402
 
 ROOTFS_LIMIT = 7_618_560
@@ -203,6 +204,43 @@ def build_firmware(with_tx=False):
     )
 
 
+def build_led():
+    sdr_dir = ROOT / 'kernel/w1700k_sdr'
+    out = sdr_dir / 'build/w1700k-led'
+    print('==> Building led (w1700k-led, stripped ARM64)...')
+    compiler, extra = cbuild.cross_compiler(
+        ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-',
+        unit_cflags=('-mcpu=cortex-a53',),
+    )
+    flags = [
+        '-std=c11', '-Os', '-ffunction-sections', '-fdata-sections',
+        '-Wall', '-Wextra', '-Werror',
+        *extra,
+        f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}',
+    ]
+    cbuild.program(
+        compiler,
+        flags,
+        [sdr_dir / 'ledd.c'],
+        out,
+        libs=['-lpthread', '-lm'],
+        ldflags=['-static', '-Wl,--gc-sections', '-s'],
+        objdir=sdr_dir / 'build/obj-led',
+    )
+    print(f'    {out.name}: {out.stat().st_size:,} B')
+    return out
+
+
+def pack_led(unit_dir):
+    src = ROOT / 'kernel/w1700k_sdr/build/w1700k-led'
+    if not src.is_file():
+        return
+    dst = unit_dir / 'usr/sbin/w1700k-led'
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    dst.chmod(0o755)
+
+
 def pack_firmware(unit_dir):
     fw_dir = ROOT / 'firmware/build'
     meta_path = fw_dir / 'firmware.json'
@@ -304,16 +342,25 @@ def cmd_build(
                 if t not in targets:
                     targets.append(t)
         else:
-            targets = (['firmware'] if (ROOT / 'firmware/build.py').is_file() else []) + sel_targets
+            targets = (
+                (['firmware'] if (ROOT / 'firmware/build.py').is_file() else [])
+                + (['led'] if (ROOT / 'kernel/w1700k_sdr/ledd.c').is_file() else [])
+                + sel_targets
+            )
     else:
-        default_targets = (['firmware'] if (ROOT / 'firmware/build.py').is_file() else []) + [
-            k for k in active if (ROOT / active[k][0]).is_file()
-        ]
+        default_targets = (
+            (['firmware'] if (ROOT / 'firmware/build.py').is_file() else [])
+            + (['led'] if (ROOT / 'kernel/w1700k_sdr/ledd.c').is_file() else [])
+            + [k for k in active if (ROOT / active[k][0]).is_file()]
+        )
         targets = names or default_targets
-    valid_choices = ['firmware', *SERVICES]
+    valid_choices = ['firmware', 'led', *SERVICES]
     for name in targets:
         if name == 'firmware':
             build_firmware(with_tx=effective_tx)
+            continue
+        if name == 'led':
+            build_led()
             continue
         if name not in SERVICES:
             raise SystemExit(f'Unknown target "{name}". Choices: {", ".join(valid_choices)}')
@@ -421,6 +468,8 @@ def cmd_pack(
 
     # Copy built radio firmware set (if firmware/build/firmware.json exists)
     pack_firmware(unit_dir)
+    # Copy built stripped w1700k-led daemon (if kernel/w1700k_sdr/build/w1700k-led exists)
+    pack_led(unit_dir)
 
     effective_tx = ('tx' in selection.resolved) if selection is not None else with_tx
 

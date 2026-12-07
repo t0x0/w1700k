@@ -64,12 +64,16 @@ def module():
 
 
 def clients():
-    compiler, _ = cbuild.cross_compiler(HOST_BIN / 'aarch64-buildroot-linux-musl-', unit_cflags=())
-    flags = [*CFLAGS, f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}']
+    compiler, extra = cbuild.cross_compiler(HOST_BIN / 'aarch64-buildroot-linux-musl-', unit_cflags=('-mcpu=cortex-a53',))
+    flags = [*CFLAGS, *extra, '-ffunction-sections', '-fdata-sections',
+             f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}']
+    led_flags = ['-std=c11', '-Os', *extra, '-ffunction-sections', '-fdata-sections',
+                 '-Wall', '-Wextra', '-Werror', f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}']
     built = []
     for source, name in {**SDR_CLIENTS, **UNIT_PROGRAMS}.items():
-        cbuild.program(compiler, flags, [SDR / f'{source}.c'], SDR / 'build' / name, libs=['-lpthread', '-lm'],
-                       ldflags=['-static'], objdir=SDR / 'build/obj')
+        cbuild.program(compiler, led_flags if source == 'ledd' else flags,
+                       [SDR / f'{source}.c'], SDR / 'build' / name, libs=['-lpthread', '-lm'],
+                       ldflags=['-static', '-Wl,--gc-sections', '-s'], objdir=SDR / 'build/obj')
         built.append(SDR / 'build' / name)
     return built
 

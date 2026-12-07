@@ -106,6 +106,30 @@ int mesh_replay_check(struct mesh_replay_win *win, uint64_t seq)
 	return 0;
 }
 
+void mesh_sanitize_serial(const char *in, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	if (!in)
+		return;
+	const char *p = in;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	size_t n = 0;
+
+	while (*p && n + 1 < cap) {
+		unsigned char c = (unsigned char)*p++;
+
+		if (c == '\r' || c == '\n')
+			break;
+		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':')
+			out[n++] = (char)c;
+	}
+	out[n] = '\0';
+}
+
 int mesh_node_id_valid(const char *id)
 {
 	if (!id || !id[0])
@@ -244,16 +268,20 @@ int mesh_packet_encode(const struct mesh_packet *pkt,
 	copy_fixed_str(out + 72, 16, pkt->assigned_role);
 	copy_fixed_str(out + 88, 16, pkt->target_node_id);
 	copy_fixed_str(out + 104, 24, pkt->perm_host);
+	char s_clean[MESH_SERIAL_MAX];
+
+	mesh_sanitize_serial(pkt->serial, s_clean, sizeof(s_clean));
+	copy_fixed_str(out + 128, 32, s_clean);
 
 	if (sign && key)
 		mesh_hmac_sha256(key, MESH_KEY_LEN, out, MESH_HMAC_OFFSET, out + MESH_HMAC_OFFSET);
 	return 0;
 }
 
-int mesh_packet_decode(const uint8_t in[MESH_PACKET_SIZE], size_t len,
+int mesh_packet_decode(const uint8_t *in, size_t len,
 		       struct mesh_packet *out)
 {
-	if (!in || !out || len != MESH_PACKET_SIZE)
+	if (!in || !out || (len != MESH_PACKET_SIZE && len != MESH_PACKET_V1_SIZE))
 		return -1;
 	if (in[0] != MESH_MAGIC_0 || in[1] != MESH_MAGIC_1 ||
 	    in[2] != MESH_MAGIC_2 || in[3] != MESH_MAGIC_3)
@@ -283,21 +311,30 @@ int mesh_packet_decode(const uint8_t in[MESH_PACKET_SIZE], size_t len,
 	read_fixed_str(in + 72, 16, out->assigned_role, sizeof(out->assigned_role));
 	read_fixed_str(in + 88, 16, out->target_node_id, sizeof(out->target_node_id));
 	read_fixed_str(in + 104, 24, out->perm_host, sizeof(out->perm_host));
-	memcpy(out->hmac, in + MESH_HMAC_OFFSET, MESH_HMAC_LEN);
+	if (len == MESH_PACKET_SIZE) {
+		char raw_serial[MESH_SERIAL_MAX];
+
+		read_fixed_str(in + 128, 32, raw_serial, sizeof(raw_serial));
+		mesh_sanitize_serial(raw_serial, out->serial, sizeof(out->serial));
+		memcpy(out->hmac, in + MESH_HMAC_OFFSET, MESH_HMAC_LEN);
+	} else {
+		memcpy(out->hmac, in + MESH_HMAC_V1_OFFSET, MESH_HMAC_LEN);
+	}
 	return 0;
 }
 
-int mesh_packet_verify(const uint8_t in[MESH_PACKET_SIZE], size_t len,
+int mesh_packet_verify(const uint8_t *in, size_t len,
 		       const uint8_t key[MESH_KEY_LEN])
 {
-	if (!in || !key || len != MESH_PACKET_SIZE)
+	if (!in || !key || (len != MESH_PACKET_SIZE && len != MESH_PACKET_V1_SIZE))
 		return -1;
 	if (!(in[6] & MESH_FLAG_AUTH))
 		return -1;
+	size_t hmac_off = (len == MESH_PACKET_SIZE) ? MESH_HMAC_OFFSET : MESH_HMAC_V1_OFFSET;
 	uint8_t expected[MESH_HMAC_LEN];
 
-	mesh_hmac_sha256(key, MESH_KEY_LEN, in, MESH_HMAC_OFFSET, expected);
-	int diff = mesh_ct_memcmp(expected, in + MESH_HMAC_OFFSET, MESH_HMAC_LEN);
+	mesh_hmac_sha256(key, MESH_KEY_LEN, in, hmac_off, expected);
+	int diff = mesh_ct_memcmp(expected, in + hmac_off, MESH_HMAC_LEN);
 
 	memset(expected, 0, sizeof(expected));
 	return diff == 0 ? 0 : -1;

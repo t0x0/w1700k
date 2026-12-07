@@ -104,6 +104,8 @@ struct hub_cfg {
 	int mesh_port;
 	const char *status_file;
 	const char *port_file;
+	const char *identify_file;
+	const char *serial_file;
 	const char *gps_script;
 	const char *efr32_script;
 	const char *captures_dir;
@@ -441,6 +443,398 @@ static int json_get_bool(const char *body, const char *key, int *out)
 		return 1;
 	}
 	return 0;
+}
+
+/* ---- Runtime unit serial & LED identify helpers ---------------------------------------------- */
+
+#define HUB_IDENTIFY_DEFAULT_FILE "/run/w1700k-led/identify"
+#define HUB_SERIAL_DEFAULT_FILE   "/proc/device-tree/chosen/w1700k,serial"
+#define HUB_IDENTIFY_DEFAULT_S    60
+#define HUB_IDENTIFY_MAX_S        300
+
+static void read_unit_serial(const char *path, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	if (!path || !path[0])
+		return;
+	FILE *f = fopen(path, "rb");
+
+	if (!f)
+		return;
+	char raw[64];
+	size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+
+	fclose(f);
+	raw[n] = '\0';
+	const char *p = raw;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	size_t w = 0;
+
+	while (*p && w + 1 < cap) {
+		unsigned char c = (unsigned char)*p++;
+
+		if (c == '\r' || c == '\n')
+			break;
+		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':')
+			out[w++] = (char)c;
+	}
+	out[w] = '\0';
+}
+
+static int identify_parse_until_ms(const char *text, uint64_t *until_ms_out)
+{
+	if (!text || !until_ms_out)
+		return -1;
+	const char *p = text;
+
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p < '0' || *p > '9')
+		return -1;
+	char *end = NULL;
+
+	errno = 0;
+	unsigned long long v = strtoull(p, &end, 10);
+
+	if (end == p || errno == ERANGE || v == 0)
+		return -1;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0')
+		return -1;
+	*until_ms_out = (uint64_t)v;
+	return 0;
+}
+
+static void identify_read_state(const char *path, int *active_out, int *remaining_s_out)
+{
+	if (active_out)
+		*active_out = 0;
+	if (remaining_s_out)
+		*remaining_s_out = 0;
+	if (!path || !path[0])
+		return;
+	FILE *f = fopen(path, "rb");
+
+	if (!f)
+		return;
+	char buf[64];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	uint64_t until_ms = 0;
+
+	if (identify_parse_until_ms(buf, &until_ms) != 0)
+		return;
+	uint64_t cur = now_ms();
+
+	if (until_ms > cur) {
+		uint64_t rem_ms = until_ms - cur;
+
+		if (active_out)
+			*active_out = 1;
+		if (remaining_s_out)
+			*remaining_s_out = (int)((rem_ms + 999ull) / 1000ull);
+	}
+}
+
+static void ensure_parent_dir(const char *path)
+{
+	if (!path || !path[0])
+		return;
+	const char *slash = strrchr(path, '/');
+
+	if (!slash || slash == path)
+		return;
+	size_t dlen = (size_t)(slash - path);
+
+	if (dlen >= PATH_MAX)
+		return;
+	char dir[PATH_MAX];
+
+	memcpy(dir, path, dlen);
+	dir[dlen] = '\0';
+	if (mkdir(dir, 0755) == 0 || errno == EEXIST)
+		return;
+	for (char *p = dir + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(dir, 0755);
+			*p = '/';
+		}
+	}
+	(void)mkdir(dir, 0755);
+}
+
+static int identify_write_atomic(const char *path, uint64_t until_ms)
+{
+	if (!path || !path[0])
+		return -1;
+	ensure_parent_dir(path);
+	char tmp[PATH_MAX];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+
+	if (tn < 0 || (size_t)tn >= sizeof(tmp))
+		return -1;
+	char payload[32];
+	int pn = snprintf(payload, sizeof(payload), "%llu\n", (unsigned long long)until_ms);
+
+	if (pn <= 0 || (size_t)pn >= sizeof(payload))
+		return -1;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+
+	if (fd < 0)
+		return -1;
+	size_t off = 0;
+
+	while (off < (size_t)pn) {
+		ssize_t w = write(fd, payload + off, (size_t)pn - off);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			unlink(tmp);
+			return -1;
+		}
+		off += (size_t)w;
+	}
+	if (close(fd) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static const char *skip_ws(const char *p)
+{
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	return p;
+}
+
+static const char *skip_json_string(const char *p)
+{
+	if (*p != '"')
+		return NULL;
+	p++;
+	while (*p && *p != '"') {
+		unsigned char c = (unsigned char)*p;
+
+		if (c < 0x20u)
+			return NULL;
+		if (c == '\\') {
+			p++;
+			if (!*p)
+				return NULL;
+		}
+		p++;
+	}
+	return (*p == '"') ? p + 1 : NULL;
+}
+
+static const char *skip_json_value(const char *p, int depth)
+{
+	if (depth > 8)
+		return NULL;
+	p = skip_ws(p);
+	if (*p == '"')
+		return skip_json_string(p);
+	if (*p == '{') {
+		p = skip_ws(p + 1);
+		if (*p == '}')
+			return p + 1;
+		for (;;) {
+			p = skip_json_string(p);
+			if (!p)
+				return NULL;
+			p = skip_ws(p);
+			if (*p != ':')
+				return NULL;
+			p = skip_json_value(p + 1, depth + 1);
+			if (!p)
+				return NULL;
+			p = skip_ws(p);
+			if (*p == '}')
+				return p + 1;
+			if (*p != ',')
+				return NULL;
+			p = skip_ws(p + 1);
+		}
+	}
+	if (*p == '[') {
+		p = skip_ws(p + 1);
+		if (*p == ']')
+			return p + 1;
+		for (;;) {
+			p = skip_json_value(p, depth + 1);
+			if (!p)
+				return NULL;
+			p = skip_ws(p);
+			if (*p == ']')
+				return p + 1;
+			if (*p != ',')
+				return NULL;
+			p = skip_ws(p + 1);
+		}
+	}
+	if (!strncmp(p, "true", 4))
+		return p + 4;
+	if (!strncmp(p, "false", 5))
+		return p + 5;
+	if (!strncmp(p, "null", 4))
+		return p + 4;
+	if (*p == '-' || isdigit((unsigned char)*p)) {
+		if (*p == '-')
+			p++;
+		if (!isdigit((unsigned char)*p))
+			return NULL;
+		while (isdigit((unsigned char)*p))
+			p++;
+		if (*p == '.') {
+			p++;
+			if (!isdigit((unsigned char)*p))
+				return NULL;
+			while (isdigit((unsigned char)*p))
+				p++;
+		}
+		if (*p == 'e' || *p == 'E') {
+			p++;
+			if (*p == '+' || *p == '-')
+				p++;
+			if (!isdigit((unsigned char)*p))
+				return NULL;
+			while (isdigit((unsigned char)*p))
+				p++;
+		}
+		return p;
+	}
+	return NULL;
+}
+
+static int parse_identify_body(const char *body, size_t body_len,
+			       int *stop_out, int *duration_s_out,
+			       char *err, size_t err_cap)
+{
+	*stop_out = 0;
+	*duration_s_out = HUB_IDENTIFY_DEFAULT_S;
+	err[0] = '\0';
+
+	if (!body || body_len == 0)
+		return 0;
+	if (memchr(body, '\0', body_len) != NULL) {
+		snprintf(err, err_cap, "invalid JSON payload");
+		return -1;
+	}
+	const char *p = skip_ws(body);
+
+	if (*p == '\0')
+		return 0;
+	if (*p != '{') {
+		snprintf(err, err_cap, "expected JSON object");
+		return -1;
+	}
+	p = skip_ws(p + 1);
+	if (*p == '}') {
+		p = skip_ws(p + 1);
+		if (*p != '\0') {
+			snprintf(err, err_cap, "trailing data after JSON object");
+			return -1;
+		}
+		return 0;
+	}
+
+	for (;;) {
+		if (*p != '"') {
+			snprintf(err, err_cap, "expected JSON key string");
+			return -1;
+		}
+		const char *ks = p + 1;
+		const char *ke = skip_json_string(p);
+
+		if (!ke) {
+			snprintf(err, err_cap, "unterminated JSON key string");
+			return -1;
+		}
+		size_t klen = (size_t)((ke - 1) - ks);
+
+		p = skip_ws(ke);
+		if (*p != ':') {
+			snprintf(err, err_cap, "expected ':' after key");
+			return -1;
+		}
+		p = skip_ws(p + 1);
+
+		if (klen == 4 && memcmp(ks, "stop", 4) == 0) {
+			if (!strncmp(p, "true", 4) &&
+			    (p[4] == '\0' || p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+				*stop_out = 1;
+				p += 4;
+			} else if (!strncmp(p, "false", 5) &&
+				   (p[5] == '\0' || p[5] == ',' || p[5] == '}' || isspace((unsigned char)p[5]))) {
+				*stop_out = 0;
+				p += 5;
+			} else {
+				snprintf(err, err_cap, "stop must be a boolean");
+				return -1;
+			}
+		} else if (klen == 10 && memcmp(ks, "duration_s", 10) == 0) {
+			const char *ns = p;
+
+			if (*p == '-')
+				p++;
+			if (!isdigit((unsigned char)*p)) {
+				snprintf(err, err_cap, "duration_s must be an integer in 1..300");
+				return -1;
+			}
+			while (isdigit((unsigned char)*p))
+				p++;
+			if (*p != '\0' && *p != ',' && *p != '}' && !isspace((unsigned char)*p)) {
+				snprintf(err, err_cap, "duration_s must be an integer in 1..300");
+				return -1;
+			}
+			char *end = NULL;
+
+			errno = 0;
+			long long val = strtoll(ns, &end, 10);
+
+			if (end != p || errno == ERANGE || val < 1 || val > HUB_IDENTIFY_MAX_S) {
+				snprintf(err, err_cap, "duration_s must be between 1 and 300");
+				return -1;
+			}
+			*duration_s_out = (int)val;
+		} else {
+			p = skip_json_value(p, 0);
+			if (!p) {
+				snprintf(err, err_cap, "invalid JSON value");
+				return -1;
+			}
+		}
+
+		p = skip_ws(p);
+		if (*p == '}') {
+			p = skip_ws(p + 1);
+			if (*p != '\0') {
+				snprintf(err, err_cap, "trailing data after JSON object");
+				return -1;
+			}
+			return 0;
+		}
+		if (*p != ',') {
+			snprintf(err, err_cap, "expected ',' or '}' in JSON object");
+			return -1;
+		}
+		p = skip_ws(p + 1);
+	}
 }
 
 /* Query `w1700k-gps status` or `w1700k-efr32 status` (cached 5s, forced after control actions). */
@@ -1426,7 +1820,14 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		}
 		sb_printf(&sb, ",\"internal\":%s}", ni->internal ? "true" : "false");
 	}
-	sb_puts(&sb, "]}");
+	char unit_serial[32];
+	int id_active = 0, id_rem_s = 0;
+
+	read_unit_serial(h->cfg.serial_file, unit_serial, sizeof(unit_serial));
+	identify_read_state(h->cfg.identify_file, &id_active, &id_rem_s);
+	sb_puts(&sb, "],\"serial\":");
+	sb_put_json_str(&sb, unit_serial);
+	sb_printf(&sb, ",\"identify_remaining_s\":%d}", id_active ? id_rem_s : 0);
 	gps_hw_poll(h, 0);
 	if (h->gps_hw.available && h->gps_hw.valid) {
 		sb_puts(&sb, ",\"gps_hw\":{\"available\":true,\"gps\":");
@@ -3014,6 +3415,83 @@ static int try_handle_patrol(struct hub_server *h, struct http_client *c,
 	return 0;
 }
 
+static int try_handle_identify(struct hub_server *h, struct http_client *c,
+			       const char *method, const char *path, const char *body)
+{
+	if (strcmp(path, "/api/identify") != 0)
+		return 0;
+
+	if (strcmp(method, "GET") == 0) {
+		int active = 0, rem_s = 0;
+		char resp[96];
+
+		identify_read_state(h->cfg.identify_file, &active, &rem_s);
+		int n = snprintf(resp, sizeof(resp),
+				 "{\"active\":%s,\"remaining_s\":%d}\n",
+				 active ? "true" : "false", active ? rem_s : 0);
+
+		set_response(c, 200, "OK", "application/json",
+			     (const uint8_t *)resp, (size_t)(n > 0 ? n : 0));
+		return 1;
+	}
+
+	if (strcmp(method, "POST") == 0) {
+		int stop = 0, duration_s = HUB_IDENTIFY_DEFAULT_S;
+		char err[128] = "";
+
+		if (parse_identify_body(body, c->body_len, &stop, &duration_s,
+					err, sizeof(err)) != 0) {
+			char resp[256];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&sb, err[0] ? err : "invalid request");
+			sb_puts(&sb, "}\n");
+			set_response(c, 400, "Bad Request", "application/json",
+				     (const uint8_t *)resp, sb.len);
+			return 1;
+		}
+		if (stop) {
+			if (unlink(h->cfg.identify_file) != 0 && errno != ENOENT) {
+				const char *e = "{\"ok\":false,\"error\":\"failed to clear identify state\"}\n";
+
+				set_response(c, 500, "Internal Server Error", "application/json",
+					     (const uint8_t *)e, strlen(e));
+				return 1;
+			}
+			const char *ok = "{\"ok\":true,\"active\":false,\"remaining_s\":0,\"duration_s\":0}\n";
+
+			set_response(c, 200, "OK", "application/json",
+				     (const uint8_t *)ok, strlen(ok));
+			return 1;
+		}
+		uint64_t until_ms = now_ms() + (uint64_t)duration_s * 1000ull;
+
+		if (identify_write_atomic(h->cfg.identify_file, until_ms) != 0) {
+			const char *e = "{\"ok\":false,\"error\":\"failed to write identify state\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)e, strlen(e));
+			return 1;
+		}
+		char resp[128];
+		int n = snprintf(resp, sizeof(resp),
+				 "{\"ok\":true,\"active\":true,\"remaining_s\":%d,\"duration_s\":%d}\n",
+				 duration_s, duration_s);
+
+		set_response(c, 200, "OK", "application/json",
+			     (const uint8_t *)resp, (size_t)(n > 0 ? n : 0));
+		return 1;
+	}
+
+	const char *ma = "{\"error\":\"method not allowed\"}\n";
+
+	set_response(c, 405, "Method Not Allowed", "application/json",
+		     (const uint8_t *)ma, strlen(ma));
+	return 1;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -3107,6 +3585,9 @@ static void handle_request(struct hub_server *h, int cidx)
 		return;
 
 	if (try_handle_patrol(h, c, method, path, hdr_end + 4))
+		return;
+
+	if (try_handle_identify(h, c, method, path, hdr_end + 4))
 		return;
 
 	const char *nf = "{\"error\":\"not found\"}\n";
@@ -3476,6 +3957,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--net-dir DIR] [--net-state FILE]\n"
 		"       [--mesh-state FILE] [--mesh-host ADDRESS] [--mesh-port N] [--status FILE] [--port-file FILE]\n"
+		"       [--identify-file FILE] [--serial-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
 		"       [--gps-script PATH] [--efr32-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
@@ -3545,6 +4027,10 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->status_file = v;
 		} else if (!strcmp(a, "--port-file")) {
 			c->port_file = v;
+		} else if (!strcmp(a, "--identify-file")) {
+			c->identify_file = v;
+		} else if (!strcmp(a, "--serial-file")) {
+			c->serial_file = v;
 		} else if (!strcmp(a, "--gps-script")) {
 			c->gps_script = v;
 		} else if (!strcmp(a, "--efr32-script")) {
@@ -3718,6 +4204,9 @@ int main(int argc, char **argv)
 	h->job.pid = -1;
 	h->job.pipe_fd = -1;
 	h->job.client_idx = -1;
+	const char *env_identify = getenv("W1700K_LED_IDENTIFY_FILE");
+	const char *env_serial = getenv("W1700K_SERIAL_FILE");
+
 	h->cfg = (struct hub_cfg){
 		.listen = "0.0.0.0",
 		.port = 80,
@@ -3727,6 +4216,8 @@ int main(int argc, char **argv)
 		.mesh_state_file = "/run/w1700k-mesh/state.json",
 		.mesh_host = "127.0.0.1",
 		.mesh_port = 57024,
+		.identify_file = (env_identify && env_identify[0]) ? env_identify : HUB_IDENTIFY_DEFAULT_FILE,
+		.serial_file = (env_serial && env_serial[0]) ? env_serial : HUB_SERIAL_DEFAULT_FILE,
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.captures_dir = HUB_CAP_DEFAULT_DIR,

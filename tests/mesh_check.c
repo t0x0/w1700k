@@ -142,6 +142,7 @@ static void test_wire_encode_decode_and_hmac(void)
 	snprintf(tx.active_svc, sizeof(tx.active_svc), "sniffer");
 	snprintf(tx.assigned_role, sizeof(tx.assigned_role), "sniffer+sigwatch");
 	snprintf(tx.perm_host, sizeof(tx.perm_host), "w1700k-a1b2.local");
+	snprintf(tx.serial, sizeof(tx.serial), "SIM-UNIT-A1B2");
 
 	uint8_t wire[MESH_PACKET_SIZE];
 
@@ -159,6 +160,23 @@ static void test_wire_encode_decode_and_hmac(void)
 	assert(strcmp(rx.active_svc, "sniffer") == 0);
 	assert(strcmp(rx.assigned_role, "sniffer+sigwatch") == 0);
 	assert(strcmp(rx.perm_host, "w1700k-a1b2.local") == 0);
+	assert(strcmp(rx.serial, "SIM-UNIT-A1B2") == 0);
+
+	/* Flip 1 bit in serial payload -> HMAC must fail */
+	wire[130] ^= 0x01;
+	assert(mesh_packet_verify(wire, sizeof(wire), key) != 0);
+	wire[130] ^= 0x01;
+	assert(mesh_packet_verify(wire, sizeof(wire), key) == 0);
+
+	/* Legacy 160-byte V1 packet backward compatibility */
+	uint8_t wire_v1[MESH_PACKET_V1_SIZE];
+
+	memcpy(wire_v1, wire, MESH_HMAC_V1_OFFSET);
+	mesh_hmac_sha256(key, MESH_KEY_LEN, wire_v1, MESH_HMAC_V1_OFFSET, wire_v1 + MESH_HMAC_V1_OFFSET);
+	assert(mesh_packet_verify(wire_v1, sizeof(wire_v1), key) == 0);
+	assert(mesh_packet_decode(wire_v1, sizeof(wire_v1), &rx) == 0);
+	assert(strcmp(rx.node_id, "a1b2") == 0);
+	assert(rx.serial[0] == '\0');
 
 	/* Flip 1 bit in payload -> HMAC must fail */
 	wire[45] ^= 0x01;

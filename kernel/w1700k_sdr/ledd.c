@@ -55,6 +55,14 @@ static double now(void)
 	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
+static uint64_t now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000ull + (uint64_t)t.tv_nsec / 1000000ull;
+}
+
 /* The levels to the driver. 0, or -1 while there is no driver to take them. */
 static int put(struct led_levels l)
 {
@@ -83,12 +91,47 @@ static int read_text(const char *path, char *text, size_t size)
 
 struct watch {
 	char carrier[96], tx_bytes[96];
-	const char *state, *done, *key;
+	const char *state, *done, *key, *identify;
 	unsigned long long last_tx;
 	time_t state_mtime, key_mtime;
 	long state_nsec, key_nsec;
 	int seen_state;
 };
+
+/* Check /run/w1700k-led/identify (or W1700K_LED_IDENTIFY_FILE) on each 0.25 s poll tick. */
+static void look_identify(struct watch *w, struct led_identify *id, uint64_t cur_ms)
+{
+	char text[64];
+	struct stat st1, st2;
+	int fd, stale = 0;
+	ssize_t n;
+
+	if (!w || !w->identify || !w->identify[0]) {
+		led_identify_update(id, NULL, cur_ms, NULL);
+		return;
+	}
+	fd = open(w->identify, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		led_identify_update(id, NULL, cur_ms, NULL);
+		return;
+	}
+	if (fstat(fd, &st1) != 0) {
+		close(fd);
+		led_identify_update(id, NULL, cur_ms, NULL);
+		return;
+	}
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0) {
+		led_identify_update(id, NULL, cur_ms, NULL);
+		return;
+	}
+	text[n] = '\0';
+	led_identify_update(id, text, cur_ms, &stale);
+	if (stale && stat(w->identify, &st2) == 0 &&
+	    st2.st_dev == st1.st_dev && st2.st_ino == st1.st_ino)
+		(void)unlink(w->identify);
+}
 
 /* What the button is doing: looked at every frame, read when it has changed. */
 static void look_key(struct watch *w, struct led_key *k)
@@ -144,18 +187,20 @@ static int report(struct watch *w)
 	static const char *const patterns[] = { "steady", "breathing", "blinking", "rising" };
 	const struct timespec quarter = { .tv_nsec = 250000000L };
 	struct led_status s = { 0 };
+	struct led_identify id = { 0 };
 	struct led_look l;
 
 	look(w, &s);
 	nanosleep(&quarter, NULL);	/* whether bytes leave the port takes two readings */
 	w->seen_state = 0;
 	look(w, &s);
+	look_identify(w, &id, now_ms());
 	l = led_look_for(&s);
 	printf("{\"at\":\"led\",\"link\":%d,\"loaded\":%d,\"streaming\":%d,\"ended\":%d,\"unlocked\":%d"
-	       ",\"flowing\":%d,\"reduced\":%d,\"rate_msps\":%d,\"look\":\"%s\",\"hue\":%.0f"
+	       ",\"flowing\":%d,\"reduced\":%d,\"rate_msps\":%d,\"identify\":%d,\"look\":\"%s\",\"hue\":%.0f"
 	       ",\"saturation\":%.2f,\"brightness\":%.2f,\"rainbow_seconds\":%.0f}\n",
 	       s.link, s.loaded, s.streaming, s.ended, s.unlocked, s.flowing, s.reduced, s.rate_msps,
-	       patterns[l.pattern], l.colour.h, l.colour.s, l.colour.b, l.turn);
+	       id.active, patterns[l.pattern], l.colour.h, l.colour.s, l.colour.b, l.turn);
 	return 0;
 }
 
@@ -171,17 +216,22 @@ static void frame_sleep(void)
 static void run(struct led_engine *e, struct watch *w, const struct led_key *shown, float brightness, double until)
 {
 	struct led_key key = { 0 };
+	struct led_identify identify = { 0 };
 	struct led_levels last = { 0 }, l;
 	struct led_status status = { 0 };
 	struct led_look target;
 	double t, looked = 0;
+	uint64_t cur_ms;
 	struct hsb c;
-	int first = 1;
+	int first = 1, looked_once = 0;
 
 	while (!stopping && (!until || now() < until)) {
 		t = now();
-		if (w && t - looked >= LOOK_EVERY) {
+		cur_ms = now_ms();
+		if (w && (!looked_once || t - looked >= LOOK_EVERY)) {
 			looked = t;
+			looked_once = 1;
+			look_identify(w, &identify, cur_ms);
 			if (look(w, &status))
 				led_engine_heard(e, t);
 			if (t - e->started >= LED_BOOT_SECONDS) {	/* after the greeting */
@@ -191,7 +241,7 @@ static void run(struct led_engine *e, struct watch *w, const struct led_key *sho
 		}
 		if (w)
 			look_key(w, &key);
-		c = led_key_over(led_engine_at(e, t), shown ? shown : &key, t);
+		c = led_identify_over(led_engine_at(e, t), &identify, shown ? shown : &key, t, cur_ms);
 		c.b *= brightness;
 		l = hsb_to_levels(c);
 		if (first || memcmp(&l, &last, sizeof(l))) {
@@ -285,7 +335,7 @@ static void demo(float brightness, double seconds)
 
 static int usage(void)
 {
-	fprintf(stderr, "usage: w1700k-led DEVICE [--state FILE] [--done FILE] [--key FILE] [--iface IF] [--brightness B]\n"
+	fprintf(stderr, "usage: w1700k-led DEVICE [--state FILE] [--done FILE] [--key FILE] [--identify FILE] [--iface IF] [--brightness B]\n"
 		"       [--demo [SECONDS] | --show H S B | --status]\n");
 	return 2;
 }
@@ -294,7 +344,8 @@ int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
 	static struct watch w = { .state = "/tmp/w1700k-state.json", .done = "/tmp/w1700k-stream.done",
-				  .key = "/run/w1700k-key" };
+				  .key = "/run/w1700k-key", .identify = LED_IDENTIFY_DEFAULT_PATH };
+	const char *env_identify = getenv("W1700K_LED_IDENTIFY_FILE");
 	const char *iface = "eth1";
 	float brightness = 0.8f;
 	struct led_engine e;
@@ -302,6 +353,8 @@ int main(int argc, char **argv)
 	double demo_seconds = 0;
 	int i, fd, show = 0, status = 0;
 
+	if (env_identify && env_identify[0])
+		w.identify = env_identify;
 	if (argc < 2 || argv[1][0] == '-')
 		return usage();
 	device = argv[1];
@@ -312,6 +365,8 @@ int main(int argc, char **argv)
 			w.done = argv[++i];
 		} else if (!strcmp(argv[i], "--key") && i + 1 < argc) {
 			w.key = argv[++i];
+		} else if (!strcmp(argv[i], "--identify") && i + 1 < argc) {
+			w.identify = argv[++i];
 		} else if (!strcmp(argv[i], "--iface") && i + 1 < argc) {
 			iface = argv[++i];
 		} else if (!strcmp(argv[i], "--brightness") && i + 1 < argc) {

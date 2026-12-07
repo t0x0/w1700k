@@ -115,6 +115,27 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .nic-chip.warn .nic-spd{color:var(--warn)}
 .nic-meta{color:var(--dim);font-size:11px}
 .nic-ip{color:var(--acc);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+.id-wrap{position:relative;display:inline-flex;align-items:center}
+.id-dot{display:none;width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:#ff3b30}
+.id-dot.active{display:inline-block;animation:id-rb 1s steps(2,start) infinite}
+@keyframes id-rb{0%{background:#ff3b30;box-shadow:0 0 6px #ff3b30}100%{background:#2f81f7;box-shadow:0 0 6px #2f81f7}}
+.id-menu{display:none;position:absolute;right:0;top:calc(100% + 6px);min-width:300px;max-width:min(430px,calc(100vw - 24px));background:var(--card);border:1px solid var(--bd);border-radius:8px;box-shadow:0 10px 28px rgba(0,0,0,.55);padding:6px;z-index:90;flex-direction:column;gap:4px}
+.id-menu.open{display:flex}
+.id-menu-head{padding:4px 8px 6px;font-size:11px;color:var(--dim);border-bottom:1px solid #21262d}
+.id-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:7px 9px;color:var(--fg);cursor:pointer;font:inherit;font-size:12px}
+.id-item:hover:not(:disabled){border-color:var(--acc);background:#121923}
+.id-item.identifying{border-color:#388bfd}
+.id-item-main{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.id-item-serial{font-weight:700;color:var(--fg)}
+.id-item-ip{color:var(--acc)}
+.id-item-badges{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.id-badge{font-size:10px;padding:1px 6px;border-radius:10px;border:1px solid var(--bd);color:var(--dim)}
+.id-badge.self{border-color:var(--ok);color:var(--ok)}
+.id-badge.leader{border-color:var(--acc);color:var(--acc)}
+.id-badge.live{border-color:#ff3b30;color:#fff;background:#2a1420}
+.id-bar{display:none;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#141926;border:1px solid #388bfd;border-radius:8px;padding:8px 14px;font-size:12px}
+.id-bar.show{display:flex}
+.id-bar-info{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -135,12 +156,20 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <span id="hub-patrol" class="pill dim" title="Single-Radio Patrol Mode scheduler">PATROL: idle</span>
   </div>
   <div class="brand">
+    <div id="identify-wrap" class="id-wrap">
+      <button id="btn-identify" type="button" aria-haspopup="menu" aria-expanded="false" title="Blink unit front LED alternating red/blue for 60 seconds">
+        <span id="id-btn-dot" class="id-dot" aria-hidden="true"></span>
+        <span id="id-btn-lbl">Identify ▾</span>
+      </button>
+      <div id="identify-menu" class="id-menu" role="menu" aria-label="Select device to identify"></div>
+    </div>
     <button id="btn-refresh">Refresh</button>
     <button id="btn-stop-all" class="danger">Stop All (Free Radio)</button>
   </div>
 </header>
 <main>
   <div id="toast" class="toast"></div>
+  <div id="identify-bar" class="id-bar" role="status" aria-live="polite"></div>
   <div id="failover-banner" class="mesh-banner"></div>
   <div id="follower-banner" class="mesh-banner"></div>
   <div class="banner">
@@ -1444,7 +1473,7 @@ function renderFleet(mesh) {
     info.className = 'node-info';
 
     const title = document.createElement('strong');
-    title.textContent = (n.node_id || '?') + (n.is_self ? ' (this unit)' : '');
+    title.textContent = (n.serial || n.node_id || '?') + (n.serial && n.node_id && n.serial !== n.node_id ? (' [' + n.node_id + ']') : '') + (n.is_self ? ' (this unit)' : '');
     info.appendChild(title);
 
     const badge = document.createElement('span');
@@ -2019,6 +2048,322 @@ if ($('btn-patrol-stop')) {
   });
 }
 
+let lastHubData = null;
+let identifyMenuOpen = false;
+const identifyUntilByKey = Object.create(null);
+
+function identifyDeviceKey(dev) {
+  return dev.is_self ? 'self' : ('peer:' + String(dev.node_id || ''));
+}
+
+function pickSelfIp(data) {
+  const mesh = data && data.mesh;
+  if (mesh && mesh.self && validIpv4(mesh.self.ip)) return mesh.self.ip;
+  const sysIfs = (data && data.system && Array.isArray(data.system.interfaces)) ? data.system.interfaces : [];
+  for (const si of sysIfs) {
+    if (si && !si.internal && validIpv4(si.ipv4)) return si.ipv4;
+  }
+  const netIfs = (data && data.network && Array.isArray(data.network.interfaces)) ? data.network.interfaces : [];
+  for (const ni of netIfs) {
+    if (ni && validIpv4(ni.ip)) return ni.ip;
+  }
+  return unitHost();
+}
+
+function buildIdentifyDevices(data) {
+  const devices = [];
+  const mesh = data && data.mesh;
+  const selfNodeId = (mesh && mesh.self && mesh.self.node_id) ? String(mesh.self.node_id) : '';
+  const selfSerial = (data && data.system && data.system.serial)
+    ? String(data.system.serial)
+    : ((mesh && mesh.self && mesh.self.serial) ? String(mesh.self.serial) : '');
+  const selfIp = pickSelfIp(data);
+  devices.push({
+    is_self: true,
+    node_id: selfNodeId,
+    serial: selfSerial || selfNodeId || 'this-unit',
+    ip: selfIp,
+    is_leader: !!(mesh && mesh.is_leader),
+    paired: true,
+    online: true,
+    selectable: true,
+  });
+
+  if (mesh && Array.isArray(mesh.peers)) {
+    const seen = Object.create(null);
+    if (selfNodeId) seen[selfNodeId] = true;
+    for (const p of mesh.peers) {
+      if (!p || !p.node_id || seen[p.node_id]) continue;
+      seen[p.node_id] = true;
+      const nid = String(p.node_id);
+      const okId = /^[A-Za-z0-9_-]{1,15}$/.test(nid);
+      devices.push({
+        is_self: false,
+        node_id: nid,
+        serial: p.serial ? String(p.serial) : nid,
+        ip: validIpv4(p.ip) ? p.ip : (p.perm_host ? String(p.perm_host) : '—'),
+        is_leader: !!p.is_leader,
+        paired: !!p.paired,
+        online: !!p.online,
+        selectable: !!(p.paired && p.online && okId),
+      });
+    }
+  }
+  return devices;
+}
+
+function identifyRemainingFor(dev) {
+  const key = identifyDeviceKey(dev);
+  const until = identifyUntilByKey[key] || 0;
+  if (!until) return 0;
+  const rem = Math.ceil((until - Date.now()) / 1000);
+  if (rem <= 0) {
+    delete identifyUntilByKey[key];
+    return 0;
+  }
+  return rem;
+}
+
+function syncSelfIdentifyFromHub(data) {
+  const rem = (data && data.system && typeof data.system.identify_remaining_s === 'number')
+    ? data.system.identify_remaining_s : 0;
+  if (rem > 0) {
+    identifyUntilByKey.self = Date.now() + rem * 1000;
+  } else {
+    delete identifyUntilByKey.self;
+  }
+}
+
+async function sendIdentifyRequest(dev, payload) {
+  const url = dev.is_self
+    ? './api/identify'
+    : ('./peer/' + encodeURIComponent(dev.node_id) + '/api/identify');
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.ok === false) {
+    throw new Error((d && d.error) || ('HTTP ' + r.status));
+  }
+  return d;
+}
+
+async function triggerIdentify(dev) {
+  const key = identifyDeviceKey(dev);
+  try {
+    const d = await sendIdentifyRequest(dev, {duration_s: 60});
+    const rem = Number(d.remaining_s) || 60;
+    identifyUntilByKey[key] = Date.now() + rem * 1000;
+    setIdentifyMenuOpen(false);
+    renderIdentifyUi();
+    showToast('Identifying ' + dev.serial + ' (' + dev.ip + ') — ' + rem + 's', true);
+    poll();
+  } catch (e) {
+    showToast('Identify failed for ' + dev.serial + ': ' + e.message, false);
+  }
+}
+
+async function stopIdentify(dev) {
+  const key = identifyDeviceKey(dev);
+  try {
+    await sendIdentifyRequest(dev, {stop: true});
+    delete identifyUntilByKey[key];
+    renderIdentifyUi();
+    showToast('Stopped identify on ' + dev.serial + ' (' + dev.ip + ')', true);
+    poll();
+  } catch (e) {
+    showToast('Stop identify failed for ' + dev.serial + ': ' + e.message, false);
+  }
+}
+
+function setIdentifyMenuOpen(open) {
+  identifyMenuOpen = !!open;
+  const menu = $('identify-menu');
+  const btn = $('btn-identify');
+  if (menu) menu.className = identifyMenuOpen ? 'id-menu open' : 'id-menu';
+  if (btn) btn.setAttribute('aria-expanded', identifyMenuOpen ? 'true' : 'false');
+  if (identifyMenuOpen) {
+    renderIdentifyMenu();
+    syncPeerIdentifyStates();
+  }
+}
+
+function syncPeerIdentifyStates() {
+  const devs = buildIdentifyDevices(lastHubData);
+  for (const dev of devs) {
+    if (dev.is_self || !dev.selectable) continue;
+    const key = identifyDeviceKey(dev);
+    fetch('./peer/' + encodeURIComponent(dev.node_id) + '/api/identify', {cache: 'no-store'})
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (!d) return;
+        if (d.active && Number(d.remaining_s) > 0) {
+          identifyUntilByKey[key] = Date.now() + Number(d.remaining_s) * 1000;
+        } else {
+          delete identifyUntilByKey[key];
+        }
+        renderIdentifyUi();
+      })
+      .catch(() => {});
+  }
+}
+
+function renderIdentifyMenu() {
+  const menu = $('identify-menu');
+  if (!menu) return;
+  menu.textContent = '';
+
+  const head = document.createElement('div');
+  head.className = 'id-menu-head';
+  head.textContent = 'Select device to blink LED (red/blue, 60s):';
+  menu.appendChild(head);
+
+  const devs = buildIdentifyDevices(lastHubData);
+  for (const dev of devs) {
+    const rem = identifyRemainingFor(dev);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'id-item' + (rem > 0 ? ' identifying' : '');
+    btn.setAttribute('role', 'menuitem');
+    btn.disabled = !dev.selectable;
+
+    const main = document.createElement('span');
+    main.className = 'id-item-main';
+
+    if (rem > 0) {
+      const dot = document.createElement('span');
+      dot.className = 'id-dot active';
+      dot.setAttribute('aria-hidden', 'true');
+      main.appendChild(dot);
+    }
+
+    const ser = document.createElement('span');
+    ser.className = 'id-item-serial';
+    ser.textContent = dev.serial;
+    main.appendChild(ser);
+
+    const sep = document.createElement('span');
+    sep.className = 'dim';
+    sep.textContent = '·';
+    main.appendChild(sep);
+
+    const ipEl = document.createElement('span');
+    ipEl.className = 'id-item-ip';
+    ipEl.textContent = dev.ip;
+    main.appendChild(ipEl);
+
+    btn.appendChild(main);
+
+    const badges = document.createElement('span');
+    badges.className = 'id-item-badges';
+    if (dev.is_self) {
+      const b = document.createElement('span');
+      b.className = 'id-badge self';
+      b.textContent = 'this unit';
+      badges.appendChild(b);
+    }
+    if (dev.is_leader) {
+      const b = document.createElement('span');
+      b.className = 'id-badge leader';
+      b.textContent = 'leader';
+      badges.appendChild(b);
+    }
+    if (!dev.paired) {
+      const b = document.createElement('span');
+      b.className = 'id-badge';
+      b.textContent = 'unpaired';
+      badges.appendChild(b);
+    } else if (!dev.online) {
+      const b = document.createElement('span');
+      b.className = 'id-badge';
+      b.textContent = 'offline';
+      badges.appendChild(b);
+    }
+    if (rem > 0) {
+      const b = document.createElement('span');
+      b.className = 'id-badge live';
+      b.textContent = rem + 's';
+      badges.appendChild(b);
+    }
+    btn.appendChild(badges);
+
+    btn.addEventListener('click', () => triggerIdentify(dev));
+    menu.appendChild(btn);
+  }
+}
+
+function renderIdentifyUi() {
+  const devs = buildIdentifyDevices(lastHubData);
+  const activeDevs = [];
+  for (const dev of devs) {
+    const rem = identifyRemainingFor(dev);
+    if (rem > 0) activeDevs.push({dev, rem});
+  }
+
+  const dot = $('id-btn-dot');
+  const lbl = $('id-btn-lbl');
+  if (dot) dot.className = activeDevs.length > 0 ? 'id-dot active' : 'id-dot';
+  if (lbl) {
+    lbl.textContent = activeDevs.length === 1
+      ? ('Identify (' + activeDevs[0].rem + 's) ▾')
+      : (activeDevs.length > 1 ? ('Identify (' + activeDevs.length + ') ▾') : 'Identify ▾');
+  }
+
+  const bar = $('identify-bar');
+  if (bar) {
+    bar.textContent = '';
+    if (activeDevs.length === 0) {
+      bar.className = 'id-bar';
+    } else {
+      bar.className = 'id-bar show';
+      for (const item of activeDevs) {
+        const info = document.createElement('span');
+        info.className = 'id-bar-info';
+
+        const dEl = document.createElement('span');
+        dEl.className = 'id-dot active';
+        dEl.setAttribute('aria-hidden', 'true');
+        info.appendChild(dEl);
+
+        const txt = document.createElement('span');
+        txt.textContent = 'Identifying ' + item.dev.serial + ' (' + item.dev.ip + ') — ' + item.rem + 's';
+        info.appendChild(txt);
+
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'danger';
+        stopBtn.textContent = 'Stop';
+        stopBtn.addEventListener('click', () => stopIdentify(item.dev));
+        info.appendChild(stopBtn);
+
+        bar.appendChild(info);
+      }
+    }
+  }
+
+  if (identifyMenuOpen) renderIdentifyMenu();
+}
+
+if ($('btn-identify')) {
+  $('btn-identify').addEventListener('click', ev => {
+    ev.stopPropagation();
+    setIdentifyMenuOpen(!identifyMenuOpen);
+  });
+}
+document.addEventListener('click', ev => {
+  if (!identifyMenuOpen) return;
+  const wrap = $('identify-wrap');
+  if (wrap && !wrap.contains(ev.target)) setIdentifyMenuOpen(false);
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && identifyMenuOpen) setIdentifyMenuOpen(false);
+});
+setInterval(() => {
+  if (Object.keys(identifyUntilByKey).length > 0) renderIdentifyUi();
+}, 1000);
+
 async function poll() {
   if (polling) return;
   polling = true;
@@ -2030,10 +2375,13 @@ async function poll() {
     ]);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
+    lastHubData = data;
+    syncSelfIdentifyFromHub(data);
     failoverSince = 0;
     renderFailoverBanner();
     renderFleet(data.mesh || null);
     render(data);
+    renderIdentifyUi();
     if (cr && cr.ok) {
       const cap = await cr.json().catch(() => null);
       if (cap) renderCaptures(cap);

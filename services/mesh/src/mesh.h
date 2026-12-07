@@ -20,8 +20,10 @@
 #define MESH_MAGIC_3 'M'
 #define MESH_PROTO_VERSION 1u
 
-#define MESH_PACKET_SIZE 160u
-#define MESH_HMAC_OFFSET 128u
+#define MESH_PACKET_V1_SIZE 160u
+#define MESH_HMAC_V1_OFFSET 128u
+#define MESH_PACKET_SIZE 192u
+#define MESH_HMAC_OFFSET 160u
 #define MESH_KEY_LEN 32u
 #define MESH_HMAC_LEN 32u
 
@@ -29,6 +31,7 @@
 #define MESH_MAX_STATIC_PEERS 16
 #define MESH_MAX_LAN_IFACES 16
 #define MESH_NODE_ID_MAX 16
+#define MESH_SERIAL_MAX 32
 #define MESH_HOST_MAX 48
 #define MESH_ROLE_MAX 24
 
@@ -88,6 +91,7 @@ struct mesh_packet {
 	char assigned_role[MESH_ROLE_MAX];
 	char target_node_id[MESH_NODE_ID_MAX];
 	char perm_host[MESH_HOST_MAX];
+	char serial[MESH_SERIAL_MAX];
 	uint8_t hmac[MESH_HMAC_LEN];
 };
 
@@ -104,6 +108,7 @@ struct mesh_peer {
 	int online;
 	int is_leader;
 	char node_id[MESH_NODE_ID_MAX];
+	char serial[MESH_SERIAL_MAX];
 	char perm_host[MESH_HOST_MAX];
 	uint8_t mac[6];
 	uint32_t ip;		/* host byte order */
@@ -129,6 +134,7 @@ struct mesh_local_subnet {
 struct mesh_cluster {
 	/* Self identity */
 	char node_id[MESH_NODE_ID_MAX];
+	char serial[MESH_SERIAL_MAX];
 	char perm_host[MESH_HOST_MAX];
 	char floating_alias[MESH_HOST_MAX];	/* default "w1700k" */
 	uint8_t mac[6];
@@ -158,6 +164,7 @@ struct mesh_cluster {
 	int lease_valid;
 	uint64_t epoch;
 	char leader_id[MESH_NODE_ID_MAX];
+	char leader_serial[MESH_SERIAL_MAX];
 	uint32_t leader_ip;
 	uint16_t leader_http_port;
 	char leader_host[MESH_HOST_MAX];
@@ -194,12 +201,13 @@ void mesh_key_fingerprint(const uint8_t key[MESH_KEY_LEN], char out[17]);
 
 /* ---- proto.c --------------------------------------------------------------------------------- */
 int mesh_replay_check(struct mesh_replay_win *win, uint64_t seq);
+void mesh_sanitize_serial(const char *in, char *out, size_t cap);
 int mesh_packet_encode(const struct mesh_packet *pkt,
 		       const uint8_t *key, int sign,
 		       uint8_t out[MESH_PACKET_SIZE]);
-int mesh_packet_decode(const uint8_t in[MESH_PACKET_SIZE], size_t len,
+int mesh_packet_decode(const uint8_t *in, size_t len,
 		       struct mesh_packet *out);
-int mesh_packet_verify(const uint8_t in[MESH_PACKET_SIZE], size_t len,
+int mesh_packet_verify(const uint8_t *in, size_t len,
 		       const uint8_t key[MESH_KEY_LEN]);
 int mesh_role_valid(const char *role);
 int mesh_node_id_valid(const char *id);
@@ -227,7 +235,7 @@ void mesh_cluster_build_beacon(struct mesh_cluster *c, uint64_t now_ms,
 int mesh_cluster_build_role_assign(struct mesh_cluster *c, const char *target_id,
 				   const char *role, struct mesh_packet *out);
 void mesh_cluster_build_stepdown(struct mesh_cluster *c, struct mesh_packet *out);
-int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET_SIZE],
+int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 			   size_t len, uint32_t src_ip, uint16_t src_port,
 			   uint64_t now_ms, int *want_ack_out,
 			   struct mesh_packet *ack_pkt_out);

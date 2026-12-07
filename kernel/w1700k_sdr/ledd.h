@@ -8,6 +8,7 @@
  */
 #ifndef W1700K_LEDD_H
 #define W1700K_LEDD_H
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -590,6 +591,114 @@ static inline struct hsb led_key_over(struct hsb look, const struct led_key *k, 
 	float own = led_key_at(k, t, &c);
 
 	return own <= 0 ? look : own >= 1 ? c : hsb_blend(look, c, own);
+}
+
+/* ---- identify: 60 s alternating red/blue blink triggered from Control Hub ----
+ *
+ * /run/w1700k-led/identify (overridable via W1700K_LED_IDENTIFY_FILE or --identify) holds a single
+ * CLOCK_MONOTONIC millisecond deadline (`until_ms`), written atomically via temp file + rename().
+ * While now_ms < until_ms, the LED alternates cleanly between bright red and bright blue every
+ * 0.5 s (2 x 0.25 s poll ticks), overriding the normal status look while leaving physical paperclip
+ * button feedback (`led_key`) intact on top.
+ */
+#define LED_IDENTIFY_DEFAULT_PATH	"/run/w1700k-led/identify"
+#define LED_IDENTIFY_HALF_PERIOD_MS	500ull
+#define LED_IDENTIFY_HUE_RED		0.0f
+#define LED_IDENTIFY_HUE_BLUE		240.0f
+
+struct led_identify {
+	int active;
+	uint64_t until_ms;
+	uint64_t phase_start_ms;
+};
+
+/* Parse a single positive monotonic-ms integer (optional surrounding ASCII whitespace).
+ * Returns 0 on success, -1 on empty/malformed/non-positive/overflowing text. */
+static inline int led_identify_parse(const char *text, uint64_t *until_ms_out)
+{
+	const char *p;
+	char *end = NULL;
+	unsigned long long v;
+
+	if (!text || !until_ms_out)
+		return -1;
+	p = text;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p < '0' || *p > '9')
+		return -1;
+	errno = 0;
+	v = strtoull(p, &end, 10);
+	if (end == p || errno == ERANGE || v == 0)
+		return -1;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0')
+		return -1;
+	*until_ms_out = (uint64_t)v;
+	return 0;
+}
+
+/* Update identify state from file text (or NULL when file is absent) at monotonic `now_ms`.
+ * Sets `*stale_out = 1` when a valid file has expired (now_ms >= until_ms) so the daemon can
+ * unlink it safely. Returns 1 while identify is active, 0 otherwise. */
+static inline int led_identify_update(struct led_identify *id, const char *text,
+				      uint64_t now_ms, int *stale_out)
+{
+	uint64_t until_ms = 0;
+
+	if (stale_out)
+		*stale_out = 0;
+	if (!id)
+		return 0;
+	if (!text || led_identify_parse(text, &until_ms) != 0) {
+		id->active = 0;
+		id->until_ms = 0;
+		id->phase_start_ms = 0;
+		return 0;
+	}
+	if (now_ms >= until_ms) {
+		id->active = 0;
+		id->until_ms = 0;
+		id->phase_start_ms = 0;
+		if (stale_out)
+			*stale_out = 1;
+		return 0;
+	}
+	if (!id->active)
+		id->phase_start_ms = now_ms;
+	id->active = 1;
+	id->until_ms = until_ms;
+	return 1;
+}
+
+/* Colour for active identify at monotonic `now_ms`: bright pure red (0.5 s) <-> bright pure blue (0.5 s).
+ * Returns 1 when active and `*out` was set, 0 when inactive/expired. */
+static inline int led_identify_colour(const struct led_identify *id, uint64_t now_ms, struct hsb *out)
+{
+	uint64_t elapsed, slot;
+
+	if (!id || !out || !id->active || now_ms >= id->until_ms)
+		return 0;
+	elapsed = now_ms >= id->phase_start_ms ? now_ms - id->phase_start_ms : 0;
+	slot = elapsed / LED_IDENTIFY_HALF_PERIOD_MS;
+	out->h = (slot & 1ull) ? LED_IDENTIFY_HUE_BLUE : LED_IDENTIFY_HUE_RED;
+	out->s = 1.0f;
+	out->b = 1.0f;
+	return 1;
+}
+
+/* Composite final LED colour: normal status look -> overridden by identify if active ->
+ * overridden by physical paperclip button feedback (`led_key`) if active. */
+static inline struct hsb led_identify_over(struct hsb look, const struct led_identify *id,
+					   const struct led_key *k, double t, uint64_t now_ms)
+{
+	struct hsb base = look;
+	struct hsb id_c;
+
+	if (led_identify_colour(id, now_ms, &id_c))
+		base = id_c;
+	return k ? led_key_over(base, k, t) : base;
 }
 
 #endif

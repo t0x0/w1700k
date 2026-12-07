@@ -287,6 +287,7 @@ void mesh_cluster_build_beacon(struct mesh_cluster *c, uint64_t now_ms,
 	snprintf(out->active_svc, sizeof(out->active_svc), "%.16s", c->active_svc);
 	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.16s", c->assigned_role);
 	snprintf(out->perm_host, sizeof(out->perm_host), "%.23s", c->perm_host);
+	snprintf(out->serial, sizeof(out->serial), "%s", c->serial);
 }
 
 int mesh_cluster_build_role_assign(struct mesh_cluster *c, const char *target_id,
@@ -313,6 +314,7 @@ int mesh_cluster_build_role_assign(struct mesh_cluster *c, const char *target_id
 	snprintf(out->assigned_role, sizeof(out->assigned_role), "%.16s", role);
 	snprintf(out->target_node_id, sizeof(out->target_node_id), "%.15s", target_id);
 	snprintf(out->perm_host, sizeof(out->perm_host), "%.23s", c->perm_host);
+	snprintf(out->serial, sizeof(out->serial), "%s", c->serial);
 	return 0;
 }
 
@@ -334,6 +336,7 @@ void mesh_cluster_build_stepdown(struct mesh_cluster *c, struct mesh_packet *out
 	out->uptime_s = c->uptime_s;
 	out->caps_mask = c->caps_mask;
 	snprintf(out->perm_host, sizeof(out->perm_host), "%.23s", c->perm_host);
+	snprintf(out->serial, sizeof(out->serial), "%s", c->serial);
 }
 
 static struct mesh_peer *find_or_alloc_peer(struct mesh_cluster *c, const char *node_id,
@@ -414,7 +417,7 @@ static int mac_is_valid_unicast(const uint8_t mac[6])
  *   0 if recorded as unpaired discovery beacon
  *  -1 if malformed, replay, spoofed, or unauthorized control packet
  */
-int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET_SIZE],
+int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 			   size_t len, uint32_t src_ip, uint16_t src_port,
 			   uint64_t now_ms, int *want_ack_out,
 			   struct mesh_packet *ack_pkt_out)
@@ -516,6 +519,8 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	else
 		snprintf(p->perm_host, sizeof(p->perm_host), "%.16s-%.8s.local",
 			 c->floating_alias, p->node_id);
+	if (pkt.serial[0])
+		mesh_sanitize_serial(pkt.serial, p->serial, sizeof(p->serial));
 
 	if (!trusted) {
 		/* Unpaired discovery beacon: display in Fleet UI, never grant cluster authority */
@@ -579,6 +584,7 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 					snprintf(ack_pkt_out->assigned_role, sizeof(ack_pkt_out->assigned_role), "%.16s", c->assigned_role);
 					snprintf(ack_pkt_out->target_node_id, sizeof(ack_pkt_out->target_node_id), "%.15s", p->node_id);
 					snprintf(ack_pkt_out->perm_host, sizeof(ack_pkt_out->perm_host), "%.23s", c->perm_host);
+					snprintf(ack_pkt_out->serial, sizeof(ack_pkt_out->serial), "%s", c->serial);
 					*want_ack_out = 1;
 				}
 			}
@@ -681,6 +687,7 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 			c->epoch = 1;
 		}
 		snprintf(c->leader_id, sizeof(c->leader_id), "%s", c->node_id);
+		snprintf(c->leader_serial, sizeof(c->leader_serial), "%s", c->serial);
 		c->leader_ip = c->own_ip;
 		c->leader_http_port = c->hub_port;
 		snprintf(c->leader_host, sizeof(c->leader_host), "%s", c->perm_host);
@@ -692,6 +699,7 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 		if (w->epoch > c->epoch)
 			c->epoch = w->epoch;
 		snprintf(c->leader_id, sizeof(c->leader_id), "%s", w->node_id);
+		snprintf(c->leader_serial, sizeof(c->leader_serial), "%s", w->serial);
 		c->leader_ip = w->ip;
 		c->leader_http_port = w->http_port;
 		snprintf(c->leader_host, sizeof(c->leader_host), "%s", w->perm_host);
@@ -1003,12 +1011,16 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 
 	sb_puts(&sb, "\"leader\":{\"node_id\":");
 	sb_put_json_str(&sb, c->leader_id);
+	sb_puts(&sb, ",\"serial\":");
+	sb_put_json_str(&sb, c->leader_serial);
 	sb_puts(&sb, ",\"ip\":");
 	sb_put_json_str(&sb, c->leader_ip ? leader_ip_s : "");
 	sb_printf(&sb, ",\"http_port\":%u,\"perm_host\":", (unsigned)c->leader_http_port);
 	sb_put_json_str(&sb, c->leader_host);
 	sb_puts(&sb, "},\"self\":{\"node_id\":");
 	sb_put_json_str(&sb, c->node_id);
+	sb_puts(&sb, ",\"serial\":");
+	sb_put_json_str(&sb, c->serial);
 	sb_puts(&sb, ",\"mac\":");
 	sb_put_json_str(&sb, mac_s);
 	sb_puts(&sb, ",\"perm_host\":");
@@ -1046,6 +1058,8 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 			sb_puts(&sb, ",");
 		sb_puts(&sb, "{\"node_id\":");
 		sb_put_json_str(&sb, p->node_id);
+		sb_puts(&sb, ",\"serial\":");
+		sb_put_json_str(&sb, p->serial);
 		sb_puts(&sb, ",\"mac\":");
 		sb_put_json_str(&sb, pmac);
 		sb_puts(&sb, ",\"perm_host\":");
