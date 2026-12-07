@@ -551,6 +551,16 @@ class TxSelftestE2ETests(unittest.TestCase):
                     rpc.sendall((bad_cfg + '\n').encode('ascii'))
                     resp = json.loads(rf.readline())
                     self.assertFalse(resp['ok'], f'{bad_cfg} should have failed: {resp}')
+
+            # 8 idle silent sockets on :7702 must NOT starve HTTP /api/status (oldest idle evicted)
+            idle_socks = [socket.create_connection(('127.0.0.1', ctl_port), timeout=5.0) for _ in range(8)]
+            try:
+                st_ev, doc_ev = _http_req(ctl_port, 'GET', '/api/status')
+                self.assertEqual(st_ev, 200)
+                self.assertTrue(doc_ev['ok'])
+            finally:
+                for s in idle_socks:
+                    s.close()
         finally:
             proc.terminate()
             proc.wait(timeout=5)

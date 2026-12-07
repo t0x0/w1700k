@@ -954,13 +954,16 @@ int W1700K::writeStream(SoapySDR::Stream *stream, const void *const *buffers, co
     const size_t total = n_count * tx->elem_bytes;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(std::max<long>(0, timeout_us));
 
+    auto poll_timeout = [&](const std::chrono::steady_clock::time_point &dl) -> int {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(dl - std::chrono::steady_clock::now()).count();
+        if (rem <= 0) return 0;
+        return rem > INT_MAX ? INT_MAX : int(rem);
+    };
+
     // Drain any residual bytes from a partially-sent sample before starting new samples.
     while (tx->carry_len > 0) {
-        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                deadline - std::chrono::steady_clock::now())
-                                .count();
         struct pollfd pfd { tx->iq_fd, POLLOUT, 0 };
-        const int pr = poll(&pfd, 1, rem_ms > 0 ? int(rem_ms) : 0);
+        const int pr = poll(&pfd, 1, poll_timeout(deadline));
         if (pr == 0) return SOAPY_SDR_TIMEOUT;
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -980,11 +983,8 @@ int W1700K::writeStream(SoapySDR::Stream *stream, const void *const *buffers, co
 
     size_t sent = 0;
     while (sent < total) {
-        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                deadline - std::chrono::steady_clock::now())
-                                .count();
         struct pollfd pfd { tx->iq_fd, POLLOUT, 0 };
-        const int pr = poll(&pfd, 1, rem_ms > 0 ? int(rem_ms) : 0);
+        const int pr = poll(&pfd, 1, poll_timeout(deadline));
         if (pr == 0) {
             if (sent == 0) return SOAPY_SDR_TIMEOUT;
             const size_t full = sent / tx->elem_bytes;

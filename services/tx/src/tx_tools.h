@@ -1920,8 +1920,21 @@ static int tx_ctl_accept(int lfd, int is_http_port, struct tx_ctl_client *pool)
 		}
 	}
 	if (slot < 0) {
-		close(c);
-		return -1;
+		/* Evict the oldest idle (len == 0) client so idle sockets cannot starve Hub/SoapySDR. */
+		int victim = -1;
+		double oldest = 0.0;
+		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++) {
+			if (pool[i].fd >= 0 && pool[i].len == 0 && (victim < 0 || pool[i].t0 < oldest)) {
+				oldest = pool[i].t0;
+				victim = i;
+			}
+		}
+		if (victim < 0) {
+			close(c);
+			return -1;
+		}
+		tx_ctl_client_close(&pool[victim]);
+		slot = victim;
 	}
 	int one = 1;
 	struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
@@ -2026,11 +2039,14 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 		int r = poll(pfds, 2 + TX_CTL_MAX_CLIENTS, 200);
 		double now = now_sec();
 		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++) {
-			if (pool[i].fd >= 0 && (pool[i].len > 0 || pool[i].is_http_port) &&
-			    (now - pool[i].t0) > 5.0) {
+			if (pool[i].fd < 0) continue;
+			double age = now - pool[i].t0;
+			if ((pool[i].len > 0 || pool[i].is_http_port) && age > 5.0) {
 				if (pool[i].is_http_port || is_http_prefix(pool[i].buf, pool[i].len))
 					srv_send_http_json(pool[i].fd, 408, "Request Timeout",
 							   "{\"ok\":false,\"err\":\"HTTP request timeout\"}\n");
+				tx_ctl_client_close(&pool[i]);
+			} else if (pool[i].len == 0 && !pool[i].is_http_port && age > 30.0) {
 				tx_ctl_client_close(&pool[i]);
 			}
 		}

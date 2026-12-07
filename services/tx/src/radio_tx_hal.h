@@ -920,9 +920,13 @@ static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_
 		}
 		if (out_path) {
 			FILE *f = fopen(out_path, "wb");
-			if (!f || fwrite(buf, 1, nbytes, f) != nbytes || fclose(f) != 0) {
-				if (f) fclose(f);
+			if (!f) {
 				fprintf(stderr, "warning: failed writing %s\n", out_path);
+			} else {
+				int werr = (fwrite(buf, 1, nbytes, f) != nbytes) || ferror(f);
+				int cerr = fclose(f);
+				if (werr || cerr != 0)
+					fprintf(stderr, "warning: failed writing %s\n", out_path);
 			}
 		}
 		if (out_words) *out_words = buf; else free(buf);
