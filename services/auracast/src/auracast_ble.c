@@ -5,6 +5,7 @@
  * and Auracast BIS Receiver.
  */
 #include "auracast_ble.h"
+#include "hw/mt7996/iq_format.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -573,6 +574,7 @@ void auracast_ble_init(struct auracast_ble_engine *eng, auracast_pcm_cb cb, void
 	if (!eng)
 		return;
 	memset(eng, 0, sizeof(*eng));
+	eng->wb_bb = calloc(AURACAST_BB_WIN_PAIRS * 2u, sizeof(int8_t));
 	eng->pcm_cb = cb;
 	eng->pcm_ctx = ctx;
 	eng->last_rssi_dbm = -90.0f;
@@ -584,12 +586,14 @@ void auracast_ble_reset(struct auracast_ble_engine *eng)
 		return;
 	auracast_pcm_cb cb = eng->pcm_cb;
 	void *ctx = eng->pcm_ctx;
+	int8_t *saved_wb = eng->wb_bb;
 	uint8_t saved_code[AURACAST_CODE_LEN];
 	int had_code = eng->has_broadcast_code;
 
 	memcpy(saved_code, eng->broadcast_code, sizeof(saved_code));
 	auracast_secure_zero(eng->streams, sizeof(eng->streams));
 	memset(eng, 0, sizeof(*eng));
+	eng->wb_bb = saved_wb;
 	eng->pcm_cb = cb;
 	eng->pcm_ctx = ctx;
 	eng->last_rssi_dbm = -90.0f;
@@ -607,6 +611,10 @@ void auracast_ble_destroy(struct auracast_ble_engine *eng)
 	auracast_secure_zero(eng->broadcast_code, sizeof(eng->broadcast_code));
 	auracast_secure_zero(eng->streams, sizeof(eng->streams));
 	eng->has_broadcast_code = 0;
+	if (eng->wb_bb) {
+		free(eng->wb_bb);
+		eng->wb_bb = NULL;
+	}
 }
 
 void auracast_ble_set_code(struct auracast_ble_engine *eng, const uint8_t *code, size_t len)
@@ -1188,6 +1196,10 @@ int auracast_ble_ingest_bis(struct auracast_ble_engine *eng, uint32_t access_add
 			}
 		}
 		if (!ok) {
+			/* Keep BIS payload counter tracking synchronized across wrong-code attempts
+			 * so entering the correct Broadcast_Code later unlocks immediately. */
+			s->have_last_cnt = 1;
+			s->last_bis_cnt = cur_cnt;
 			s->decrypt_errors++;
 			eng->stats.decrypt_err++;
 			s->unlocked = 0;
@@ -1359,8 +1371,9 @@ static uint8_t sample_bit_at(const int8_t *iq, size_t n_pairs, size_t idx, int s
 	return acc >= 0 ? 1u : 0u;
 }
 
-int auracast_gfsk_demod(struct auracast_ble_engine *eng, const int8_t *iq, size_t n_pairs,
-			int sps, uint8_t channel, uint64_t now_ms)
+static int auracast_gfsk_demod_window(struct auracast_ble_engine *eng, const int8_t *iq,
+				      size_t n_pairs, int sps, uint8_t channel,
+				      uint64_t now_ms, size_t min_end_pair)
 {
 	if (!eng || !iq || n_pairs < (size_t)sps * 48u || sps < 2 || sps > 16)
 		return 0;
@@ -1433,6 +1446,15 @@ int auracast_gfsk_demod(struct auracast_ble_engine *eng, const int8_t *iq, size_
 			    sym + total_bytes * 8u >= n_syms)
 				continue;
 
+			/* Skip packets that already completed before the sliding window cutoff */
+			size_t end_pair = (size_t)phase + (sym + total_bytes * 8u) * (size_t)sps;
+
+			if (end_pair < min_end_pair) {
+				sym += total_bytes * 8u;
+				shift = 0;
+				continue;
+			}
+
 			for (size_t bi = 2u; bi < total_bytes; bi++) {
 				uint8_t byte_val = 0;
 
@@ -1473,6 +1495,23 @@ int auracast_gfsk_demod(struct auracast_ble_engine *eng, const int8_t *iq, size_
 	return decoded;
 }
 
+int auracast_gfsk_demod(struct auracast_ble_engine *eng, const int8_t *iq, size_t n_pairs,
+			int sps, uint8_t channel, uint64_t now_ms)
+{
+	return auracast_gfsk_demod_window(eng, iq, n_pairs, sps, channel, now_ms, 0u);
+}
+
+void auracast_unpack_mt7996_iq8(const uint32_t *words, size_t n_words, int8_t *iq_out)
+{
+	/* Per include/hw/mt7996/iq_format.h: I in [29:16], Q in [13:0] (signed 14-bit). */
+	for (size_t i = 0; i < n_words; i++) {
+		uint32_t w = words[i];
+
+		iq_out[i * 2u]      = (int8_t)(MT7996_IQ_GET_I(w) >> 6);
+		iq_out[i * 2u + 1u] = (int8_t)(MT7996_IQ_GET_Q(w) >> 6);
+	}
+}
+
 int auracast_process_iq_slice(struct auracast_ble_engine *eng, const int8_t *iq, size_t n_pairs,
 			      uint32_t sample_rate_hz, uint32_t center_freq_mhz,
 			      uint8_t hint_channel, uint64_t now_ms)
@@ -1494,36 +1533,51 @@ int auracast_process_iq_slice(struct auracast_ble_engine *eng, const int8_t *iq,
 	}
 
 	/* Wideband W1700K Band 0 radio IQ (40 / 80 / 160 Msps):
-	 * Decimate center BLE channel directly to 4 Msps (4 sps @ 1M PHY) via boxcar filter. */
+	 * Boxcar-decimate to 4 Msps (4 sps @ 1M PHY) continuously into sliding 16384-pair
+	 * baseband window with 9216-pair overlap tail so full-length Auracast ExtAdv/BIGInfo/BIS
+	 * packets spanning dozens of 2048-sample radio slices decode cleanly without duplicates. */
+	if (!eng->wb_bb)
+		return 0;
 	uint32_t decim = sample_rate_hz / 4000000u;
 
 	if (decim < 2u)
 		decim = 2u;
-	size_t out_pairs = n_pairs / decim;
-
-	if (out_pairs > 4096u)
-		out_pairs = 4096u;
-	if (out_pairs < 200u)
-		return 0;
-
-	int8_t bb[4096u * 2u];
-
-	for (size_t i = 0; i < out_pairs; i++) {
-		int32_t si = 0, sq = 0;
-		size_t base = i * decim;
-
-		for (uint32_t d = 0; d < decim; d++) {
-			si += iq[(base + d) * 2u];
-			sq += iq[(base + d) * 2u + 1u];
-		}
-		bb[i * 2u] = (int8_t)(si / (int32_t)decim);
-		bb[i * 2u + 1u] = (int8_t)(sq / (int32_t)decim);
-	}
 	int ch = ble_freq_to_channel(center_freq_mhz);
 
 	if (ch < 0)
 		ch = hint_channel;
-	return auracast_gfsk_demod(eng, bb, out_pairs, 4, (uint8_t)ch, now_ms);
+
+	int total_decoded = 0;
+
+	for (size_t i = 0; i < n_pairs; i++) {
+		eng->wb_acc_i += iq[i * 2u];
+		eng->wb_acc_q += iq[i * 2u + 1u];
+		eng->wb_acc_cnt++;
+		if (eng->wb_acc_cnt >= decim) {
+			eng->wb_bb[eng->wb_bb_len * 2u] =
+				(int8_t)(eng->wb_acc_i / (int32_t)decim);
+			eng->wb_bb[eng->wb_bb_len * 2u + 1u] =
+				(int8_t)(eng->wb_acc_q / (int32_t)decim);
+			eng->wb_bb_len++;
+			eng->wb_acc_i = 0;
+			eng->wb_acc_q = 0;
+			eng->wb_acc_cnt = 0;
+
+			if (eng->wb_bb_len >= AURACAST_BB_WIN_PAIRS) {
+				total_decoded += auracast_gfsk_demod_window(
+					eng, eng->wb_bb, eng->wb_bb_len, 4,
+					(uint8_t)ch, now_ms, eng->wb_scan_from);
+				size_t shift = AURACAST_BB_WIN_PAIRS - AURACAST_BB_OVERLAP_PAIRS;
+
+				memmove(eng->wb_bb,
+					eng->wb_bb + shift * 2u,
+					AURACAST_BB_OVERLAP_PAIRS * 2u);
+				eng->wb_bb_len = AURACAST_BB_OVERLAP_PAIRS;
+				eng->wb_scan_from = AURACAST_BB_OVERLAP_PAIRS;
+			}
+		}
+	}
+	return total_decoded;
 }
 
 /* ---- Synthetic Packet Builders (--demo & Unit Tests) --------------------------------------- */

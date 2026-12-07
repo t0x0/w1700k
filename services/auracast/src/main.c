@@ -145,14 +145,6 @@ static void write_radio_state(const char *state_file, uint32_t freq_mhz, uint32_
 	write_file_atomic(state_file, buf);
 }
 
-static inline int16_t signext14(uint32_t v)
-{
-	v &= 0x3fffu;
-	if (v & 0x2000u)
-		v |= 0xc000u;
-	return (int16_t)v;
-}
-
 static int dev_ctl(void *ctx, const uint32_t *write_addr, const uint32_t *write_val,
 		   int n_write, uint32_t read_addr, uint32_t *read_val, int n_read)
 {
@@ -722,10 +714,7 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 		uint32_t idx = (uint32_t)(seq % dev.n_slices);
 		const uint32_t *w = (const uint32_t *)(dev.slices + (size_t)idx * AURACAST_SLICE_BYTES);
 
-		for (size_t i = 0; i < AURACAST_SLICE_SAMPLES; i++) {
-			iq8[i * 2u]      = (int8_t)(signext14(w[i]) >> 6);
-			iq8[i * 2u + 1u] = (int8_t)(signext14(w[i] >> 16) >> 6);
-		}
+		auracast_unpack_mt7996_iq8(w, AURACAST_SLICE_SAMPLES, iq8);
 		seq++;
 
 		pthread_mutex_lock(&app->mu);

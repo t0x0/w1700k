@@ -9,7 +9,9 @@
 #include "auracast.h"
 #include "auracast_lc3.h"
 
-#define BLE_MAX_PKT_BYTES 280u
+#define BLE_MAX_PKT_BYTES         280u
+#define AURACAST_BB_WIN_PAIRS     16384u
+#define AURACAST_BB_OVERLAP_PAIRS 9216u
 
 struct auracast_ble_stats {
 	uint64_t iq_slices;
@@ -42,6 +44,14 @@ struct auracast_ble_engine {
 	/* Global stats */
 	struct auracast_ble_stats stats;
 	float                     last_rssi_dbm;
+
+	/* Streaming 4 Msps baseband accumulator across consecutive wideband radio slices */
+	int8_t                   *wb_bb;
+	size_t                    wb_bb_len;
+	size_t                    wb_scan_from;
+	int32_t                   wb_acc_i;
+	int32_t                   wb_acc_q;
+	uint32_t                  wb_acc_cnt;
 
 	/* PCM delivery callback */
 	auracast_pcm_cb         pcm_cb;
@@ -86,6 +96,9 @@ size_t auracast_gfsk_mod(const uint8_t *raw_pkt, size_t pkt_len, int sps,
 			 int8_t *iq_out, size_t max_iq_pairs);
 int    auracast_gfsk_demod(struct auracast_ble_engine *eng, const int8_t *iq, size_t n_pairs,
 			   int sps, uint8_t channel, uint64_t now_ms);
+
+/* MT7996 packed 14-bit sample word unpacker (I in [29:16], Q in [13:0] -> interleaved int8 I/Q) */
+void   auracast_unpack_mt7996_iq8(const uint32_t *words, size_t n_words, int8_t *iq_out);
 
 /* Wideband IQ slice processor (supports both 4/8 Msps baseband and 40/80 Msps W1700K radio) */
 int    auracast_process_iq_slice(struct auracast_ble_engine *eng, const int8_t *iq, size_t n_pairs,

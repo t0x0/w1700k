@@ -27,6 +27,7 @@
 
 #define HTTP_REQ_BUF_SZ   4096u
 #define HTTP_OUT_BUF_SZ   32768u
+#define HTTP_IDLE_MS      5000u
 #define HTTP_CLOSE_MS     5000u
 #define SSE_INTERVAL_MS   500u
 
@@ -40,6 +41,7 @@ struct http_client {
 	int              fd;
 	enum client_kind kind;
 	int              closing;
+	uint64_t         last_activity_ms;
 	uint64_t         close_deadline_ms;
 	uint64_t         pcm_read_pos;
 	uint32_t         pcm_filter_bid;
@@ -365,79 +367,318 @@ static size_t build_streams_only_json(struct auracast_app *app, char *buf, size_
 	return off;
 }
 
-/* ---- Minimal Safe JSON Field Extractor for POST /api/control ------------------------------- */
+/* ---- Strict Single-Pass Top-Level JSON Parser for POST /api/control ------------------------ */
 
-static const char *find_json_key(const char *json, const char *key)
+struct control_req {
+	int      has_select;
+	uint32_t select_stream;
+	int      has_code;
+	char     broadcast_code[AURACAST_CODE_LEN + 1];
+	size_t   broadcast_code_len;
+	int      has_clear_code;
+	int      clear_code;
+	int      has_reset_stats;
+	int      reset_stats;
+	int      has_demo;
+	int      demo;
+};
+
+static const char *skip_ws(const char *p)
 {
-	char pat[64];
-	int n = snprintf(pat, sizeof(pat), "\"%s\"", key);
-
-	if (n <= 0 || (size_t)n >= sizeof(pat))
-		return NULL;
-	const char *p = strstr(json, pat);
-
-	if (!p)
-		return NULL;
-	p += (size_t)n;
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-		p++;
-	if (*p != ':')
-		return NULL;
-	p++;
 	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
 		p++;
 	return p;
 }
 
-static int parse_json_bool(const char *val, int *out)
+/* Parse a JSON string literal starting at *pp == '"'.
+ * Writes unescaped bytes into out (if non-NULL, up to max_len-1 + NUL), and records
+ * exact unescaped byte length in *len_out. Returns 0 on valid string, -1 on syntax error. */
+static int json_scan_string(const char **pp, char *out, size_t max_len, size_t *len_out)
 {
-	if (!val)
-		return 0;
-	if (strncmp(val, "true", 4) == 0) {
-		*out = 1;
-		return 1;
+	const char *p = *pp;
+
+	if (*p != '"')
+		return -1;
+	p++;
+	size_t total = 0;
+
+	while (*p && *p != '"') {
+		unsigned char ch = (unsigned char)*p;
+
+		if (ch < 0x20u)
+			return -1;
+		if (ch == '\\') {
+			p++;
+			if (!*p)
+				return -1;
+			char esc = *p++;
+
+			switch (esc) {
+			case '"':  ch = '"'; break;
+			case '\\': ch = '\\'; break;
+			case '/':  ch = '/'; break;
+			case 'b':  ch = '\b'; break;
+			case 'f':  ch = '\f'; break;
+			case 'n':  ch = '\n'; break;
+			case 'r':  ch = '\r'; break;
+			case 't':  ch = '\t'; break;
+			case 'u': {
+				unsigned int code = 0;
+
+				for (int i = 0; i < 4; i++) {
+					if (!isxdigit((unsigned char)p[i]))
+						return -1;
+					char h = p[i];
+					unsigned int d = (unsigned int)(isdigit((unsigned char)h)
+						? (h - '0')
+						: (tolower((unsigned char)h) - 'a' + 10));
+
+					code = (code << 4) | d;
+				}
+				p += 4;
+				if (code == 0 || code > 0x7fu)
+					return -1;
+				ch = (unsigned char)code;
+				break;
+			}
+			default:
+				return -1;
+			}
+		} else {
+			p++;
+		}
+		if (out && max_len > 0 && total + 1u < max_len)
+			out[total] = (char)ch;
+		total++;
 	}
-	if (strncmp(val, "false", 5) == 0) {
-		*out = 0;
-		return 1;
-	}
+	if (*p != '"')
+		return -1;
+	if (out && max_len > 0)
+		out[total < max_len ? total : (max_len - 1u)] = '\0';
+	if (len_out)
+		*len_out = total;
+	*pp = p + 1;
 	return 0;
 }
 
-static int parse_json_u32(const char *val, uint32_t *out)
+static int json_skip_value(const char **pp, int depth)
 {
-	if (!val)
-		return 0;
-	if (*val == '"')
-		val++;
-	char *end = NULL;
-	unsigned long v = strtoul(val, &end, 0);
+	if (depth > 8)
+		return -1;
+	const char *p = skip_ws(*pp);
 
-	if (end == val)
+	if (*p == '"') {
+		if (json_scan_string(&p, NULL, 0, NULL) != 0)
+			return -1;
+		*pp = p;
 		return 0;
-	*out = (uint32_t)v;
-	return 1;
+	}
+	if (*p == '{') {
+		p = skip_ws(p + 1);
+		if (*p == '}') {
+			*pp = p + 1;
+			return 0;
+		}
+		for (;;) {
+			p = skip_ws(p);
+			if (json_scan_string(&p, NULL, 0, NULL) != 0)
+				return -1;
+			p = skip_ws(p);
+			if (*p != ':')
+				return -1;
+			p++;
+			if (json_skip_value(&p, depth + 1) != 0)
+				return -1;
+			p = skip_ws(p);
+			if (*p == ',') {
+				p++;
+				continue;
+			}
+			if (*p == '}') {
+				*pp = p + 1;
+				return 0;
+			}
+			return -1;
+		}
+	}
+	if (*p == '[') {
+		p = skip_ws(p + 1);
+		if (*p == ']') {
+			*pp = p + 1;
+			return 0;
+		}
+		for (;;) {
+			if (json_skip_value(&p, depth + 1) != 0)
+				return -1;
+			p = skip_ws(p);
+			if (*p == ',') {
+				p++;
+				continue;
+			}
+			if (*p == ']') {
+				*pp = p + 1;
+				return 0;
+			}
+			return -1;
+		}
+	}
+	if (strncmp(p, "true", 4) == 0) {
+		*pp = p + 4;
+		return 0;
+	}
+	if (strncmp(p, "false", 5) == 0) {
+		*pp = p + 5;
+		return 0;
+	}
+	if (strncmp(p, "null", 4) == 0) {
+		*pp = p + 4;
+		return 0;
+	}
+	if (*p == '-' || isdigit((unsigned char)*p)) {
+		if (*p == '-')
+			p++;
+		if (!isdigit((unsigned char)*p))
+			return -1;
+		while (isdigit((unsigned char)*p))
+			p++;
+		if (*p == '.') {
+			p++;
+			if (!isdigit((unsigned char)*p))
+				return -1;
+			while (isdigit((unsigned char)*p))
+				p++;
+		}
+		if (*p == 'e' || *p == 'E') {
+			p++;
+			if (*p == '+' || *p == '-')
+				p++;
+			if (!isdigit((unsigned char)*p))
+				return -1;
+			while (isdigit((unsigned char)*p))
+				p++;
+		}
+		*pp = p;
+		return 0;
+	}
+	return -1;
 }
 
-static int parse_json_string(const char *val, char *out, size_t max_len)
+static int json_scan_bool(const char **pp, int *out)
 {
-	if (!val || *val != '"' || max_len == 0)
-		return 0;
-	val++;
-	size_t j = 0;
+	const char *p = skip_ws(*pp);
 
-	while (*val && *val != '"') {
-		if (*val == '\\' && val[1]) {
-			val++;
-			if (j + 1u < max_len)
-				out[j++] = *val;
-		} else if (j + 1u < max_len) {
-			out[j++] = *val;
-		}
-		val++;
+	if (strncmp(p, "true", 4) == 0) {
+		*out = 1;
+		*pp = p + 4;
+		return 0;
 	}
-	out[j] = '\0';
-	return (*val == '"');
+	if (strncmp(p, "false", 5) == 0) {
+		*out = 0;
+		*pp = p + 5;
+		return 0;
+	}
+	return -1;
+}
+
+static int json_scan_u32(const char **pp, uint32_t *out)
+{
+	const char *p = skip_ws(*pp);
+
+	if (*p == '"') {
+		char tmp[32];
+		size_t slen = 0;
+
+		if (json_scan_string(&p, tmp, sizeof(tmp), &slen) != 0 || slen == 0 || slen >= sizeof(tmp))
+			return -1;
+		char *end = NULL;
+		unsigned long v = strtoul(tmp, &end, 0);
+
+		if (!end || *end != '\0')
+			return -1;
+		*out = (uint32_t)v;
+		*pp = p;
+		return 0;
+	}
+	if (!isdigit((unsigned char)*p))
+		return -1;
+	char *end = NULL;
+	unsigned long v = strtoul(p, &end, 10);
+
+	if (!end || end == p)
+		return -1;
+	*out = (uint32_t)v;
+	*pp = end;
+	return 0;
+}
+
+/* Returns 0 on success, -1 on syntax/type error, -2 on broadcast_code > 16 bytes. */
+static int parse_control_json(const char *json, struct control_req *out)
+{
+	memset(out, 0, sizeof(*out));
+	const char *p = skip_ws(json);
+
+	if (*p != '{')
+		return -1;
+	p = skip_ws(p + 1);
+	if (*p == '}') {
+		p = skip_ws(p + 1);
+		return *p == '\0' ? 0 : -1;
+	}
+
+	for (;;) {
+		char key[32];
+		size_t klen = 0;
+
+		p = skip_ws(p);
+		if (json_scan_string(&p, key, sizeof(key), &klen) != 0)
+			return -1;
+		p = skip_ws(p);
+		if (*p != ':')
+			return -1;
+		p = skip_ws(p + 1);
+
+		if (klen < sizeof(key) && strcmp(key, "select_stream") == 0) {
+			if (json_scan_u32(&p, &out->select_stream) != 0)
+				return -1;
+			out->has_select = 1;
+		} else if (klen < sizeof(key) && strcmp(key, "broadcast_code") == 0) {
+			size_t clen = 0;
+
+			if (json_scan_string(&p, out->broadcast_code,
+					     sizeof(out->broadcast_code), &clen) != 0)
+				return -1;
+			if (clen > AURACAST_CODE_LEN)
+				return -2;
+			out->broadcast_code_len = clen;
+			out->has_code = 1;
+		} else if (klen < sizeof(key) && strcmp(key, "clear_code") == 0) {
+			if (json_scan_bool(&p, &out->clear_code) != 0)
+				return -1;
+			out->has_clear_code = 1;
+		} else if (klen < sizeof(key) && strcmp(key, "reset_stats") == 0) {
+			if (json_scan_bool(&p, &out->reset_stats) != 0)
+				return -1;
+			out->has_reset_stats = 1;
+		} else if (klen < sizeof(key) && strcmp(key, "demo") == 0) {
+			if (json_scan_bool(&p, &out->demo) != 0)
+				return -1;
+			out->has_demo = 1;
+		} else {
+			if (json_skip_value(&p, 0) != 0)
+				return -1;
+		}
+
+		p = skip_ws(p);
+		if (*p == ',') {
+			p++;
+			continue;
+		}
+		if (*p == '}') {
+			p = skip_ws(p + 1);
+			return *p == '\0' ? 0 : -1;
+		}
+		return -1;
+	}
 }
 
 /* ---- HTTP Output Queueing & Response Helpers ----------------------------------------------- */
@@ -713,14 +954,18 @@ static void handle_http_request(struct auracast_app *app, struct http_client *c,
 		char *body = c->req + hdr_len + 4u;
 
 		body[want_body] = '\0';
-		/* Validate body starts with JSON object */
-		const char *bp = body;
+		struct control_req creq;
+		int prc = parse_control_json(body, &creq);
 
-		while (*bp == ' ' || *bp == '\t' || *bp == '\r' || *bp == '\n')
-			bp++;
-		if (*bp != '{') {
-			auracast_secure_zero(c->req, sizeof(c->req));
-			const char *msg = "{\"error\":\"invalid json\"}";
+		/* Immediately wipe request buffer so Broadcast_Code never lingers in RAM */
+		auracast_secure_zero(c->req, sizeof(c->req));
+		c->req_len = 0;
+
+		if (prc != 0) {
+			auracast_secure_zero(&creq, sizeof(creq));
+			const char *msg = (prc == -2)
+				? "{\"error\":\"broadcast_code exceeds 16 bytes\"}"
+				: "{\"error\":\"invalid json\"}";
 
 			client_send_response(c, 400, "Bad Request",
 					     "application/json", msg, strlen(msg), now_ms);
@@ -728,35 +973,22 @@ static void handle_http_request(struct auracast_app *app, struct http_client *c,
 		}
 
 		pthread_mutex_lock(&app->mu);
-		const char *v;
-		uint32_t sel_id = 0;
-		int bval = 0;
-		char code_buf[64];
-
-		memset(code_buf, 0, sizeof(code_buf));
-		if ((v = find_json_key(bp, "select_stream")) != NULL && parse_json_u32(v, &sel_id))
-			auracast_ble_select_stream(&app->ble, sel_id);
-		if ((v = find_json_key(bp, "broadcast_code")) != NULL &&
-		    parse_json_string(v, code_buf, sizeof(code_buf))) {
-			size_t clen = strlen(code_buf);
-
-			if (clen == 0)
+		if (creq.has_select)
+			auracast_ble_select_stream(&app->ble, creq.select_stream);
+		if (creq.has_code) {
+			if (creq.broadcast_code_len == 0)
 				auracast_ble_clear_code(&app->ble);
 			else
-				auracast_ble_set_code(&app->ble, (const uint8_t *)code_buf, clen);
+				auracast_ble_set_code(&app->ble,
+						      (const uint8_t *)creq.broadcast_code,
+						      creq.broadcast_code_len);
 		}
-		auracast_secure_zero(code_buf, sizeof(code_buf));
-
-		if ((v = find_json_key(bp, "clear_code")) != NULL &&
-		    parse_json_bool(v, &bval) && bval)
+		if (creq.has_clear_code && creq.clear_code)
 			auracast_ble_clear_code(&app->ble);
-		if ((v = find_json_key(bp, "reset_stats")) != NULL &&
-		    parse_json_bool(v, &bval) && bval)
+		if (creq.has_reset_stats && creq.reset_stats)
 			auracast_ble_reset(&app->ble);
-		if ((v = find_json_key(bp, "demo")) != NULL && parse_json_bool(v, &bval)) {
-			if (app->mode != AURACAST_SRC_REPLAY)
-				app->demo_enabled = bval;
-		}
+		if (creq.has_demo && app->mode != AURACAST_SRC_REPLAY)
+			app->demo_enabled = creq.demo;
 
 		char resp[256];
 		int rlen = snprintf(resp, sizeof(resp),
@@ -767,9 +999,7 @@ static void handle_http_request(struct auracast_app *app, struct http_client *c,
 				    app->demo_enabled ? "true" : "false");
 		pthread_mutex_unlock(&app->mu);
 
-		/* Immediately wipe request buffer so Broadcast_Code never lingers in RAM */
-		auracast_secure_zero(c->req, sizeof(c->req));
-		c->req_len = 0;
+		auracast_secure_zero(&creq, sizeof(creq));
 		client_send_response(c, 200, "OK", "application/json",
 				     resp, rlen > 0 ? (size_t)rlen : 0u, now_ms);
 	} else {
@@ -919,6 +1149,7 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 					memset(&clients[slot], 0, sizeof(clients[slot]));
 					clients[slot].fd = cfd;
 					clients[slot].kind = CLI_HTTP;
+					clients[slot].last_activity_ms = now_ms;
 				}
 			}
 		}
@@ -929,11 +1160,12 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 
 			if (c->fd < 0)
 				continue;
-			if (pfds[pi].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			if (pfds[pi].revents & (POLLERR | POLLNVAL)) {
 				client_close(c);
 				continue;
 			}
-			if ((pfds[pi].revents & POLLIN) && !c->closing) {
+			/* Drain POLLIN even when POLLHUP is set (supports half-closed HTTP requests). */
+			if ((pfds[pi].revents & (POLLIN | POLLHUP)) && !c->closing) {
 				if (c->kind == CLI_SSE || c->kind == CLI_PCM) {
 					char tmp[64];
 					ssize_t r = recv(c->fd, tmp, sizeof(tmp), 0);
@@ -948,11 +1180,21 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 					if (avail > 0) {
 						ssize_t r = recv(c->fd, c->req + c->req_len, avail, 0);
 
-						if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+						if (r == 0) {
+							/* Peer closed write half: handle any buffered request,
+							 * or close if no complete response is queued. */
+							if (c->req_len > 0)
+								handle_http_request(app, c, sse_cnt, pcm_cnt,
+										    html_ptr, html_len, now_ms);
+							if (!c->closing && c->out_off == c->out_len) {
+								client_close(c);
+								continue;
+							}
+						} else if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
 							client_close(c);
 							continue;
-						}
-						if (r > 0) {
+						} else if (r > 0) {
+							c->last_activity_ms = now_ms;
 							c->req_len += (size_t)r;
 							c->req[c->req_len] = '\0';
 							handle_http_request(app, c, sse_cnt, pcm_cnt,
@@ -970,6 +1212,7 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 						continue;
 					}
 				} else if (w > 0) {
+					c->last_activity_ms = now_ms;
 					c->out_off += (size_t)w;
 					if (c->out_off == c->out_len) {
 						c->out_off = 0;
@@ -981,7 +1224,15 @@ int auracast_http_run(struct auracast_app *app, int listen_fd,
 					}
 				}
 			}
+			/* Close idle/stalled HTTP request connections (Slowloris protection). */
+			if (c->kind == CLI_HTTP && !c->closing &&
+			    now_ms - c->last_activity_ms >= HTTP_IDLE_MS) {
+				client_close(c);
+				continue;
+			}
 			if (c->closing && now_ms >= c->close_deadline_ms)
+				client_close(c);
+			else if ((pfds[pi].revents & POLLHUP) && c->out_off == c->out_len && !c->closing)
 				client_close(c);
 		}
 

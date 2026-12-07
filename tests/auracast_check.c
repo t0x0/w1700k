@@ -10,6 +10,7 @@
 #include "auracast.h"
 #include "auracast_ble.h"
 #include "auracast_lc3.h"
+#include "hw/mt7996/iq_format.h"
 
 #include <assert.h>
 #include <math.h>
@@ -302,40 +303,120 @@ static void test_full_gfsk_auracast_pipeline(void)
 		src_pcm[i] = (int16_t)(sin(2.0 * M_PI * 660.0 * (double)i / 24000.0) * 20000.0);
 	assert(auracast_lc3_encode(24000u, 10000u, 1u, src_pcm, 240u, lc3_buf, 64u) == 64);
 
-	/* 3. Wrong code rejects decrypt */
+	/* 3. Wrong code rejects decrypt across 50 consecutive BIS packets WITHOUT wedging counter sync! */
 	auracast_ble_set_code(eng, (const uint8_t *)"WRONG", 5);
-	size_t bplen = auracast_build_bis_pdu(&big_enc, 1u, 0u, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
 	uint32_t crc_init = ((uint32_t)big_enc.base_crc_init << 8) | 1u;
 
-	klen = auracast_ble_frame_packet(big_enc.bis_aa[0], 12u, crc_init, pdu, bplen, pkt, sizeof(pkt));
-	np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
-	assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1010u) == 1);
-	assert(eng->stats.decrypt_err == 1u);
+	for (uint64_t seq = 0; seq < 50u; seq++) {
+		size_t bplen = auracast_build_bis_pdu(&big_enc, 1u, seq, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+
+		klen = auracast_ble_frame_packet(big_enc.bis_aa[0], 12u, crc_init, pdu, bplen, pkt, sizeof(pkt));
+		np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
+		assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1010u + seq * 10u) == 1);
+	}
+	assert(eng->stats.decrypt_err == 50u);
 	assert(eng->streams[0].unlocked == 0);
 	assert(cap.calls == 0);
 
-	/* 4. Correct code unlocks, decrypts, and decodes LC3 -> PCM (plus drop seq 1 -> PLC on seq 2!) */
+	/* 4. Correct code unlocks immediately at seq 50 (plus drop seq 51 -> PLC on seq 52!) */
 	auracast_ble_set_code(eng, (const uint8_t *)"SECRET-CAST", 11);
-	for (uint64_t seq = 0; seq < 3; seq++) {
-		if (seq == 1)
+	for (uint64_t seq = 50u; seq < 53u; seq++) {
+		if (seq == 51u)
 			continue; /* simulate dropped BIS subevent to trigger PLC! */
-		bplen = auracast_build_bis_pdu(&big_enc, 1u, seq, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+		size_t bplen = auracast_build_bis_pdu(&big_enc, 1u, seq, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+
 		klen = auracast_ble_frame_packet(big_enc.bis_aa[0], 12u, crc_init, pdu, bplen, pkt, sizeof(pkt));
 		np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
-		assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1020u + seq * 10u) == 1);
+		assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1600u + seq * 10u) == 1);
 	}
 	assert(eng->streams[0].unlocked == 1);
 	assert(eng->stats.decrypt_ok == 2u);
 	assert(eng->stats.bis_lost == 1u);
 	assert(eng->stats.plc_frames == 1u);
 	assert(eng->stats.lc3_frames == 2u);
-	assert(cap.calls == 3); /* seq 0 + PLC(1) + seq 2 */
+	assert(cap.calls == 3); /* seq 50 + PLC(51) + seq 52 */
 	assert(cap.last_bid == 0xabcdefu);
 	assert(cap.last_sr == 24000u);
 	assert(cap.total_energy > 1e8);
 
 	auracast_ble_destroy(eng);
 	free(iq);
+	free(eng);
+}
+
+static void test_mt7996_iq_word_and_40msps_multislice(void)
+{
+	/* Verify MT7996 packed IQ word unpacking (I in [29:16], Q in [13:0]) AND continuous
+	 * 40 Msps -> 4 Msps multi-slice accumulation across 2048-sample hardware slices! */
+	struct auracast_ble_engine *eng = calloc(1u, sizeof(*eng));
+
+	assert(eng != NULL);
+	auracast_ble_init(eng, NULL, NULL);
+
+	struct auracast_biginfo big;
+
+	memset(&big, 0, sizeof(big));
+	big.valid = 1;
+	big.seed_aa = 0x54321098u;
+	big.num_bis = 1u;
+	big.iso_interval = 8u;
+	big.sdu_interval_us = 10000u;
+	big.max_sdu = 100u;
+	big.base_crc_init = 0x3344u;
+	big.phy = 0u;
+	big.encrypted = 0;
+
+	uint8_t pdu[BLE_MAX_PDU_LEN];
+	uint8_t pkt[BLE_MAX_PKT_BYTES];
+	int8_t *bb4 = malloc(16384u * 2u);
+
+	assert(bb4 != NULL);
+	size_t plen = auracast_build_ext_adv_pdu(0x778899u, "MT7996 Live RF Test",
+						 48000u, 10000u, 1u, 100u,
+						 &big, pdu, sizeof(pdu));
+	assert(plen > 60u);
+	size_t klen = auracast_ble_frame_packet(BLE_ADV_ACCESS_ADDR, 38u, BLE_ADV_CRC_INIT,
+						pdu, plen, pkt, sizeof(pkt));
+	size_t np4 = auracast_gfsk_mod(pkt, klen, 4, bb4, 16384u);
+
+	assert(np4 > 2500u); /* > 625 symbols @ 4 sps -> spans > 12 hardware 2048-sample slices */
+
+	/* Place packet so it straddles the 16384-pair window boundary (start @ 14000 pairs)
+	 * and verify it decodes EXACTLY ONCE with zero duplicates across subsequent slices! */
+	const size_t total_bb4 = 26000u;
+	const size_t total_40m = total_bb4 * 10u;
+	uint32_t *hw_words = calloc(total_40m, sizeof(uint32_t));
+	int8_t *slice_iq = malloc(AURACAST_SLICE_SAMPLES * 2u);
+
+	assert(hw_words && slice_iq);
+
+	for (size_t i = 0; i < np4; i++) {
+		int32_t vi = (int32_t)bb4[i * 2u] << 6;
+		int32_t vq = (int32_t)bb4[i * 2u + 1u] << 6;
+		uint32_t word = MT7996_IQ_WORD(vi, vq);
+		size_t base = (14000u + i) * 10u;
+
+		for (size_t k = 0; k < 10u; k++)
+			hw_words[base + k] = word;
+	}
+
+	/* Feed one 2048-sample MT7996 slice at a time, identically to run_radio_loop() */
+	for (size_t off = 0; off + AURACAST_SLICE_SAMPLES <= total_40m; off += AURACAST_SLICE_SAMPLES) {
+		auracast_unpack_mt7996_iq8(hw_words + off, AURACAST_SLICE_SAMPLES, slice_iq);
+		auracast_process_iq_slice(eng, slice_iq, AURACAST_SLICE_SAMPLES,
+					  40000000u, 2426u, 38u, 2000u);
+	}
+
+	assert(eng->stats.ext_adv_ok == 1u);
+	assert(eng->stats.biginfo_ok == 1u);
+	assert(eng->streams[0].in_use == 1);
+	assert(eng->streams[0].broadcast_id == 0x778899u);
+	assert(strcmp(eng->streams[0].name, "MT7996 Live RF Test") == 0);
+
+	auracast_ble_destroy(eng);
+	free(slice_iq);
+	free(hw_words);
+	free(bb4);
 	free(eng);
 }
 
@@ -379,6 +460,7 @@ int main(void)
 	test_aes_cmac_ccm_crypto();
 	test_lc3_roundtrip_and_plc();
 	test_full_gfsk_auracast_pipeline();
+	test_mt7996_iq_word_and_40msps_multislice();
 	test_fuzz_malformed_inputs();
 	puts("auracast_check: ALL PASS");
 	return 0;

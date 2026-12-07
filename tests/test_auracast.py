@@ -80,6 +80,7 @@ class AuracastTest(unittest.TestCase):
                 'gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                 f'-I{SERVICE_DIR / "src"}',
+                f'-I{ROOT / "include"}',
                 str(ROOT / 'tests/auracast_check.c'),
                 str(SERVICE_DIR / 'src/auracast_ble.c'),
                 str(SERVICE_DIR / 'src/auracast_lc3.c'),
@@ -282,6 +283,32 @@ class AuracastTest(unittest.TestCase):
                 s.sendall(b'POST /api/control HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}')
                 resp = s.recv(1024)
                 self.assertIn(b'400', resp)
+
+            # Oversized broadcast_code (> 16 bytes) must be rejected with 400
+            st, _, _ = http_req(port, 'POST', '/api/control',
+                                json.dumps({'broadcast_code': '0123456789ABCDEFG'}))
+            self.assertEqual(st, 400)
+
+            # Escaped JSON keys inside broadcast_code string must NOT trigger clear_code/demo
+            st, _, cdata = http_req(port, 'POST', '/api/control',
+                                    json.dumps({'broadcast_code': '"demo":false'}))
+            self.assertEqual(st, 200)
+            cj = json.loads(cdata.decode())
+            self.assertTrue(cj['code_configured'])
+            self.assertTrue(cj['demo'])
+
+            # Half-closed HTTP request (shutdown SHUT_WR immediately after send) must still return 200
+            with socket.create_connection(('127.0.0.1', port), timeout=2.0) as s:
+                s.sendall(b'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+                s.shutdown(socket.SHUT_WR)
+                raw = b''
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                self.assertIn(b'200 OK', raw)
+                self.assertIn(b'w1700k-auracastd', raw)
         finally:
             proc.terminate()
             _, stderr = proc.communicate(timeout=5)
@@ -342,7 +369,7 @@ int main(int argc, char **argv) {
 }
 ''', encoding='utf-8')
             r = subprocess.run([
-                'gcc', '-std=gnu11', '-O2', f'-I{SERVICE_DIR / "src"}',
+                'gcc', '-std=gnu11', '-O2', f'-I{SERVICE_DIR / "src"}', f'-I{ROOT / "include"}',
                 str(gen_c), str(SERVICE_DIR / 'src/auracast_ble.c'),
                 str(SERVICE_DIR / 'src/auracast_lc3.c'), '-lm', '-o', str(gen_bin),
             ], capture_output=True, text=True)
