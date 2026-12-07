@@ -198,6 +198,8 @@ int main(int argc, char **argv)
 			if (open_sdr_dev(&d) != 0) return 1;
 		}
 		rc = cmd_selftest(&d, &io, band_arg, json_out, synthetic, mode, allow_ant, impair, dump_dir);
+		if (!synthetic && d.fd >= 0)
+			(void)wm_lock(&io);
 	} else if (!strcmp(sub, "serve")) {
 		const char *listen_ip = "127.0.0.1";
 		int port = 7701, cport = 7702, hport = 0, mode = TX_MODE_LOOPBACK, allow_ant = 0, synthetic = 0;
@@ -258,6 +260,7 @@ int main(int argc, char **argv)
 			tx_dfe_disarm(&io, b);
 			adie_tx_antenna_disable(&io, b);
 		}
+		(void)wm_lock(&io);
 		printf("all 3 bands disarmed and silent\n");
 	} else if (!strcmp(sub, "bench")) {
 		uint32_t band = 0;
@@ -271,6 +274,7 @@ int main(int argc, char **argv)
 		if (check_radio_free_or_err("bench") != 0 || open_sdr_dev(&d) != 0) return 1;
 		tx_state_write(tx_state_path(), band, 0.0, "bench");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_bench(&io, band);
+		(void)wm_lock(&io);
 		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "autocal")) {
 		uint32_t band = 0; double freq = 0.0;
@@ -286,6 +290,7 @@ int main(int argc, char **argv)
 		if (check_radio_free_or_err("autocal") != 0 || open_sdr_dev(&d) != 0) return 1;
 		tx_state_write(tx_state_path(), band, freq, "autocal");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_autocal(&d, &io, band, freq);
+		(void)wm_lock(&io);
 		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "vna")) {
 		uint32_t band = 0; double f0 = -7500.0, f1 = 7500.0; int steps = 15;
@@ -303,6 +308,7 @@ int main(int argc, char **argv)
 		if (check_radio_free_or_err("vna") != 0 || open_sdr_dev(&d) != 0) return 1;
 		tx_state_write(tx_state_path(), band, 0.0, "vna");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_vna(&d, &io, band, f0, f1, steps);
+		(void)wm_lock(&io);
 		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "radar")) {
 		uint32_t band = 0; double bw = 4400.0; unsigned len = 1024;
@@ -322,6 +328,7 @@ int main(int argc, char **argv)
 		if (check_radio_free_or_err("radar") != 0 || open_sdr_dev(&d) != 0) return 1;
 		tx_state_write(tx_state_path(), band, 0.0, "radar");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_radar(&d, &io, band, bw, len);
+		(void)wm_lock(&io);
 		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "relay")) {
 		uint32_t ba = 0, bb = 2; const char *msg = "CROSSBAND-ARM-DSP-OK!";
@@ -340,6 +347,7 @@ int main(int argc, char **argv)
 		if (check_radio_free_or_err("relay") != 0 || open_sdr_dev(&d) != 0) return 1;
 		tx_state_write(tx_state_path(), ba, 0.0, "relay");
 		rc = ensure_radio_up(&d, &io, 0) ? -1 : cmd_relay(&d, &io, ba, bb, msg);
+		(void)wm_lock(&io);
 		tx_state_clear_if_owned(tx_state_path());
 	} else if (!strcmp(sub, "tx")) {
 		uint32_t band = 0, rx_band = 99, rx_slices = 32;
@@ -428,6 +436,7 @@ int main(int argc, char **argv)
 		if (rx_band == 99) rx_band = band;
 		if (check_radio_free_or_err("tx") != 0 || open_sdr_dev(&d) != 0) return 1;
 		if (ensure_radio_up(&d, &io, 0) || wm_unlock_guarded(&io, allow_ant) || stage_wm_helper(&io) || dsp_boot_tx(&io, band)) {
+			(void)wm_lock(&io);
 			close(d.fd); return 1;
 		}
 		tx_state_write(tx_state_path(), band, freq_mhz, tx_mode_name(mode));
@@ -446,6 +455,7 @@ int main(int argc, char **argv)
 			tx_dfe_disarm(&io, band);
 			if (mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(&io, band);
 			else if (mode == TX_MODE_LOOPBACK) adie_loopback_disable(&io, band);
+			(void)wm_lock(&io);
 			tx_state_clear_if_owned(tx_state_path());
 			close(d.fd);
 			return 1;
@@ -590,6 +600,7 @@ int main(int argc, char **argv)
 		tx_dfe_disarm(&io, band);
 		if (mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(&io, band);
 		else if (mode == TX_MODE_LOOPBACK) adie_loopback_disable(&io, band);
+		(void)wm_lock(&io);
 		tx_state_clear_if_owned(tx_state_path());
 	} else {
 		usage();

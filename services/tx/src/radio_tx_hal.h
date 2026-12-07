@@ -351,6 +351,15 @@ static int wm_unlock_guarded(const struct radio_io *io, int allow_antenna)
 	return io->ctl(io->ctx, &a, &v, 1, 0, NULL, 0);
 }
 
+/* Re-lock the live WM hardware guard (WM_UNLOCK = 0: strictly RX-only). */
+static int wm_lock(const struct radio_io *io)
+{
+	if (!io || !io->ctl) return -1;
+	uint32_t a = WM_STATUS + WM_UNLOCK;
+	uint32_t v = 0u;
+	return io->ctl(io->ctx, &a, &v, 1, 0, NULL, 0);
+}
+
 /* Enforce and verify the hardware 'LPBK' loopback-only WM guard (fail-closed). */
 static int wm_verify_lpbk_guard(const struct radio_io *io, uint32_t *out_word)
 {

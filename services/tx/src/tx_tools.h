@@ -1971,8 +1971,10 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 			return -1;
 		}
 		if (ensure_radio_up(d, io, 0)) return -1;
-		if (wm_unlock_guarded(io, allow_antenna) || stage_wm_helper(io) || dsp_boot_tx(io, band))
+		if (wm_unlock_guarded(io, allow_antenna) || stage_wm_helper(io) || dsp_boot_tx(io, band)) {
+			(void)wm_lock(io);
 			return -1;
+		}
 		if (mode == TX_MODE_LOOPBACK && !allow_antenna) {
 			uint32_t rd = 0;
 			lpbk_ok = (wm_verify_lpbk_guard(io, &rd) == 0);
@@ -1990,6 +1992,7 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	int tcp_http = (http_port > 0 && http_port != ctl_port) ? make_listen_sock(listen_ip, http_port, 0) : -1;
 	if (tcp_iq < 0 || udp_iq < 0 || tcp_ctl < 0 || (http_port > 0 && http_port != ctl_port && tcp_http < 0)) {
 		perror("socket/bind");
+		if (!synthetic) (void)wm_lock(io);
 		if (tcp_iq >= 0) close(tcp_iq);
 		if (udp_iq >= 0) close(udp_iq);
 		if (tcp_ctl >= 0) close(tcp_ctl);
@@ -2138,8 +2141,10 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	st.last_selftest = NULL;
 	pthread_mutex_unlock(&st.lock);
 	pthread_mutex_destroy(&st.lock);
-	if (!synthetic)
+	if (!synthetic) {
+		(void)wm_lock(io);
 		tx_state_clear_if_owned(tx_state_path());
+	}
 	if (tcp_http >= 0) close(tcp_http);
 	close(tcp_iq); close(udp_iq); close(tcp_ctl);
 	return 0;
