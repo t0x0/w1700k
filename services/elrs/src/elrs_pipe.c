@@ -481,7 +481,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	/* Meshtastic 2.4 GHz LoRa demodulation (mode=meshtastic or both, backpressure-gated).
 	 * Note: in `both` mode, skip only if this burst matched a locked ELRS link (`on_locked`),
 	 * since elrs_lora_demod can emit blind SF7 candidates on Meshtastic packets before ELRS CRC checks. */
-	if (want_mesh && !on_locked && !job->is_tlm_win && !job->is_sync_scan && p->mesh) {
+	if (want_mesh && !on_locked && !got_flrc_valid && !job->is_tlm_win && !job->is_sync_scan && p->mesh) {
 		double dur_s = (double)(job->b.last - job->b.first) / p->cfg.fs;
 		enum mesh_preset_id preset = mesh_state_get_preset(p->mesh);
 		int backpressured = !p->view.final && (auto_shed || (want_elrs && behind > 0.15));
@@ -580,6 +580,21 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 									   w->mesh_buf, cur_n, mpkts, 4);
 							if (np > 0)
 								matched_preset = MESH_PRESET_LONG_MODERATE;
+						}
+						/* Fallback for padded long bursts (> 320 ms) that may be LONG_FAST:
+						 * re-resample from elrs_ddc's cached 5 Msps mid-buffer (no wideband rework). */
+						if (np == 0 && init_fs < 1.2e6 && dur_s <= 0.42) {
+							int n_lf = elrs_ddc_extract_mesh(
+								w->ddc, job->b.channel, job->b.first, job->b.last,
+								job->dc_i, job->dc_q, 1625000.0,
+								mesh_presets[MESH_PRESET_LONG_FAST].max_toa_s + 0.05,
+								w->mesh_buf, w->mesh_buf_cap, &out_start, &freq_hz);
+							if (!elrs_ddc_lapped(w->ddc) && n_lf > 0) {
+								np = mesh_rx_demod(w->mesh, MESH_PRESET_LONG_FAST,
+										   w->mesh_buf, n_lf, mpkts, 4);
+								if (np > 0)
+									matched_preset = MESH_PRESET_LONG_FAST;
+							}
 						}
 
 						if (np > 0) {

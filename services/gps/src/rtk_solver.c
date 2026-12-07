@@ -333,10 +333,8 @@ static int decode_rtcm_1005_1006(struct rtk_solver *s, struct rtcm_bits *b,
 	int64_t iy = getbits38(b);
 	(void)getbitu(b, 2); /* quarter cycle */
 	int64_t iz = getbits38(b);
-	double ant_h = 0.0;
-
 	if (mtype == 1006)
-		ant_h = (double)getbitu(b, 16) * 0.0001;
+		(void)getbitu(b, 16); /* DF028 antenna height above monument; DF025..DF027 are already ARP */
 	if (b->err)
 		return -1;
 
@@ -345,13 +343,6 @@ static int decode_rtcm_1005_1006(struct rtk_solver *s, struct rtcm_bits *b,
 
 	if (!isfinite(r) || r < 6.25e6 || r > 6.50e6)
 		return -1;
-
-	if (mtype == 1006 && ant_h > 0.0 && ant_h < 100.0) {
-		double lat = 0.0, lon = 0.0, alt = 0.0;
-
-		rtk_ecef_to_lla(ecef, &lat, &lon, &alt);
-		rtk_lla_to_ecef(lat, lon, alt + ant_h, ecef);
-	}
 
 	/* If base ARP moved significantly (> 1 m), reset ambiguity filter */
 	if (s->have_arp) {
@@ -452,7 +443,7 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 	int is_msm7 = (mtype == 1077);
 	uint32_t stn_id = getbitu(b, 12);
 	uint32_t tow_ms = getbitu(b, 30);
-	(void)getbitu(b, 1);  /* multiple message bit */
+	int mmb = (int)getbitu(b, 1);  /* DF393 multiple message bit (1 = more MSM frames follow) */
 	(void)getbitu(b, 3);  /* IODS */
 	(void)getbitu(b, 7);  /* reserved */
 	(void)getbitu(b, 2);  /* clock steering */
@@ -547,13 +538,19 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 	if (b->err)
 		return -1;
 
-	struct rtk_epoch_obs ep;
+	struct rtk_epoch_obs *dst = is_base ? &s->base_obs : &s->rover_obs;
+	double tow_s = (double)tow_ms * 1e-3;
+	int same_epoch = (dst->valid && dst->stn_id == (uint16_t)stn_id &&
+			  fabs(dst->tow_s - tow_s) < 1e-4);
 
-	memset(&ep, 0, sizeof(ep));
-	ep.valid = 1;
-	ep.stn_id = (uint16_t)stn_id;
-	ep.tow_s = (double)tow_ms * 1e-3;
-	ep.rx_ms = now_ms;
+	if (!same_epoch) {
+		memset(dst, 0, sizeof(*dst));
+		dst->valid = 1;
+		dst->stn_id = (uint16_t)stn_id;
+		dst->tow_s = tow_s;
+	}
+	dst->mmb = mmb;
+	dst->rx_ms = now_ms;
 
 	int cidx = 0;
 	const int32_t pr_inval = is_msm7 ? -524288 : -16384;
@@ -582,21 +579,21 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 			/* Prefer L1 C/A (sig_id == 2) if PRN already recorded in this epoch */
 			int slot = -1;
 
-			for (int k = 0; k < ep.count; k++) {
-				if (ep.obs[k].prn == prn) {
+			for (int k = 0; k < dst->count; k++) {
+				if (dst->obs[k].prn == prn) {
 					slot = k;
 					break;
 				}
 			}
-			if (slot >= 0 && ep.obs[slot].sig_id == 2 && sig_id != 2)
+			if (slot >= 0 && dst->obs[slot].sig_id == 2 && sig_id != 2)
 				continue;
 			if (slot < 0) {
-				if (ep.count >= RTK_MAX_EPOCH_OBS)
+				if (dst->count >= RTK_MAX_EPOCH_OBS)
 					continue;
-				slot = ep.count++;
+				slot = dst->count++;
 			}
 
-			struct rtk_sv_obs *o = &ep.obs[slot];
+			struct rtk_sv_obs *o = &dst->obs[slot];
 
 			memset(o, 0, sizeof(*o));
 			o->prn = prn;
@@ -623,15 +620,14 @@ static int decode_rtcm_gps_msm(struct rtk_solver *s, struct rtcm_bits *b,
 		}
 	}
 
-	if (ep.count == 0)
+	if (dst->count == 0)
 		return mtype;
 
-	if (is_base) {
-		s->base_obs = ep;
-		s->base_msm_epochs++;
-	} else {
-		s->rover_obs = ep;
-		s->rover_msm_epochs++;
+	if (!same_epoch) {
+		if (is_base)
+			s->base_msm_epochs++;
+		else
+			s->rover_msm_epochs++;
 	}
 	return mtype;
 }
@@ -830,6 +826,7 @@ static int lambda_search(int n, const double *L, const double *D, const double *
 
 	int k = n - 1;
 	int nc = 0;
+	int completed = 0;
 	double maxdist = DBL_MAX;
 
 	zb[k] = zs[k];
@@ -838,7 +835,7 @@ static int lambda_search(int n, const double *L, const double *D, const double *
 
 	step[k] = (y <= 0.0) ? 1.0 : -1.0;
 
-	for (int iter = 0; iter < 4096; iter++) {
+	for (int iter = 0; iter < 10000; iter++) {
 		double newdist = dist[k] + y * y / D[k];
 
 		if (newdist < maxdist) {
@@ -884,8 +881,10 @@ static int lambda_search(int n, const double *L, const double *D, const double *
 				step[0] = -step[0] - (step[0] > 0.0 ? 1.0 : -1.0);
 			}
 		} else {
-			if (k == n - 1)
+			if (k == n - 1) {
+				completed = 1;
 				break;
+			}
 			k++;
 			z[k] += step[k];
 			y = z[k] - zb[k];
@@ -893,7 +892,7 @@ static int lambda_search(int n, const double *L, const double *D, const double *
 		}
 	}
 
-	if (nc < 2)
+	if (!completed || nc < 2)
 		return -1;
 	memcpy(zn_best, cands[0], (size_t)n * sizeof(double));
 	return 0;
@@ -970,7 +969,10 @@ struct rtk_match {
 	double pr_b, pr_r;
 	double cp_b, cp_r;
 	uint16_t lock_b, lock_r;
-	double sat_ecef[3];
+	double sat_ecef_r[3];
+	double dts_r;
+	double sat_ecef_b[3];
+	double dts_b;
 	double el_rad;
 	double az_rad;
 	double sig_code;
@@ -993,9 +995,11 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 	int k = 0;
 
 	for (int i = 0; i < nm; i++) {
-		r_b[i] = geodist(m[i].sat_ecef, base_ecef, NULL);
-		if (r_b[i] < 0.0)
+		double rb = geodist(m[i].sat_ecef_b, base_ecef, NULL);
+
+		if (rb < 0.0)
 			return -1;
+		r_b[i] = rb - CLIGHT * m[i].dts_b;
 		if (i != pivot)
 			idx_map[k++] = i;
 	}
@@ -1019,10 +1023,11 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 	for (int it = 0; it < 6; it++) {
 		double rcv[3] = { base_ecef[0] + b[0], base_ecef[1] + b[1], base_ecef[2] + b[2] };
 		double los_p[3];
-		double r_rp = geodist(m[pivot].sat_ecef, rcv, los_p);
+		double gd_rp = geodist(m[pivot].sat_ecef_r, rcv, los_p);
 
-		if (r_rp < 0.0)
+		if (gd_rp < 0.0)
 			return -1;
+		double r_rp = gd_rp - CLIGHT * m[pivot].dts_r;
 
 		double H[RTK_MAX_FILTER_SV][3];
 		double v[RTK_MAX_FILTER_SV];
@@ -1031,10 +1036,11 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 		for (int i = 0; i < n_dd; i++) {
 			int si = idx_map[i];
 			double los_i[3];
-			double r_ri = geodist(m[si].sat_ecef, rcv, los_i);
+			double gd_ri = geodist(m[si].sat_ecef_r, rcv, los_i);
 
-			if (r_ri < 0.0)
+			if (gd_ri < 0.0)
 				return -1;
+			double r_ri = gd_ri - CLIGHT * m[si].dts_r;
 			double dd_obs = (m[si].pr_r - m[si].pr_b) - (m[pivot].pr_r - m[pivot].pr_b);
 			double dd_pred = (r_ri - r_b[si]) - (r_rp - r_b[pivot]);
 
@@ -1118,6 +1124,8 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 {
 	if (!s->have_arp || !s->base_obs.valid || !s->rover_obs.valid)
 		return;
+	if (s->base_obs.mmb || s->rover_obs.mmb)
+		return;
 	if (now_ms > s->base_obs.rx_ms + RTK_STALE_OBS_MS)
 		return;
 	if (now_ms > s->arp_rx_ms + RTK_STALE_ARP_MS)
@@ -1127,13 +1135,15 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 
 	if (dt_obs > RTK_EPOCH_TOL_S)
 		return;
+	int cur_eph_cnt = rtk_solver_eph_count(s);
+
 	if (s->have_solved_pair &&
 	    fabs(s->rover_obs.tow_s - s->last_solved_rover_tow) < 1e-4 &&
-	    fabs(s->base_obs.tow_s - s->last_solved_base_tow) < 1e-4)
+	    fabs(s->base_obs.tow_s - s->last_solved_base_tow) < 1e-4 &&
+	    s->rover_obs.count == s->last_solved_rover_cnt &&
+	    s->base_obs.count == s->last_solved_base_cnt &&
+	    cur_eph_cnt == s->last_solved_eph_cnt)
 		return;
-	s->have_solved_pair = 1;
-	s->last_solved_rover_tow = s->rover_obs.tow_s;
-	s->last_solved_base_tow = s->base_obs.tow_s;
 
 	/* Match common GPS L1 satellites with valid ephemeris & elevation >= 10 deg */
 	struct rtk_match m[RTK_MAX_FILTER_SV];
@@ -1156,13 +1166,18 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		if (!bo)
 			continue;
 		const struct rtk_gps_eph *ep = &s->eph[ro->prn - 1];
-		double sat_ecef[3], dts = 0.0;
+		double sat_ecef_r[3], dts_r = 0.0;
+		double sat_ecef_b[3], dts_b = 0.0;
 
-		if (gps_eph_pos(ep, s->rover_obs.tow_s, ro->pr_m, sat_ecef, &dts) != 0)
+		/* Always evaluate Base & Rover SV positions separately: even at dt_obs == 0,
+		 * unsteered TCXO clock offsets (+/-0.5 ms -> +/-150 km) shift transmission time t_tx. */
+		if (gps_eph_pos(ep, s->rover_obs.tow_s, ro->pr_m, sat_ecef_r, &dts_r) != 0)
+			continue;
+		if (gps_eph_pos(ep, s->base_obs.tow_s, bo->pr_m, sat_ecef_b, &dts_b) != 0)
 			continue;
 		double az = 0.0, el = 0.0;
 
-		rtk_sat_azel(s->base_ecef, sat_ecef, &az, &el);
+		rtk_sat_azel(s->base_ecef, sat_ecef_r, &az, &el);
 		if (el < EL_MASK_RAD)
 			continue;
 
@@ -1176,7 +1191,10 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		dst->lock_b = bo->lock_ind;
 		dst->lock_r = ro->lock_ind;
 		dst->has_cp = (ro->has_cp && bo->has_cp && !ro->half_cyc && !bo->half_cyc) ? 1 : 0;
-		memcpy(dst->sat_ecef, sat_ecef, sizeof(sat_ecef));
+		memcpy(dst->sat_ecef_r, sat_ecef_r, sizeof(sat_ecef_r));
+		dst->dts_r = dts_r;
+		memcpy(dst->sat_ecef_b, sat_ecef_b, sizeof(sat_ecef_b));
+		dst->dts_b = dts_b;
 		dst->el_rad = el;
 		dst->az_rad = az;
 		double sin_el = fmax(sin(el), 0.17);
@@ -1216,6 +1234,14 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 
 	if (solve_dgps_wls(s->base_ecef, m, nm, pivot, b_dgps, &rms_code) != 0)
 		return;
+
+	/* Latch solved epoch pair only after WLS succeeds (so split MSM or late 1019 never locks out). */
+	s->have_solved_pair = 1;
+	s->last_solved_rover_tow = s->rover_obs.tow_s;
+	s->last_solved_base_tow = s->base_obs.tow_s;
+	s->last_solved_rover_cnt = s->rover_obs.count;
+	s->last_solved_base_cnt = s->base_obs.count;
+	s->last_solved_eph_cnt = cur_eph_cnt;
 
 	double b_best[3];
 
@@ -1352,13 +1378,17 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			s->base_ecef[2] + new_x[2],
 		};
 		double los_p[3];
-		double r_rp = geodist(pm[0].sat_ecef, rcv, los_p);
-		int geom_ok = (r_rp > 0.0);
+		double gd_rp = geodist(pm[0].sat_ecef_r, rcv, los_p);
+		double r_rp = gd_rp - CLIGHT * pm[0].dts_r;
+		int geom_ok = (gd_rp > 0.0);
 
 		for (int i = 0; i < np && geom_ok; i++) {
-			r_b[i] = geodist(pm[i].sat_ecef, s->base_ecef, NULL);
-			if (r_b[i] < 0.0)
+			double gd_b = geodist(pm[i].sat_ecef_b, s->base_ecef, NULL);
+
+			if (gd_b < 0.0)
 				geom_ok = 0;
+			else
+				r_b[i] = gd_b - CLIGHT * pm[i].dts_b;
 		}
 
 		if (geom_ok && nm_kf <= 32) {
@@ -1370,12 +1400,13 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			for (int i = 0; i < n_dd; i++) {
 				int si = i + 1;
 				double los_i[3];
-				double r_ri = geodist(pm[si].sat_ecef, rcv, los_i);
+				double gd_ri = geodist(pm[si].sat_ecef_r, rcv, los_i);
 
-				if (r_ri < 0.0) {
+				if (gd_ri < 0.0) {
 					geom_ok = 0;
 					break;
 				}
+				double r_ri = gd_ri - CLIGHT * pm[si].dts_r;
 				double dd_rho = (r_ri - r_b[si]) - (r_rp - r_b[0]);
 				double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) - (pm[0].cp_r - pm[0].cp_b)) * LAMBDA_L1;
 				double dd_pr_m = (pm[si].pr_r - pm[si].pr_b) - (pm[0].pr_r - pm[0].pr_b);
@@ -1555,17 +1586,29 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 						s->kf_last_tow = s->rover_obs.tow_s;
 
 						/* Compute post-fit float phase residual */
+						double b_flt_norm = sqrt(upd_x[0] * upd_x[0] +
+									 upd_x[1] * upd_x[1] +
+									 upd_x[2] * upd_x[2]);
 						double rcv_f[3] = {
 							s->base_ecef[0] + upd_x[0],
 							s->base_ecef[1] + upd_x[1],
 							s->base_ecef[2] + upd_x[2],
 						};
-						double r_fp = geodist(pm[0].sat_ecef, rcv_f, NULL);
+						double gd_fp = geodist(pm[0].sat_ecef_r, rcv_f, NULL);
+						int flt_geom_ok = (gd_fp > 0.0 && isfinite(b_flt_norm) &&
+								   b_flt_norm <= MAX_BASE_M);
+						double r_fp = gd_fp - CLIGHT * pm[0].dts_r;
 						double ph_sum2 = 0.0;
 
-						for (int i = 0; i < n_dd; i++) {
+						for (int i = 0; i < n_dd && flt_geom_ok; i++) {
 							int si = i + 1;
-							double r_fi = geodist(pm[si].sat_ecef, rcv_f, NULL);
+							double gd_fi = geodist(pm[si].sat_ecef_r, rcv_f, NULL);
+
+							if (gd_fi < 0.0) {
+								flt_geom_ok = 0;
+								break;
+							}
+							double r_fi = gd_fi - CLIGHT * pm[si].dts_r;
 							double dd_rho = (r_fi - r_b[si]) - (r_fp - r_b[0]);
 							double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) -
 									  (pm[0].cp_r - pm[0].cp_b)) * LAMBDA_L1;
@@ -1574,12 +1617,12 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 
 							ph_sum2 += res * res;
 						}
-						rms_phase = sqrt(ph_sum2 / (double)n_dd);
+						rms_phase = flt_geom_ok ? sqrt(ph_sum2 / (double)n_dd) : 999.0;
 						double tr_p = upd_P[0 * new_nx + 0] +
 							      upd_P[1 * new_nx + 1] +
 							      upd_P[2 * new_nx + 2];
 
-						if (isfinite(rms_phase) && rms_phase < 0.25 && tr_p < 4.0) {
+						if (flt_geom_ok && isfinite(rms_phase) && rms_phase < 0.25 && tr_p < 4.0) {
 							memcpy(b_best, upd_x, 3 * sizeof(double));
 							sol_st = RTK_SOL_FLOAT;
 							fix_q = 5;
@@ -1642,18 +1685,30 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 												corr += Q_ba[r * n_dd + i] * qinv_da[i];
 											b_fix[r] = upd_x[r] - corr;
 										}
-										/* Verify fixed phase residual */
+										/* Verify fixed baseline bounds & phase residual */
+										double b_fix_norm = sqrt(b_fix[0] * b_fix[0] +
+													 b_fix[1] * b_fix[1] +
+													 b_fix[2] * b_fix[2]);
 										double rcv_x[3] = {
 											s->base_ecef[0] + b_fix[0],
 											s->base_ecef[1] + b_fix[1],
 											s->base_ecef[2] + b_fix[2],
 										};
-										double r_xp = geodist(pm[0].sat_ecef, rcv_x, NULL);
+										double gd_xp = geodist(pm[0].sat_ecef_r, rcv_x, NULL);
+										int fx_geom_ok = (gd_xp > 0.0 && isfinite(b_fix_norm) &&
+												  b_fix_norm <= MAX_BASE_M);
+										double r_xp = gd_xp - CLIGHT * pm[0].dts_r;
 										double fx_sum2 = 0.0;
 
-										for (int i = 0; i < n_dd; i++) {
+										for (int i = 0; i < n_dd && fx_geom_ok; i++) {
 											int si = i + 1;
-											double r_xi = geodist(pm[si].sat_ecef, rcv_x, NULL);
+											double gd_xi = geodist(pm[si].sat_ecef_r, rcv_x, NULL);
+
+											if (gd_xi < 0.0) {
+												fx_geom_ok = 0;
+												break;
+											}
+											double r_xi = gd_xi - CLIGHT * pm[si].dts_r;
 											double dd_rho = (r_xi - r_b[si]) - (r_xp - r_b[0]);
 											double dd_cp_m = ((pm[si].cp_r - pm[si].cp_b) -
 													  (pm[0].cp_r - pm[0].cp_b)) * LAMBDA_L1;
@@ -1661,9 +1716,9 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 
 											fx_sum2 += res * res;
 										}
-										double fx_rms = sqrt(fx_sum2 / (double)n_dd);
+										double fx_rms = fx_geom_ok ? sqrt(fx_sum2 / (double)n_dd) : 999.0;
 
-										if (isfinite(fx_rms) && fx_rms < 0.05) {
+										if (fx_geom_ok && isfinite(fx_rms) && fx_rms < 0.05) {
 											memcpy(b_best, b_fix, sizeof(b_fix));
 											rms_phase = fx_rms;
 											sol_st = RTK_SOL_FIXED;
@@ -1680,7 +1735,7 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		}
 	}
 
-	/* Populate final solution */
+	/* Populate final solution (strictly finite-checked) */
 	double rover_ecef[3] = {
 		s->base_ecef[0] + b_best[0],
 		s->base_ecef[1] + b_best[1],
@@ -1692,6 +1747,12 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	double lat = 0.0, lon = 0.0, alt_e = 0.0;
 
 	rtk_ecef_to_lla(rover_ecef, &lat, &lon, &alt_e);
+	double blen = sqrt(enu[0] * enu[0] + enu[1] * enu[1] + enu[2] * enu[2]);
+
+	if (!isfinite(lat) || !isfinite(lon) || !isfinite(alt_e) ||
+	    !isfinite(enu[0]) || !isfinite(enu[1]) || !isfinite(enu[2]) ||
+	    !isfinite(blen) || blen > MAX_BASE_M)
+		return;
 
 	s->sol.status = sol_st;
 	s->sol.valid = 1;
@@ -1705,11 +1766,11 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	s->sol.de_m = enu[0];
 	s->sol.dn_m = enu[1];
 	s->sol.du_m = enu[2];
-	s->sol.baseline_m = sqrt(enu[0] * enu[0] + enu[1] * enu[1] + enu[2] * enu[2]);
-	s->sol.ratio = ratio;
-	s->sol.rms_code_m = rms_code;
-	s->sol.rms_phase_m = rms_phase;
-	s->sol.pos_std_m = pos_std;
+	s->sol.baseline_m = blen;
+	s->sol.ratio = isfinite(ratio) ? ratio : 0.0;
+	s->sol.rms_code_m = isfinite(rms_code) ? rms_code : 0.0;
+	s->sol.rms_phase_m = isfinite(rms_phase) ? rms_phase : 0.0;
+	s->sol.pos_std_m = isfinite(pos_std) ? pos_std : 0.0;
 	s->sol.solved_ms = now_ms;
 	s->sol.epochs_solved++;
 	if (sol_st == RTK_SOL_FIXED)
@@ -1808,8 +1869,27 @@ int rtk_solver_feed_frame(struct rtk_solver *s, const uint8_t *frame, size_t len
 	}
 }
 
-static int feed_base_bytes_inner(struct rtk_solver *s, const uint8_t *data, size_t len,
-				 uint64_t now_ms, int allow_resync)
+static void framer_resync_inplace(struct rtk_rtcm_framer *f, size_t start_idx)
+{
+	/* Shift buffered bytes left to the next 0xD3 preamble starting at start_idx, zero stack cost. */
+	for (size_t k = start_idx; k < f->len; k++) {
+		if (f->buf[k] == 0xd3u) {
+			size_t rem = f->len - k;
+
+			memmove(f->buf, f->buf + k, rem);
+			f->len = rem;
+			f->want = 0;
+			f->active = 1;
+			return;
+		}
+	}
+	f->active = 0;
+	f->len = 0;
+	f->want = 0;
+}
+
+int rtk_solver_feed_base_bytes(struct rtk_solver *s, const uint8_t *data, size_t len,
+			       uint64_t now_ms)
 {
 	if (!s || !data || len == 0)
 		return 0;
@@ -1819,74 +1899,68 @@ static int feed_base_bytes_inner(struct rtk_solver *s, const uint8_t *data, size
 	for (size_t i = 0; i < len; i++) {
 		uint8_t byte = data[i];
 
-		if (f->active) {
-			f->buf[f->len++] = byte;
-			if (f->len == 3) {
-				if ((f->buf[1] & 0xfcu) != 0) {
-					f->active = 0;
-					f->len = 0;
-					if (byte == 0xd3u) {
-						f->active = 1;
-						f->buf[0] = byte;
-						f->len = 1;
-						f->want = 0;
-					}
-					continue;
-				}
-				size_t plen = ((size_t)(f->buf[1] & 0x03u) << 8) | f->buf[2];
-
-				f->want = 3 + plen + 3;
-				if (plen < 2 || f->want > sizeof(f->buf)) {
-					f->active = 0;
-					f->len = 0;
-				}
-			} else if (f->len >= 3 && f->len >= f->want) {
-				uint32_t calc = rtk_crc24q(f->buf, f->len - 3);
-				uint32_t rx = ((uint32_t)f->buf[f->len - 3] << 16) |
-					      ((uint32_t)f->buf[f->len - 2] << 8) |
-					      (uint32_t)f->buf[f->len - 1];
-
-				if (calc == rx) {
-					f->frames++;
-					f->bytes += f->len;
-					int mt = rtk_solver_feed_frame(s, f->buf, f->len, 1, now_ms);
-
-					if (mt >= 0)
-						decoded++;
-					if (mt == 1074 || mt == 1077)
-						solve_epoch(s, now_ms);
-					f->active = 0;
-					f->len = 0;
-				} else {
-					f->bad_crc++;
-					size_t saved_len = f->len;
-					uint8_t saved[1040];
-
-					if (allow_resync && saved_len > 1)
-						memcpy(saved, f->buf, saved_len);
-					f->active = 0;
-					f->len = 0;
-					if (allow_resync && saved_len > 1)
-						decoded += feed_base_bytes_inner(s, saved + 1, saved_len - 1,
-										 now_ms, 0);
-				}
+		if (!f->active) {
+			if (byte == 0xd3u) {
+				f->active = 1;
+				f->buf[0] = byte;
+				f->len = 1;
+				f->want = 0;
 			}
 			continue;
 		}
-		if (byte == 0xd3u) {
-			f->active = 1;
-			f->buf[0] = byte;
-			f->len = 1;
-			f->want = 0;
+
+		if (f->len >= sizeof(f->buf)) {
+			framer_resync_inplace(f, 1);
+			if (!f->active) {
+				if (byte == 0xd3u) {
+					f->active = 1;
+					f->buf[0] = byte;
+					f->len = 1;
+					f->want = 0;
+				}
+				continue;
+			}
+		}
+		f->buf[f->len++] = byte;
+
+		/* Iteratively validate headers & CRCs, resyncing in-place on any bad header or bad CRC.
+		 * Every continue strictly shrinks f->len, guaranteeing bounded O(len) completion. */
+		while (f->active && f->len >= 3) {
+			if (f->want == 0) {
+				size_t plen = ((size_t)(f->buf[1] & 0x03u) << 8) | f->buf[2];
+				size_t want = 3 + plen + 3;
+
+				if ((f->buf[1] & 0xfcu) != 0 || plen < 2 || want > sizeof(f->buf)) {
+					framer_resync_inplace(f, 1);
+					continue;
+				}
+				f->want = want;
+			}
+			if (f->len < f->want)
+				break;
+
+			uint32_t calc = rtk_crc24q(f->buf, f->want - 3);
+			uint32_t rx = ((uint32_t)f->buf[f->want - 3] << 16) |
+				      ((uint32_t)f->buf[f->want - 2] << 8) |
+				      (uint32_t)f->buf[f->want - 1];
+
+			if (calc == rx) {
+				f->frames++;
+				f->bytes += f->want;
+				int mt = rtk_solver_feed_frame(s, f->buf, f->want, 1, now_ms);
+
+				if (mt >= 0)
+					decoded++;
+				if (mt == 1074 || mt == 1077 || mt == 1019 || mt == 1005 || mt == 1006)
+					solve_epoch(s, now_ms);
+				framer_resync_inplace(f, f->want);
+			} else {
+				f->bad_crc++;
+				framer_resync_inplace(f, 1);
+			}
 		}
 	}
 	return decoded;
-}
-
-int rtk_solver_feed_base_bytes(struct rtk_solver *s, const uint8_t *data, size_t len,
-			       uint64_t now_ms)
-{
-	return feed_base_bytes_inner(s, data, len, now_ms, 1);
 }
 
 int rtk_solver_feed_rover_frame(struct rtk_solver *s, const uint8_t *frame, size_t len,
@@ -1896,7 +1970,7 @@ int rtk_solver_feed_rover_frame(struct rtk_solver *s, const uint8_t *frame, size
 		return 0;
 	int mt = rtk_solver_feed_frame(s, frame, len, 0, now_ms);
 
-	if (mt == 1074 || mt == 1077) {
+	if (mt == 1074 || mt == 1077 || mt == 1019) {
 		uint64_t prev_solved = s->sol.epochs_solved;
 
 		solve_epoch(s, now_ms);

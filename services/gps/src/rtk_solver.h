@@ -75,6 +75,7 @@ struct rtk_sv_obs {
 
 struct rtk_epoch_obs {
 	int valid;
+	int mmb;                /* DF393 Multiple Message Bit (1 = more MSM frames follow) */
 	uint16_t stn_id;
 	double tow_s;           /* GPS time of week (s) */
 	uint64_t rx_ms;
@@ -154,6 +155,9 @@ struct rtk_solver {
 	int have_solved_pair;
 	double last_solved_rover_tow;
 	double last_solved_base_tow;
+	int last_solved_rover_cnt;
+	int last_solved_base_cnt;
+	int last_solved_eph_cnt;
 	uint64_t base_frames;
 	uint64_t base_msm_epochs;
 	uint64_t rover_msm_epochs;

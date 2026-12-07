@@ -1008,7 +1008,25 @@ static int refresh_local_gps_status(struct mesh_daemon *d)
 		}
 	}
 
-	/* Detect whether local w1700k-gpsd is actively configured for RTCM3 Base output */
+	/* Detect whether local w1700k-gpsd is actively running & configured for RTCM3 Base output.
+	 * Never advertise MESH_FLAG_RTK_BASE when AG3352Q is off/disconnected/error/stopped. */
+	char gps_state[32] = "";
+	int gps_down = 0;
+
+	if (json_get_str(d->net_buf, "state", gps_state, sizeof(gps_state))) {
+		if (strcmp(gps_state, "off") == 0 ||
+		    strcmp(gps_state, "error") == 0 ||
+		    strcmp(gps_state, "busy") == 0 ||
+		    strcmp(gps_state, "disconnected") == 0 ||
+		    strcmp(gps_state, "stopped") == 0 ||
+		    strcmp(gps_state, "not running") == 0 ||
+		    strcmp(gps_state, "closed") == 0 ||
+		    strcmp(gps_state, "starting") == 0)
+			gps_down = 1;
+	}
+	if (gps_down)
+		goto apply_rtk;
+
 	const char *ctrl_obj = json_find_val(d->net_buf, "control");
 	const char *src = (ctrl_obj && *ctrl_obj == '{') ? ctrl_obj : d->net_buf;
 	char mode_s[32] = "";

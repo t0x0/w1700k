@@ -410,6 +410,7 @@ struct gpsd_app {
 	uint32_t rtk_backoff_ms;
 	uint64_t rtk_last_poll_mesh_ms;
 	int rtk_auto_switched_mode; /* 1 if we auto-switched WAAS/standard -> rtk_msm7 */
+	int rtk_mode_pinned;        /* 1 if operator manually pinned waas/standard via /api/control */
 	enum gps_op_mode rtk_saved_mode;
 	char rtk_last_err[96];
 };
@@ -1248,7 +1249,11 @@ static int mesh_discover_rtk_base(struct gpsd_app *app, char *node_out, size_t n
 			int depth = 0, in_str = 0;
 
 			while (*p) {
-				if (*p == '"' && (p == obj_start || p[-1] != '\\'))
+				if (in_str && *p == '\\' && p[1]) {
+					p += 2;
+					continue;
+				}
+				if (*p == '"')
 					in_str = !in_str;
 				else if (!in_str) {
 					if (*p == '{')
@@ -1437,17 +1442,36 @@ static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
 		snprintf(app->rtk_target_node, sizeof(app->rtk_target_node), "%s", want_node);
 	}
 
-	/* Auto-switch AG3352Q to rtk_msm7 when solving as a rover (and restore cleanly when done) */
-	if (want_active) {
-		if (app->st.mode == GPS_MODE_WAAS || app->st.mode == GPS_MODE_STANDARD) {
-			app->rtk_saved_mode = app->st.mode;
-			app->rtk_auto_switched_mode = 1;
-			pair_queue_apply_mode(app, GPS_MODE_RTK_MSM7, app->st.rate_ms);
+	/* Auto-switch AG3352Q to rtk_msm7 when solving as a rover (and restore cleanly when done).
+	 * Respect manual operator mode pinning and never interrupt an active $PAIR392 jam scan! */
+	int jam_busy = app->st.jam_scanning || app->st.jam_continuous ||
+		       app->st.jam_in_scan_mode || app->st.jam_want_scan;
+
+	if (!jam_busy) {
+		if (want_active && !app->rtk_mode_pinned) {
+			if (app->st.mode == GPS_MODE_WAAS || app->st.mode == GPS_MODE_STANDARD) {
+				app->rtk_saved_mode = app->st.mode;
+				app->rtk_auto_switched_mode = 1;
+				if (app->uart_fd >= 0) {
+					pair_queue_apply_mode(app, GPS_MODE_RTK_MSM7, app->st.rate_ms);
+					if (!app->st.fw_version[0]) {
+						pair_queue_push(app, 21, "PAIR021");
+						pair_queue_push(app, 67, "PAIR067");
+						pair_queue_push(app, 865, "PAIR865,0,0");
+					}
+				} else {
+					app->st.mode = GPS_MODE_RTK_MSM7;
+				}
+			}
+		} else if (!want_active && app->rtk_auto_switched_mode) {
+			if (app->st.mode == GPS_MODE_RTK_MSM7) {
+				if (app->uart_fd >= 0)
+					pair_queue_apply_mode(app, app->rtk_saved_mode, app->st.rate_ms);
+				else
+					app->st.mode = app->rtk_saved_mode;
+			}
+			app->rtk_auto_switched_mode = 0;
 		}
-	} else if (app->rtk_auto_switched_mode) {
-		if (app->st.mode == GPS_MODE_RTK_MSM7)
-			pair_queue_apply_mode(app, app->rtk_saved_mode, app->st.rate_ms);
-		app->rtk_auto_switched_mode = 0;
 	}
 
 	if (want_active) {
@@ -1463,6 +1487,11 @@ static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
 	}
 
 	rtk_solver_tick(&app->rtk, app->rtk_link_state == 2, want_active, now);
+}
+
+static double rtk_fin(double x)
+{
+	return isfinite(x) ? x : 0.0;
 }
 
 static void sb_append_rtk_solver_json(struct sb *sb, const struct gpsd_app *app, int compact)
@@ -1490,20 +1519,20 @@ static void sb_append_rtk_solver_json(struct sb *sb, const struct gpsd_app *app,
 		  "\"de_m\":%.4f,\"dn_m\":%.4f,\"du_m\":%.4f,\"baseline_m\":%.4f,"
 		  "\"ratio\":%.2f,\"rms_code_m\":%.4f,\"rms_phase_m\":%.4f,\"pos_std_m\":%.4f",
 		  sol->common_sats, sol->phase_sats, rtk_solver_eph_count(&app->rtk),
-		  sol->lat, sol->lon, sol->alt_ellip, sol->alt_msl,
-		  sol->de_m, sol->dn_m, sol->du_m, sol->baseline_m,
-		  sol->ratio, sol->rms_code_m, sol->rms_phase_m, sol->pos_std_m);
+		  rtk_fin(sol->lat), rtk_fin(sol->lon), rtk_fin(sol->alt_ellip), rtk_fin(sol->alt_msl),
+		  rtk_fin(sol->de_m), rtk_fin(sol->dn_m), rtk_fin(sol->du_m), rtk_fin(sol->baseline_m),
+		  rtk_fin(sol->ratio), rtk_fin(sol->rms_code_m), rtk_fin(sol->rms_phase_m), rtk_fin(sol->pos_std_m));
 	if (!compact) {
 		sb_printf(sb, ",\"pivot_prn\":%d,\"tow_s\":%.3f,\"age_s\":%.3f,"
 			  "\"base_frames\":%llu,\"base_bad_crc\":%llu,"
 			  "\"base_have_arp\":%s,\"base_lat\":%.7f,\"base_lon\":%.7f,\"base_alt_ellip\":%.3f,"
 			  "\"epochs_solved\":%llu,\"epochs_fixed\":%llu,\"epochs_float\":%llu,"
 			  "\"epochs_dgps\":%llu,\"cycle_slips\":%llu,\"auto_switched_msm7\":%s,\"last_error\":",
-			  sol->pivot_prn, sol->tow_s, sol->age_s,
+			  sol->pivot_prn, rtk_fin(sol->tow_s), rtk_fin(sol->age_s),
 			  (unsigned long long)app->rtk.base_frames,
 			  (unsigned long long)app->rtk.base_framer.bad_crc,
 			  sol->have_base_arp ? "true" : "false",
-			  sol->base_lat, sol->base_lon, sol->base_alt_ellip,
+			  rtk_fin(sol->base_lat), rtk_fin(sol->base_lon), rtk_fin(sol->base_alt_ellip),
 			  (unsigned long long)sol->epochs_solved,
 			  (unsigned long long)sol->epochs_fixed,
 			  (unsigned long long)sol->epochs_float,
@@ -2376,7 +2405,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 					app->rtk_manual_port = 0;
 					rtk_sync_and_tick(app, now);
 					write_hub_status_file(app, now);
-					char out[512];
+					char out[768];
 					struct sb osb;
 
 					sb_init(&osb, out, sizeof(out));
@@ -2395,6 +2424,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				if (has_auto && want_auto) {
 					app->rtk_explicit = 0;
 					app->rtk_auto_disabled = 0;
+					app->rtk_mode_pinned = 0;
 					app->rtk_manual_ip[0] = '\0';
 					app->rtk_manual_port = 0;
 					app->rtk_last_poll_mesh_ms = 0;
@@ -2412,6 +2442,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 					}
 					app->rtk_explicit = 1;
 					app->rtk_auto_disabled = 0;
+					app->rtk_mode_pinned = 0;
 					snprintf(app->rtk_manual_ip, sizeof(app->rtk_manual_ip), "%s", clean_ip);
 					app->rtk_manual_port = clean_port;
 					rtk_sync_and_tick(app, now);
@@ -2419,6 +2450,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 					/* {"action":"rtk_solve","enabled":true} -> enable auto mesh discovery */
 					app->rtk_explicit = 0;
 					app->rtk_auto_disabled = 0;
+					app->rtk_mode_pinned = 0;
 					app->rtk_last_poll_mesh_ms = 0;
 					rtk_sync_and_tick(app, now);
 				}
@@ -2602,8 +2634,10 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 			set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
 			return;
 		}
-		/* Manual mode switch clears auto-switched flag; switching to rtk_base stops rover solver */
+		/* Manual mode switch clears auto-switched flag; pin waas/standard against auto-override;
+		 * switching to rtk_base stops rover solver. */
 		app->rtk_auto_switched_mode = 0;
+		app->rtk_mode_pinned = (next_mode == GPS_MODE_WAAS || next_mode == GPS_MODE_STANDARD) ? 1 : 0;
 		pair_queue_apply_mode(app, next_mode, rate_ms);
 		if (next_mode == GPS_MODE_RTK_BASE)
 			rtk_sync_and_tick(app, now);
@@ -2789,8 +2823,9 @@ int main(int argc, char **argv)
 	if (is_loopback_ipv4_str(app->listen_ip))
 		app->rtk_allow_loopback = 1;
 
-	try_open_uart(app, now_ms());
+	/* Sync RTK target before opening UART so startup PAIR021/067/865 queries are never wiped. */
 	rtk_sync_and_tick(app, now_ms());
+	try_open_uart(app, now_ms());
 	write_hub_status_file(app, now_ms());
 
 	while (!g_stop) {

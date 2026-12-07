@@ -723,10 +723,12 @@ class RtkSolverTests(unittest.TestCase):
         rs = json.loads(http_req(http_port, 'GET', '/api/status')[1])['rtk_solver']
         self.assertEqual(rs['status'], 'FIXED', rs)
 
-        # Stop solving via POST /api/control -> must restore WAAS mode ($PAIR432,-1)!
+        # Stop solving via POST /api/control -> must restore WAAS mode ($PAIR432,-1) with valid un-truncated JSON!
         fpty.rx_lines.clear()
         code, cbody = http_req(http_port, 'POST', '/api/control', '{"action":"rtk_solve","enabled":false}')
         self.assertEqual(code, 200, cbody)
+        cj = json.loads(cbody)
+        self.assertTrue(cj['ok'])
         for _ in range(30):
             fpty.drain_pair_and_ack()
             if any('PAIR432,-1' in ln for ln in fpty.rx_lines):
@@ -737,6 +739,23 @@ class RtkSolverTests(unittest.TestCase):
         self.assertEqual(st['rtk_solver']['status'], 'IDLE')
         self.assertFalse(st['rtk_solver']['auto_switched_msm7'])
         self.assertTrue(any('PAIR432,-1' in ln for ln in fpty.rx_lines), fpty.rx_lines)
+
+        # Re-enable auto mesh, then manually pin WAAS via POST /api/control {"mode":"waas"}:
+        # manual operator mode must NOT be overridden back to rtk_msm7 on subsequent poll ticks!
+        code, cbody = http_req(http_port, 'POST', '/api/control', '{"action":"rtk_solve","enabled":true,"auto":true}')
+        self.assertEqual(code, 200, cbody)
+        for _ in range(40):
+            fpty.drain_pair_and_ack()
+            st = json.loads(http_req(http_port, 'GET', '/api/status')[1])
+            if st['control']['mode'] == 'rtk_msm7':
+                break
+            time.sleep(0.05)
+        self.assertEqual(st['control']['mode'], 'rtk_msm7')
+        code, _ = http_req(http_port, 'POST', '/api/control', '{"mode":"waas"}')
+        self.assertEqual(code, 200)
+        time.sleep(0.35)
+        st = json.loads(http_req(http_port, 'GET', '/api/status')[1])
+        self.assertEqual(st['control']['mode'], 'waas')
 
     def test_two_node_meshd_rtk_base_auto_advertisement_and_override(self):
         """Two live w1700k-meshd nodes: Node A has rtk_base in gps status.json -> Node B auto-discovers it
@@ -813,6 +832,18 @@ class RtkSolverTests(unittest.TestCase):
         j = json.loads(body)
         self.assertFalse(j['enabled'])
         self.assertEqual(j['auto_base_node_id'], 'base01')
+
+        # If Node A's GPS becomes powered off / disconnected, Node A must clear rtk_base_active!
+        gps_a.write_text(json.dumps({
+            'state': 'off', 'mode': 'rtk_base', 'have_fix': False,
+            'control': {'mode': 'rtk_base', 'hw_rtcm_mode': 2, 'hw_rtcm_1005': 1},
+        }))
+        for _ in range(60):
+            st_a = json.loads((run_a / 'state.json').read_text())
+            if not st_a['self']['rtk_base_active']:
+                break
+            time.sleep(0.05)
+        self.assertFalse(st_a['self']['rtk_base_active'])
 
     def test_security_loopback_rejection_and_invalid_endpoints(self):
         """When not bound to loopback (0.0.0.0), POST rtk_solve rejects 127.0.0.0/8, multicast, 0.0.0.0, bad ports,

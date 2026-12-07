@@ -536,6 +536,7 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 		p->paired = 0;
 		p->hmac_authed = 0;
 		p->is_leader = 0;
+		p->rtk_base_active = 0;
 		c->state_json_dirty = 1;
 		return 0;
 	}
