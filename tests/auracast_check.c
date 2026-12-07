@@ -128,7 +128,13 @@ static void test_aes_cmac_ccm_crypto(void)
 	auracast_derive_gsk(wrong_code, gskd, wrong_gsk);
 	assert(memcmp(gsk, wrong_gsk, 16) != 0);
 
-	auracast_make_bis_nonce(12345ull, 1u, giv, nonce);
+	uint32_t test_bis_aa = ble_derive_bis_aa(0x51a2b3c4u, 1u);
+
+	auracast_make_bis_nonce(12345ull, test_bis_aa, giv, nonce);
+	assert(nonce[5] == (uint8_t)(giv[0] ^ (test_bis_aa & 0xffu)));
+	assert(nonce[6] == (uint8_t)(giv[1] ^ ((test_bis_aa >> 8) & 0xffu)));
+	assert(nonce[7] == (uint8_t)(giv[2] ^ ((test_bis_aa >> 16) & 0xffu)));
+	assert(nonce[8] == (uint8_t)(giv[3] ^ ((test_bis_aa >> 24) & 0xffu)));
 	uint8_t aad = 0x00u;
 	const uint8_t pt[48] = "LC3 Auracast BIS audio frame payload test 12345";
 	uint8_t ct[48], dec[48], mic[4];
@@ -454,6 +460,120 @@ static void test_fuzz_malformed_inputs(void)
 	free(eng);
 }
 
+static void test_batch4_bis_spec_and_plc_regressions(void)
+{
+	/* 1. BT Core Spec Vol 6 Part E §2.1: BIS CCM IV = GIV XOR zero-extended 32-bit LE bis_aa */
+	const uint8_t giv[8] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 };
+	uint32_t bis_aa = 0xAABBCCDDu;
+	uint8_t nonce[13];
+
+	auracast_make_bis_nonce(0x0102030405ull, bis_aa, giv, nonce);
+	assert(nonce[0] == 0x05u && nonce[1] == 0x04u && nonce[2] == 0x03u &&
+	       nonce[3] == 0x02u && nonce[4] == (uint8_t)(0x01u | 0x80u));
+	assert(nonce[5] == (uint8_t)(0x10u ^ 0xDDu));
+	assert(nonce[6] == (uint8_t)(0x20u ^ 0xCCu));
+	assert(nonce[7] == (uint8_t)(0x30u ^ 0xBBu));
+	assert(nonce[8] == (uint8_t)(0x40u ^ 0xAAu));
+	assert(nonce[9] == 0x50u && nonce[10] == 0x60u && nonce[11] == 0x70u && nonce[12] == 0x80u);
+
+	struct auracast_ble_engine *eng = calloc(1u, sizeof(*eng));
+	struct cb_capture cap;
+
+	assert(eng != NULL);
+	memset(&cap, 0, sizeof(cap));
+	auracast_ble_init(eng, on_pcm, &cap);
+
+	struct auracast_biginfo big;
+
+	memset(&big, 0, sizeof(big));
+	big.valid = 1;
+	big.seed_aa = 0x13579BDFu;
+	big.num_bis = 1u;
+	big.bn = 1u;
+	big.iso_interval = 8u;
+	big.sdu_interval_us = 10000u;
+	big.max_sdu = 64u;
+	big.base_crc_init = 0x2233u;
+	big.phy = 1u;
+	big.encrypted = 0;
+	big.bis_aa[0] = ble_derive_bis_aa(big.seed_aa, 1u);
+
+	uint8_t pdu[BLE_MAX_PDU_LEN];
+	size_t plen = auracast_build_ext_adv_pdu(0x111222u, "Const CSSN", 24000u, 10000u, 1u, 64u,
+						 &big, pdu, sizeof(pdu));
+	assert(plen > 0);
+	assert(auracast_ble_ingest_ext_adv(eng, pdu, plen, -50.0f, 1000u) == 1);
+
+	int16_t src_pcm[240];
+	uint8_t lc3_buf[64];
+
+	for (size_t i = 0; i < 240; i++)
+		src_pcm[i] = (int16_t)(sin(2.0 * M_PI * 500.0 * (double)i / 24000.0) * 18000.0);
+	assert(auracast_lc3_encode(24000u, 10000u, 1u, src_pcm, 240u, lc3_buf, 64u) == 64);
+
+	/* 2. Consecutive unencrypted BIS packets with constant CSSN=0 MUST NOT emit bogus PLC */
+	for (uint64_t seq = 0; seq < 6u; seq++) {
+		size_t bplen = auracast_build_bis_pdu(&big, 1u, seq, NULL, lc3_buf, 64u, pdu, sizeof(pdu));
+
+		assert(pdu[0] == 0x00u); /* CSSN=0, LLID=0 */
+		assert(auracast_ble_ingest_bis(eng, big.bis_aa[0], pdu, bplen, -50.0f, 1010u + seq * 10u) == 1);
+	}
+	assert(eng->stats.lc3_frames == 6u);
+	assert(eng->stats.plc_frames == 0u);
+	assert(eng->stats.bis_lost == 0u);
+
+	/* 3. LLID==3 (BIG Control) & plen==0 (empty PDU) MUST be ignored cleanly */
+	uint8_t ctrl_pdu[8] = { 0x03u, 4u, 0x00u, 0x01u, 0x02u, 0x03u };
+	uint8_t empty_pdu[2] = { 0x00u, 0u };
+
+	assert(auracast_ble_ingest_bis(eng, big.bis_aa[0], ctrl_pdu, 6u, -50.0f, 1070u) == 0);
+	assert(auracast_ble_ingest_bis(eng, big.bis_aa[0], empty_pdu, 2u, -50.0f, 1075u) == 0);
+	assert(eng->stats.lc3_frames == 6u);
+	assert(eng->stats.plc_frames == 0u);
+
+	/* 4. Encrypted BIS: CSTF bit (0x20) masked in AAD (0xc3) AND spoofed bad-MIC packet emits 0 PLC! */
+	big.seed_aa = 0x2468ACE0u;
+	big.bis_aa[0] = ble_derive_bis_aa(big.seed_aa, 1u);
+	big.encrypted = 1;
+	for (int i = 0; i < 8; i++)
+		big.giv[i] = (uint8_t)(0x31 + i);
+	for (int i = 0; i < 16; i++)
+		big.gskd[i] = (uint8_t)(0x90 + i);
+	uint8_t code[16] = { 0 }, gsk[16];
+
+	memcpy(code, "SPEC-TEST-KEY", 13);
+	auracast_derive_gsk(code, big.gskd, gsk);
+	plen = auracast_build_ext_adv_pdu(0x333444u, "Enc CSTF", 24000u, 10000u, 1u, 64u,
+					  &big, pdu, sizeof(pdu));
+	assert(auracast_ble_ingest_ext_adv(eng, pdu, plen, -50.0f, 2000u) == 1);
+	auracast_ble_set_code(eng, (const uint8_t *)"SPEC-TEST-KEY", 13);
+
+	/* Valid encrypted BIS seq=0 with CSTF bit (0x20) toggled after build -> still authenticates! */
+	size_t bplen = auracast_build_bis_pdu(&big, 1u, 0u, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+
+	pdu[0] |= 0x20u; /* CSTF bit must be masked out by AAD = hdr & 0xc3 */
+	assert(auracast_ble_ingest_bis(eng, big.bis_aa[0], pdu, bplen, -50.0f, 2010u) == 1);
+	assert(eng->stats.decrypt_ok == 1u);
+
+	/* Spoofed/corrupt MIC packet 50ms later MUST fail decrypt, emit 0 PLC frames,
+	 * and NOT desync counter tracking for the next legitimate packet (seq=1)! */
+	uint64_t plc_before = eng->stats.plc_frames;
+
+	bplen = auracast_build_bis_pdu(&big, 1u, 5u, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+	pdu[bplen - 1u] ^= 0xffu; /* corrupt MIC */
+	assert(auracast_ble_ingest_bis(eng, big.bis_aa[0], pdu, bplen, -50.0f, 2060u) == -1);
+	assert(eng->stats.decrypt_err == 1u);
+	assert(eng->stats.plc_frames == plc_before);
+
+	bplen = auracast_build_bis_pdu(&big, 1u, 1u, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
+	assert(auracast_ble_ingest_bis(eng, big.bis_aa[0], pdu, bplen, -50.0f, 2020u) == 1);
+	assert(eng->stats.decrypt_ok == 2u);
+	assert(eng->stats.plc_frames == plc_before);
+
+	auracast_ble_destroy(eng);
+	free(eng);
+}
+
 int main(void)
 {
 	test_ble_phy_primitives();
@@ -462,6 +582,7 @@ int main(void)
 	test_full_gfsk_auracast_pipeline();
 	test_mt7996_iq_word_and_40msps_multislice();
 	test_fuzz_malformed_inputs();
+	test_batch4_bis_spec_and_plc_regressions();
 	puts("auracast_check: ALL PASS");
 	return 0;
 }

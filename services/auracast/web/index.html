@@ -358,7 +358,10 @@ tr.sel{background:#152538}
     if (Array.isArray(data.streams)) {
       renderStreams(data.streams);
     }
-    if (audioEnabled && (sr !== activeStreamSr || ch !== activeStreamCh)) {
+    const activeBid = data.active_broadcast_id || 0;
+    const selMatchesActive = !activeStreamId || (activeBid === activeStreamId);
+    if (audioEnabled && selMatchesActive && activeBid !== 0 &&
+        (sr !== activeStreamSr || ch !== activeStreamCh)) {
       startAudio(activeStreamId);
     }
   }

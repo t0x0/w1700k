@@ -43,7 +43,7 @@ To eliminate cross-service coupling, every shared C module and vendored library 
 
 ### Radio Ownership & Mutual Exclusion
 
-Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
+Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `ddc`, `fpv`, `auracast`, `ism`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
 
 - **`w1700k-hubd`**, **`w1700k-netd`**, and **`w1700k-meshd`** never open `/dev/w1700k-sdr` and stay running permanently. All service wrappers default blank `*_LISTEN` settings to `0.0.0.0` (wildcard bind, still honoring explicit operator overrides) so every SPA and stream stays reachable on both DHCP LAN leases and direct-attached fallback IPs (`10.77.0.1`, `192.168.1.1`). Local companions (`w1700k-sigwatch`, `w1700k-esb-video` TCP fallback) connect via `127.0.0.1`, while `w1700k-sdr` resolves the live IPv4 of `EXPORT_IF` from `/run/w1700k-net/<iface>.env`.
 - Starting any radio service via the Control Hub or `w1700k-<svc> start` stops the other radio services before taking `/dev/w1700k-sdr` and writes its ownership record to `/tmp/w1700k-state.json`.
@@ -492,9 +492,9 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
     - **`esb`:** 1 node -> legacy `wide` (`lo=2460 MHz, filter=320 MHz`); 2 nodes -> `ism 2400–2475 MHz` (`lo=2438, filter=80`) + `oob 2465–2525 MHz` (`lo=2495, filter=80`) with 10 MHz overlap guard; 3+ nodes -> equal non-blind sub-bands with 6 MHz overlap guards and tightest `40/80/160 MHz` filter.
     - **`spectrum` / `sniffer` / `sigwatch`:** 2 nodes -> continuous `2.4 GHz` (`100%`) + `5+6 GHz`; 3+ nodes -> dedicated `2.4 GHz`, `5 GHz`, `6 GHz` (or equal 5/6 GHz sub-ranges).
     - **`droneid`:** 2+ nodes -> dedicated `2.4 GHz` (`band=0`) vs `5.8 GHz` (`band=1`).
-  - Exposed live in `GET /api/mesh/state` (`partitions[]`) and `GET /api/mesh/plan`.
+  - Exposed live as advisory sub-band plans in `GET /api/mesh/state` (`partitions[]`) and `GET /api/mesh/plan` (applied by local service launchers or operators; standalone nodes keep legacy single-node defaults).
 - **Leader Stream Merge/Dedup, Stitched Spectrum, RSSI Trilateration, Cue-and-Track & Thermal Failover (`federate.{h,c}`, `trilat.{h,c}`, `coord.{h,c}`):**
-  - **ESB Merge & Dedup (`GET`/`POST /api/mesh/esb`):** Deduplicates overlapping sub-band ESB packets across sibling nodes by `(addr, channel, pid, crc)` within `120 ms` keeping the strongest RSSI copy; when `esb` is partitioned across 2+ nodes, leader opens `/tmp/esb-mesh.sock` (DLT_USER0 `147` PCAP relay, auto-selected by `w1700k-esb-video`) so hopping ESB video cameras stitch seamlessly in one mosaic.
+  - **ESB Merge & Dedup (`GET`/`POST /api/mesh/esb`):** Deduplicates overlapping sub-band ESB packets across sibling nodes by `(addr, channel, pid, crc)` within `120 ms` keeping the strongest RSSI copy; when explicitly configured with `--esb-mesh-sock PATH`, leader exposes a `0600` Unix PCAP relay (`DLT_USER0` `147`) so hopping ESB video cameras stitch seamlessly in one mosaic without hijacking `w1700k-esb-video` when unconfigured.
   - **Federated Tracks & 2D RSSI Trilateration (`GET`/`POST /api/mesh/tracks`, SSE `GET /api/mesh/events`):** Coalesces peer `SigWatch`/`DroneID`/`ESB`/`Sniffer` detections within `500 ms` across nodes with per-node RSSI/SNR bars and strongest receiver; computes damped Gauss-Newton 2D RSSI trilateration `(lat, lon, err_m, nodes_used)` when `>= 3` positioned nodes report non-collinear geometry.
   - **Stitched Tri-Band Spectrum (`GET`/`POST /api/mesh/spectrum`):** Merges per-node `2.4 / 5 / 6 GHz` spectrum slices into one unified leader canvas in the Control Hub.
   - **Cue-and-Track (`POST /api/mesh/cue`) & Thermal/Disconnect Failover (`GET`/`POST /api/mesh/policy`):** Dispatches healthy standby follower nodes on target cues (`fpv|droneid|elrs|esb|sniffer|spectrum`, tracked in `cues[]`), and monitors peer temperature (`> 85 °C` sustained, carried in wire beacons) and disconnects to emit deterministic `failover_events[]` (`recommended` by default; opt-in `auto_failover` migration).
@@ -509,12 +509,12 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
 
 ---
 
-## 14. Declarative Package Management & Selective Service Packaging
+## 15. Declarative Package Management & Selective Service Packaging
 
 As the service suite grows, operators can choose exact subsets of optional services to stay comfortably under the **7,618,560 B** NAND rootfs UBI cap and the **5,500,000 B (~5.25 MiB)** W25N04LV automatic OTA rollback threshold without breaking existing default builds.
 
-- **Catalog (`services/manifest.json`):** Declares every existing package (`base`, `hub`, `netd`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, opt-in `tx`) plus planned roadmap slots (`mesh`, `fpvd`, `ddcd`, `auracastd`, `tapd`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
-- **Built-in Profiles:** `minimal` (`base`, `hub`, `netd`, `sdr`), `default` (all RX services), `counter-uas`, `ism-esb`, `rf-survey`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
+- **Catalog (`services/manifest.json`):** Declares every implemented package (`base`, `hub`, `netd`, `mesh`, `sdr`, `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddcd`, `fpvd`, `wfb`, `auracast`, `tap`, `ism`, opt-in `tx`), including `required`, `default_selected`, `radio_owner`, `ports`, `binaries`, `overlay_files`, `inittab_entries`, `depends_on`, `recommends`, `conflicts_with`, and `est_squashfs_bytes`.
+- **Built-in Profiles:** `minimal` (`base`, `hub`, `netd`, `sdr`), `default` (standard RX suite including `mesh`, `ddcd`, `fpvd`), `counter-uas`, `ism-esb`, `rf-survey`, `fpv`, `audio`, `netops`, and `full` (all RX + opt-in `tx`, requires `--with-tx`).
 - **Package Manager (`tools/pkg_manager.py`):** Resolves transitive dependencies (e.g., selecting `sigwatch` auto-adds `sniffer`; selecting `esb-video` auto-adds `esb`), protects required packages (`base`, `hub`, `netd`), measures dynamic compressed sizes from built binaries when present, and prunes unselected optional binaries/scripts/configs/`inittab` lines while stamping `/etc/w1700k/packages.json` and refusing to remove core OS, Dropbear SSH, `authorized_keys`, `network.conf`, `w1700k-netd`, or `system-update` files.
 
 ```sh
@@ -534,13 +534,13 @@ uv run tools/sandbox_deploy.py pack --profile ism-esb --prune-unselected
 
 ---
 
-## 15. Building & Offline Replay on Host
+## 16. Building & Offline Replay on Host
 
 Every service builds natively on the host for offline IQ/PCAP replay and testing:
 
 ```sh
 # Build host binaries for RX services (add `tx` or `--with-tx` for w1700k-txd):
-uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd mesh
+uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub netd mesh ddc fpv wfb auracast tap ism
 uv run build.py tx
 
 # Replay raw MT7996 14-bit (default), --ci16 (sdr-recv), or --cf32 captures:

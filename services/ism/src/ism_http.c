@@ -30,6 +30,7 @@
 #define ISM_OUT_BUF_SZ       32768u
 #define ISM_HTTP_IDLE_MS     5000u   /* Slowloris header timeout */
 #define ISM_HTTP_CLOSE_MS    5000u
+#define ISM_PCAP_STALL_MS    15000u  /* Stalled live PCAPng TCP writer timeout */
 #define ISM_JSON_BUF_SZ      65536u
 
 struct http_client {
@@ -53,6 +54,7 @@ struct http_client {
 struct pcap_client {
 	int      fd;
 	uint64_t read_pos;
+	uint64_t last_tx_ms;
 	uint8_t  out[ISM_OUT_BUF_SZ];
 	size_t   out_len;
 	size_t   out_off;
@@ -62,6 +64,7 @@ struct sb {
 	char  *buf;
 	size_t cap;
 	size_t len;
+	int    trunc;
 };
 
 static void sb_init(struct sb *s, char *buf, size_t cap)
@@ -69,6 +72,7 @@ static void sb_init(struct sb *s, char *buf, size_t cap)
 	s->buf = buf;
 	s->cap = cap;
 	s->len = 0;
+	s->trunc = 0;
 	if (cap > 0)
 		buf[0] = '\0';
 }
@@ -77,26 +81,36 @@ static void sb_puts(struct sb *s, const char *str)
 {
 	if (!str || s->cap == 0)
 		return;
-	while (*str && s->len + 1u < s->cap)
+	while (*str) {
+		if (s->len + 1u >= s->cap) {
+			s->trunc = 1;
+			break;
+		}
 		s->buf[s->len++] = *str++;
+	}
 	s->buf[s->len] = '\0';
 }
 
 static void sb_printf(struct sb *s, const char *fmt, ...)
 {
-	if (s->cap == 0 || s->len + 1u >= s->cap)
+	if (s->cap == 0 || s->len + 1u >= s->cap) {
+		s->trunc = 1;
 		return;
+	}
 	va_list ap;
 
 	va_start(ap, fmt);
 	int r = vsnprintf(s->buf + s->len, s->cap - s->len, fmt, ap);
 
 	va_end(ap);
-	if (r < 0)
+	if (r < 0) {
+		s->trunc = 1;
 		return;
+	}
 	if ((size_t)r >= s->cap - s->len) {
 		s->len = s->cap - 1u;
 		s->buf[s->len] = '\0';
+		s->trunc = 1;
 	} else {
 		s->len += (size_t)r;
 	}
@@ -501,7 +515,7 @@ static size_t build_status_json(struct ism_app *app, char *buf, size_t cap)
 	}
 	sb_puts(&s, "]}\n");
 	pthread_mutex_unlock(&app->mu);
-	return s.len;
+	return s.trunc ? 0 : s.len;
 }
 
 static size_t build_ble_json(struct ism_app *app, char *buf, size_t cap)
@@ -576,7 +590,7 @@ static size_t build_ble_json(struct ism_app *app, char *buf, size_t cap)
 	}
 	sb_puts(&s, "]}\n");
 	pthread_mutex_unlock(&app->mu);
-	return s.len;
+	return s.trunc ? 0 : s.len;
 }
 
 static size_t build_zigbee_json(struct ism_app *app, char *buf, size_t cap)
@@ -659,7 +673,7 @@ static size_t build_zigbee_json(struct ism_app *app, char *buf, size_t cap)
 	}
 	sb_puts(&s, "]}\n");
 	pthread_mutex_unlock(&app->mu);
-	return s.len;
+	return s.trunc ? 0 : s.len;
 }
 
 static size_t build_capture_json(struct ism_app *app, char *buf, size_t cap)
@@ -691,75 +705,179 @@ static size_t build_capture_json(struct ism_app *app, char *buf, size_t cap)
 	}
 	sb_puts(&s, "]}\n");
 	pthread_mutex_unlock(&app->mu);
-	return s.len;
+	return s.trunc ? 0 : s.len;
 }
 
-/* ---- Minimal Safe JSON Field Extractors ----------------------------------------------------- */
+/* ---- Strict Top-Level JSON Object Parser ---------------------------------------------------- */
 
+static int json_is_delim(char c)
+{
+	return c == '\0' || c == ',' || c == '}' || c == ']' || isspace((unsigned char)c);
+}
+
+static int json_valid_obj(const char *body)
+{
+	if (!body)
+		return 0;
+	const char *p = body;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	int depth = 0;
+	char stack[32];
+
+	while (*p) {
+		unsigned char c = (unsigned char)*p;
+
+		if (c == '"') {
+			p++;
+			while (*p && *p != '"') {
+				if (*p == '\\') {
+					if (!p[1])
+						return 0;
+					p += 2;
+				} else if ((unsigned char)*p < 0x20u) {
+					return 0;
+				} else {
+					p++;
+				}
+			}
+			if (*p != '"')
+				return 0;
+			p++;
+			continue;
+		}
+		if (c == '{' || c == '[') {
+			if (depth >= (int)sizeof(stack))
+				return 0;
+			stack[depth++] = (char)c;
+			p++;
+			continue;
+		}
+		if (c == '}' || c == ']') {
+			if (depth <= 0)
+				return 0;
+			char open = stack[--depth];
+
+			if ((c == '}' && open != '{') || (c == ']' && open != '['))
+				return 0;
+			p++;
+			if (depth == 0)
+				break;
+			continue;
+		}
+		p++;
+	}
+	if (depth != 0)
+		return 0;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	return *p == '\0';
+}
+
+static const char *json_find_key(const char *json, const char *key)
+{
+	if (!json || !key)
+		return NULL;
+	size_t klen = strlen(key);
+	const char *p = json;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return NULL;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return NULL;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				return a;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return NULL;
+}
+
+/* Returns 1 if found and valid, 0 if absent, -1 if present with wrong type or overflow. */
 static int json_get_str(const char *json, const char *key, char *out, size_t out_cap)
 {
 	if (!json || !key || !out || out_cap == 0)
 		return 0;
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(json, pat);
+	const char *p = json_find_key(json, key);
 
 	if (!p)
 		return 0;
-	p += strlen(pat);
-	while (*p && isspace((unsigned char)*p))
-		p++;
-	if (*p != ':')
-		return 0;
-	p++;
-	while (*p && isspace((unsigned char)*p))
-		p++;
 	if (*p != '"')
-		return 0;
+		return -1;
 	p++;
 	size_t i = 0;
 
-	while (*p && *p != '"' && i + 1u < out_cap) {
-		if (*p == '\\' && p[1]) {
+	while (*p && *p != '"') {
+		if (i + 1u >= out_cap)
+			return -1;
+		if (*p == '\\') {
+			if (!p[1])
+				return -1;
 			p++;
 			out[i++] = *p++;
 		} else {
 			out[i++] = *p++;
 		}
 	}
+	if (*p != '"' || !json_is_delim(p[1]))
+		return -1;
 	out[i] = '\0';
-	return (*p == '"') ? 1 : 0;
+	return 1;
 }
 
+/* Returns 1 if found and valid boolean, 0 if absent, -1 if present with wrong type. */
 static int json_get_bool(const char *json, const char *key, int *val_out)
 {
 	if (!json || !key || !val_out)
 		return 0;
-	char pat[64];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(json, pat);
+	const char *p = json_find_key(json, key);
 
 	if (!p)
 		return 0;
-	p += strlen(pat);
-	while (*p && isspace((unsigned char)*p))
-		p++;
-	if (*p != ':')
-		return 0;
-	p++;
-	while (*p && isspace((unsigned char)*p))
-		p++;
-	if (strncmp(p, "true", 4) == 0) {
+	if (strncmp(p, "true", 4) == 0 && json_is_delim(p[4])) {
 		*val_out = 1;
 		return 1;
 	}
-	if (strncmp(p, "false", 5) == 0) {
+	if (strncmp(p, "false", 5) == 0 && json_is_delim(p[5])) {
 		*val_out = 0;
 		return 1;
 	}
-	return 0;
+	return -1;
 }
 
 static int parse_hex_u32(const char *s, uint32_t *out)
@@ -973,24 +1091,40 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 		if (strcmp(path, "/api/status") == 0) {
 			size_t n = build_status_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
 		if (strcmp(path, "/api/ble") == 0) {
 			size_t n = build_ble_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
 		if (strcmp(path, "/api/zigbee") == 0) {
 			size_t n = build_zigbee_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
 		if (strcmp(path, "/api/capture") == 0) {
 			size_t n = build_capture_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
@@ -1039,55 +1173,92 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 
 	if (strcmp(method, "POST") == 0) {
 		if (strcmp(path, "/api/control") == 0) {
+			if (!json_valid_obj(body)) {
+				client_send_json_err(c, 400, "Bad Request",
+						     "expected valid JSON object", now_ms);
+				return;
+			}
 			char fstr[32] = "", aa_str[32] = "", crc_str[32] = "", phy_str[16] = "";
 			int reset_flag = 0, demo_val = 0;
+			int has_flt = json_get_str(body, "filter", fstr, sizeof(fstr));
+			int has_aa = json_get_str(body, "add_aa", aa_str, sizeof(aa_str));
+			int has_crc = json_get_str(body, "crc_init", crc_str, sizeof(crc_str));
+			int has_phy = json_get_str(body, "phy", phy_str, sizeof(phy_str));
+			int has_demo = json_get_bool(body, "demo", &demo_val);
+			int has_reset = json_get_bool(body, "reset", &reset_flag);
 
-			pthread_mutex_lock(&app->mu);
-			if (json_get_str(body, "filter", fstr, sizeof(fstr))) {
+			if (has_flt < 0 || has_aa < 0 || has_crc < 0 || has_phy < 0 ||
+			    has_demo < 0 || has_reset < 0) {
+				client_send_json_err(c, 400, "Bad Request",
+						     "malformed control field", now_ms);
+				return;
+			}
+
+			/* Validate all fields before mutating any state (atomic commit). */
+			uint32_t new_filter = ISM_FILTER_ALL;
+
+			if (has_flt == 1) {
 				if (strcmp(fstr, "ble") == 0)
-					app->filter_mask = ISM_FILTER_BLE;
+					new_filter = ISM_FILTER_BLE;
 				else if (strcmp(fstr, "zigbee") == 0)
-					app->filter_mask = ISM_FILTER_ZIGBEE;
+					new_filter = ISM_FILTER_ZIGBEE;
 				else if (strcmp(fstr, "all") == 0)
-					app->filter_mask = ISM_FILTER_ALL;
+					new_filter = ISM_FILTER_ALL;
 				else {
-					pthread_mutex_unlock(&app->mu);
 					client_send_json_err(c, 400, "Bad Request",
 							     "filter must be all|ble|zigbee", now_ms);
 					return;
 				}
-				if (app->det)
-					atomic_store(&app->det->filter_mask, app->filter_mask);
 			}
-			if (json_get_str(body, "add_aa", aa_str, sizeof(aa_str))) {
-				uint32_t aa = 0, crc_init = 0x555555u;
 
+			uint32_t aa = 0, crc_init = 0x555555u;
+			uint8_t phy = 1u;
+
+			if (has_aa == 1) {
 				if (!parse_hex_u32(aa_str, &aa)) {
-					pthread_mutex_unlock(&app->mu);
-					client_send_json_err(c, 400, "Bad Request", "invalid add_aa hex", now_ms);
+					client_send_json_err(c, 400, "Bad Request",
+							     "invalid add_aa hex", now_ms);
 					return;
 				}
-				if (json_get_str(body, "crc_init", crc_str, sizeof(crc_str))) {
-					if (!parse_hex_u32(crc_str, &crc_init)) {
-						pthread_mutex_unlock(&app->mu);
-						client_send_json_err(c, 400, "Bad Request", "invalid crc_init hex", now_ms);
+				if (aa == 0u || aa == 0xffffffffu || aa == ISM_BLE_ADV_AA) {
+					client_send_json_err(c, 400, "Bad Request",
+							     "reserved BLE access address", now_ms);
+					return;
+				}
+				if (has_crc == 1 && !parse_hex_u32(crc_str, &crc_init)) {
+					client_send_json_err(c, 400, "Bad Request",
+							     "invalid crc_init hex", now_ms);
+					return;
+				}
+				if (has_phy == 1) {
+					if (strcmp(phy_str, "2M") == 0 || strcmp(phy_str, "2") == 0)
+						phy = 2u;
+					else if (strcmp(phy_str, "1M") == 0 || strcmp(phy_str, "1") == 0)
+						phy = 1u;
+					else {
+						client_send_json_err(c, 400, "Bad Request",
+								     "phy must be 1M or 2M", now_ms);
 						return;
 					}
 				}
-				uint8_t phy = 1u;
-
-				if (json_get_str(body, "phy", phy_str, sizeof(phy_str)) &&
-				    (strcmp(phy_str, "2M") == 0 || strcmp(phy_str, "2") == 0))
-					phy = 2u;
-				if (ism_ble_add_conn(&app->ble, aa, crc_init, phy, 1, ism_now_ms()) != 0) {
-					pthread_mutex_unlock(&app->mu);
-					client_send_json_err(c, 400, "Bad Request", "reserved BLE access address", now_ms);
-					return;
-				}
 			}
-			if (json_get_bool(body, "demo", &demo_val))
+
+			pthread_mutex_lock(&app->mu);
+			if (has_aa == 1 &&
+			    ism_ble_add_conn(&app->ble, aa, crc_init, phy, 1, ism_now_ms()) != 0) {
+				pthread_mutex_unlock(&app->mu);
+				client_send_json_err(c, 400, "Bad Request",
+						     "reserved BLE access address", now_ms);
+				return;
+			}
+			if (has_flt == 1) {
+				app->filter_mask = new_filter;
+				if (app->det)
+					atomic_store(&app->det->filter_mask, app->filter_mask);
+			}
+			if (has_demo == 1)
 				app->demo_enabled = demo_val;
-			if (json_get_bool(body, "reset", &reset_flag) && reset_flag) {
+			if (has_reset == 1 && reset_flag) {
 				ism_ble_reset(&app->ble);
 				ism_zb_reset(&app->zb);
 				app->alert_head = 0;
@@ -1098,13 +1269,27 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 
 			size_t n = build_status_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
 		if (strcmp(path, "/api/capture/start") == 0) {
 			char label[64] = "", err[128] = "";
+			const char *bp = body ? body : "";
 
-			(void)json_get_str(body, "label", label, sizeof(label));
+			while (*bp && isspace((unsigned char)*bp))
+				bp++;
+			if (*bp != '\0') {
+				if (!json_valid_obj(body) ||
+				    json_get_str(body, "label", label, sizeof(label)) < 0) {
+					client_send_json_err(c, 400, "Bad Request",
+							     "invalid capture label", now_ms);
+					return;
+				}
+			}
 			pthread_mutex_lock(&app->mu);
 			int rc = ism_cap_start(&app->cap, label, err, sizeof(err));
 			pthread_mutex_unlock(&app->mu);
@@ -1115,6 +1300,10 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 			}
 			size_t n = build_capture_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
@@ -1124,13 +1313,18 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 			pthread_mutex_unlock(&app->mu);
 			size_t n = build_capture_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
 		if (strcmp(path, "/api/capture/delete") == 0) {
 			char name[256] = "", err[128] = "";
 
-			if (!json_get_str(body, "file", name, sizeof(name)) ||
+			if (!json_valid_obj(body) ||
+			    json_get_str(body, "file", name, sizeof(name)) != 1 ||
 			    !ism_cap_filename_valid(name)) {
 				client_send_json_err(c, 400, "Bad Request", "invalid capture filename", now_ms);
 				return;
@@ -1148,6 +1342,10 @@ static void handle_http_request(struct ism_app *app, struct http_client *c,
 			}
 			size_t n = build_capture_json(app, jbuf, ISM_JSON_BUF_SZ);
 
+			if (n == 0) {
+				client_send_json_err(c, 500, "Internal Server Error", "format overflow", now_ms);
+				return;
+			}
 			client_send_resp(c, 200, "OK", "application/json", jbuf, n, NULL, now_ms);
 			return;
 		}
@@ -1288,9 +1486,18 @@ static void process_http_read(struct ism_app *app, struct http_client *c,
 				return;
 			}
 			char *ep = NULL;
+
+			errno = 0;
 			unsigned long cl = strtoul(vp, &ep, 10);
 
-			if (!ep || (ep < nl && !isspace((unsigned char)*ep))) {
+			if (!ep || ep == vp || errno == ERANGE) {
+				client_send_json_err(c, 400, "Bad Request",
+						     "invalid Content-Length", now_ms);
+				return;
+			}
+			while (ep < nl && (*ep == ' ' || *ep == '\t'))
+				ep++;
+			if (ep != nl) {
 				client_send_json_err(c, 400, "Bad Request",
 						     "invalid Content-Length", now_ms);
 				return;
@@ -1308,6 +1515,10 @@ static void process_http_read(struct ism_app *app, struct http_client *c,
 	if (c->req_len < hdr_len + content_len)
 		return; /* wait for full body */
 
+	if (memchr(c->req, '\0', hdr_len + content_len) != NULL) {
+		client_send_json_err(c, 400, "Bad Request", "nul byte in request", now_ms);
+		return;
+	}
 	c->req[hdr_len + content_len] = '\0';
 	handle_http_request(app, c, method, target, c->req + hdr_len,
 			    spa_html, spa_len, jbuf, now_ms);
@@ -1316,7 +1527,8 @@ static void process_http_read(struct ism_app *app, struct http_client *c,
 static void process_http_write(struct http_client *c, uint64_t now_ms)
 {
 	if (c->out_off < c->out_len) {
-		ssize_t w = write(c->fd, c->out + c->out_off, c->out_len - c->out_off);
+		ssize_t w = send(c->fd, c->out + c->out_off,
+				 c->out_len - c->out_off, MSG_NOSIGNAL);
 
 		if (w <= 0) {
 			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -1363,7 +1575,7 @@ static void pcap_client_close(struct pcap_client *pc)
 	pc->out_off = 0;
 }
 
-static void pcap_client_pump(struct ism_app *app, struct pcap_client *pc)
+static void pcap_client_pump(struct ism_app *app, struct pcap_client *pc, uint64_t now_ms)
 {
 	if (pc->fd < 0)
 		return;
@@ -1395,6 +1607,7 @@ static void pcap_client_pump(struct ism_app *app, struct pcap_client *pc)
 				copied += chunk;
 			}
 			pc->out_len = copied;
+			pc->last_tx_ms = now_ms;
 		}
 		pthread_mutex_unlock(&app->mu);
 	}
@@ -1408,6 +1621,7 @@ static void pcap_client_pump(struct ism_app *app, struct pcap_client *pc)
 			pcap_client_close(pc);
 		} else {
 			pc->out_off += (size_t)w;
+			pc->last_tx_ms = now_ms;
 		}
 	}
 }
@@ -1514,7 +1728,7 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 				continue;
 			active_pcap++;
 			pfds[nfds].fd = pcli[i].fd;
-			pfds[nfds].events = POLLIN; /* detect EOF/disconnect promptly */
+			pfds[nfds].events = 0;
 			if (pcli[i].out_off < pcli[i].out_len || wp_now > pcli[i].read_pos)
 				pfds[nfds].events |= POLLOUT;
 			pmap_kind[nfds] = 4;
@@ -1595,6 +1809,7 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 							pcli[slot].out_off = 0;
 							pcli[slot].out_len = ism_pcapng_build_preamble(
 								pcli[slot].out, sizeof(pcli[slot].out));
+							pcli[slot].last_tx_ms = now_ms;
 							pthread_mutex_lock(&app->mu);
 							pcli[slot].read_pos = app->pcap_write_pos;
 							pthread_mutex_unlock(&app->mu);
@@ -1605,36 +1820,32 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 
 					if (ev & (POLLERR | POLLNVAL)) {
 						client_close(c);
-					} else if ((ev & POLLHUP) && !(ev & POLLIN)) {
+					} else if ((ev & POLLHUP) && !(ev & POLLIN) &&
+						   !(c->out_off < c->out_len || c->dl_fd >= 0)) {
 						client_close(c);
 					} else {
 						if (ev & POLLIN)
 							process_http_read(app, c, spa_html, spa_len,
 									  jbuf, now_ms);
-						if (c->fd >= 0 && (ev & POLLOUT))
+						if (c->fd >= 0 && (ev & (POLLOUT | POLLHUP)) &&
+						    (c->out_off < c->out_len || c->dl_fd >= 0))
 							process_http_write(c, now_ms);
 					}
 				} else if (kind == 4) {
 					struct pcap_client *pc = &pcli[idx];
 
-					if (ev & (POLLHUP | POLLERR | POLLNVAL)) {
+					if (ev & (POLLERR | POLLNVAL)) {
 						pcap_client_close(pc);
-					} else {
-						if (ev & POLLIN) {
-							uint8_t sink[64];
-							ssize_t rr = recv(pc->fd, sink, sizeof(sink),
-									  MSG_DONTWAIT);
-							if (rr == 0 || (rr < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
-								pcap_client_close(pc);
-						}
-						if (pc->fd >= 0 && (ev & POLLOUT))
-							pcap_client_pump(app, pc);
+					} else if (ev & (POLLOUT | POLLHUP)) {
+						/* Half-closed read-only clients (peer SHUT_WR) still receive PCAPng;
+						 * full peer close fails on send() with EPIPE/ECONNRESET. */
+						pcap_client_pump(app, pc, now_ms);
 					}
 				}
 			}
 		}
 
-		/* Enforce absolute Slowloris request deadline & closing deadlines */
+		/* Enforce absolute Slowloris request deadline, closing deadlines & PCAPng write-stall timeout */
 		for (int i = 0; i < ISM_MAX_HTTP_CLIENTS; i++) {
 			if (hcli[i].fd < 0)
 				continue;
@@ -1643,6 +1854,13 @@ void ism_http_serve(struct ism_app *app, int http_fd, int pcap_fd,
 			else if (hcli[i].closing && hcli[i].close_deadline_ms &&
 				 now_ms > hcli[i].close_deadline_ms)
 				client_close(&hcli[i]);
+		}
+		for (int i = 0; i < ISM_MAX_PCAP_CLIENTS; i++) {
+			if (pcli[i].fd < 0)
+				continue;
+			if (pcli[i].out_off < pcli[i].out_len &&
+			    now_ms > pcli[i].last_tx_ms + ISM_PCAP_STALL_MS)
+				pcap_client_close(&pcli[i]);
 		}
 
 		/* Periodic status.json update for Control Hub */

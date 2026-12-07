@@ -142,7 +142,7 @@ int mesh_node_id_valid(const char *id)
 		if (!isalnum(c) && c != '-' && c != '_')
 			return 0;
 		len++;
-		if (len >= MESH_NODE_ID_MAX)
+		if (len > 8u)
 			return 0;
 	}
 	return 1;
@@ -153,7 +153,7 @@ int mesh_role_valid(const char *role)
 	static const char *const allowed[] = {
 		"idle", "sniffer", "sigwatch", "sniffer+sigwatch",
 		"droneid", "spectrum", "elrs", "esb", "esb-video",
-		"fpv", "radar", "sdr", "gpsview"
+		"fpv", "ddc", "auracast", "ism", "radar", "sdr", "gpsview"
 	};
 
 	if (!role || !role[0])
@@ -356,6 +356,6 @@ int mesh_packet_verify(const uint8_t *in, size_t len,
 	mesh_hmac_sha256(key, MESH_KEY_LEN, in, hmac_off, expected);
 	int diff = mesh_ct_memcmp(expected, in + hmac_off, MESH_HMAC_LEN);
 
-	memset(expected, 0, sizeof(expected));
+	mesh_secure_zero(expected, sizeof(expected));
 	return diff == 0 ? 0 : -1;
 }

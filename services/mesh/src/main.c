@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -49,6 +50,8 @@
 #define STATE_JSON_CAP 32768
 #define NET_STATE_BUF_CAP 8192
 #define ROLE_TIMEOUT_MS 15000u
+#define SSE_STALL_TIMEOUT_MS 15000u
+#define ESB_RELAY_STALL_MS 15000u
 
 struct mesh_lan_iface {
 	int ifindex;
@@ -78,6 +81,7 @@ struct http_cli {
 	int is_sse;
 	char sse_buf[SSE_BUF_MAX];
 	size_t sse_len;
+	uint64_t last_tx_ms;
 };
 
 struct role_job {
@@ -141,6 +145,7 @@ struct mesh_daemon {
 	char esb_sock_path[108];
 	int esb_sock_fd;
 	int esb_cli_fds[ESB_RELAY_CLIENTS_MAX];
+	uint64_t esb_cli_stall_ms[ESB_RELAY_CLIENTS_MAX];
 
 	/* Runtime handles */
 	int udp_fd;
@@ -323,7 +328,7 @@ static int json_get_f64(const char *body, const char *key, double *out)
 
 	if (!p || !out)
 		return 0;
-	if (*p != '-' && *p != '+' && !isdigit((unsigned char)*p))
+	if (*p != '-' && !isdigit((unsigned char)*p))
 		return 0;
 	char *end = NULL;
 
@@ -432,7 +437,10 @@ static int load_key_file(const char *path, uint8_t out[MESH_KEY_LEN])
 
 	while (*p && isspace((unsigned char)*p))
 		p++;
-	return mesh_hex_decode(p, out, MESH_KEY_LEN);
+	int rc = mesh_hex_decode(p, out, MESH_KEY_LEN);
+
+	mesh_secure_zero(buf, sizeof(buf));
+	return rc;
 }
 
 static int save_key_file(const char *path, const uint8_t key[MESH_KEY_LEN])
@@ -448,7 +456,7 @@ static int save_key_file(const char *path, const uint8_t key[MESH_KEY_LEN])
 	}
 	int rc = mesh_write_file_atomic(path, hex, 0600);
 
-	memset(hex, 0, sizeof(hex));
+	mesh_secure_zero(hex, sizeof(hex));
 	return rc;
 }
 
@@ -458,14 +466,14 @@ static void init_cluster_key(struct mesh_daemon *d)
 
 	if (load_key_file(d->key_file, key) == 0) {
 		mesh_cluster_set_key(&d->cl, key);
-		memset(key, 0, sizeof(key));
+		mesh_secure_zero(key, sizeof(key));
 		return;
 	}
 	if (load_key_file("/durable/w1700k/mesh.key", key) == 0 ||
 	    load_key_file(d->fallback_key_file, key) == 0) {
 		mesh_cluster_set_key(&d->cl, key);
 		(void)save_key_file(d->key_file, key);
-		memset(key, 0, sizeof(key));
+		mesh_secure_zero(key, sizeof(key));
 		return;
 	}
 	/* Standalone auto-generated 256-bit key so unpaired LAN traffic cannot inject commands */
@@ -477,7 +485,7 @@ static void init_cluster_key(struct mesh_daemon *d)
 	}
 	mesh_cluster_set_key(&d->cl, key);
 	(void)save_key_file(d->key_file, key);
-	memset(key, 0, sizeof(key));
+	mesh_secure_zero(key, sizeof(key));
 }
 
 /* ---- Local MAC, IP, uptime & active radio service telemetry ---------------------------------- */
@@ -863,9 +871,86 @@ static uint32_t select_ip_from_lan_ifaces(const struct mesh_daemon *d)
 	return best_ip;
 }
 
+static int session_name_valid(const char *s)
+{
+	if (!s || !s[0])
+		return 0;
+	for (const char *p = s; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+
+		if (!isalnum(c) && c != '-' && c != '_' && c != '+')
+			return 0;
+	}
+	return 1;
+}
+
+static void read_local_boot_id(char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "rb");
+
+	if (!f)
+		return;
+	size_t n = fread(out, 1, cap - 1, f);
+
+	fclose(f);
+	out[n] = '\0';
+	while (n > 0 && isspace((unsigned char)out[n - 1]))
+		out[--n] = '\0';
+}
+
+static int refresh_radio_state(struct mesh_daemon *d)
+{
+	if (d->explicit_active_svc || !d->radio_state_file[0] || d->rjob.active)
+		return 0;
+	char next_svc[MESH_ROLE_MAX] = "idle";
+	FILE *rf = fopen(d->radio_state_file, "rb");
+
+	if (rf) {
+		char rbuf[1024];
+		size_t n = fread(rbuf, 1, sizeof(rbuf) - 1, rf);
+
+		fclose(rf);
+		rbuf[n] = '\0';
+		int alive = 1;
+		char fboot[64] = "";
+
+		if (json_get_str(rbuf, "boot_id", fboot, sizeof(fboot)) && fboot[0]) {
+			char cur_boot[64];
+
+			read_local_boot_id(cur_boot, sizeof(cur_boot));
+			if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+				alive = 0;
+		}
+		int64_t fpid = 0;
+
+		if (alive && json_get_i64(rbuf, "pid", &fpid)) {
+			if (fpid <= 1 || fpid > INT_MAX)
+				alive = 0;
+			else if (kill((pid_t)fpid, 0) < 0 && errno == ESRCH)
+				alive = 0;
+		}
+		char sess[MESH_ROLE_MAX] = "";
+
+		if (alive && json_get_str(rbuf, "session", sess, sizeof(sess)) &&
+		    session_name_valid(sess))
+			snprintf(next_svc, sizeof(next_svc), "%s", sess);
+	}
+	if (strcmp(d->cl.active_svc, next_svc) != 0) {
+		snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", next_svc);
+		if (strcmp(next_svc, "idle") == 0 && !d->cl.pending_role_apply)
+			d->cl.assigned_role[0] = '\0';
+		d->cl.state_json_dirty = 1;
+		return 1;
+	}
+	return 0;
+}
+
 static int refresh_local_telemetry(struct mesh_daemon *d)
 {
-	int ip_changed = 0;
+	int changed = 0;
 
 	/* Uptime */
 	FILE *uf = fopen("/proc/uptime", "r");
@@ -892,29 +977,16 @@ static int refresh_local_telemetry(struct mesh_daemon *d)
 			if (d->cl.is_leader)
 				d->cl.leader_ip = best_ip;
 			d->cl.state_json_dirty = 1;
-			ip_changed = 1;
+			changed = 1;
 		} else if (d->cl.is_leader && d->cl.leader_ip != d->cl.own_ip) {
 			d->cl.leader_ip = d->cl.own_ip;
 			d->cl.state_json_dirty = 1;
 		}
 	}
 
-	/* Active radio service from /tmp/w1700k-state.json */
-	if (!d->explicit_active_svc && d->radio_state_file[0]) {
-		FILE *rf = fopen(d->radio_state_file, "rb");
-
-		if (rf) {
-			char rbuf[1024];
-			size_t n = fread(rbuf, 1, sizeof(rbuf) - 1, rf);
-
-			fclose(rf);
-			rbuf[n] = '\0';
-			char sess[MESH_ROLE_MAX] = "";
-
-			if (json_get_str(rbuf, "session", sess, sizeof(sess)) && sess[0])
-				snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", sess);
-		}
-	}
+	/* Active radio service from /tmp/w1700k-state.json (clears to "idle" when absent/empty) */
+	if (refresh_radio_state(d))
+		changed = 1;
 
 	/* Local board temperature (millidegrees C -> C) unless explicitly overridden */
 	if (!d->explicit_temp) {
@@ -942,7 +1014,7 @@ static int refresh_local_telemetry(struct mesh_daemon *d)
 			fclose(tf);
 		}
 	}
-	return ip_changed;
+	return changed;
 }
 
 /* ---- Config & static peers parser ------------------------------------------------------------ */
@@ -1591,9 +1663,6 @@ static void start_role_job(struct mesh_daemon *d, const char *role, uint64_t now
 {
 	if (!role || !mesh_role_valid(role))
 		return;
-	snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", role);
-	d->cl.state_json_dirty = 1;
-
 	if (!d->role_script[0] || access(d->role_script, X_OK) != 0)
 		return;
 	if (d->rjob.active)
@@ -1623,6 +1692,8 @@ static void start_role_job(struct mesh_daemon *d, const char *role, uint64_t now
 		_exit(127);
 	}
 	(void)setpgid(pid, pid);
+	snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", role);
+	d->cl.state_json_dirty = 1;
 	d->rjob.active = 1;
 	d->rjob.pid = pid;
 	d->rjob.deadline_ms = now + ROLE_TIMEOUT_MS;
@@ -1696,8 +1767,15 @@ static void close_http_cli(struct http_cli *c)
 {
 	if (c->fd >= 0)
 		close(c->fd);
-	free(c->req_dyn);
-	free(c->resp);
+	if (c->req_dyn) {
+		mesh_secure_zero(c->req_dyn, c->req_dyn_cap);
+		free(c->req_dyn);
+	}
+	if (c->resp) {
+		mesh_secure_zero(c->resp, c->resp_len);
+		free(c->resp);
+	}
+	mesh_secure_zero(c->req, sizeof(c->req));
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
 }
@@ -1743,12 +1821,11 @@ static void sse_queue(struct http_cli *c, const char *data, size_t len)
 {
 	if (!c || !c->is_sse || c->fd < 0 || !data || len == 0)
 		return;
-	if (c->sse_len + len > sizeof(c->sse_buf)) {
-		/* Slow SSE client: drop stale pending bytes to stay strictly bounded */
-		c->sse_len = 0;
-		if (len > sizeof(c->sse_buf))
-			return;
-	}
+	/* Never wipe an in-flight SSE buffer mid-event; drop new event on overflow */
+	if (len > sizeof(c->sse_buf) || c->sse_len + len > sizeof(c->sse_buf))
+		return;
+	if (c->sse_len == 0)
+		c->last_tx_ms = now_ms();
 	memcpy(c->sse_buf + c->sse_len, data, len);
 	c->sse_len += len;
 }
@@ -1790,6 +1867,7 @@ static void start_sse_client(struct http_cli *c)
 	c->is_sse = 1;
 	c->sending = 0;
 	c->sse_len = 0;
+	c->last_tx_ms = now_ms();
 	sse_queue(c, hdr, sizeof(hdr) - 1);
 }
 
@@ -1812,6 +1890,7 @@ static void esb_relay_close(struct mesh_daemon *d)
 		if (d->esb_cli_fds[i] >= 0) {
 			close(d->esb_cli_fds[i]);
 			d->esb_cli_fds[i] = -1;
+			d->esb_cli_stall_ms[i] = 0;
 		}
 	}
 	if (d->esb_sock_fd >= 0) {
@@ -1840,35 +1919,30 @@ static void esb_relay_open(struct mesh_daemon *d, const char *path)
 	sun.sun_family = AF_UNIX;
 	snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
 	unlink(path);
-	if (bind(fd, (const struct sockaddr *)&sun, sizeof(sun)) != 0 || listen(fd, 4) != 0) {
+	mode_t old_um = umask(0077);
+	int brc = bind(fd, (const struct sockaddr *)&sun, sizeof(sun));
+
+	umask(old_um);
+	if (brc != 0 || listen(fd, 4) != 0) {
 		close(fd);
 		return;
 	}
-	chmod(path, 0666);
+	chmod(path, 0600);
 	d->esb_sock_fd = fd;
-	snprintf(d->esb_sock_path, sizeof(d->esb_sock_path), "%s", path);
+	if (path != d->esb_sock_path)
+		snprintf(d->esb_sock_path, sizeof(d->esb_sock_path), "%s", path);
 }
 
 static void esb_relay_sync(struct mesh_daemon *d)
 {
+	/* Only expose Unix PCAP relay when explicitly configured via --esb-mesh-sock
+	 * so an empty /tmp/esb-mesh.sock never hijacks w1700k-esb-video from /tmp/esb.sock. */
 	if (d->explicit_esb_sock) {
 		if (d->esb_sock_fd < 0 && d->esb_sock_path[0])
 			esb_relay_open(d, d->esb_sock_path);
 		return;
 	}
-	/* Automatically expose /tmp/esb-mesh.sock on leader when 2+ nodes partition ESB */
-	int esb_nodes = 0;
-
-	if (d->cl.is_leader && d->coord.policy.auto_partition) {
-		for (int i = 0; i < d->part_plan.count; i++) {
-			if (strcmp(d->part_plan.items[i].role, "esb") == 0)
-				esb_nodes++;
-		}
-	}
-	if (esb_nodes >= 2) {
-		if (d->esb_sock_fd < 0)
-			esb_relay_open(d, "/tmp/esb-mesh.sock");
-	} else if (d->esb_sock_fd >= 0) {
+	if (d->esb_sock_fd >= 0) {
 		esb_relay_close(d);
 		d->esb_sock_path[0] = '\0';
 	}
@@ -1905,6 +1979,7 @@ static void esb_relay_accept(struct mesh_daemon *d)
 			continue;
 		}
 		d->esb_cli_fds[slot] = fd;
+		d->esb_cli_stall_ms[slot] = 0;
 	}
 }
 
@@ -1917,6 +1992,8 @@ static void esb_relay_emit(struct mesh_daemon *d, const struct mesh_esb_pkt *pkt
 
 	if (rlen <= 0)
 		return;
+	uint64_t now = now_ms();
+
 	for (int i = 0; i < ESB_RELAY_CLIENTS_MAX; i++) {
 		int fd = d->esb_cli_fds[i];
 
@@ -1924,13 +2001,22 @@ static void esb_relay_emit(struct mesh_daemon *d, const struct mesh_esb_pkt *pkt
 			continue;
 		ssize_t w = send(fd, rec, (size_t)rlen, MSG_NOSIGNAL);
 
-		if (w == (ssize_t)rlen)
+		if (w == (ssize_t)rlen) {
+			d->esb_cli_stall_ms[i] = 0;
 			continue;
-		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-			continue;
-		/* Close on EOF, hard error, OR partial write (0 < w < rlen) to avoid PCAP framing desync */
+		}
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (d->esb_cli_stall_ms[i] == 0) {
+				d->esb_cli_stall_ms[i] = now ? now : 1u;
+				continue;
+			}
+			if (now < d->esb_cli_stall_ms[i] + ESB_RELAY_STALL_MS)
+				continue;
+		}
+		/* Close on EOF, hard error, stall timeout, OR partial write (0 < w < rlen) to avoid PCAP framing desync */
 		close(fd);
 		d->esb_cli_fds[i] = -1;
+		d->esb_cli_stall_ms[i] = 0;
 	}
 }
 
@@ -2515,6 +2601,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	if (strcmp(method, "GET") == 0 &&
 	    (strcmp(path, "/api/state") == 0 || strcmp(path, "/api/status") == 0 ||
 	     strcmp(path, "/api/fleet") == 0 || strcmp(path, "/api/peers") == 0)) {
+		(void)refresh_radio_state(d);
 		int len = format_full_state_json(d, now, d->state_buf, sizeof(d->state_buf));
 
 		if (len > 0)
@@ -2526,6 +2613,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	}
 
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/plan") == 0) {
+		(void)refresh_radio_state(d);
 		char role_q[MESH_ROLE_MAX] = "";
 
 		(void)query_get_param(query, "role", role_q, sizeof(role_q));
@@ -2610,13 +2698,29 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		pkt.rssi_dbm = (int8_t)rssi;
 		pkt.ts_ms = ts >= 0 ? (uint64_t)ts : now;
 		pkt.rate_code = 2;
-		if (json_get_str(body, "payload_hex", pay_hex, sizeof(pay_hex)) && pay_hex[0]) {
-			size_t plen = strlen(pay_hex) / 2u;
+		if (json_find_val(body, "payload_hex") != NULL) {
+			if (!json_get_str(body, "payload_hex", pay_hex, sizeof(pay_hex))) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid payload_hex\"}\n");
+				return;
+			}
+			size_t hlen = strlen(pay_hex);
 
-			if (plen > MESH_ESB_PAYLOAD_MAX)
-				plen = MESH_ESB_PAYLOAD_MAX;
-			if (plen > 0 && mesh_hex_decode(pay_hex, pkt.payload, plen) == 0)
+			if ((hlen & 1u) != 0 || hlen / 2u > MESH_ESB_PAYLOAD_MAX) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid payload_hex length\"}\n");
+				return;
+			}
+			size_t plen = hlen / 2u;
+
+			if (plen > 0) {
+				if (mesh_hex_decode(pay_hex, pkt.payload, plen) != 0) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid payload_hex\"}\n");
+					return;
+				}
 				pkt.payload_len = (uint8_t)plen;
+			}
 		}
 		struct mesh_esb_pkt best;
 		int rc = mesh_fed_ingest_esb(&d->fed, &pkt, &best);
@@ -2938,6 +3042,16 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		if (json_get_f64(body, "path_loss_n", &pln))
 			obs.path_loss_n = (float)pln;
 
+		/* Validate optional coherent 2-ch AoA fields BEFORE mutating tracks */
+		struct mesh_aoa_obs aobs;
+		int has_aoa = (json_find_val(body, "bearing_deg") != NULL);
+
+		if (has_aoa && parse_aoa_obj(body, &d->cl, now, &aobs) != 0) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"invalid bearing_deg/aoa fields\"}\n");
+			return;
+		}
+
 		int slot = mesh_fed_ingest_track(&d->fed, &d->cl, &obs);
 
 		if (slot < 0) {
@@ -2945,15 +3059,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 					   "{\"ok\":false,\"error\":\"invalid track observation\"}\n");
 			return;
 		}
-		/* Optional coherent 2-ch AoA bearing co-ingestion on unified POST /api/tracks */
-		if (json_find_val(body, "bearing_deg") != NULL) {
-			struct mesh_aoa_obs aobs;
-
-			if (parse_aoa_obj(body, &d->cl, now, &aobs) != 0) {
-				send_http_json_str(c, 400, "Bad Request",
-						   "{\"ok\":false,\"error\":\"invalid bearing_deg/aoa fields\"}\n");
-				return;
-			}
+		if (has_aoa) {
 			(void)mesh_geoloc_ingest_aoa(&d->geoloc, &d->cl, obs.category,
 						     obs.key, obs.label, &aobs);
 		}
@@ -3116,19 +3222,56 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	}
 
 	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/policy") == 0) {
+		struct mesh_coord_policy next = d->coord.policy;
 		int bval = 0;
 		int64_t ival = 0;
 
-		if (json_get_bool(body, "auto_partition", &bval))
-			d->coord.policy.auto_partition = bval;
-		if (json_get_bool(body, "auto_failover", &bval))
-			d->coord.policy.auto_failover = bval;
-		if (json_get_i64(body, "thermal_limit_c", &ival) && ival >= 50 && ival <= 110)
-			d->coord.policy.thermal_limit_c = (int)ival;
-		if (json_get_i64(body, "healthy_limit_c", &ival) && ival >= 30 && ival < d->coord.policy.thermal_limit_c)
-			d->coord.policy.healthy_limit_c = (int)ival;
-		if (json_get_i64(body, "thermal_sustain_ms", &ival) && ival >= 0 && ival <= 60000)
-			d->coord.policy.thermal_sustain_ms = (uint32_t)ival;
+		if (json_find_val(body, "auto_partition") != NULL) {
+			if (!json_get_bool(body, "auto_partition", &bval)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"auto_partition must be boolean\"}\n");
+				return;
+			}
+			next.auto_partition = bval;
+		}
+		if (json_find_val(body, "auto_failover") != NULL) {
+			if (!json_get_bool(body, "auto_failover", &bval)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"auto_failover must be boolean\"}\n");
+				return;
+			}
+			next.auto_failover = bval;
+		}
+		if (json_find_val(body, "thermal_limit_c") != NULL) {
+			if (!json_get_i64(body, "thermal_limit_c", &ival) || ival < 50 || ival > 110) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"thermal_limit_c must be 50..110\"}\n");
+				return;
+			}
+			next.thermal_limit_c = (int)ival;
+		}
+		if (json_find_val(body, "healthy_limit_c") != NULL) {
+			if (!json_get_i64(body, "healthy_limit_c", &ival) || ival < 30 || ival > 109) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"healthy_limit_c must be 30..109\"}\n");
+				return;
+			}
+			next.healthy_limit_c = (int)ival;
+		}
+		if (next.healthy_limit_c >= next.thermal_limit_c) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"healthy_limit_c must be < thermal_limit_c\"}\n");
+			return;
+		}
+		if (json_find_val(body, "thermal_sustain_ms") != NULL) {
+			if (!json_get_i64(body, "thermal_sustain_ms", &ival) || ival < 0 || ival > 60000) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"thermal_sustain_ms must be 0..60000\"}\n");
+				return;
+			}
+			next.thermal_sustain_ms = (uint32_t)ival;
+		}
+		d->coord.policy = next;
 		d->cl.state_json_dirty = 1;
 		step_coord_failover(d, now);
 		flush_runtime_files(d, now);
@@ -3291,7 +3434,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		}
 		mesh_cluster_set_key(&d->cl, key);
 		(void)save_key_file(d->key_file, key);
-		memset(key, 0, sizeof(key));
+		mesh_secure_zero(key, sizeof(key));
 		mesh_cluster_elect(&d->cl, now);
 		flush_runtime_files(d, now);
 		send_beacon(d, now);
@@ -3318,7 +3461,7 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			}
 			mesh_cluster_set_key(&d->cl, key);
 			(void)save_key_file(d->key_file, key);
-			memset(key, 0, sizeof(key));
+			mesh_secure_zero(key, sizeof(key));
 			send_beacon(d, now);
 		}
 		char token[MESH_KEY_LEN * 2 + 1];
@@ -3329,12 +3472,12 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 				 "{\"ok\":true,\"token\":\"%s\",\"fingerprint\":\"%s\",\"node_id\":\"%s\"}\n",
 				 token, d->cl.key_fingerprint, d->cl.node_id);
 
-		memset(token, 0, sizeof(token));
+		mesh_secure_zero(token, sizeof(token));
 		if (n > 0 && (size_t)n < sizeof(out))
 			send_http_json(c, 200, "OK", out, (size_t)n);
 		else
 			send_http_json(c, 500, "Internal Server Error", "{\"ok\":false}\n", 13);
-		memset(out, 0, sizeof(out));
+		mesh_secure_zero(out, sizeof(out));
 		return;
 	}
 
@@ -3350,15 +3493,15 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		uint8_t key[MESH_KEY_LEN];
 
 		if (mesh_hex_decode(token, key, MESH_KEY_LEN) != 0) {
-			memset(token, 0, sizeof(token));
+			mesh_secure_zero(token, sizeof(token));
 			send_http_json(c, 400, "Bad Request",
 				       "{\"ok\":false,\"error\":\"invalid 64-hex pairing token\"}\n", 53);
 			return;
 		}
-		memset(token, 0, sizeof(token));
+		mesh_secure_zero(token, sizeof(token));
 		mesh_cluster_set_key(&d->cl, key);
 		(void)save_key_file(d->key_file, key);
-		memset(key, 0, sizeof(key));
+		mesh_secure_zero(key, sizeof(key));
 		send_beacon(d, now);
 		char out[192];
 		int n = snprintf(out, sizeof(out),
@@ -3434,11 +3577,12 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 		}
 
 		if (has_enabled || has_role) {
-			if (has_enabled)
-				d->coord.policy.auto_partition = enabled_v;
+			char next_role[MESH_ROLE_MAX];
+
+			snprintf(next_role, sizeof(next_role), "%s", d->part_role_filter);
 			if (has_role) {
 				if (role_f[0] == '\0' || strcmp(role_f, "all") == 0) {
-					d->part_role_filter[0] = '\0';
+					next_role[0] = '\0';
 				} else {
 					char canon[MESH_ROLE_MAX];
 
@@ -3448,10 +3592,13 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 								   "{\"ok\":false,\"error\":\"invalid partition role\"}\n");
 						return;
 					}
-					snprintf(d->part_role_filter, sizeof(d->part_role_filter),
-						 "%s", canon);
+					snprintf(next_role, sizeof(next_role), "%s", canon);
 				}
 			}
+			if (has_enabled)
+				d->coord.policy.auto_partition = enabled_v;
+			if (has_role)
+				snprintf(d->part_role_filter, sizeof(d->part_role_filter), "%s", next_role);
 			(void)mesh_partition_compute(&d->cl, d->coord.policy.auto_partition,
 						     d->part_role_filter, &d->part_plan);
 			esb_relay_sync(d);
@@ -3498,24 +3645,25 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/config") == 0) {
 		int64_t prio = 0;
 		char trust[16] = "";
-		int changed = 0;
+		int has_prio = 0;
+		int has_trust = 0;
+		enum mesh_trust_mode new_mode = d->cl.trust_mode;
 
-		if (json_get_i64(body, "leader_prio", &prio)) {
-			if (prio < 1 || prio > 65535) {
+		if (json_find_val(body, "leader_prio") != NULL) {
+			if (!json_get_i64(body, "leader_prio", &prio) || prio < 1 || prio > 65535) {
 				send_http_json(c, 400, "Bad Request",
 					       "{\"ok\":false,\"error\":\"leader_prio must be 1..65535\"}\n", 53);
 				return;
 			}
-			d->cl.base_prio = (uint16_t)prio;
-			d->cl.stepdown_until_ms = 0;
-			changed = 1;
+			has_prio = 1;
 		}
-		int trust_changed = 0;
-
-		if (json_get_str(body, "trust_mode", trust, sizeof(trust)) ||
-		    json_get_str(body, "trust", trust, sizeof(trust))) {
-			enum mesh_trust_mode new_mode;
-
+		if (json_find_val(body, "trust_mode") != NULL || json_find_val(body, "trust") != NULL) {
+			if (!json_get_str(body, "trust_mode", trust, sizeof(trust)) &&
+			    !json_get_str(body, "trust", trust, sizeof(trust))) {
+				send_http_json(c, 400, "Bad Request",
+					       "{\"ok\":false,\"error\":\"trust_mode must be paired or open\"}\n", 58);
+				return;
+			}
 			if (strcmp(trust, "paired") == 0)
 				new_mode = MESH_TRUST_PAIRED;
 			else if (strcmp(trust, "open") == 0)
@@ -3525,12 +3673,16 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 					       "{\"ok\":false,\"error\":\"trust_mode must be paired or open\"}\n", 58);
 				return;
 			}
-			(void)mesh_cluster_set_trust_mode(&d->cl, new_mode, now);
-			trust_changed = 1;
-			changed = 1;
+			has_trust = 1;
 		}
-		if (changed) {
-			if (trust_changed)
+		if (has_prio) {
+			d->cl.base_prio = (uint16_t)prio;
+			d->cl.stepdown_until_ms = 0;
+		}
+		if (has_trust)
+			(void)mesh_cluster_set_trust_mode(&d->cl, new_mode, now);
+		if (has_prio || has_trust) {
+			if (has_trust)
 				save_override_conf(d);
 			mesh_cluster_elect(&d->cl, now);
 			flush_runtime_files(d, now);
@@ -3611,7 +3763,12 @@ static void step_http_cli(struct mesh_daemon *d, struct http_cli *c, uint64_t no
 				if (sent < c->sse_len)
 					memmove(c->sse_buf, c->sse_buf + sent, c->sse_len - sent);
 				c->sse_len -= sent;
+				c->last_tx_ms = now;
 			} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+				if (now >= c->last_tx_ms + SSE_STALL_TIMEOUT_MS) {
+					close_http_cli(c);
+					return;
+				}
 				return;
 			} else {
 				close_http_cli(c);
@@ -3650,7 +3807,7 @@ static void step_http_cli(struct mesh_daemon *d, struct http_cli *c, uint64_t no
 				} else if (rc < 0) {
 					send_http_json(c, 400, "Bad Request",
 						       "{\"ok\":false,\"error\":\"bad content-length\"}\n", 43);
-				} else if (clen > max_total - 1 - hlen) {
+				} else if (hlen + 1 >= max_total || clen > max_total - 1 - hlen) {
 					send_http_json(c, 413, "Payload Too Large",
 						       "{\"ok\":false,\"error\":\"payload too large\"}\n", 42);
 				} else {
@@ -3668,11 +3825,17 @@ static void step_http_cli(struct mesh_daemon *d, struct http_cli *c, uint64_t no
 						c->req_dyn_cap = need;
 						dst = nb;
 					}
-					if (c->req_len - hlen >= clen) {
+					if (c->req_len >= hlen && c->req_len - hlen >= clen) {
+						if (memchr(dst, '\0', hlen + clen) != NULL) {
+							send_http_json(c, 400, "Bad Request",
+								       "{\"ok\":false,\"error\":\"nul byte in request\"}\n", 44);
+							goto maybe_send;
+						}
 						dst[hlen + clen] = '\0';
-						char method[16] = "", path[128] = "";
+						char method[16] = "", path[128] = "", ver[16] = "";
 
-						if (sscanf(dst, "%15s %127s", method, path) == 2) {
+						if (sscanf(dst, "%15s %127s %15s", method, path, ver) == 3 &&
+						    strncmp(ver, "HTTP/1.", 7) == 0) {
 							const char *query = "";
 							char *q = strchr(path, '?');
 
@@ -3706,6 +3869,7 @@ maybe_send:
 			if (sent < c->sse_len)
 				memmove(c->sse_buf, c->sse_buf + sent, c->sse_len - sent);
 			c->sse_len -= sent;
+			c->last_tx_ms = now;
 		} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 			close_http_cli(c);
 		}
@@ -3846,6 +4010,7 @@ int main(int argc, char **argv)
 	load_mesh_conf(d, d->conf_path);
 
 	int dry_run = 0;
+	int have_cli_lat = 0, have_cli_lon = 0;
 	char opt_node_id[MESH_NODE_ID_MAX] = "";
 	char opt_alias[MESH_HOST_MAX] = "";
 	int have_leader_file = 0, have_state_file = 0, have_key_file = 0;
@@ -3921,7 +4086,14 @@ int main(int argc, char **argv)
 			}
 			d->udp_port = (uint16_t)p;
 		} else if (strcmp(a, "--mcast-addr") == 0 && i + 1 < argc) {
-			snprintf(d->mcast_addr, sizeof(d->mcast_addr), "%s", argv[++i]);
+			const char *mv = argv[++i];
+			uint32_t mip = 0;
+
+			if (mesh_parse_ipv4(mv, &mip) != 0 || (mip & 0xf0000000u) != 0xe0000000u) {
+				free(d);
+				return usage();
+			}
+			snprintf(d->mcast_addr, sizeof(d->mcast_addr), "%s", mv);
 		} else if (strcmp(a, "--no-mcast") == 0) {
 			d->use_mcast = 0;
 		} else if (strcmp(a, "--no-bcast") == 0) {
@@ -4007,7 +4179,7 @@ int main(int argc, char **argv)
 				return usage();
 			}
 			d->cl.lat = v;
-			d->explicit_gps = 1;
+			have_cli_lat = 1;
 		} else if (strcmp(a, "--lon") == 0 && i + 1 < argc) {
 			const char *lv = argv[++i];
 			char *end = NULL;
@@ -4018,7 +4190,7 @@ int main(int argc, char **argv)
 				return usage();
 			}
 			d->cl.lon = v;
-			d->explicit_gps = 1;
+			have_cli_lon = 1;
 		} else if (strcmp(a, "--active-svc") == 0 && i + 1 < argc) {
 			const char *sv = argv[++i];
 
@@ -4053,6 +4225,13 @@ int main(int argc, char **argv)
 			return usage();
 		}
 	}
+
+	if (have_cli_lat != have_cli_lon) {
+		free(d);
+		return usage();
+	}
+	if (have_cli_lat && have_cli_lon)
+		d->explicit_gps = 1;
 
 	/* Re-apply identity overrides cleanly */
 	if (d->explicit_mac || d->explicit_node_id || opt_alias[0]) {
@@ -4160,13 +4339,19 @@ int main(int argc, char **argv)
 	send_beacon(d, t0);
 
 	while (!stopping) {
-		struct pollfd pfds[HTTP_CLIENTS_MAX + 3];
-		int pmap[HTTP_CLIENTS_MAX + 3]; /* -3=esb_sock, -2=udp, -1=http_listen, >=0=client idx */
+		struct pollfd pfds[HTTP_CLIENTS_MAX + ESB_RELAY_CLIENTS_MAX + 3];
+		int pmap[HTTP_CLIENTS_MAX + ESB_RELAY_CLIENTS_MAX + 3]; /* <=-10=esb_cli, -3=esb_sock, -2=udp, -1=http_listen, >=0=client idx */
 		int nfds = 0;
 
 		if (d->esb_sock_fd >= 0) {
 			pfds[nfds] = (struct pollfd){ .fd = d->esb_sock_fd, .events = POLLIN };
 			pmap[nfds++] = -3;
+		}
+		for (int i = 0; i < ESB_RELAY_CLIENTS_MAX; i++) {
+			if (d->esb_cli_fds[i] >= 0) {
+				pfds[nfds] = (struct pollfd){ .fd = d->esb_cli_fds[i], .events = POLLIN };
+				pmap[nfds++] = -(10 + i);
+			}
 		}
 		if (d->udp_fd >= 0) {
 			pfds[nfds] = (struct pollfd){ .fd = d->udp_fd, .events = POLLIN };
@@ -4201,7 +4386,21 @@ int main(int argc, char **argv)
 					continue;
 				int kind = pmap[k];
 
-				if (kind == -3)
+				if (kind <= -10) {
+					int ei = -(kind + 10);
+
+					if (ei >= 0 && ei < ESB_RELAY_CLIENTS_MAX && d->esb_cli_fds[ei] >= 0) {
+						char drain[32];
+						ssize_t rn = recv(d->esb_cli_fds[ei], drain, sizeof(drain), MSG_DONTWAIT);
+
+						if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+						    (pfds[k].revents & (POLLHUP | POLLERR))) {
+							close(d->esb_cli_fds[ei]);
+							d->esb_cli_fds[ei] = -1;
+							d->esb_cli_stall_ms[ei] = 0;
+						}
+					}
+				} else if (kind == -3)
 					esb_relay_accept(d);
 				else if (kind == -2)
 					handle_udp_rx(d, now);
@@ -4212,10 +4411,14 @@ int main(int argc, char **argv)
 			}
 		}
 
-		/* Sweep timed-out idle HTTP clients even when no poll events fire (exempt SSE) */
+		/* Sweep timed-out idle HTTP clients and write-stalled SSE clients */
 		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
-			if (d->clients[i].fd >= 0 && !d->clients[i].is_sse &&
-			    now >= d->clients[i].start_ms + 5000u)
+			if (d->clients[i].fd < 0)
+				continue;
+			if (!d->clients[i].is_sse && now >= d->clients[i].start_ms + 5000u)
+				close_http_cli(&d->clients[i]);
+			else if (d->clients[i].is_sse && d->clients[i].sse_len > 0 &&
+				 now >= d->clients[i].last_tx_ms + SSE_STALL_TIMEOUT_MS)
 				close_http_cli(&d->clients[i]);
 		}
 
@@ -4230,10 +4433,15 @@ int main(int argc, char **argv)
 
 		if (now >= d->last_telemetry_ms + 1000u) {
 			int new_net = refresh_lan_ifaces(d);
-			int ip_changed = refresh_local_telemetry(d);
+			int telem_changed = refresh_local_telemetry(d);
 
 			d->last_telemetry_ms = now;
-			if (new_net || ip_changed)
+			if (telem_changed) {
+				(void)mesh_partition_compute(&d->cl, d->coord.policy.auto_partition,
+							     d->part_role_filter, &d->part_plan);
+				esb_relay_sync(d);
+			}
+			if (new_net || telem_changed)
 				send_beacon(d, now);
 		}
 
@@ -4287,7 +4495,7 @@ int main(int argc, char **argv)
 		close(d->http_fd);
 	if (d->http_port_file[0])
 		unlink(d->http_port_file);
-	memset(d->cl.key, 0, sizeof(d->cl.key));
+	mesh_secure_zero(d->cl.key, sizeof(d->cl.key));
 	free(d);
 	return 0;
 }

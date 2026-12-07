@@ -201,6 +201,7 @@ struct mesh_cluster {
 };
 
 /* ---- crypto.c -------------------------------------------------------------------------------- */
+void mesh_secure_zero(void *ptr, size_t len);
 void mesh_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void mesh_hmac_sha256(const uint8_t *key, size_t key_len,
 		      const uint8_t *msg, size_t msg_len,

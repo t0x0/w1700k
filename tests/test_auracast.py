@@ -485,6 +485,73 @@ int main(int argc, char **argv) {
             hub2.terminate()
             hub2.communicate(timeout=5)
 
+    def test_07_radio_busy_and_error_state_preserved(self):
+        # 1. Single-radio ownership: when state.json is owned by another live service,
+        # w1700k-auracastd must report radio-busy, NOT overwrite/delete state.json, and NOT flip to demo!
+        with tempfile.TemporaryDirectory() as td:
+            st_file = Path(td) / 'state.json'
+            status_file = Path(td) / 'status.json'
+            orig_state = json.dumps({'session': 'sniffer', 'pid': os.getpid()}) + '\n'
+            st_file.write_text(orig_state, encoding='utf-8')
+            port = free_port()
+            proc = subprocess.Popen(
+                [str(BIN), '--bind', '127.0.0.1', '--port', str(port),
+                 '--device', str(Path(td) / 'missing-sdr'),
+                 '--load-cmd', '',
+                 '--state-file', str(st_file),
+                 '--status', str(status_file)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                self.assertTrue(wait_http(port))
+                deadline = time.monotonic() + 3.0
+                sj = None
+                while time.monotonic() < deadline:
+                    st, _, data = http_req(port, 'GET', '/api/status')
+                    if st == 200:
+                        sj = json.loads(data.decode())
+                        if sj.get('radio_state') == 'radio-busy':
+                            break
+                    time.sleep(0.05)
+                self.assertIsNotNone(sj)
+                self.assertEqual(sj['radio_state'], 'radio-busy')
+                self.assertFalse(sj['demo'])
+                self.assertEqual(st_file.read_text(encoding='utf-8'), orig_state)
+            finally:
+                proc.terminate()
+                proc.communicate(timeout=5)
+            # Another owner's state.json MUST remain untouched after exit
+            self.assertTrue(st_file.exists())
+            self.assertEqual(st_file.read_text(encoding='utf-8'), orig_state)
+
+        # 2. Missing radio device must preserve error radio_state (never masked as "demo")
+        with tempfile.TemporaryDirectory() as td:
+            port = free_port()
+            proc = subprocess.Popen(
+                [str(BIN), '--bind', '127.0.0.1', '--port', str(port),
+                 '--device', str(Path(td) / 'no-such-sdr'),
+                 '--load-cmd', '',
+                 '--state-file', str(Path(td) / 'state.json')],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                self.assertTrue(wait_http(port))
+                deadline = time.monotonic() + 3.0
+                sj = None
+                while time.monotonic() < deadline:
+                    st, _, data = http_req(port, 'GET', '/api/status')
+                    if st == 200:
+                        sj = json.loads(data.decode())
+                        if sj.get('radio_state') not in ('starting', ''):
+                            break
+                    time.sleep(0.05)
+                self.assertIsNotNone(sj)
+                self.assertNotEqual(sj['radio_state'], 'demo')
+                self.assertFalse(sj['demo'])
+            finally:
+                proc.terminate()
+                proc.communicate(timeout=5)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -328,8 +328,8 @@ class DdcDaemonIntegrationTest(unittest.TestCase):
         self.assertFalse(v2['udp_enabled'])
         self.assertEqual(v2['udp_host'], '')
 
-        # 6. Oversized / invalid Content-Length returns 413 Payload Too Large immediately
-        for bad_cl in ('999999', '4096', '-5'):
+        # 6. Oversized Content-Length -> 413, malformed/negative/duplicate CL -> 400, Transfer-Encoding -> 501
+        for bad_cl, expect_code in (('999999', ' 413 '), ('4096', ' 413 '), ('-5', ' 400 ')):
             raw_req = (
                 f'POST /api/vfo HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n'
                 f'Content-Type: application/json\r\nContent-Length: {bad_cl}\r\n'
@@ -339,7 +339,49 @@ class DdcDaemonIntegrationTest(unittest.TestCase):
                 s.sendall(raw_req)
                 resp = s.recv(4096)
             status_line = resp.split(b'\r\n', 1)[0].decode('latin-1')
-            self.assertIn(' 413 ', status_line, f'bad_cl={bad_cl} got {status_line!r}')
+            self.assertIn(expect_code, status_line, f'bad_cl={bad_cl} got {status_line!r}')
+
+        # 7. Batch 4 hardening: no wildcard CORS, OPTIONS -> 405, dup CL -> 400, TE -> 501, trailing JSON -> 400
+        with socket.create_connection(('127.0.0.1', http_port), timeout=5) as s:
+            s.sendall(f'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: close\r\n\r\n'.encode())
+            resp_get = s.recv(4096)
+        self.assertNotIn(b'Access-Control-Allow-Origin', resp_get)
+        with socket.create_connection(('127.0.0.1', http_port), timeout=5) as s:
+            s.sendall(f'OPTIONS /api/vfo HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: close\r\n\r\n'.encode())
+            self.assertIn(b' 405 ', s.recv(1024).split(b'\r\n', 1)[0])
+        with socket.create_connection(('127.0.0.1', http_port), timeout=5) as s:
+            s.sendall(
+                f'POST /api/vfo HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n'
+                f'Content-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}'.encode()
+            )
+            self.assertIn(b' 400 ', s.recv(1024).split(b'\r\n', 1)[0])
+        with socket.create_connection(('127.0.0.1', http_port), timeout=5) as s:
+            s.sendall(
+                f'POST /api/vfo HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n'
+                f'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n'.encode()
+            )
+            self.assertIn(b' 501 ', s.recv(1024).split(b'\r\n', 1)[0])
+        c_junk, _ = http_req(http_port, 'POST', '/api/vfo', b'{"vfo":0,"enabled":true} junk')
+        self.assertEqual(c_junk, 400)
+
+    def test_radio_busy_state_owner_refusal(self):
+        """Single-radio guard: ddcd refuses to steal /dev/w1700k-sdr or unlink another owner's state.json."""
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-ddc-busy-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state_file = tmp / 'state.json'
+        status_file = tmp / 'status.json'
+        orig_state = json.dumps({'session': 'sniffer', 'pid': os.getpid()}) + '\n'
+        state_file.write_text(orig_state, encoding='utf-8')
+        res = subprocess.run(
+            [str(DDC_BIN), '--listen', '127.0.0.1', '--http-port', '0',
+             '--vfo-base-port', '0', '--rtltcp-port', '0',
+             '--device', str(tmp / 'no-sdr'), '--load', '',
+             '--state', str(state_file), '--status', str(status_file)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(state_file.exists())
+        self.assertEqual(state_file.read_text(encoding='utf-8'), orig_state)
 
     def test_offline_input_file_replay_and_overlay_script(self):
         tmp = Path(tempfile.mkdtemp(prefix='w1700k-ddc-file-'))

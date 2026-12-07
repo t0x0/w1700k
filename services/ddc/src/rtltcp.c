@@ -19,7 +19,18 @@
 #include <math.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+#define DDC_TCP_STALL_MS 15000u
+
+static uint64_t rtltcp_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
 
 static void put_be32(uint8_t *p, uint32_t v)
 {
@@ -147,6 +158,7 @@ void ddc_tcp_client_reset(struct ddc_tcp_client *cli, int fd)
 		return;
 	cli->fd = fd;
 	cli->rem_len = 0;
+	cli->stall_since_ms = 0;
 	memset(cli->rem, 0, sizeof(cli->rem));
 }
 
@@ -179,6 +191,7 @@ int ddc_tcp_send_aligned_fn(struct ddc_tcp_client *cli, const uint8_t *buf, size
 		if (n > 0) {
 			size_t un = (size_t)n;
 
+			cli->stall_since_ms = 0;
 			if (bytes_tx)
 				*bytes_tx += (uint64_t)un;
 			if (un >= cli->rem_len) {
@@ -213,6 +226,7 @@ int ddc_tcp_send_aligned_fn(struct ddc_tcp_client *cli, const uint8_t *buf, size
 
 		if (n > 0) {
 			sent += (size_t)n;
+			cli->stall_since_ms = 0;
 			if (bytes_tx)
 				*bytes_tx += (uint64_t)n;
 		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -246,7 +260,17 @@ int ddc_tcp_send_aligned(struct ddc_tcp_client *cli, const uint8_t *buf, size_t 
 	int rc = ddc_tcp_send_aligned_fn(cli, buf, len, unit_bytes, bytes_tx, drops,
 					 default_tcp_send, NULL);
 
-	if (rc < 0)
+	if (rc < 0) {
 		ddc_tcp_client_close(cli);
+	} else if (rc == 0 && cli && cli->fd >= 0) {
+		uint64_t now = rtltcp_now_ms();
+
+		if (cli->stall_since_ms == 0) {
+			cli->stall_since_ms = now ? now : 1u;
+		} else if (now >= cli->stall_since_ms + DDC_TCP_STALL_MS) {
+			ddc_tcp_client_close(cli);
+			return -1;
+		}
+	}
 	return rc;
 }

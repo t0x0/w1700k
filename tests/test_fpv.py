@@ -303,6 +303,36 @@ class FpvDaemonIntegrationTest(unittest.TestCase):
         self.assertEqual(raw_http(port, 'DELETE', '/api/status')[0], 405)
         self.assertEqual(raw_http(port, 'GET', '/nope')[0], 404)
 
+        # Batch 4 regressions: atomic control rejection, HEAD / Content-Length, trailing JSON garbage
+        c_atom, _, _ = raw_http(port, 'POST', '/api/control', b'{"audio_slot":2,"band":99}')
+        self.assertEqual(c_atom, 400)
+        _, _, st_after = raw_http(port, 'GET', '/api/status')
+        self.assertEqual(json.loads(st_after.decode())['mosaic']['audio_slot'], 0)
+        c_head, hdr_head, body_head = raw_http(port, 'HEAD', '/')
+        self.assertEqual(c_head, 200)
+        self.assertEqual(body_head, b'')
+        m_cl = re.search(r'(?im)^Content-Length:\s*(\d+)\s*$', hdr_head)
+        self.assertIsNotNone(m_cl, hdr_head)
+        self.assertGreater(int(m_cl.group(1)), 1000)
+        self.assertEqual(raw_http(port, 'POST', '/api/control', b'{"color":false} trailing')[0], 400)
+
+    def test_radio_busy_state_owner_not_unlinked(self):
+        tmp = Path(tempfile.mkdtemp(prefix='w1700k-fpv-busy-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state_file = tmp / 'state.json'
+        status_file = tmp / 'status.json'
+        orig_state = json.dumps({'session': 'sniffer', 'pid': os.getpid()}) + '\n'
+        state_file.write_text(orig_state, encoding='utf-8')
+        res = subprocess.run(
+            [str(FPV_BIN), '--listen', '127.0.0.1', '--port', '0',
+             '--device', str(tmp / 'no-sdr'), '--load', '',
+             '--state', str(state_file), '--status', str(status_file)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(state_file.exists())
+        self.assertEqual(state_file.read_text(encoding='utf-8'), orig_state)
+
     def test_hub_single_origin_reverse_proxy_svc_fpv(self):
         _, fpv_port, _ = self._start_fpvd('--demo')
         tmp = Path(tempfile.mkdtemp(prefix='w1700k-hub-fpv-'))

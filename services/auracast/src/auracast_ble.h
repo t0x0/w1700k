@@ -80,7 +80,7 @@ uint32_t ble_derive_bis_aa(uint32_t seed_aa, uint8_t bis_num);
 void auracast_aes128_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
 void auracast_aes_cmac(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t mac[16]);
 void auracast_derive_gsk(const uint8_t broadcast_code[16], const uint8_t gskd[16], uint8_t gsk_out[16]);
-void auracast_make_bis_nonce(uint64_t payload_cnt, uint8_t bis_num, const uint8_t giv[8],
+void auracast_make_bis_nonce(uint64_t payload_cnt, uint32_t bis_aa, const uint8_t giv[8],
 			     uint8_t nonce[13]);
 int  auracast_aes128_ccm_encrypt(const uint8_t key[16], const uint8_t nonce[13],
 				 const uint8_t *aad, size_t aad_len,

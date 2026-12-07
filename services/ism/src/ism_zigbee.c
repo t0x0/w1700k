@@ -13,6 +13,7 @@
 #include "ism_zigbee.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,14 +30,12 @@ static const uint8_t ZB_SYM0[32] = {
 	0, 0, 1, 0, 1, 1, 1, 0
 };
 
-static uint8_t g_pn_bits[16][32];
-static float   g_pn_sign[16][32];
-static int     g_pn_ready;
+static uint8_t        g_pn_bits[16][32];
+static float          g_pn_sign[16][32];
+static pthread_once_t g_pn_once = PTHREAD_ONCE_INIT;
 
-static void ensure_pn_tables(void)
+static void init_pn_tables(void)
 {
-	if (g_pn_ready)
-		return;
 	for (int s = 0; s < 16; s++) {
 		int shift = (s & 7) * 4;
 		int inv_odd = (s >= 8) ? 1 : 0;
@@ -50,7 +49,11 @@ static void ensure_pn_tables(void)
 			g_pn_sign[s][i] = b ? 1.0f : -1.0f;
 		}
 	}
-	g_pn_ready = 1;
+}
+
+static void ensure_pn_tables(void)
+{
+	pthread_once(&g_pn_once, init_pn_tables);
 }
 
 const uint8_t *ism_zb_pn_table(uint8_t sym)
@@ -233,16 +236,19 @@ static void inspect_zigbee_payload(struct ism_zb_engine *eng, struct ism_zb_pan 
 		if (!nwk_sec)
 			pan->unencrypted_nwk = 1;
 
-		/* Compute NWK header length: 8B base + optional DstIEEE(8) + SrcIEEE(8) + MCast(1) + SrcRoute */
+		/* Compute NWK header length (Zigbee Pro §3.3.1.1):
+		 * 8B base + optional DstIEEE(bit 11, 8B) + SrcIEEE(bit 12, 8B)
+		 * + Multicast Control(bit 8, 1B) + Source Route Subframe(bit 10, 2 + 2*relay_cnt B).
+		 * Note: bit 13 is End Device Initiator (flag only, 0 extra header bytes). */
 		size_t off = 8u;
 
 		if ((nwk_fc >> 11) & 1u) /* dst IEEE */
 			off += 8u;
 		if ((nwk_fc >> 12) & 1u) /* src IEEE */
 			off += 8u;
-		if ((nwk_fc >> 10) & 1u) /* multicast control */
+		if ((nwk_fc >> 8) & 1u)  /* multicast control */
 			off += 1u;
-		if ((nwk_fc >> 13) & 1u) { /* source route subframe */
+		if ((nwk_fc >> 10) & 1u) { /* source route subframe */
 			if (off + 2u > pay_len)
 				return;
 			uint8_t relay_cnt = pay[off];

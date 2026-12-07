@@ -577,7 +577,7 @@
       "opt_in": false,
       "status": "implemented",
       "roadmap_id": "T1-07",
-      "ports": [57025, 57026, 1234],
+      "ports": [57025, 57026, 57027, 57028, 57029, 1234],
       "binaries": [
         "usr/sbin/w1700k-ddcd"
       ],

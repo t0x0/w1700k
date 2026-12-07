@@ -16,6 +16,7 @@
 #include "w1700k_sdr.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -110,16 +111,269 @@ static void write_status_file(struct ddc_app *app)
 	free(buf);
 }
 
+static void set_app_error(struct ddc_app *app, const char *fmt, ...)
+{
+	va_list ap;
+
+	pthread_mutex_lock(&app->cfg_lock);
+	va_start(ap, fmt);
+	vsnprintf(app->error_str, sizeof(app->error_str), fmt, ap);
+	va_end(ap);
+	snprintf(app->state_str, sizeof(app->state_str), "error");
+	pthread_mutex_unlock(&app->cfg_lock);
+	write_status_file(app);
+}
+
+static void read_boot_id(char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "rb");
+
+	if (!f)
+		return;
+	size_t n = fread(out, 1u, cap - 1u, f);
+
+	fclose(f);
+	out[n] = '\0';
+	while (n > 0 && isspace((unsigned char)out[n - 1u]))
+		out[--n] = '\0';
+}
+
+static int json_top_str(const char *buf, const char *key, char *out, size_t cap)
+{
+	if (!buf || !key || !out || cap == 0)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '"')
+					return 0;
+				a++;
+				size_t i = 0;
+
+				while (*a && *a != '"') {
+					if (*a == '\\' && a[1])
+						a++;
+					if (i + 1u < cap)
+						out[i++] = *a;
+					a++;
+				}
+				if (*a != '"')
+					return 0;
+				out[i] = '\0';
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int json_top_i64(const char *buf, const char *key, long long *out)
+{
+	if (!buf || !key || !out)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '-' && !isdigit((unsigned char)*a))
+					return 0;
+				char *end = NULL;
+
+				errno = 0;
+				long long v = strtoll(a, &end, 10);
+
+				if (end == a || errno == ERANGE)
+					return 0;
+				if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
+					return 0;
+				*out = v;
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int state_owned_by_other(const char *state_file, const char *self_session,
+				char *owner_out, size_t owner_cap)
+{
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum", "radar",
+		"sdr", "tx", "ddc", "fpv", "auracast", "ism", "load"
+	};
+
+	if (owner_out && owner_cap > 0)
+		owner_out[0] = '\0';
+	if (!state_file || !state_file[0])
+		return 0;
+	FILE *f = fopen(state_file, "rb");
+
+	if (!f)
+		return 0;
+	char buf[2048];
+	size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+
+	fclose(f);
+	buf[n] = '\0';
+
+	char fboot[64] = "";
+
+	if (json_top_str(buf, "boot_id", fboot, sizeof(fboot)) && fboot[0]) {
+		char cur_boot[64];
+
+		read_boot_id(cur_boot, sizeof(cur_boot));
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+
+	long long fpid = 0;
+	int have_pid = json_top_i64(buf, "pid", &fpid);
+
+	if (have_pid) {
+		if (fpid <= 1 || fpid > INT_MAX)
+			return 0;
+		if ((pid_t)fpid == getpid())
+			return 0;
+		if (kill((pid_t)fpid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+
+	char sess[64] = "";
+
+	if (json_top_str(buf, "session", sess, sizeof(sess)) && sess[0]) {
+		if (strcmp(sess, self_session) == 0) {
+			if (have_pid) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s (pid %lld)", sess, fpid);
+				return 1;
+			}
+			return 0;
+		}
+		for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+			if (strcmp(sess, busy_sessions[i]) == 0) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+		}
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", sess);
+		return 1;
+	}
+
+	char busy[96] = "";
+
+	if (json_top_str(buf, "busy", busy, sizeof(busy)) && busy[0]) {
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", busy);
+		return 1;
+	}
+	return 0;
+}
+
 static void write_radio_state(struct ddc_app *app)
 {
 	if (!app->state_file[0] || app->src_mode != DDC_SRC_RADIO)
 		return;
-	char buf[256];
+	pthread_mutex_lock(&app->cfg_lock);
+	int band = app->band;
+	double lo_hz = app->lo_hz;
+	double fs_in = app->fs_in;
+	pthread_mutex_unlock(&app->cfg_lock);
 
-	snprintf(buf, sizeof(buf),
-		 "{\"session\":\"ddc\",\"busy\":\"w1700k-ddcd (1 GbE DDC)\","
-		 "\"loaded\":true,\"band\":%d,\"lo_hz\":%.0f,\"sample_rate\":%.0f}\n",
-		 app->band, app->lo_hz, app->fs_in);
+	char boot_id[64];
+	char buf[384];
+
+	read_boot_id(boot_id, sizeof(boot_id));
+	if (boot_id[0]) {
+		snprintf(buf, sizeof(buf),
+			 "{\"session\":\"ddc\",\"busy\":\"w1700k-ddcd (1 GbE DDC)\","
+			 "\"pid\":%ld,\"boot_id\":\"%s\","
+			 "\"loaded\":true,\"band\":%d,\"lo_hz\":%.0f,\"sample_rate\":%.0f}\n",
+			 (long)getpid(), boot_id, band, lo_hz, fs_in);
+	} else {
+		snprintf(buf, sizeof(buf),
+			 "{\"session\":\"ddc\",\"busy\":\"w1700k-ddcd (1 GbE DDC)\","
+			 "\"pid\":%ld,"
+			 "\"loaded\":true,\"band\":%d,\"lo_hz\":%.0f,\"sample_rate\":%.0f}\n",
+			 (long)getpid(), band, lo_hz, fs_in);
+	}
 	write_file_atomic(app->state_file, buf);
 }
 
@@ -159,10 +413,19 @@ static void accept_and_service_clients(struct ddc_app *app)
 	int one = 1;
 
 	pthread_mutex_lock(&app->cfg_lock);
-	/* Accept VFO TCP clients */
+	/* Accept VFO TCP clients and reap disconnected clients even when VFO is disabled */
 	for (int i = 0; i < DDC_MAX_VFOS; i++) {
 		struct ddc_vfo_chan *v = &app->vfos[i];
 
+		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++) {
+			if (v->clients[c].fd < 0)
+				continue;
+			char probe[16];
+			ssize_t rn = recv(v->clients[c].fd, probe, sizeof(probe), MSG_DONTWAIT);
+
+			if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+				ddc_tcp_client_close(&v->clients[c]);
+		}
 		if (v->listen_fd < 0)
 			continue;
 		for (;;) {
@@ -231,9 +494,11 @@ static void accept_and_service_clients(struct ddc_app *app)
 					int want_retune = 0;
 					double new_lo = 0.0;
 
+					double eff_lo = app->radio_tune_pending ? app->radio_tune_lo_hz : app->lo_hz;
+
 					rtltcp_decode_cmd(rt->rx_buf, &cmd);
 					rt->rx_used = 0;
-					rtltcp_apply_cmd(rt, &cmd, app->band, app->lo_hz, app->fs_in,
+					rtltcp_apply_cmd(rt, &cmd, app->band, eff_lo, app->fs_in,
 							 &want_retune, &new_lo);
 					if (want_retune && app->src_mode == DDC_SRC_RADIO) {
 						app->radio_tune_lo_hz = new_lo;
@@ -396,9 +661,47 @@ static int run_load_cmd(const char *cmd)
 {
 	if (!cmd || !*cmd)
 		return 0;
-	int st = system(cmd);
+	char copy[256];
+	char *argv[16];
+	int argc = 0;
 
-	if (st < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+	snprintf(copy, sizeof(copy), "%s", cmd);
+	char *p = copy;
+
+	while (*p && argc < 15) {
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (!*p)
+			break;
+		argv[argc++] = p;
+		while (*p && !isspace((unsigned char)*p))
+			p++;
+		if (*p)
+			*p++ = '\0';
+	}
+	argv[argc] = NULL;
+	if (argc == 0)
+		return 0;
+
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		say("fork failed for load command (%s)", cmd);
+		return -1;
+	}
+	if (pid == 0) {
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	int st = 0;
+
+	while (waitpid(pid, &st, 0) < 0) {
+		if (errno != EINTR) {
+			say("waitpid failed for load command (%s)", cmd);
+			return -1;
+		}
+	}
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
 		say("load command failed (%s)", cmd);
 		return -1;
 	}
@@ -422,12 +725,16 @@ static int read_eeprom_strict(const char *path, uint8_t *buf)
 static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf, size_t out_cap)
 {
 	struct ddc_device dev;
+	int state_owned = 0;
+	char owner[96] = "";
 
 	memset(&dev, 0, sizeof(dev));
+	if (state_owned_by_other(app->state_file, "ddc", owner, sizeof(owner))) {
+		set_app_error(app, "radio busy (held by %.80s)", owner[0] ? owner : "another session");
+		return 1;
+	}
 	if (run_load_cmd(app->load_cmd) < 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "firmware load failed (%.96s)", app->load_cmd);
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "firmware load failed (%.96s)", app->load_cmd);
 		return 1;
 	}
 
@@ -436,11 +743,8 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	if (!eeprom)
 		return 1;
 	if (read_eeprom_strict(app->eeprom_path, eeprom) < 0) {
-		snprintf(app->error_str, sizeof(app->error_str),
-			 "eeprom missing or short: %.96s",
-			 app->eeprom_path[0] ? app->eeprom_path : "(unset)");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "eeprom missing or short: %.96s",
+			      app->eeprom_path[0] ? app->eeprom_path : "(unset)");
 		free(eeprom);
 		return 1;
 	}
@@ -448,9 +752,7 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	dev.fd = open(app->dev_path, O_RDWR | O_CLOEXEC);
 	dev.cpu = app->pump_cpu;
 	if (dev.fd < 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "open %.80s: %.48s", app->dev_path, strerror(errno));
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "open %.80s: %.48s", app->dev_path, strerror(errno));
 		free(eeprom);
 		return 1;
 	}
@@ -458,17 +760,13 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 
 	memset(&info, 0, sizeof(info));
 	if (ioctl(dev.fd, W1700K_SDR_GET_INFO, &info) < 0 || info.abi_version != W1700K_SDR_ABI_VERSION) {
-		snprintf(app->error_str, sizeof(app->error_str), "driver ABI mismatch");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "driver ABI mismatch");
 		free(eeprom);
 		close(dev.fd);
 		return 1;
 	}
-	if (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		snprintf(app->error_str, sizeof(app->error_str), "acquire host: %.96s", strerror(errno));
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+	if (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0) {
+		set_app_error(app, "acquire host: %.96s", strerror(errno));
 		free(eeprom);
 		close(dev.fd);
 		return 1;
@@ -488,9 +786,7 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 		.lpf = app->lpf,
 	};
 	if (radio_bring_up(&io, &plan, eeprom, &rerr) != 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "%.159s", rerr.text[0] ? rerr.text : "radio_bring_up failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "radio_bring_up failed");
 		free(eeprom);
 		close(dev.fd);
 		return 1;
@@ -503,9 +799,7 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 		    radio_cmd(&io, "setup", RADIO_OP_SETUP, (uint32_t)app->band, (uint32_t)lo, (uint32_t)(lo >> 32), bw, 60000, &rerr) ||
 		    radio_cmd(&io, "capture", RADIO_OP_CAPTURE, (uint32_t)app->band, bw, 0, 0, 60000, &rerr) ||
 		    radio_cmd(&io, "select", RADIO_OP_SELECT, (uint32_t)app->band, 0, 0, 0, 60000, &rerr)) {
-			snprintf(app->error_str, sizeof(app->error_str), "%.159s", rerr.text[0] ? rerr.text : "band select failed");
-			snprintf(app->state_str, sizeof(app->state_str), "error");
-			write_status_file(app);
+			set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "band select failed");
 			close(dev.fd);
 			return 1;
 		}
@@ -514,19 +808,16 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	struct w1700k_sdr_stream_rx g;
 
 	memset(&g, 0, sizeof(g));
-	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 || g.slice_bytes != DDC_SLICE_BYTES) {
-		snprintf(app->error_str, sizeof(app->error_str), "stream geometry failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 ||
+	    g.slices == 0 || g.slice_bytes != DDC_SLICE_BYTES) {
+		set_app_error(app, "stream geometry failed");
 		close(dev.fd);
 		return 1;
 	}
 	dev.map_len = (size_t)g.header_bytes + (size_t)g.slices * g.slice_bytes;
 	dev.map = mmap(NULL, dev.map_len, PROT_READ, MAP_SHARED, dev.fd, 0);
 	if (dev.map == MAP_FAILED) {
-		snprintf(app->error_str, sizeof(app->error_str), "mmap stream ring failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "mmap stream ring failed");
 		close(dev.fd);
 		return 1;
 	}
@@ -542,9 +833,7 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	uint32_t req = 0, word = 0, ack_res = 0;
 
 	if (radio_post(&io, RADIO_OP_STREAM, sargs, &req, &rerr) != 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "RADIO_OP_STREAM failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "RADIO_OP_STREAM failed");
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
 		return 1;
@@ -556,20 +845,39 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	};
 	atomic_store(&dev.done, 0);
 	if (pthread_create(&dev.pump, NULL, pump_main, &dev) != 0) {
+		set_app_error(app, "pump thread creation failed");
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
 		return 1;
 	}
+	int started = 0;
+
 	for (int w = 0; w < 80 && !atomic_load(&app->stopping) && !atomic_load(&dev.done); w++) {
 		usleep(50000);
-		if (!dev_ctl(&dev, NULL, NULL, 0, MT7996_PROBE_WM_GO, &word, 1) && word == 0)
+		if (!dev_ctl(&dev, NULL, NULL, 0, MT7996_PROBE_WM_GO, &word, 1) && word == 0) {
+			started = 1;
 			break;
+		}
+	}
+	if (!started || atomic_load(&dev.done)) {
+		while (!atomic_load(&dev.done)) {
+			pthread_kill(dev.pump, SIGUSR1);
+			usleep(10000);
+		}
+		pthread_join(dev.pump, NULL);
+		for (int waited = 0; waited < 2000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
+			usleep(100000);
+		munmap(dev.map, dev.map_len);
+		close(dev.fd);
+		set_app_error(app, "stream start timed out (WM_GO did not clear)");
+		return 1;
 	}
 
 	pthread_mutex_lock(&app->cfg_lock);
 	snprintf(app->state_str, sizeof(app->state_str), "streaming");
 	pthread_mutex_unlock(&app->cfg_lock);
 	write_radio_state(app);
+	state_owned = 1;
 	write_status_file(app);
 
 	uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
@@ -596,6 +904,16 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 				     (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &rerr) == 0) {
 				pthread_mutex_lock(&app->cfg_lock);
 				app->lo_hz = (double)hz;
+				double rtl_off = (double)app->rtltcp.center_hz - app->lo_hz;
+				double max_off = app->fs_in * 0.45;
+
+				if (fabs(rtl_off) > max_off) {
+					app->rtltcp.center_hz = hz;
+					rtl_off = 0.0;
+				}
+				ddc_dsp_init(&app->rtltcp.dsp, app->fs_in, rtl_off,
+					     app->rtltcp.dsp.decim ? app->rtltcp.dsp.decim : 32u,
+					     DDC_FMT_CU8);
 				pthread_mutex_unlock(&app->cfg_lock);
 				write_radio_state(app);
 			}
@@ -652,6 +970,8 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 		usleep(100000);
 	munmap(dev.map, dev.map_len);
 	close(dev.fd);
+	if (state_owned && app->state_file[0])
+		unlink(app->state_file);
 	return 0;
 }
 
@@ -664,10 +984,8 @@ static int run_offline_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_b
 	if (app->src_mode == DDC_SRC_FILE) {
 		fp = fopen(app->input_file, "rb");
 		if (!fp) {
-			snprintf(app->error_str, sizeof(app->error_str), "open %.96s: %.48s",
-				 app->input_file, strerror(errno));
-			snprintf(app->state_str, sizeof(app->state_str), "error");
-			write_status_file(app);
+			set_app_error(app, "open %.96s: %.48s",
+				      app->input_file, strerror(errno));
 			return 1;
 		}
 	}
@@ -862,6 +1180,11 @@ int main(int argc, char **argv)
 
 	if (app->band < 0 || app->band > 2 || !ddc_valid_lo_for_band(app->band, app->lo_hz)) {
 		say("invalid --band %d or --lo %.0f", app->band, app->lo_hz);
+		free(app);
+		return 2;
+	}
+	if (!isfinite(def_offset) || fabs(def_offset) > app->fs_in * 0.45) {
+		say("--offset-hz %.1f out of Nyquist range", def_offset);
 		free(app);
 		return 2;
 	}

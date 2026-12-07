@@ -665,7 +665,7 @@ static void format_track_obj(struct fsb *s, const struct mesh_fed_track *t)
 	fsb_printf(s, ",\"freq_mhz\":%d,\"total_obs\":%u,\"dedup_coalesced\":%u,"
 		   "\"best_rssi_dbm\":%.1f,\"best_node_id\":",
 		   t->freq_mhz, (unsigned)t->total_obs, (unsigned)t->dedup_coalesced,
-		   (double)t->best_rssi_dbm);
+		   isfinite(t->best_rssi_dbm) ? (double)t->best_rssi_dbm : -120.0);
 	fsb_json_str(s, t->best_node_id);
 	fsb_printf(s, ",\"last_seen_ms\":%llu,\"nodes\":[",
 		   (unsigned long long)t->last_seen_ms);
@@ -677,11 +677,12 @@ static void format_track_obj(struct fsb *s, const struct mesh_fed_track *t)
 		fsb_puts(s, "{\"node_id\":");
 		fsb_json_str(s, no->node_id);
 		fsb_printf(s, ",\"rssi_dbm\":%.1f,\"snr_db\":%.1f,\"ts_ms\":%llu}",
-			   (double)no->rssi_dbm, (double)no->snr_db,
+			   isfinite(no->rssi_dbm) ? (double)no->rssi_dbm : -120.0,
+			   isfinite(no->snr_db) ? (double)no->snr_db : 0.0,
 			   (unsigned long long)no->ts_ms);
 	}
 	fsb_puts(s, "]");
-	if (t->fix.valid) {
+	if (t->fix.valid && isfinite(t->fix.lat) && isfinite(t->fix.lon) && isfinite(t->fix.err_m)) {
 		fsb_printf(s, ",\"trilat\":{\"valid\":true,\"lat\":%.6f,\"lon\":%.6f,"
 			   "\"err_m\":%.2f,\"nodes_used\":%d}",
 			   t->fix.lat, t->fix.lon, t->fix.err_m, t->fix.nodes_used);

@@ -364,19 +364,23 @@ void auracast_derive_gsk(const uint8_t broadcast_code[16], const uint8_t gskd[16
 	auracast_secure_zero(ik, sizeof(ik));
 }
 
-void auracast_make_bis_nonce(uint64_t payload_cnt, uint8_t bis_num, const uint8_t giv[8],
+void auracast_make_bis_nonce(uint64_t payload_cnt, uint32_t bis_aa, const uint8_t giv[8],
 			     uint8_t nonce[13])
 {
 	/* Core Spec Vol 6 Part E §2.1:
 	 *   nonce[0..4] = 39-bit bisPayloadCounter | (direction=1 << 39)
-	 *   nonce[5..12] = GIV[0..7] with GIV[0..3] XORed with bis_num (LE) */
+	 *   IV[31:0]  = GIV[31:0] XOR BIS_Access_Address (little-endian)
+	 *   IV[63:32] = GIV[63:32] */
 	nonce[0] = (uint8_t)(payload_cnt & 0xffu);
 	nonce[1] = (uint8_t)((payload_cnt >> 8) & 0xffu);
 	nonce[2] = (uint8_t)((payload_cnt >> 16) & 0xffu);
 	nonce[3] = (uint8_t)((payload_cnt >> 24) & 0xffu);
 	nonce[4] = (uint8_t)(((payload_cnt >> 32) & 0x7fu) | 0x80u);
 	memcpy(nonce + 5, giv, 8);
-	nonce[5] ^= bis_num;
+	nonce[5] ^= (uint8_t)(bis_aa & 0xffu);
+	nonce[6] ^= (uint8_t)((bis_aa >> 8) & 0xffu);
+	nonce[7] ^= (uint8_t)((bis_aa >> 16) & 0xffu);
+	nonce[8] ^= (uint8_t)((bis_aa >> 24) & 0xffu);
 }
 
 static void ccm_compute_cbc_mac(const uint8_t key[16], const uint8_t nonce[13],
@@ -594,6 +598,8 @@ void auracast_ble_reset(struct auracast_ble_engine *eng)
 	auracast_secure_zero(eng->streams, sizeof(eng->streams));
 	memset(eng, 0, sizeof(*eng));
 	eng->wb_bb = saved_wb;
+	if (eng->wb_bb)
+		memset(eng->wb_bb, 0, AURACAST_BB_WIN_PAIRS * 2u);
 	eng->pcm_cb = cb;
 	eng->pcm_ctx = ctx;
 	eng->last_rssi_dbm = -90.0f;
@@ -1025,8 +1031,13 @@ int auracast_ble_ingest_ext_adv(struct auracast_ble_engine *eng, const uint8_t *
 		s->big = big;
 		s->encrypted = big.encrypted;
 		s->phy = (big.phy == 1u) ? 2u : 1u;
-		if (changed_enc || (big.encrypted && !s->has_gsk))
+		if (!big.encrypted) {
+			auracast_secure_zero(s->gsk, sizeof(s->gsk));
+			s->has_gsk = 0;
+			s->unlocked = 0;
+		} else if (changed_enc || !s->has_gsk) {
 			refresh_stream_gsk(eng, s);
+		}
 		eng->stats.biginfo_ok++;
 	}
 
@@ -1108,6 +1119,7 @@ int auracast_ble_ingest_bis(struct auracast_ble_engine *eng, uint32_t access_add
 	struct auracast_stream *s = &eng->streams[slot];
 	uint8_t hdr = pdu[0];
 	uint8_t plen = pdu[1];
+	uint8_t llid = hdr & 0x03u;
 
 	if ((size_t)plen + 2u > len)
 		return -1;
@@ -1117,30 +1129,106 @@ int auracast_ble_ingest_bis(struct auracast_ble_engine *eng, uint32_t access_add
 	s->bis_num = bis_num;
 	eng->last_rssi_dbm = rssi_dbm;
 
-	/* Track sequence counter using 3-bit CSSN in BIS header (handles drops up to 7 frames!) */
-	uint8_t cssn = (uint8_t)((hdr >> 2) & 0x07u);
-	uint64_t cur_cnt = s->big.bis_payload_cnt;
-	uint64_t lost = 0;
+	/* BT Core Spec Vol 6 Part B §2.6.2:
+	 *   LLID == 3 -> BIG Control PDU (e.g. BIG_CHANNEL_MAP_IND / BIG_TERMINATE_IND)
+	 *   LLID == 2 -> Framed ISO Data PDU (segmentation header, not raw unframed LC3)
+	 *   plen == 0 -> Empty padding PDU
+	 * Never feed control, framed, or empty PDUs into the unframed LC3 decoder. */
+	if (llid == 3u || llid == 2u || plen == 0u)
+		return 0;
 
-	if (!s->have_last_cnt) {
-		/* Align initial counter modulo 8 to incoming CSSN */
-		uint64_t base = s->big.bis_payload_cnt;
-		uint64_t delta = ((uint64_t)cssn - (base & 7u)) & 7u;
+	/* Estimate dropped BIS intervals from elapsed monotonic time (NOT CSSN, which is the
+	 * Control Subevent Sequence Number and remains constant on normal audio PDUs). */
+	uint64_t interval_ms = (s->big.sdu_interval_us >= 1000u)
+				       ? (((uint64_t)s->big.sdu_interval_us + 500u) / 1000u)
+				       : 10u;
+	if (interval_ms == 0u)
+		interval_ms = 10u;
+	uint64_t est_lost = 0;
 
-		cur_cnt = base + delta;
-	} else {
-		uint64_t expected = s->last_bis_cnt + 1u;
-		uint64_t delta = ((uint64_t)cssn - (expected & 7u)) & 7u;
+	if (s->have_last_cnt && s->last_bis_ms > 0u && now_ms > s->last_bis_ms) {
+		uint64_t dt_ms = now_ms - s->last_bis_ms;
 
-		cur_cnt = expected + delta;
-		lost = delta;
+		if (dt_ms >= interval_ms + (interval_ms / 2u) && dt_ms <= interval_ms * 8u) {
+			uint64_t steps = (dt_ms + interval_ms / 2u) / interval_ms;
+
+			if (steps > 1u)
+				est_lost = steps - 1u;
+		}
 	}
+
+	uint64_t expected = s->have_last_cnt ? (s->last_bis_cnt + 1u) : s->big.bis_payload_cnt;
+	uint64_t cur_cnt = expected;
+	uint64_t lost = 0;
 
 	ensure_decoder(eng, slot, s);
 	int16_t pcm[AURACAST_MAX_SAMPLES * AURACAST_MAX_CHANNELS];
 
-	/* Emit PLC frames for any dropped BIS packets before decoding current packet */
-	if (lost > 0 && eng->decoders[slot].initialized && (!s->encrypted || s->unlocked)) {
+	const uint8_t *payload = pdu + 2u;
+	size_t payload_len = plen;
+	uint8_t dec_buf[BLE_MAX_PDU_LEN];
+
+	if (s->encrypted) {
+		if (payload_len <= 4u) {
+			s->decrypt_errors++;
+			eng->stats.decrypt_err++;
+			return -1;
+		}
+		if (!s->has_gsk) {
+			/* Locked stream — count packet, wait for user Broadcast_Code */
+			s->bis_packets++;
+			s->have_last_cnt = 1;
+			s->last_bis_cnt = expected + est_lost;
+			s->last_bis_ms = now_ms;
+			eng->stats.bis_ok++;
+			return 1;
+		}
+		size_t ct_len = payload_len - 4u;
+		const uint8_t *mic = payload + ct_len;
+		/* BT Core Spec Vol 6 Part E §2.1: AAD masks both CSSN [4:2] and CSTF [5] to 0 */
+		uint8_t aad = (uint8_t)(hdr & 0xc3u);
+		int ok = 0;
+
+		/* Search contiguous nonce window [expected .. expected + 15] to recover from
+		 * dropped BIS subevents without relying on unauthenticated header bits. */
+		for (uint64_t off = 0; off < 16u; off++) {
+			uint64_t try_cnt = expected + off;
+			uint8_t nonce[13];
+
+			auracast_make_bis_nonce(try_cnt, access_addr, s->big.giv, nonce);
+			if (auracast_aes128_ccm_decrypt(s->gsk, nonce, &aad, 1u,
+							payload, ct_len, mic, dec_buf) == 0) {
+				cur_cnt = try_cnt;
+				ok = 1;
+				break;
+			}
+		}
+		if (!ok) {
+			/* Keep BIS payload counter tracking synchronized across wrong-code attempts
+			 * while still locked so entering the correct Broadcast_Code later unlocks
+			 * immediately. Once unlocked, never let a spoofed/corrupt packet clobber
+			 * counter sync or knock the stream offline, and never emit unauthenticated PLC. */
+			if (!s->unlocked) {
+				s->have_last_cnt = 1;
+				s->last_bis_cnt = expected + est_lost;
+				s->last_bis_ms = now_ms;
+			}
+			s->decrypt_errors++;
+			eng->stats.decrypt_err++;
+			return -1;
+		}
+		lost = (s->have_last_cnt && cur_cnt > expected) ? (cur_cnt - expected) : 0u;
+		s->unlocked = 1;
+		eng->stats.decrypt_ok++;
+		payload = dec_buf;
+		payload_len = ct_len;
+	} else {
+		lost = est_lost;
+		cur_cnt = expected + lost;
+	}
+
+	/* Emit PLC frames for verified dropped BIS packets before decoding current packet */
+	if (lost > 0 && eng->decoders[slot].initialized) {
 		uint64_t cap_lost = lost > 4u ? 4u : lost;
 
 		s->bis_lost += lost;
@@ -1159,61 +1247,10 @@ int auracast_ble_ingest_bis(struct auracast_ble_engine *eng, uint32_t access_add
 		}
 	}
 
-	const uint8_t *payload = pdu + 2u;
-	size_t payload_len = plen;
-	uint8_t dec_buf[BLE_MAX_PDU_LEN];
-
-	if (s->encrypted) {
-		if (payload_len <= 4u) {
-			s->decrypt_errors++;
-			eng->stats.decrypt_err++;
-			return -1;
-		}
-		if (!s->has_gsk) {
-			/* Locked stream — count packet, wait for user Broadcast_Code */
-			s->bis_packets++;
-			s->have_last_cnt = 1;
-			s->last_bis_cnt = cur_cnt;
-			eng->stats.bis_ok++;
-			return 1;
-		}
-		size_t ct_len = payload_len - 4u;
-		const uint8_t *mic = payload + ct_len;
-		uint8_t aad = (uint8_t)(hdr & 0xe3u);
-		int ok = 0;
-
-		/* Try cur_cnt first, then +8/+16 in case >7 consecutive packets dropped */
-		for (uint64_t retry = 0; retry < 4u; retry++) {
-			uint64_t try_cnt = cur_cnt + retry * 8u;
-			uint8_t nonce[13];
-
-			auracast_make_bis_nonce(try_cnt, bis_num, s->big.giv, nonce);
-			if (auracast_aes128_ccm_decrypt(s->gsk, nonce, &aad, 1u,
-							payload, ct_len, mic, dec_buf) == 0) {
-				cur_cnt = try_cnt;
-				ok = 1;
-				break;
-			}
-		}
-		if (!ok) {
-			/* Keep BIS payload counter tracking synchronized across wrong-code attempts
-			 * so entering the correct Broadcast_Code later unlocks immediately. */
-			s->have_last_cnt = 1;
-			s->last_bis_cnt = cur_cnt;
-			s->decrypt_errors++;
-			eng->stats.decrypt_err++;
-			s->unlocked = 0;
-			return -1;
-		}
-		s->unlocked = 1;
-		eng->stats.decrypt_ok++;
-		payload = dec_buf;
-		payload_len = ct_len;
-	}
-
 	s->bis_packets++;
 	s->have_last_cnt = 1;
 	s->last_bis_cnt = cur_cnt;
+	s->last_bis_ms = now_ms;
 	eng->stats.bis_ok++;
 
 	if (eng->decoders[slot].initialized && payload_len > 0) {
@@ -1741,8 +1778,8 @@ size_t auracast_build_bis_pdu(const struct auracast_biginfo *big, uint8_t bis_nu
 	if (plen > 251u || plen + 2u > max_len)
 		return 0;
 
-	/* Header: LLID=0 (unframed complete SDU), CSSN = payload_cnt & 7 */
-	uint8_t hdr = (uint8_t)(((payload_cnt & 0x07u) << 2) & 0x1cu);
+	/* Header: LLID=0 (unframed complete SDU), CSSN=0, CSTF=0 per BT Core Spec Vol 6 Part B §2.6.2 */
+	uint8_t hdr = 0x00u;
 
 	pdu_out[0] = hdr;
 	pdu_out[1] = (uint8_t)plen;
@@ -1751,9 +1788,12 @@ size_t auracast_build_bis_pdu(const struct auracast_biginfo *big, uint8_t bis_nu
 		if (!gsk)
 			return 0;
 		uint8_t nonce[13];
-		uint8_t aad = (uint8_t)(hdr & 0xe3u);
+		uint8_t aad = (uint8_t)(hdr & 0xc3u);
+		uint32_t bis_aa = (bis_num >= 1u && bis_num <= 4u && big->bis_aa[bis_num - 1u] != 0u)
+					  ? big->bis_aa[bis_num - 1u]
+					  : ble_derive_bis_aa(big->seed_aa, bis_num);
 
-		auracast_make_bis_nonce(payload_cnt, bis_num, big->giv, nonce);
+		auracast_make_bis_nonce(payload_cnt, bis_aa, big->giv, nonce);
 		if (auracast_aes128_ccm_encrypt(gsk, nonce, &aad, 1u,
 						lc3_frame, lc3_len,
 						pdu_out + 2u, pdu_out + 2u + lc3_len) != 0)

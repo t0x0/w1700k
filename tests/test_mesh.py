@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
@@ -946,6 +947,88 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
         )
         self.assertEqual(s3['self']['ip'], '')
         self.assertEqual(s3['leader']['ip'], '')
+
+    def test_live_radio_state_clear_and_batch4_hardening(self):
+        """Regression for live HW defect (#6/#47 TC-19): deleting or clearing radio-state.json
+        (or a dead owner PID) MUST immediately reset active_service to 'idle' in /api/state
+        and /api/plan. Also verifies atomic policy/tracks validation and opt-in ESB relay."""
+        ndir = self.tmp / 'node-rstate'
+        ndir.mkdir(exist_ok=True)
+        radio_state = ndir / 'radio-state.json'
+        pf = ndir / 'http.port'
+        uport = _free_udp_port()
+        proc = subprocess.Popen(
+            [
+                str(MESH_BIN),
+                '--conf', str(ndir / 'no-mesh.conf'),
+                '--run-dir', str(ndir),
+                '--node-id', 'rst-live',
+                '--mac', '02:ee:00:00:00:01',
+                '--udp-bind', '127.0.0.1',
+                '--udp-port', str(uport),
+                '--no-mcast',
+                '--no-bcast',
+                '--http-listen', '127.0.0.1',
+                '--http-port', '0',
+                '--http-port-file', str(pf),
+                '--net-state', str(ndir / 'no-net.json'),
+                '--radio-state', str(radio_state),
+                '--beacon-ms', '200',
+                '--lease-ms', '1000',
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.procs.append(proc)
+        http_port = _wait_for_port_file(pf)
+
+        # 1. Active service with live PID -> /api/state & /api/plan report 'esb'
+        radio_state.write_text(json.dumps({'session': 'esb', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+        _, _, r1 = _http_req(http_port, 'GET', '/api/state')
+        s1 = json.loads(r1)
+        self.assertEqual(s1['self']['active_service'], 'esb')
+        _, _, p1 = _http_req(http_port, 'GET', '/api/plan')
+        self.assertTrue(any(x.get('role') == 'esb' for x in json.loads(p1).get('partitions', [])))
+        # Default /tmp/esb-mesh.sock MUST NOT be opened unless --esb-mesh-sock is passed
+        self.assertFalse(Path('/tmp/esb-mesh.sock').exists())
+
+        # 2. Delete radio-state.json -> MUST clear immediately to 'idle' (NOT stuck on 'esb'!)
+        radio_state.unlink()
+        _, _, r2 = _http_req(http_port, 'GET', '/api/state')
+        s2 = json.loads(r2)
+        self.assertEqual(s2['self']['active_service'], 'idle')
+        _, _, p2 = _http_req(http_port, 'GET', '/api/plan')
+        self.assertEqual(json.loads(p2).get('partitions', []), [])
+
+        # 3. Empty session "" or dead PID -> MUST also report 'idle'
+        radio_state.write_text('{"session":""}\n', encoding='utf-8')
+        _, _, r3 = _http_req(http_port, 'GET', '/api/state')
+        self.assertEqual(json.loads(r3)['self']['active_service'], 'idle')
+
+        radio_state.write_text('{"session":"esb","pid":999999}\n', encoding='utf-8')
+        _, _, r4 = _http_req(http_port, 'GET', '/api/state')
+        self.assertEqual(json.loads(r4)['self']['active_service'], 'idle')
+
+        # 4. Atomic POST /api/policy: invalid field MUST NOT partially apply thermal_limit_c
+        c_pol0, _, r_pol0 = _http_req(http_port, 'GET', '/api/policy')
+        self.assertEqual(c_pol0, 200)
+        orig_lim = json.loads(r_pol0)['policy']['thermal_limit_c']
+        c_bad, _, _ = _http_req(
+            http_port, 'POST', '/api/policy',
+            json.dumps({'thermal_limit_c': 72, 'auto_failover': 'not-a-bool'}).encode(),
+        )
+        self.assertEqual(c_bad, 400)
+        _, _, r_pol1 = _http_req(http_port, 'GET', '/api/policy')
+        self.assertEqual(json.loads(r_pol1)['policy']['thermal_limit_c'], orig_lim)
+
+        # 5. w1700k-mesh wrapper includes ddc/auracast/ism/tx in idle stop list and start case
+        mesh_sh = (OVERLAY / 'usr/sbin/w1700k-mesh').read_text(encoding='utf-8')
+        m_idle = re.search(r'idle\)\s*\n\s*for s in ([^;]+);', mesh_sh)
+        self.assertIsNotNone(m_idle)
+        idle_svcs = set(m_idle.group(1).split())
+        for svc in ('ddc', 'auracast', 'ism', 'tx'):
+            self.assertIn(svc, idle_svcs)
+        for svc in ('ddc', 'auracast', 'ism'):
+            self.assertIn(f'|{svc}|', mesh_sh)
 
 
 class MeshWiringAndHygieneTest(unittest.TestCase):

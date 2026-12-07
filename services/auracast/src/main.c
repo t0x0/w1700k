@@ -132,16 +132,263 @@ static void write_file_atomic(const char *path, const char *text)
 	(void)rename(tmp, path);
 }
 
+static void read_boot_id(char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "rb");
+
+	if (!f)
+		return;
+	size_t n = fread(out, 1u, cap - 1u, f);
+
+	fclose(f);
+	out[n] = '\0';
+	while (n > 0 && isspace((unsigned char)out[n - 1u]))
+		out[--n] = '\0';
+}
+
+static int json_top_str(const char *buf, const char *key, char *out, size_t cap)
+{
+	if (!buf || !key || !out || cap == 0)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '"')
+					return 0;
+				a++;
+				size_t i = 0;
+
+				while (*a && *a != '"') {
+					if (*a == '\\' && a[1])
+						a++;
+					if (i + 1u < cap)
+						out[i++] = *a;
+					a++;
+				}
+				if (*a != '"')
+					return 0;
+				out[i] = '\0';
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int json_top_i64(const char *buf, const char *key, long long *out)
+{
+	if (!buf || !key || !out)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '-' && !isdigit((unsigned char)*a))
+					return 0;
+				char *end = NULL;
+
+				errno = 0;
+				long long v = strtoll(a, &end, 10);
+
+				if (end == a || errno == ERANGE)
+					return 0;
+				if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
+					return 0;
+				*out = v;
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int state_owned_by_other(const char *state_file, const char *self_session,
+				char *owner_out, size_t owner_cap)
+{
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum", "radar",
+		"sdr", "tx", "ddc", "fpv", "auracast", "ism", "load"
+	};
+
+	if (owner_out && owner_cap > 0)
+		owner_out[0] = '\0';
+	if (!state_file || !state_file[0])
+		return 0;
+	FILE *f = fopen(state_file, "rb");
+
+	if (!f)
+		return 0;
+	char buf[2048];
+	size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+
+	fclose(f);
+	buf[n] = '\0';
+
+	char fboot[64] = "";
+
+	if (json_top_str(buf, "boot_id", fboot, sizeof(fboot)) && fboot[0]) {
+		char cur_boot[64];
+
+		read_boot_id(cur_boot, sizeof(cur_boot));
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0; /* stale from previous boot */
+	}
+
+	long long fpid = 0;
+	int have_pid = json_top_i64(buf, "pid", &fpid);
+
+	if (have_pid) {
+		if (fpid <= 1 || fpid > INT_MAX)
+			return 0;
+		if ((pid_t)fpid == getpid())
+			return 0;
+		if (kill((pid_t)fpid, 0) < 0 && errno == ESRCH)
+			return 0; /* dead owner */
+	}
+
+	char sess[64] = "";
+
+	if (json_top_str(buf, "session", sess, sizeof(sess)) && sess[0]) {
+		if (strcmp(sess, self_session) == 0) {
+			if (have_pid) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s (pid %lld)", sess, fpid);
+				return 1;
+			}
+			return 0;
+		}
+		for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+			if (strcmp(sess, busy_sessions[i]) == 0) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+		}
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", sess);
+		return 1;
+	}
+
+	char busy[96] = "";
+
+	if (json_top_str(buf, "busy", busy, sizeof(busy)) && busy[0]) {
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", busy);
+		return 1;
+	}
+	return 0;
+}
+
+static void write_status_json(const struct auracast_cfg *cfg, const char *state, const char *mode)
+{
+	if (!cfg || !cfg->status_file[0])
+		return;
+	char st[256];
+
+	snprintf(st, sizeof(st), "{\"state\":\"%s\",\"port\":%u,\"mode\":\"%s\"}\n",
+		 state, (unsigned)cfg->port, mode);
+	write_file_atomic(cfg->status_file, st);
+}
+
 static void write_radio_state(const char *state_file, uint32_t freq_mhz, uint32_t rate_hz)
 {
 	if (!state_file || !state_file[0])
 		return;
-	char buf[256];
+	char boot_id[64];
+	char buf[384];
 
-	snprintf(buf, sizeof(buf),
-		 "{\"session\":\"auracast\",\"busy\":\"w1700k-auracastd (Auracast LE Audio)\","
-		 "\"loaded\":true,\"band\":0,\"lo_hz\":%llu,\"sample_rate\":%u}\n",
-		 (unsigned long long)freq_mhz * 1000000ull, (unsigned)rate_hz);
+	read_boot_id(boot_id, sizeof(boot_id));
+	if (boot_id[0]) {
+		snprintf(buf, sizeof(buf),
+			 "{\"session\":\"auracast\",\"busy\":\"w1700k-auracastd (Auracast LE Audio)\","
+			 "\"pid\":%ld,\"boot_id\":\"%s\","
+			 "\"loaded\":true,\"band\":0,\"lo_hz\":%llu,\"sample_rate\":%u}\n",
+			 (long)getpid(), boot_id,
+			 (unsigned long long)freq_mhz * 1000000ull, (unsigned)rate_hz);
+	} else {
+		snprintf(buf, sizeof(buf),
+			 "{\"session\":\"auracast\",\"busy\":\"w1700k-auracastd (Auracast LE Audio)\","
+			 "\"pid\":%ld,"
+			 "\"loaded\":true,\"band\":0,\"lo_hz\":%llu,\"sample_rate\":%u}\n",
+			 (long)getpid(),
+			 (unsigned long long)freq_mhz * 1000000ull, (unsigned)rate_hz);
+	}
 	write_file_atomic(state_file, buf);
 }
 
@@ -421,7 +668,7 @@ static void init_demo_bigs(struct auracast_biginfo *big_open,
 	auracast_secure_zero(demo_code, sizeof(demo_code));
 }
 
-static void run_demo_loop(struct auracast_app *app)
+static void run_demo_loop(struct auracast_app *app, const struct auracast_cfg *cfg, int preserve_err)
 {
 	const size_t iq_cap = 16384u;
 	int8_t *iq_buf = malloc(iq_cap * 2u);
@@ -433,9 +680,12 @@ static void run_demo_loop(struct auracast_app *app)
 
 	init_demo_bigs(&big_open, &big_enc, enc_gsk);
 
-	pthread_mutex_lock(&app->mu);
-	snprintf(app->radio_state, sizeof(app->radio_state), "demo");
-	pthread_mutex_unlock(&app->mu);
+	if (!preserve_err) {
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "demo");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "streaming", "demo");
+	}
 
 	double phase_open = 0.0, phase_enc = 0.0;
 	uint64_t tick = 0;
@@ -447,6 +697,13 @@ static void run_demo_loop(struct auracast_app *app)
 		if (!en) {
 			usleep(50000);
 			continue;
+		}
+		if (preserve_err) {
+			preserve_err = 0;
+			pthread_mutex_lock(&app->mu);
+			snprintf(app->radio_state, sizeof(app->radio_state), "demo");
+			pthread_mutex_unlock(&app->mu);
+			write_status_json(cfg, "streaming", "demo");
 		}
 		run_demo_tick(app, tick++, &phase_open, &phase_enc,
 			      &big_open, &big_enc, enc_gsk, iq_buf, iq_cap);
@@ -482,6 +739,7 @@ static void run_replay_loop(struct auracast_app *app, const struct auracast_cfg 
 	pthread_mutex_lock(&app->mu);
 	snprintf(app->radio_state, sizeof(app->radio_state), "replay");
 	pthread_mutex_unlock(&app->mu);
+	write_status_json(cfg, "streaming", "replay");
 
 	/* Frame-delimited IQ replay OR raw continuous int8 I/Q chunks */
 	while (!atomic_load(&app->stop_flag)) {
@@ -549,13 +807,25 @@ static void run_replay_loop(struct auracast_app *app, const struct auracast_cfg 
 static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *cfg)
 {
 	struct radio_dev dev;
+	int state_owned = 0;
+	char owner[96] = "";
 
 	memset(&dev, 0, sizeof(dev));
+	if (state_owned_by_other(cfg->state_file, "auracast", owner, sizeof(owner))) {
+		say("radio held by another session (%s); refusing to open %s",
+		    owner[0] ? owner : "unknown", cfg->dev_path);
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-busy");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-busy", "radio");
+		return -1;
+	}
 	if (run_load_cmd(cfg->load_cmd) < 0) {
 		say("firmware loader failed (%s)", cfg->load_cmd);
 		pthread_mutex_lock(&app->mu);
 		snprintf(app->radio_state, sizeof(app->radio_state), "load-error");
 		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "load-error", "radio");
 		return -1;
 	}
 
@@ -568,6 +838,7 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 		pthread_mutex_lock(&app->mu);
 		snprintf(app->radio_state, sizeof(app->radio_state), "eeprom-error");
 		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "eeprom-error", "radio");
 		free(eeprom);
 		return -1;
 	}
@@ -578,6 +849,7 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 		pthread_mutex_lock(&app->mu);
 		snprintf(app->radio_state, sizeof(app->radio_state), "no-device");
 		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "no-device", "radio");
 		free(eeprom);
 		return -1;
 	}
@@ -587,11 +859,12 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 	memset(&info, 0, sizeof(info));
 	if (ioctl(dev.fd, W1700K_SDR_GET_INFO, &info) < 0 ||
 	    info.abi_version != W1700K_SDR_ABI_VERSION ||
-	    (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY)) {
+	    ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0) {
 		say("driver ABI mismatch or busy");
 		pthread_mutex_lock(&app->mu);
 		snprintf(app->radio_state, sizeof(app->radio_state), "radio-busy");
 		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-busy", "radio");
 		free(eeprom);
 		close(dev.fd);
 		return -1;
@@ -613,6 +886,7 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 		pthread_mutex_lock(&app->mu);
 		snprintf(app->radio_state, sizeof(app->radio_state), "radio-error");
 		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-error", "radio");
 		free(eeprom);
 		close(dev.fd);
 		return -1;
@@ -622,13 +896,22 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 	struct w1700k_sdr_stream_rx g;
 
 	memset(&g, 0, sizeof(g));
-	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 || g.slice_bytes != AURACAST_SLICE_BYTES) {
+	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 ||
+	    g.slices == 0 || g.slice_bytes != AURACAST_SLICE_BYTES) {
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-error");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-error", "radio");
 		close(dev.fd);
 		return -1;
 	}
 	dev.map_len = (size_t)g.header_bytes + (size_t)g.slices * g.slice_bytes;
 	dev.map = mmap(NULL, dev.map_len, PROT_READ, MAP_SHARED, dev.fd, 0);
 	if (dev.map == MAP_FAILED) {
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-error");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-error", "radio");
 		close(dev.fd);
 		return -1;
 	}
@@ -643,6 +926,10 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 	uint32_t req = 0, word = 0, ack_res = 0;
 
 	if (radio_post(&io, RADIO_OP_STREAM, sargs, &req, &rerr) != 0) {
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-error");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-error", "radio");
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
 		return -1;
@@ -654,6 +941,10 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 	};
 	atomic_store(&dev.done, 0);
 	if (pthread_create(&dev.pump, NULL, pump_main, &dev) != 0) {
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-error");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-error", "radio");
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
 		return -1;
@@ -669,6 +960,10 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 		}
 	}
 	if (!started || atomic_load(&dev.done)) {
+		pthread_mutex_lock(&app->mu);
+		snprintf(app->radio_state, sizeof(app->radio_state), "radio-error");
+		pthread_mutex_unlock(&app->mu);
+		write_status_json(cfg, "radio-error", "radio");
 		stop_pump(&dev);
 		munmap(dev.map, dev.map_len);
 		close(dev.fd);
@@ -679,6 +974,8 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 	snprintf(app->radio_state, sizeof(app->radio_state), "streaming");
 	pthread_mutex_unlock(&app->mu);
 	write_radio_state(cfg->state_file, cfg->freq_mhz, 40000000u);
+	state_owned = 1;
+	write_status_json(cfg, "streaming", "radio");
 
 	int8_t *iq8 = malloc(AURACAST_SLICE_SAMPLES * 2u);
 	uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
@@ -714,13 +1011,20 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 			seq = comp - 8u;
 
 		uint32_t idx = (uint32_t)(seq % dev.n_slices);
+		uint32_t sbytes = ring->ctrl[idx];
+
+		if (sbytes > AURACAST_SLICE_BYTES)
+			sbytes = AURACAST_SLICE_BYTES;
+		size_t n_words = (size_t)(sbytes / 4u);
 		const uint32_t *w = (const uint32_t *)(dev.slices + (size_t)idx * AURACAST_SLICE_BYTES);
 
-		auracast_unpack_mt7996_iq8(w, AURACAST_SLICE_SAMPLES, iq8);
 		seq++;
+		if (n_words == 0)
+			continue;
+		auracast_unpack_mt7996_iq8(w, n_words, iq8);
 
 		pthread_mutex_lock(&app->mu);
-		auracast_process_iq_slice(&app->ble, iq8, AURACAST_SLICE_SAMPLES,
+		auracast_process_iq_slice(&app->ble, iq8, n_words,
 					  40000000u, cfg->freq_mhz, cfg->channel,
 					  auracast_now_ms());
 		pthread_mutex_unlock(&app->mu);
@@ -734,7 +1038,7 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 		usleep(100000);
 	munmap(dev.map, dev.map_len);
 	close(dev.fd);
-	if (cfg->state_file[0])
+	if (state_owned && cfg->state_file[0])
 		unlink(cfg->state_file);
 	return 0;
 }
@@ -746,13 +1050,14 @@ static void *dsp_worker_main(void *arg)
 	struct auracast_cfg cfg = wa->cfg;
 
 	if (app->mode == AURACAST_SRC_DEMO) {
-		run_demo_loop(app);
+		run_demo_loop(app, &cfg, 0);
 	} else if (app->mode == AURACAST_SRC_REPLAY) {
 		run_replay_loop(app, &cfg);
 	} else {
 		if (run_radio_loop(app, &cfg) != 0) {
-			/* Keep HTTP server alive if radio unavailable; allow UI demo toggle */
-			run_demo_loop(app);
+			/* Keep HTTP server alive without masking hardware error as "demo";
+			 * only enter demo if operator explicitly toggles {"demo":true}. */
+			run_demo_loop(app, &cfg, 1);
 		}
 	}
 	return NULL;
@@ -879,15 +1184,9 @@ int main(int argc, char **argv)
 	say("listening on %s:%u (mode=%s)", cfg.bind_addr, (unsigned)cfg.port,
 	    app->mode == AURACAST_SRC_DEMO ? "demo" :
 	    (app->mode == AURACAST_SRC_REPLAY ? "replay" : "radio"));
-	if (cfg.status_file[0]) {
-		char st[160];
-
-		snprintf(st, sizeof(st), "{\"state\":\"streaming\",\"port\":%u,\"mode\":\"%s\"}\n",
-			 (unsigned)cfg.port,
-			 app->mode == AURACAST_SRC_DEMO ? "demo" :
-			 (app->mode == AURACAST_SRC_REPLAY ? "replay" : "radio"));
-		write_file_atomic(cfg.status_file, st);
-	}
+	write_status_json(&cfg, "starting",
+			  app->mode == AURACAST_SRC_DEMO ? "demo" :
+			  (app->mode == AURACAST_SRC_REPLAY ? "replay" : "radio"));
 
 	struct worker_args wa = { .app = app, .cfg = cfg };
 	pthread_t worker;

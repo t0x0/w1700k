@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,7 +129,7 @@ void mesh_cluster_init(struct mesh_cluster *c, const char *node_id,
 		snprintf(c->node_id, sizeof(c->node_id), "%02x%02x",
 			 c->mac[4], c->mac[5]);
 	}
-	snprintf(c->perm_host, sizeof(c->perm_host), "%.16s-%.8s.local",
+	snprintf(c->perm_host, sizeof(c->perm_host), "%.8s-%.8s.local",
 		 c->floating_alias, c->node_id);
 
 	c->hub_port = MESH_HUB_PORT_DEFAULT;
@@ -434,8 +435,8 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 	if (mesh_packet_decode(raw, len, &pkt) != 0)
 		return -1;
 
-	/* Reject malformed source IP, zero sequence, invalid MAC, or bogus privileged HTTP port */
-	if (!mesh_ipv4_is_valid_unicast(src_ip) || pkt.seq == 0)
+	/* Reject malformed source IP, zero sequence, invalid MAC, near-wrap epoch, or bogus HTTP port */
+	if (!mesh_ipv4_is_valid_unicast(src_ip) || pkt.seq == 0 || pkt.epoch >= UINT64_MAX - 1ull)
 		return -1;
 	if (!mac_is_valid_unicast(pkt.mac))
 		return -1;
@@ -523,7 +524,7 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 	if (pkt.perm_host[0])
 		snprintf(p->perm_host, sizeof(p->perm_host), "%s", pkt.perm_host);
 	else
-		snprintf(p->perm_host, sizeof(p->perm_host), "%.16s-%.8s.local",
+		snprintf(p->perm_host, sizeof(p->perm_host), "%.8s-%.8s.local",
 			 c->floating_alias, p->node_id);
 	if (pkt.serial[0])
 		mesh_sanitize_serial(pkt.serial, p->serial, sizeof(p->serial));
@@ -544,7 +545,7 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 	p->is_leader = (pkt.flags & MESH_FLAG_IS_LEADER) ? 1 : 0;
 	if (pkt.active_svc[0])
 		snprintf(p->active_svc, sizeof(p->active_svc), "%s", pkt.active_svc);
-	if (pkt.msg_type == MESH_MSG_BEACON && pkt.assigned_role[0])
+	if (pkt.msg_type == MESH_MSG_BEACON)
 		snprintf(p->assigned_role, sizeof(p->assigned_role), "%s", pkt.assigned_role);
 
 	if (pkt.msg_type == MESH_MSG_STEPDOWN) {
@@ -560,9 +561,36 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t *raw,
 	if (pkt.msg_type == MESH_MSG_ROLE_ASSIGN) {
 		if (strcmp(pkt.target_node_id, c->node_id) == 0 &&
 		    mesh_role_valid(pkt.assigned_role)) {
-			/* Only accept role assignment from the elected leader (or higher-ranked paired peer) */
-			int from_leader = (strcmp(p->node_id, c->leader_id) == 0) ||
-					  (pkt.flags & MESH_FLAG_IS_LEADER);
+			/* Only accept role assignment from the elected leader (or a paired peer
+			 * that legitimately outranks both self and any online elected leader
+			 * at >= current epoch). Never blindly trust sender-asserted IS_LEADER. */
+			int from_leader = 0;
+
+			if (strcmp(p->node_id, c->leader_id) == 0 && pkt.epoch >= c->epoch) {
+				from_leader = 1;
+			} else if ((pkt.flags & MESH_FLAG_IS_LEADER) && pkt.epoch >= c->epoch) {
+				uint16_t self_prio = mesh_cluster_effective_prio(c, now_ms);
+
+				if (compare_candidate(p->leader_prio, p->mac, p->node_id,
+						      self_prio, c->mac, c->node_id) > 0) {
+					int beats_leader = 1;
+
+					if (!c->is_leader && c->leader_id[0]) {
+						for (int i = 0; i < MESH_MAX_PEERS; i++) {
+							const struct mesh_peer *lp = &c->peers[i];
+
+							if (lp->in_use && lp->paired && lp->online &&
+							    strcmp(lp->node_id, c->leader_id) == 0) {
+								if (compare_candidate(p->leader_prio, p->mac, p->node_id,
+										      lp->leader_prio, lp->mac, lp->node_id) <= 0)
+									beats_leader = 0;
+								break;
+							}
+						}
+					}
+					from_leader = beats_leader;
+				}
+			}
 
 			if (from_leader) {
 				snprintf(c->assigned_role, sizeof(c->assigned_role), "%s", pkt.assigned_role);
@@ -686,9 +714,9 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 		c->is_leader = 1;
 		c->lease_valid = 1;
 		if (!prev_is_leader || !prev_lease) {
-			c->epoch = max_peer_epoch + 1ull;
+			c->epoch = (max_peer_epoch < UINT64_MAX - 1ull) ? (max_peer_epoch + 1ull) : (UINT64_MAX - 1ull);
 		} else if (max_peer_epoch > c->epoch) {
-			c->epoch = max_peer_epoch + 1ull;
+			c->epoch = (max_peer_epoch < UINT64_MAX - 1ull) ? (max_peer_epoch + 1ull) : (UINT64_MAX - 1ull);
 		} else if (c->epoch == 0) {
 			c->epoch = 1;
 		}
@@ -1044,7 +1072,7 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 	sb_put_json_str(&sb, c->assigned_role);
 	if (c->has_temp)
 		sb_printf(&sb, ",\"temp_c\":%d", (int)c->temp_c);
-	if (c->has_gps)
+	if (c->has_gps && isfinite(c->lat) && isfinite(c->lon))
 		sb_printf(&sb, ",\"lat\":%.6f,\"lon\":%.6f", c->lat, c->lon);
 	sb_puts(&sb, ",\"caps\":");
 	sb_put_caps(&sb, c->caps_mask);
@@ -1095,7 +1123,7 @@ int mesh_cluster_format_state_json(const struct mesh_cluster *c, uint64_t now_ms
 		sb_put_json_str(&sb, p->desired_role);
 		if (p->has_temp)
 			sb_printf(&sb, ",\"temp_c\":%d", (int)p->temp_c);
-		if (p->has_gps)
+		if (p->has_gps && isfinite(p->lat) && isfinite(p->lon))
 			sb_printf(&sb, ",\"lat\":%.6f,\"lon\":%.6f", p->lat, p->lon);
 		sb_puts(&sb, ",\"caps\":");
 		sb_put_caps(&sb, p->caps_mask);

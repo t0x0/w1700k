@@ -32,7 +32,7 @@ The NPU shares the DDR4 controller with Cortex-A53 and PCIe (`memmap.h`, `npu.h`
 | --- | ---: | ---: | ---: | --- |
 | **40 Msps** | `160 MB/s` | `160 MB/s` | `20–40 MB/s` | **Ample** (~85% DRAM headroom) |
 | **80 Msps** | `320 MB/s` | `320 MB/s` | `40–80 MB/s` | **Ample** (~70% DRAM headroom) |
-| **160 Msps** | `640 MB/s` | `640 MB/s` | `80–160 MB/s` | **Optimal** (fits comfortably within `1.09 GB/s` concurrent NPU read ceiling; ideal for 2.4 GHz `w1700k-sniffd` / `w1700k-esbd` / `w1700k-ddcd`) |
+| **160 Msps** | `640 MB/s` | `640 MB/s` | `80–160 MB/s` | **Optimal** (fits comfortably within `1.09 GB/s` concurrent NPU read ceiling; target coprocessor offload for 2.4 GHz `w1700k-sniffd` / `w1700k-esbd` and candidate for `w1700k-ddcd`) |
 | **320 Msps** | `1,280 MB/s` | `1,280 MB/s` | `160–320 MB/s` | **DRAM-saturated** (PCIe alone consumes half the bus; prefer burst-triggered slices rather than continuous full-rate NPU copy) |
 
 Banked pool RAM (`0x3e800000`, `480 KiB`) provides **`1.6 GB/s` aggregate across all 8 cores with zero bank contention at `32 KiB` spacing** (`npu.h`). Each hart `h` (`0..7`) receives a dedicated `32 KiB` bank (`0x3e800000 + h * 0x8000`, `256 KiB` total) holding its `12.4 KiB` Q15 ping-pong scratchpad (`struct npu_ddc_q15_scratch`) and `4 KiB` stack.

@@ -109,11 +109,267 @@ static void write_status_file(struct fpv_app *app)
 	free(buf);
 }
 
+static void set_app_error(struct fpv_app *app, const char *fmt, ...)
+{
+	va_list ap;
+
+	pthread_mutex_lock(&app->cfg_lock);
+	va_start(ap, fmt);
+	vsnprintf(app->error_str, sizeof(app->error_str), fmt, ap);
+	va_end(ap);
+	snprintf(app->state_str, sizeof(app->state_str), "error");
+	pthread_mutex_unlock(&app->cfg_lock);
+	write_status_file(app);
+}
+
+static void read_boot_id(char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "rb");
+
+	if (!f)
+		return;
+	size_t n = fread(out, 1u, cap - 1u, f);
+
+	fclose(f);
+	out[n] = '\0';
+	while (n > 0 && isspace((unsigned char)out[n - 1u]))
+		out[--n] = '\0';
+}
+
+static int json_top_str(const char *buf, const char *key, char *out, size_t cap)
+{
+	if (!buf || !key || !out || cap == 0)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '"')
+					return 0;
+				a++;
+				size_t i = 0;
+
+				while (*a && *a != '"') {
+					if (*a == '\\' && a[1])
+						a++;
+					if (i + 1u < cap)
+						out[i++] = *a;
+					a++;
+				}
+				if (*a != '"')
+					return 0;
+				out[i] = '\0';
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int json_top_i64(const char *buf, const char *key, long long *out)
+{
+	if (!buf || !key || !out)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = buf;
+	int depth = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *s = p + 1;
+			const char *e = s;
+
+			while (*e && *e != '"') {
+				if (*e == '\\' && e[1])
+					e += 2;
+				else
+					e++;
+			}
+			if (*e != '"')
+				return 0;
+			const char *a = e + 1;
+
+			while (*a && isspace((unsigned char)*a))
+				a++;
+			if (depth == 1 && *a == ':' && (size_t)(e - s) == klen &&
+			    memcmp(s, key, klen) == 0) {
+				a++;
+				while (*a && isspace((unsigned char)*a))
+					a++;
+				if (*a != '-' && !isdigit((unsigned char)*a))
+					return 0;
+				char *end = NULL;
+
+				errno = 0;
+				long long v = strtoll(a, &end, 10);
+
+				if (end == a || errno == ERANGE)
+					return 0;
+				if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
+					return 0;
+				*out = v;
+				return 1;
+			}
+			p = e + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int state_owned_by_other(const char *state_file, const char *self_session,
+				char *owner_out, size_t owner_cap)
+{
+	static const char *const busy_sessions[] = {
+		"sniffer", "elrs", "esb", "droneid", "spectrum", "radar",
+		"sdr", "tx", "ddc", "fpv", "auracast", "ism", "load"
+	};
+
+	if (owner_out && owner_cap > 0)
+		owner_out[0] = '\0';
+	if (!state_file || !state_file[0])
+		return 0;
+	FILE *f = fopen(state_file, "rb");
+
+	if (!f)
+		return 0;
+	char buf[2048];
+	size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+
+	fclose(f);
+	buf[n] = '\0';
+
+	char fboot[64] = "";
+
+	if (json_top_str(buf, "boot_id", fboot, sizeof(fboot)) && fboot[0]) {
+		char cur_boot[64];
+
+		read_boot_id(cur_boot, sizeof(cur_boot));
+		if (cur_boot[0] && strcmp(cur_boot, fboot) != 0)
+			return 0;
+	}
+
+	long long fpid = 0;
+	int have_pid = json_top_i64(buf, "pid", &fpid);
+
+	if (have_pid) {
+		if (fpid <= 1 || fpid > INT_MAX)
+			return 0;
+		if ((pid_t)fpid == getpid())
+			return 0;
+		if (kill((pid_t)fpid, 0) < 0 && errno == ESRCH)
+			return 0;
+	}
+
+	char sess[64] = "";
+
+	if (json_top_str(buf, "session", sess, sizeof(sess)) && sess[0]) {
+		if (strcmp(sess, self_session) == 0) {
+			if (have_pid) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+			return 0;
+		}
+		for (size_t i = 0; i < sizeof(busy_sessions) / sizeof(busy_sessions[0]); i++) {
+			if (strcmp(sess, busy_sessions[i]) == 0) {
+				if (owner_out && owner_cap > 0)
+					snprintf(owner_out, owner_cap, "%s", sess);
+				return 1;
+			}
+		}
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", sess);
+		return 1;
+	}
+
+	char busy[64] = "";
+
+	if (json_top_str(buf, "busy", busy, sizeof(busy)) && busy[0]) {
+		if (owner_out && owner_cap > 0)
+			snprintf(owner_out, owner_cap, "%s", busy);
+		return 1;
+	}
+	return 0;
+}
+
+static int parse_int_strict(const char *s, int *out)
+{
+	if (!s || !*s)
+		return -1;
+	if (*s != '-' && !isdigit((unsigned char)*s))
+		return -1;
+	char *end = NULL;
+
+	errno = 0;
+	long v = strtol(s, &end, 10);
+
+	if (end == s || *end != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX)
+		return -1;
+	*out = (int)v;
+	return 0;
+}
+
 static void write_radio_state(struct fpv_app *app)
 {
 	if (!app->state_file[0] || app->src_mode != FPV_SRC_RADIO)
 		return;
-	char buf[256];
+	char buf[384];
+	char boot_id[64];
+
+	read_boot_id(boot_id, sizeof(boot_id));
 
 	pthread_mutex_lock(&app->cfg_lock);
 	int mosaic = app->mosaic_enabled;
@@ -125,8 +381,10 @@ static void write_radio_state(struct fpv_app *app)
 
 	snprintf(buf, sizeof(buf),
 		 "{\"session\":\"fpv\",\"busy\":\"w1700k-fpvd (Analog FPV%s)\","
+		 "\"pid\":%ld,\"boot_id\":\"%s\","
 		 "\"loaded\":true,\"band\":%d,\"lo_hz\":%llu,\"sample_rate\":%u}\n",
 		 mosaic ? " 4-Ch Mosaic" : "",
+		 (long)getpid(), boot_id,
 		 band, (unsigned long long)lo_hz, sr);
 	write_file_atomic(app->state_file, buf);
 }
@@ -620,9 +878,7 @@ static int run_file_mode(struct fpv_app *app, struct fpv_demod *d,
 	FILE *f = fopen(app->input_file, "rb");
 
 	if (!f) {
-		snprintf(app->error_str, sizeof(app->error_str), "cannot open %.120s", app->input_file);
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "cannot open %.120s", app->input_file);
 		return 1;
 	}
 	int16_t *iq = malloc(16384 * 2 * sizeof(int16_t));
@@ -714,12 +970,16 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			  struct fpv_frame *fr, uint8_t *jtmp)
 {
 	struct fpv_device dev;
+	int state_owned = 0;
+	char owner[64] = "";
 
 	memset(&dev, 0, sizeof(dev));
+	if (state_owned_by_other(app->state_file, "fpv", owner, sizeof(owner))) {
+		set_app_error(app, "radio busy (owned by %.48s)", owner[0] ? owner : "other");
+		return 1;
+	}
 	if (run_load_cmd(app->load_cmd) < 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "firmware load failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "firmware load failed");
 		return 1;
 	}
 
@@ -728,9 +988,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	if (!eeprom)
 		return 1;
 	if (read_eeprom_strict(app->eeprom_path, eeprom) < 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "eeprom missing or short");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "eeprom missing or short");
 		free(eeprom);
 		return 1;
 	}
@@ -738,9 +996,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	dev.fd = open(app->dev_path, O_RDWR | O_CLOEXEC);
 	dev.cpu = app->pump_cpu;
 	if (dev.fd < 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "open %.80s: %.48s", app->dev_path, strerror(errno));
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "open %.80s: %.48s", app->dev_path, strerror(errno));
 		free(eeprom);
 		return 1;
 	}
@@ -749,17 +1005,13 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 
 	memset(&info, 0, sizeof(info));
 	if (ioctl(dev.fd, W1700K_SDR_GET_INFO, &info) < 0 || info.abi_version != W1700K_SDR_ABI_VERSION) {
-		snprintf(app->error_str, sizeof(app->error_str), "driver ABI mismatch");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "driver ABI mismatch");
 		free(eeprom);
 		close(dev.fd);
 		return 1;
 	}
-	if (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		snprintf(app->error_str, sizeof(app->error_str), "acquire host failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+	if (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0) {
+		set_app_error(app, "acquire host failed (%.48s)", strerror(errno));
 		free(eeprom);
 		close(dev.fd);
 		return 1;
@@ -780,9 +1032,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		.lpf = app->gain_auto ? -1 : app->lpf,
 	};
 	if (radio_bring_up(&io, &plan, eeprom, &rerr) != 0) {
-		snprintf(app->error_str, sizeof(app->error_str), "%.159s", rerr.text[0] ? rerr.text : "radio_bring_up failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "radio_bring_up failed");
 		free(eeprom);
 		close(dev.fd);
 		return 1;
@@ -803,10 +1053,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, 1u, 0, 0, lock_outs, &rerr) < 0 ||
 	    (lock_outs[1] & 3u) != 0 ||
 	    radio_cmd(&io, "select", RADIO_OP_SELECT, (uint32_t)app->band, 0, 0, 0, 60000, &rerr)) {
-		snprintf(app->error_str, sizeof(app->error_str), "%.159s",
-			 rerr.text[0] ? rerr.text : "band1 setup/lock failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "band1 setup/lock failed");
 		close(dev.fd);
 		return 1;
 	}
@@ -814,19 +1061,16 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	struct w1700k_sdr_stream_rx g;
 
 	memset(&g, 0, sizeof(g));
-	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 || g.slice_bytes != FPV_SLICE_BYTES) {
-		snprintf(app->error_str, sizeof(app->error_str), "stream geometry failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+	if (ioctl(dev.fd, W1700K_SDR_STREAM_RX, &g) < 0 ||
+	    g.slices == 0 || g.slice_bytes != FPV_SLICE_BYTES) {
+		set_app_error(app, "stream geometry failed");
 		close(dev.fd);
 		return 1;
 	}
 	dev.map_len = (size_t)g.header_bytes + (size_t)g.slices * g.slice_bytes;
 	dev.map = mmap(NULL, dev.map_len, PROT_READ, MAP_SHARED, dev.fd, 0);
 	if (dev.map == MAP_FAILED) {
-		snprintf(app->error_str, sizeof(app->error_str), "mmap stream ring failed");
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		write_status_file(app);
+		set_app_error(app, "mmap stream ring failed");
 		close(dev.fd);
 		return 1;
 	}
@@ -853,6 +1097,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	}
 
 	int session_err = 0;
+	int band_sbw[2] = { 0, 0 };
 
 	while (!atomic_load(&app->stopping)) {
 		pthread_mutex_lock(&app->cfg_lock);
@@ -884,13 +1129,12 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, (uint32_t)cur_band, 0, 0, lock_outs, &rerr) < 0 ||
 		    (lock_outs[cur_band] & 3u) != 0 ||
 		    radio_cmd(&io, "select-mode", RADIO_OP_SELECT, (uint32_t)cur_band, 0, 0, 0, 60000, &rerr)) {
-			snprintf(app->error_str, sizeof(app->error_str), "%.159s",
-				 rerr.text[0] ? rerr.text : "mode setup/lock failed");
-			snprintf(app->state_str, sizeof(app->state_str), "error");
-			write_status_file(app);
+			set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "mode setup/lock failed");
 			session_err = 1;
 			break;
 		}
+		if (cur_band >= 0 && cur_band < 2)
+			band_sbw[cur_band] = (int)sbw;
 
 		if (cur_mosaic)
 			fpv_mosaic_reconfigure(mosaic, &cur_plan, cur_req_std, cur_color);
@@ -905,18 +1149,13 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		uint32_t req = 0, word = 0, ack_res = 0;
 
 		if (radio_post(&io, RADIO_OP_STREAM, sargs, &req, &rerr) != 0) {
-			snprintf(app->error_str, sizeof(app->error_str), "RADIO_OP_STREAM failed");
-			snprintf(app->state_str, sizeof(app->state_str), "error");
-			write_status_file(app);
+			set_app_error(app, "RADIO_OP_STREAM failed");
 			session_err = 1;
 			break;
 		}
 		usleep(50000);
 		if (radio_acked(&io, req, &ack_res, &rerr) != 0) {
-			snprintf(app->error_str, sizeof(app->error_str), "%.159s",
-				 rerr.text[0] ? rerr.text : "RADIO_OP_STREAM refused by WM");
-			snprintf(app->state_str, sizeof(app->state_str), "error");
-			write_status_file(app);
+			set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "RADIO_OP_STREAM refused by WM");
 			session_err = 1;
 			break;
 		}
@@ -927,6 +1166,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		};
 		atomic_store(&dev.done, 0);
 		if (pthread_create(&dev.pump, NULL, pump_main, &dev) != 0) {
+			set_app_error(app, "pump thread creation failed");
 			session_err = 1;
 			break;
 		}
@@ -940,9 +1180,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			}
 		}
 		if (!stream_started || atomic_load(&dev.done)) {
-			snprintf(app->error_str, sizeof(app->error_str), "stream start timed out or pump exited");
-			snprintf(app->state_str, sizeof(app->state_str), "error");
-			write_status_file(app);
+			set_app_error(app, "stream start timed out or pump exited");
 			stop_pump(&dev);
 			for (int waited = 0; waited < 4000 && radio_acked(&io, req, &ack_res, &rerr) == 0; waited += 100)
 				usleep(100000);
@@ -954,6 +1192,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		snprintf(app->state_str, sizeof(app->state_str), "streaming");
 		pthread_mutex_unlock(&app->cfg_lock);
 		write_radio_state(app);
+		state_owned = 1;
 		write_status_file(app);
 
 		uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
@@ -972,6 +1211,8 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			d->req_std = req_std;
 			d->color_mode = color_mode;
 			scan_on = app->scan_active;
+			if (!cur_mosaic && (app->diversity ? 1 : 0) != cur_div)
+				restart_stream = 1;
 			if (app->mosaic_pending) {
 				if (app->mosaic_enabled != cur_mosaic ||
 				    (cur_mosaic && app->mosaic_plan.band != cur_band)) {
@@ -986,7 +1227,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			}
 			if (!cur_mosaic && !restart_stream && app->tune_pending) {
 				do_tune = 1;
-				do_band = app->band_pending;
+				do_band = app->band_pending || (app->band != cur_band);
 				target_band = app->band;
 				target_freq = app->freq_mhz;
 				app->tune_pending = 0;
@@ -1014,7 +1255,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 				const struct fpv_channel *sc = fpv_channel_at(app->scan_cursor);
 
 				if (sc) {
-					do_band = (sc->band != app->band);
+					do_band = (sc->band != cur_band);
 					app->band = sc->band;
 					app->freq_mhz = sc->freq_mhz;
 					snprintf(app->channel_id, sizeof(app->channel_id), "%s", sc->id);
@@ -1027,10 +1268,18 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			}
 
 			if (!cur_mosaic && do_tune) {
+				if ((do_band || target_band != cur_band) &&
+				    target_band >= 0 && target_band < 2 && band_sbw[target_band] != 0) {
+					/* Target band was last configured for 160 Msps mosaic; re-setup at 40 Msps. */
+					restart_stream = 1;
+					break;
+				}
 				uint64_t hz = (uint64_t)target_freq * 1000000ull;
 
-				if (do_band)
+				if (do_band || target_band != cur_band) {
 					(void)radio_rf(&io, MT7996_PROBE_CTL_RF_BAND, (uint32_t)target_band, 0, 0, NULL, &rerr);
+					cur_band = target_band;
+				}
 				(void)radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)target_band,
 					       (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &rerr);
 				fpv_demod_reset(d);
@@ -1060,11 +1309,22 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			}
 
 			uint32_t idx = (uint32_t)(seq % dev.n_slices);
+			uint32_t sbytes = dev.ctrl[idx];
 			int n_pairs = 0;
 
+			seq++;
+			if (sbytes == 0)
+				continue;
+			if (sbytes > FPV_SLICE_BYTES)
+				sbytes = FPV_SLICE_BYTES;
 			fpv_unpack_mt7996_slice(dev.slices + (size_t)idx * FPV_SLICE_BYTES,
 						ch0, cur_div ? ch1 : NULL, cur_div, &n_pairs);
-			seq++;
+			int max_pairs = (int)(sbytes / (cur_div ? 8u : 4u));
+
+			if (n_pairs > max_pairs)
+				n_pairs = max_pairs;
+			if (n_pairs <= 0)
+				continue;
 
 			pthread_mutex_lock(&app->cfg_lock);
 			app->slices_total++;
@@ -1102,7 +1362,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	free(ch1);
 	munmap(dev.map, dev.map_len);
 	close(dev.fd);
-	if (app->state_file[0])
+	if (state_owned && app->state_file[0])
 		unlink(app->state_file);
 	return session_err;
 }
@@ -1238,13 +1498,20 @@ int main(int argc, char **argv)
 			app->src_mode = FPV_SRC_FILE;
 			i++;
 		} else if (strcmp(a, "--input-rate") == 0) {
-			file_rate = atoi(v);
+			if (parse_int_strict(v, &file_rate) != 0 ||
+			    (file_rate != 20 && file_rate != 40 && file_rate != 160)) {
+				say("invalid --input-rate '%s' (expected 20, 40, or 160)", v);
+				goto fail_usage;
+			}
 			i++;
 		} else if (strcmp(a, "--listen") == 0) {
 			snprintf(app->listen_addr, sizeof(app->listen_addr), "%s", v);
 			i++;
 		} else if (strcmp(a, "--port") == 0) {
-			app->http_port = atoi(v);
+			if (parse_int_strict(v, &app->http_port) != 0) {
+				say("invalid --port '%s'", v);
+				goto fail_usage;
+			}
 			i++;
 		} else if (strcmp(a, "--channel") == 0) {
 			const struct fpv_channel *ch = fpv_channel_find(v);
@@ -1258,14 +1525,20 @@ int main(int argc, char **argv)
 			snprintf(app->channel_id, sizeof(app->channel_id), "%s", ch->id);
 			i++;
 		} else if (strcmp(a, "--band") == 0) {
-			app->band = atoi(v);
+			if (parse_int_strict(v, &app->band) != 0 || (app->band != 0 && app->band != 1)) {
+				say("invalid --band '%s'", v);
+				goto fail_usage;
+			}
 			if (app->band == 0 && !fpv_freq_valid(0, app->freq_mhz)) {
 				app->freq_mhz = 2450;
 				snprintf(app->channel_id, sizeof(app->channel_id), "2G3");
 			}
 			i++;
 		} else if (strcmp(a, "--freq") == 0) {
-			app->freq_mhz = atoi(v);
+			if (parse_int_strict(v, &app->freq_mhz) != 0) {
+				say("invalid --freq '%s'", v);
+				goto fail_usage;
+			}
 			int ci = fpv_channel_find_by_freq(app->band, app->freq_mhz);
 
 			if (ci >= 0)
@@ -1280,10 +1553,17 @@ int main(int argc, char **argv)
 			}
 			i++;
 		} else if (strcmp(a, "--quality") == 0) {
-			app->jpeg_quality = atoi(v);
+			if (parse_int_strict(v, &app->jpeg_quality) != 0) {
+				say("invalid --quality '%s'", v);
+				goto fail_usage;
+			}
 			i++;
 		} else if (strcmp(a, "--pump-cpu") == 0) {
-			app->pump_cpu = atoi(v);
+			if (parse_int_strict(v, &app->pump_cpu) != 0 ||
+			    app->pump_cpu < -1 || app->pump_cpu > 255) {
+				say("invalid --pump-cpu '%s'", v);
+				goto fail_usage;
+			}
 			i++;
 		} else if (strcmp(a, "--load") == 0) {
 			snprintf(app->load_cmd, sizeof(app->load_cmd), "%s", v);
@@ -1345,6 +1625,8 @@ int main(int argc, char **argv)
 		pthread_join(app->http_thread, NULL);
 	if (app->port_file[0])
 		unlink(app->port_file);
+	if (app->status_file[0])
+		unlink(app->status_file);
 	fpv_demod_free(demod);
 	pthread_mutex_destroy(&app->cfg_lock);
 	pthread_mutex_destroy(&app->frame_lock);

@@ -96,6 +96,7 @@ th{color:var(--muted);font-weight:600}
       <select id="in-phy"><option value="1M">1M</option><option value="2M">2M</option></select>
       <button id="btn-add-aa" type="button">Track AA</button>
     </div>
+    <div id="ctrl-err" class="muted" style="color:#f85149;min-height:16px;margin-bottom:6px"></div>
     <table>
       <thead><tr><th>AA</th><th>CRCInit</th><th>PHY</th><th>Pkts</th><th>Ch</th><th>Audit</th></tr></thead>
       <tbody id="ble-conns-tb"></tbody>
@@ -338,11 +339,22 @@ function renderCapture(data) {
 }
 
 function postControl(payload) {
+  const errEl = document.getElementById('ctrl-err');
+  if (errEl) errEl.textContent = '';
   return fetch('./api/control', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
-  }).then(pollAll);
+  }).then(function(r) {
+    return r.json().catch(function() { return null; }).then(function(data) {
+      if (!r.ok && errEl) {
+        errEl.textContent = (data && data.error) ? data.error : ('Control error (' + r.status + ')');
+      }
+      pollAll();
+    });
+  }).catch(function() {
+    if (errEl) errEl.textContent = 'Control request failed';
+  });
 }
 
 function pollAll() {

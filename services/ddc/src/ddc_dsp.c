@@ -160,6 +160,8 @@ void ddc_unpack_raw14(const uint32_t *words, size_t count, int16_t *out_iq)
 
 static inline int16_t clamp_i16(float v)
 {
+	if (!isfinite(v))
+		return 0;
 	long x = lroundf(v);
 
 	if (x > 32767)
@@ -171,6 +173,8 @@ static inline int16_t clamp_i16(float v)
 
 static inline uint8_t clamp_u8(float v)
 {
+	if (!isfinite(v))
+		return 128;
 	long x = lroundf(v);
 
 	if (x < 0)
