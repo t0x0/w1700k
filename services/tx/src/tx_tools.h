@@ -400,7 +400,7 @@ static int demod_gfsk_packet(const uint32_t *words, int n, double fs_rx, double 
 		sr += r; si += q;
 		if (i >= wlen) {
 			sr -= (unpack_s14(words[i - wlen]) - mean_r);
-			si -= (unpack_s14(words[i - wlen]) - mean_i);
+			si -= (unpack_s14(words[i - wlen] >> 16) - mean_i);
 		}
 		ir[i] = sr; iq[i] = si;
 	}
@@ -1074,7 +1074,7 @@ static int parse_selftest_params(const char *body, int daemon_synthetic,
 			else if (!strcmp(bstr, "1")) *out_band = 1;
 			else if (!strcmp(bstr, "2")) *out_band = 2;
 			else {
-				snprintf(err, err_len, "invalid band '%s' (expected 0, 1, 2, or all)", bstr);
+				snprintf(err, err_len, "invalid band (expected 0, 1, 2, or all)");
 				return -1;
 			}
 		} else if (json_get_num(body, "band", &bv)) {
