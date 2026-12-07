@@ -1120,6 +1120,39 @@ static int kf_find_prn(const struct rtk_solver *s, uint8_t prn)
 	return -1;
 }
 
+static void kf_save_snap(const struct rtk_solver *s, struct rtk_kf_snap *sn)
+{
+	sn->valid = 1;
+	sn->kf_init = s->kf_init;
+	sn->kf_n_sv = s->kf_n_sv;
+	memcpy(sn->kf_prns, s->kf_prns, sizeof(sn->kf_prns));
+	memcpy(sn->kf_x, s->kf_x, sizeof(sn->kf_x));
+	memcpy(sn->kf_P, s->kf_P, sizeof(sn->kf_P));
+	sn->kf_last_ms = s->kf_last_ms;
+	sn->kf_last_tow = s->kf_last_tow;
+	memcpy(sn->prev_valid, s->prev_valid, sizeof(sn->prev_valid));
+	memcpy(sn->prev_lock_b, s->prev_lock_b, sizeof(sn->prev_lock_b));
+	memcpy(sn->prev_lock_r, s->prev_lock_r, sizeof(sn->prev_lock_r));
+	memcpy(sn->prev_tow, s->prev_tow, sizeof(sn->prev_tow));
+	memcpy(sn->prev_l_minus_p, s->prev_l_minus_p, sizeof(sn->prev_l_minus_p));
+}
+
+static void kf_restore_snap(struct rtk_solver *s, const struct rtk_kf_snap *sn)
+{
+	s->kf_init = sn->kf_init;
+	s->kf_n_sv = sn->kf_n_sv;
+	memcpy(s->kf_prns, sn->kf_prns, sizeof(s->kf_prns));
+	memcpy(s->kf_x, sn->kf_x, sizeof(s->kf_x));
+	memcpy(s->kf_P, sn->kf_P, sizeof(s->kf_P));
+	s->kf_last_ms = sn->kf_last_ms;
+	s->kf_last_tow = sn->kf_last_tow;
+	memcpy(s->prev_valid, sn->prev_valid, sizeof(s->prev_valid));
+	memcpy(s->prev_lock_b, sn->prev_lock_b, sizeof(s->prev_lock_b));
+	memcpy(s->prev_lock_r, sn->prev_lock_r, sizeof(s->prev_lock_r));
+	memcpy(s->prev_tow, sn->prev_tow, sizeof(s->prev_tow));
+	memcpy(s->prev_l_minus_p, sn->prev_l_minus_p, sizeof(s->prev_l_minus_p));
+}
+
 static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 {
 	if (!s->have_arp || !s->base_obs.valid || !s->rover_obs.valid)
@@ -1136,10 +1169,11 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	if (dt_obs > RTK_EPOCH_TOL_S)
 		return;
 	int cur_eph_cnt = rtk_solver_eph_count(s);
+	int same_pair = (s->have_solved_pair &&
+			 fabs(s->rover_obs.tow_s - s->last_solved_rover_tow) < 1e-4 &&
+			 fabs(s->base_obs.tow_s - s->last_solved_base_tow) < 1e-4);
 
-	if (s->have_solved_pair &&
-	    fabs(s->rover_obs.tow_s - s->last_solved_rover_tow) < 1e-4 &&
-	    fabs(s->base_obs.tow_s - s->last_solved_base_tow) < 1e-4 &&
+	if (same_pair &&
 	    s->rover_obs.count == s->last_solved_rover_cnt &&
 	    s->base_obs.count == s->last_solved_base_cnt &&
 	    cur_eph_cnt == s->last_solved_eph_cnt)
@@ -1235,7 +1269,16 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	if (solve_dgps_wls(s->base_ecef, m, nm, pivot, b_dgps, &rms_code) != 0)
 		return;
 
-	/* Latch solved epoch pair only after WLS succeeds (so split MSM or late 1019 never locks out). */
+	/* Latch solved epoch pair only after WLS succeeds (so split MSM or late 1019 never locks out).
+	 * On a new epoch pair, snapshot pre-epoch EKF state; on same-pair re-evaluation (e.g., late 1019),
+	 * roll back to that pre-epoch prior so duplicate measurements never collapse kf_P covariance! */
+	int is_re_eval = (same_pair && s->pre_snap.valid);
+
+	if (is_re_eval)
+		kf_restore_snap(s, &s->pre_snap);
+	else
+		kf_save_snap(s, &s->pre_snap);
+
 	s->have_solved_pair = 1;
 	s->last_solved_rover_tow = s->rover_obs.tow_s;
 	s->last_solved_base_tow = s->base_obs.tow_s;
@@ -1772,7 +1815,17 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	s->sol.rms_phase_m = isfinite(rms_phase) ? rms_phase : 0.0;
 	s->sol.pos_std_m = isfinite(pos_std) ? pos_std : 0.0;
 	s->sol.solved_ms = now_ms;
-	s->sol.epochs_solved++;
+	if (is_re_eval) {
+		if (s->pre_snap.last_status == RTK_SOL_FIXED && s->sol.epochs_fixed > 0)
+			s->sol.epochs_fixed--;
+		else if (s->pre_snap.last_status == RTK_SOL_FLOAT && s->sol.epochs_float > 0)
+			s->sol.epochs_float--;
+		else if (s->pre_snap.last_status == RTK_SOL_DGPS && s->sol.epochs_dgps > 0)
+			s->sol.epochs_dgps--;
+	} else {
+		s->sol.epochs_solved++;
+	}
+	s->pre_snap.last_status = sol_st;
 	if (sol_st == RTK_SOL_FIXED)
 		s->sol.epochs_fixed++;
 	else if (sol_st == RTK_SOL_FLOAT)
@@ -1801,6 +1854,7 @@ void rtk_solver_reset_filter(struct rtk_solver *s)
 	memset(s->kf_x, 0, sizeof(s->kf_x));
 	memset(s->kf_P, 0, sizeof(s->kf_P));
 	memset(s->prev_valid, 0, sizeof(s->prev_valid));
+	memset(&s->pre_snap, 0, sizeof(s->pre_snap));
 	s->kf_last_ms = 0;
 	s->kf_last_tow = 0.0;
 }
@@ -1865,6 +1919,24 @@ int rtk_solver_feed_frame(struct rtk_solver *s, const uint8_t *frame, size_t len
 	case 1077:
 		return decode_rtcm_gps_msm(s, &b, mtype, is_base, now_ms);
 	default:
+		/* RTCM 10403.3 §3.5.12: DF393 (MMB) spans ALL constellations in an epoch
+		 * (e.g. AG3352Q emits GPS 1077 MMB=1 -> GLO 1087 -> GAL 1097 -> BDS 1127 MMB=0).
+		 * Any non-GPS MSM1..7 (1081..1137) with matching stn_id proves GPS 107x is complete
+		 * for this epoch (whether its own MMB is 0 or 1), so flush dst->mmb immediately. */
+		if (mtype >= 1081 && mtype <= 1137 && (mtype % 10) >= 1 && (mtype % 10) <= 7) {
+			uint32_t stn_id = getbitu(&b, 12);
+			(void)getbitu(&b, 30); /* constellation epoch time */
+			(void)getbitu(&b, 1);  /* DF393 MMB */
+
+			if (!b.err) {
+				struct rtk_epoch_obs *dst = is_base ? &s->base_obs : &s->rover_obs;
+
+				if (dst->valid && dst->mmb && dst->stn_id == (uint16_t)stn_id) {
+					dst->mmb = 0;
+					return mtype;
+				}
+			}
+		}
 		return 0;
 	}
 }
@@ -1951,7 +2023,7 @@ int rtk_solver_feed_base_bytes(struct rtk_solver *s, const uint8_t *data, size_t
 
 				if (mt >= 0)
 					decoded++;
-				if (mt == 1074 || mt == 1077 || mt == 1019 || mt == 1005 || mt == 1006)
+				if (mt > 0)
 					solve_epoch(s, now_ms);
 				framer_resync_inplace(f, f->want);
 			} else {
@@ -1970,7 +2042,7 @@ int rtk_solver_feed_rover_frame(struct rtk_solver *s, const uint8_t *frame, size
 		return 0;
 	int mt = rtk_solver_feed_frame(s, frame, len, 0, now_ms);
 
-	if (mt == 1074 || mt == 1077 || mt == 1019) {
+	if (mt > 0) {
 		uint64_t prev_solved = s->sol.epochs_solved;
 
 		solve_epoch(s, now_ms);
@@ -1996,6 +2068,21 @@ void rtk_solver_tick(struct rtk_solver *s, int link_connected, int solver_enable
 		s->sol.fix_quality = 0;
 		return;
 	}
+	/* Filtered GPS-only NTRIP / str2str relays can strip 1087..1127 without rewriting
+	 * GPS 1077's MMB=1 bit; flush any pending MMB=1 epoch after 50 ms so solving never stalls. */
+	int flushed = 0;
+
+	if (s->base_obs.valid && s->base_obs.mmb && now_ms >= s->base_obs.rx_ms + 50u) {
+		s->base_obs.mmb = 0;
+		flushed = 1;
+	}
+	if (s->rover_obs.valid && s->rover_obs.mmb && now_ms >= s->rover_obs.rx_ms + 50u) {
+		s->rover_obs.mmb = 0;
+		flushed = 1;
+	}
+	if (flushed)
+		solve_epoch(s, now_ms);
+
 	/* Expire stale solution if base obs or solved epoch is older than RTK_STALE_OBS_MS */
 	if (s->sol.valid &&
 	    ((s->sol.solved_ms > 0 && now_ms > s->sol.solved_ms + RTK_STALE_OBS_MS) ||

@@ -136,6 +136,23 @@ struct rtk_solution {
 	uint64_t cycle_slips;
 };
 
+struct rtk_kf_snap {
+	int valid;
+	int kf_init;
+	int kf_n_sv;
+	uint8_t kf_prns[RTK_MAX_FILTER_SV];
+	double kf_x[RTK_MAX_NX];
+	double kf_P[RTK_MAX_NX * RTK_MAX_NX];
+	uint64_t kf_last_ms;
+	double kf_last_tow;
+	uint8_t prev_valid[RTK_MAX_PRN];
+	uint16_t prev_lock_b[RTK_MAX_PRN];
+	uint16_t prev_lock_r[RTK_MAX_PRN];
+	double prev_tow[RTK_MAX_PRN];
+	double prev_l_minus_p[RTK_MAX_PRN];
+	enum rtk_sol_status last_status;
+};
+
 struct rtk_solver {
 	/* Base station ARP (from RTCM3 1005/1006) */
 	int have_arp;
@@ -182,6 +199,9 @@ struct rtk_solver {
 	uint16_t prev_lock_r[RTK_MAX_PRN];
 	double prev_tow[RTK_MAX_PRN];
 	double prev_l_minus_p[RTK_MAX_PRN];
+
+	/* Pre-epoch EKF snapshot so same-epoch re-evaluation (late 1019) never double-counts covariance */
+	struct rtk_kf_snap pre_snap;
 
 	/* Optional geoid separation (m) from rover NMEA GGA for alt_msl */
 	double geoid_sep_m;

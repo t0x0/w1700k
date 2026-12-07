@@ -298,6 +298,20 @@ static size_t encode_msm_ex(int mtype, uint16_t stn_id, double tow_s, int mmb,
 	return bw_wrap_rtcm(&w, out, cap);
 }
 
+static size_t encode_non_gps_msm_stub(int mtype, uint16_t stn_id, uint32_t epoch_ms,
+				      int mmb, uint8_t *out, size_t cap)
+{
+	struct bitw w;
+
+	bw_init(&w);
+	bw_putu(&w, (uint32_t)mtype, 12);
+	bw_putu(&w, stn_id, 12);
+	bw_putu(&w, epoch_ms, 30);
+	bw_putu(&w, mmb ? 1u : 0u, 1);
+	bw_putu(&w, 0u, 9); /* pad to 8 bytes (64 bits) */
+	return bw_wrap_rtcm(&w, out, cap);
+}
+
 static size_t encode_msm(int mtype, uint16_t stn_id, double tow_s,
 			 const int *prns, const double *pr_m, const double *cp_cyc,
 			 const uint16_t *locks, int nsat, uint8_t *out, size_t cap)
@@ -707,20 +721,102 @@ static void test_dgps_fixed_rtk_and_cycle_slip(void)
 		assert(ms.base_obs.count == 8 && ms.base_obs.mmb == 0);
 		assert(ms.sol.epochs_solved == 0); /* no 1019 yet, must NOT lock out! */
 
-		/* Now feed 1019 ephemerides -> waiting epoch must solve immediately! */
+		/* Now feed 1019 ephemerides -> waiting epoch must solve ONCE (no covariance double-count) with all 8 SVs! */
 		for (int i = 0; i < nsat; i++) {
 			size_t le = encode_1019(&ephs[i], f1, sizeof(f1));
 
 			assert(rtk_solver_feed_base_bytes(&ms, f1, le, tm) == 1);
 		}
-		assert(ms.sol.epochs_solved >= 1 && ms.sol.valid == 1);
+		assert(ms.sol.epochs_solved == 1 && ms.sol.valid == 1);
 		assert(ms.sol.common_sats == 8);
 		double split_err = sqrt((ms.sol.de_m - true_enu[0]) * (ms.sol.de_m - true_enu[0]) +
 					(ms.sol.dn_m - true_enu[1]) * (ms.sol.dn_m - true_enu[1]) +
 					(ms.sol.du_m - true_enu[2]) * (ms.sol.du_m - true_enu[2]));
 
 		assert(split_err < 0.05);
-		printf("  [PASS] Split MMB=1/0 1077 (3+5=8 SVs) & late-1019 recovery (3D err = %.4f m)\n", split_err);
+		printf("  [PASS] Split MMB=1/0 1077 (3+5=8 SVs) & late-1019 single-epoch recovery (epochs=1, err = %.4f m)\n",
+		       split_err);
+
+		/* 3d) Multi-constellation AG3352Q epoch: 1077(MMB=1) -> 1087(MMB=1) -> 1127(MMB=0)
+		 * Clears GPS mmb immediately upon 1087(MMB=1) since transmitter moved past GPS! */
+		double tow_mc = tow0 + 70.0;
+		uint64_t t_mc = 95000;
+
+		for (int i = 0; i < nsat; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&ephs[i], tow_mc - 0.072, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&ephs[i], tow_mc - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+			pr_b[i] = rb + 6.5;
+			pr_r[i] = rr + 6.5;
+			cp_b[i] = (rb + 6.5) / LAMBDA_L1;
+			cp_r[i] = (rr + 6.5) / LAMBDA_L1 + (double)true_amb[i];
+			locks[i] = 410;
+		}
+		uint64_t prev_ep = ms.sol.epochs_solved;
+		size_t lb_gps = encode_msm_ex(1077, 42, tow_mc, 1, prns, pr_b, cp_b, locks, nsat, f1, sizeof(f1));
+		size_t lb_glo = encode_non_gps_msm_stub(1087, 42, (uint32_t)llround(tow_mc * 1000.0), 1, f2, sizeof(f2));
+		size_t lb_bds = encode_non_gps_msm_stub(1127, 42, (uint32_t)llround(tow_mc * 1000.0), 0, rf, sizeof(rf));
+
+		assert(rtk_solver_feed_base_bytes(&ms, f1, lb_gps, t_mc) == 1);
+		assert(ms.base_obs.mmb == 1);
+		assert(rtk_solver_feed_base_bytes(&ms, f2, lb_glo, t_mc) == 1);
+		assert(ms.base_obs.mmb == 0); /* flushed on first non-GPS MSM! */
+		assert(rtk_solver_feed_base_bytes(&ms, rf, lb_bds, t_mc) == 1);
+
+		size_t lr_gps = encode_msm_ex(1077, 0, tow_mc, 1, prns, pr_r, cp_r, locks, nsat, f1, sizeof(f1));
+		size_t lr_glo = encode_non_gps_msm_stub(1087, 0, (uint32_t)llround(tow_mc * 1000.0), 1, f2, sizeof(f2));
+		size_t lr_bds = encode_non_gps_msm_stub(1127, 0, (uint32_t)llround(tow_mc * 1000.0), 0, rf, sizeof(rf));
+
+		assert(rtk_solver_feed_rover_frame(&ms, f1, lr_gps, t_mc) == 0);
+		assert(ms.rover_obs.mmb == 1);
+		assert(rtk_solver_feed_rover_frame(&ms, f2, lr_glo, t_mc) == 1);
+		assert(ms.rover_obs.mmb == 0);
+		assert(rtk_solver_feed_rover_frame(&ms, rf, lr_bds, t_mc) == 0);
+		assert(ms.sol.epochs_solved == prev_ep + 1);
+		assert(ms.sol.common_sats == 8);
+		double mc_err = sqrt((ms.sol.de_m - true_enu[0]) * (ms.sol.de_m - true_enu[0]) +
+				     (ms.sol.dn_m - true_enu[1]) * (ms.sol.dn_m - true_enu[1]) +
+				     (ms.sol.du_m - true_enu[2]) * (ms.sol.du_m - true_enu[2]));
+
+		assert(mc_err < 0.05);
+		printf("  [PASS] Multi-constellation AG3352Q MMB=1->0 (1077->1087->1127) solved (3D err = %.4f m)\n", mc_err);
+
+		/* 3e) Filtered GPS-only NTRIP relay: 1077(MMB=1) with NO trailing non-GPS MSM -> 50 ms tick flush */
+		double tow_f = tow0 + 71.0;
+		uint64_t t_f = 96000;
+
+		for (int i = 0; i < nsat; i++) {
+			double sat[3], dts = 0.0;
+
+			synth_sat_ecef(&ephs[i], tow_f - 0.072, sat, &dts);
+			double rb0 = synth_geodist(sat, base_ecef);
+
+			synth_sat_ecef(&ephs[i], tow_f - rb0 / CLIGHT, sat, &dts);
+			double rb = synth_geodist(sat, base_ecef) - CLIGHT * dts;
+			double rr = synth_geodist(sat, rover_ecef) - CLIGHT * dts;
+
+			pr_b[i] = rb + 6.5;
+			pr_r[i] = rr + 6.5;
+			cp_b[i] = (rb + 6.5) / LAMBDA_L1;
+			cp_r[i] = (rr + 6.5) / LAMBDA_L1 + (double)true_amb[i];
+			locks[i] = 411;
+		}
+		prev_ep = ms.sol.epochs_solved;
+		lb_gps = encode_msm_ex(1077, 42, tow_f, 1, prns, pr_b, cp_b, locks, nsat, f1, sizeof(f1));
+		lr_gps = encode_msm_ex(1077, 0, tow_f, 1, prns, pr_r, cp_r, locks, nsat, f2, sizeof(f2));
+		assert(rtk_solver_feed_base_bytes(&ms, f1, lb_gps, t_f) == 1);
+		assert(rtk_solver_feed_rover_frame(&ms, f2, lr_gps, t_f) == 0);
+		assert(ms.base_obs.mmb == 1 && ms.rover_obs.mmb == 1);
+		rtk_solver_tick(&ms, 1, 1, t_f + 60u);
+		assert(ms.base_obs.mmb == 0 && ms.rover_obs.mmb == 0);
+		assert(ms.sol.epochs_solved == prev_ep + 1);
+		printf("  [PASS] Filtered GPS-only MMB=1 relay flushes cleanly at +50 ms tick\n");
 	}
 
 	/* 4) RTCM3 1006 ARP height must NOT shift base_alt_ellip (+2.0 m monument height is informational) */

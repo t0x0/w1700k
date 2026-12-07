@@ -582,8 +582,17 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 								matched_preset = MESH_PRESET_LONG_MODERATE;
 						}
 						/* Fallback for padded long bursts (> 320 ms) that may be LONG_FAST:
-						 * re-resample from elrs_ddc's cached 5 Msps mid-buffer (no wideband rework). */
+						 * grow mesh_buf up to MESH_BUF_MAX_SAMPLES if needed, then re-resample
+						 * from elrs_ddc's cached 5 Msps mid-buffer (no wideband rework). */
 						if (np == 0 && init_fs < 1.2e6 && dur_s <= 0.42) {
+							if (w->mesh_buf_cap < MESH_BUF_MAX_SAMPLES) {
+								cf *nb = realloc(w->mesh_buf,
+										 (size_t)MESH_BUF_MAX_SAMPLES * sizeof(cf));
+								if (nb) {
+									w->mesh_buf = nb;
+									w->mesh_buf_cap = MESH_BUF_MAX_SAMPLES;
+								}
+							}
 							int n_lf = elrs_ddc_extract_mesh(
 								w->ddc, job->b.channel, job->b.first, job->b.last,
 								job->dc_i, job->dc_q, 1625000.0,
