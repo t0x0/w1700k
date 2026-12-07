@@ -4,6 +4,7 @@ w1700k-meshd (zero-config discovery, HMAC-SHA256 pairing, deterministic leader
 election + failover, atomic leader.state for w1700k-netd, RF role partitioning)
 and Federated Control Hub single-origin reverse proxy (/svc/<id>/, /peer/<id>/).
 """
+import fcntl
 import http.client
 import http.server
 import importlib.util
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,10 +40,41 @@ def _load(name, rel):
     return mod
 
 
-def _free_udp_port():
+def _free_udp_port(bind_ip='127.0.0.1'):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(('127.0.0.1', 0))
+        s.bind((bind_ip, 0))
         return s.getsockname()[1]
+
+
+def _host_lan_broadcast_addrs():
+    """Return list of (ifname, ip, bcast) for non-loopback UP+BROADCAST AF_INET interfaces."""
+    out = []
+    net_dir = Path('/sys/class/net')
+    if not net_dir.is_dir():
+        return out
+    SIOCGIFFLAGS = 0x8913
+    SIOCGIFADDR = 0x8915
+    SIOCGIFBRDADDR = 0x8919
+    IFF_UP = 0x1
+    IFF_BROADCAST = 0x2
+    IFF_LOOPBACK = 0x8
+    for p in sorted(net_dir.iterdir()):
+        name = p.name
+        if name == 'lo':
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                req = struct.pack('256s', name.encode('utf-8')[:15])
+                flags = struct.unpack('H', fcntl.ioctl(s.fileno(), SIOCGIFFLAGS, req)[16:18])[0]
+                if not (flags & IFF_UP) or (flags & IFF_LOOPBACK) or not (flags & IFF_BROADCAST):
+                    continue
+                ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), SIOCGIFADDR, req)[20:24])
+                bcast = socket.inet_ntoa(fcntl.ioctl(s.fileno(), SIOCGIFBRDADDR, req)[20:24])
+                if ip != '0.0.0.0' and not ip.startswith('127.'):
+                    out.append((name, ip, bcast))
+        except OSError:
+            continue
+    return out
 
 
 def _http_req(port, method, path, payload=None, timeout=5):
@@ -715,6 +748,205 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
 
         self.assertEqual(secret_hits, [], f'SSRF leak! Secret server was hit: {secret_hits}')
 
+    def test_broadcast_only_zero_config_leader_negotiation(self):
+        """BUG-MESH-DHCP-01 regression: 2 nodes on 0.0.0.0 with --no-mcast and ZERO --peers
+        MUST transmit both subnet directed broadcast and 255.255.255.255 via IP_PKTINFO and
+        converge deterministically to 1 leader + 1 follower even when kernel/switch drops multicast."""
+        lan_ifaces = _host_lan_broadcast_addrs()
+        if not lan_ifaces:
+            self.skipTest('host has no non-loopback UP+BROADCAST AF_INET interface')
+        expected_bcasts = {b for _, _, b in lan_ifaces if b and b != '0.0.0.0'}
+
+        port = _free_udp_port('0.0.0.0')
+
+        # Passive observer simulating CONFIG_IP_MULTICAST=n / IGMP-snooping drop (IP_MULTICAST_ALL=0)
+        obs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(obs.close)
+        obs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, 'SO_REUSEPORT'):
+            obs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        obs.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        obs.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+        IP_MULTICAST_ALL = getattr(socket, 'IP_MULTICAST_ALL', 49)
+        try:
+            obs.setsockopt(socket.IPPROTO_IP, IP_MULTICAST_ALL, 0)
+        except OSError:
+            pass
+        obs.bind(('0.0.0.0', port))
+        obs.settimeout(0.2)
+
+        def spawn_bcast_node(node_id, mac):
+            ndir = self.tmp / f'bcast-{node_id}'
+            ndir.mkdir(exist_ok=True)
+            pf = ndir / 'http.port'
+            cmd = [
+                str(MESH_BIN),
+                '--conf', str(ndir / 'no-mesh.conf'),
+                '--run-dir', str(ndir),
+                '--node-id', node_id,
+                '--mac', mac,
+                '--udp-bind', '0.0.0.0',
+                '--udp-port', str(port),
+                '--no-mcast',
+                '--http-listen', '127.0.0.1',
+                '--http-port', '0',
+                '--http-port-file', str(pf),
+                '--net-state', str(ndir / 'no-net.json'),
+                '--radio-state', str(ndir / 'no-radio.json'),
+                '--beacon-ms', '200',
+                '--lease-ms', '1500',
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.procs.append(proc)
+            return {
+                'id': node_id,
+                'proc': proc,
+                'http_port': _wait_for_port_file(pf),
+                'leader_file': ndir / 'leader.state',
+            }
+
+        na = spawn_bcast_node('bcast-a', '02:bc:00:00:00:01')
+        nb = spawn_bcast_node('bcast-b', '02:bc:00:00:00:02')
+
+        # 1. Capture live wire broadcasts with IP_PKTINFO & verify BOTH subnet and 255.255.255.255 TX
+        seen_dsts = set()
+        seen_senders = set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                data, ancdata, _, _ = obs.recvmsg(512, 256)
+            except socket.timeout:
+                continue
+            if len(data) == 160 and data[:4] == b'W17M':
+                sender_id = data[8:16].split(b'\x00', 1)[0].decode('ascii', errors='ignore')
+                seen_senders.add(sender_id)
+                for level, ctype, cdata in ancdata:
+                    if level == socket.IPPROTO_IP and ctype == socket.IP_PKTINFO and len(cdata) >= 12:
+                        _, _, ipi_addr = struct.unpack('=i4s4s', cdata[:12])
+                        seen_dsts.add(socket.inet_ntoa(ipi_addr))
+            if '255.255.255.255' in seen_dsts and (seen_dsts & expected_bcasts) and {'bcast-a', 'bcast-b'} <= seen_senders:
+                break
+
+        self.assertIn('255.255.255.255', seen_dsts, f'missing limited broadcast in {seen_dsts}')
+        if expected_bcasts:
+            self.assertTrue(
+                bool(seen_dsts & expected_bcasts),
+                f'missing subnet broadcast {expected_bcasts} in {seen_dsts}',
+            )
+        self.assertTrue({'bcast-a', 'bcast-b'} <= seen_senders, f'senders={seen_senders}')
+
+        # 2. Verify zero-config 2-node leader convergence with ZERO multicast and ZERO --peers!
+        def bcast_converged():
+            _, _, ra = _http_req(na['http_port'], 'GET', '/api/state')
+            _, _, rb = _http_req(nb['http_port'], 'GET', '/api/state')
+            sa, sb = json.loads(ra), json.loads(rb)
+            if (sa['cluster_size'] == 2 and sb['cluster_size'] == 2 and
+                    sa['is_leader'] and sa['lease_valid'] and
+                    not sb['is_leader'] and not sb['lease_valid'] and
+                    sb['leader']['node_id'] == 'bcast-a'):
+                return sa, sb
+            return None
+
+        sa, sb = _wait_until(bcast_converged, timeout=5.0, msg='broadcast-only 2-node leader convergence')
+        self.assertEqual(sa['leader']['node_id'], 'bcast-a')
+        self.assertEqual(sb['leader']['node_id'], 'bcast-a')
+        self.assertIn('role=leader\n', na['leader_file'].read_text(encoding='utf-8'))
+        self.assertIn('role=follower\n', nb['leader_file'].read_text(encoding='utf-8'))
+
+    def test_pre_dhcp_boot_order_multi_iface_and_lease_loss(self):
+        """BUG-MESH-DHCP-01 regression: starting before DHCP (ip:null), preferring lan3 DHCP
+        over eth1 fallback 10.77.0.1, and clearing self.ip/leader.ip cleanly on lease loss."""
+        ndir = self.tmp / 'node-predhcp'
+        ndir.mkdir(exist_ok=True)
+        net_state = ndir / 'net-state.json'
+        pf = ndir / 'http.port'
+
+        def write_net_state(ifaces):
+            tmp = ndir / 'net-state.json.tmp'
+            tmp.write_text(
+                json.dumps({'mode': 'auto', 'interfaces': ifaces}) + '\n',
+                encoding='utf-8',
+            )
+            tmp.replace(net_state)
+
+        # Phase 1: Boot before DHCP — all interfaces have ip:null
+        write_net_state([
+            {'name': 'eth1', 'role': 'export', 'state': 'probing', 'carrier': True, 'ip': None, 'prefix': 0},
+            {'name': 'lan3', 'role': 'mgmt', 'state': 'probing', 'carrier': True, 'ip': None, 'prefix': 0},
+        ])
+        uport = _free_udp_port()
+        proc = subprocess.Popen(
+            [
+                str(MESH_BIN),
+                '--conf', str(ndir / 'no-mesh.conf'),
+                '--run-dir', str(ndir),
+                '--node-id', 'pre-1',
+                '--mac', '02:dd:00:00:00:01',
+                '--udp-bind', '127.0.0.1',
+                '--udp-port', str(uport),
+                '--no-mcast',
+                '--no-bcast',
+                '--http-listen', '127.0.0.1',
+                '--http-port', '0',
+                '--http-port-file', str(pf),
+                '--net-state', str(net_state),
+                '--radio-state', str(ndir / 'no-radio.json'),
+                '--beacon-ms', '200',
+                '--lease-ms', '1000',
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.procs.append(proc)
+        http_port = _wait_for_port_file(pf)
+
+        _, _, r0 = _http_req(http_port, 'GET', '/api/state')
+        s0 = json.loads(r0)
+        self.assertEqual(s0['self']['ip'], '')
+        self.assertEqual(s0['leader']['ip'], '')
+
+        # Phase 2: eth1 enters fallback (10.77.0.1) while lan3 is still probing
+        write_net_state([
+            {'name': 'eth1', 'role': 'export', 'state': 'fallback', 'carrier': True, 'ip': '10.77.0.1', 'prefix': 24},
+            {'name': 'lan3', 'role': 'mgmt', 'state': 'probing', 'carrier': True, 'ip': None, 'prefix': 0},
+        ])
+        s1 = _wait_until(
+            lambda: (lambda d: d if d['self']['ip'] == '10.77.0.1' and d['leader']['ip'] == '10.77.0.1' else None)(
+                json.loads(_http_req(http_port, 'GET', '/api/state')[2])
+            ),
+            timeout=4.0,
+            msg='fallback eth1 IP adoption',
+        )
+        self.assertEqual(s1['self']['ip'], '10.77.0.1')
+
+        # Phase 3: lan3 acquires DHCP lease 192.168.50.10 while eth1 stays fallback 10.77.0.1
+        write_net_state([
+            {'name': 'eth1', 'role': 'export', 'state': 'fallback', 'carrier': True, 'ip': '10.77.0.1', 'prefix': 24},
+            {'name': 'lan3', 'role': 'mgmt', 'state': 'dhcp', 'carrier': True, 'ip': '192.168.50.10', 'prefix': 24},
+        ])
+        s2 = _wait_until(
+            lambda: (lambda d: d if d['self']['ip'] == '192.168.50.10' and d['leader']['ip'] == '192.168.50.10' else None)(
+                json.loads(_http_req(http_port, 'GET', '/api/state')[2])
+            ),
+            timeout=4.0,
+            msg='lan3 DHCP IP preferred over eth1 fallback',
+        )
+        self.assertEqual(s2['leader']['ip'], '192.168.50.10')
+
+        # Phase 4: Lease loss on all interfaces -> self.ip & leader.ip clear cleanly to ""
+        write_net_state([
+            {'name': 'eth1', 'role': 'export', 'state': 'down', 'carrier': False, 'ip': None, 'prefix': 0},
+            {'name': 'lan3', 'role': 'mgmt', 'state': 'down', 'carrier': False, 'ip': None, 'prefix': 0},
+        ])
+        s3 = _wait_until(
+            lambda: (lambda d: d if d['self']['ip'] == '' and d['leader']['ip'] == '' else None)(
+                json.loads(_http_req(http_port, 'GET', '/api/state')[2])
+            ),
+            timeout=4.0,
+            msg='own_ip and leader_ip cleared on lease loss',
+        )
+        self.assertEqual(s3['self']['ip'], '')
+        self.assertEqual(s3['leader']['ip'], '')
+
 
 class MeshWiringAndHygieneTest(unittest.TestCase):
     def test_scripts_wiring_hygiene_and_zero_cdn(self):
@@ -811,6 +1043,14 @@ class MeshWiringAndHygieneTest(unittest.TestCase):
 
         rootfs_mod = _load('rootfs_mesh_test', 'platform/rootfs/build.py')
         self.assertEqual(rootfs_mod.MESH.name, 'w1700k-meshd')
+
+        # 5. Kernel multicast & BusyBox brd + regression guards (BUG-MESH-DHCP-01)
+        kcfg = (ROOT / 'platform/linux/receiver.config').read_text(encoding='utf-8').splitlines()
+        self.assertIn('CONFIG_IP_MULTICAST=y', kcfg)
+        bchk = _load('board_check_mesh_test', 'platform/linux/board_check.py')
+        self.assertIn('ip_mc_join_group', bchk.LINKED)
+        netlink_c = (NETD_SRC / 'netlink.c').read_text(encoding='utf-8')
+        self.assertIn('"brd", "+"', netlink_c)
 
 
 if __name__ == '__main__':

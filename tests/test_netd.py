@@ -221,8 +221,8 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             calls = log.read_text(encoding='utf-8').splitlines()
             self.assertIn('ip link set eth1 mtu 9216', calls)
-            self.assertIn('ip address replace 10.77.0.1/24 dev eth1', calls)
-            self.assertIn('ip address replace 192.168.1.1/24 dev lan3', calls)
+            self.assertIn('ip address replace 10.77.0.1/24 brd + dev eth1', calls)
+            self.assertIn('ip address replace 192.168.1.1/24 brd + dev lan3', calls)
 
             # Even in NET_MODE=auto, if w1700k-netd binary is missing, anti-brick fallback configures static!
             log.unlink()
@@ -234,7 +234,7 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             res2 = subprocess.run(['sh', str(OVERLAY / 'usr/sbin/w1700k-network')],
                                   capture_output=True, text=True, env=env)
             self.assertEqual(res2.returncode, 0, res2.stderr)
-            self.assertIn('ip address replace 10.77.0.1/24 dev eth1', log.read_text(encoding='utf-8').splitlines())
+            self.assertIn('ip address replace 10.77.0.1/24 brd + dev eth1', log.read_text(encoding='utf-8').splitlines())
 
             # In NET_MODE=auto with netd present, w1700k-network leaves off & tap_passive secondary ports to netd
             log.unlink()
@@ -374,6 +374,12 @@ class WiringAndProvisioningSafetyTest(unittest.TestCase):
 
         rootfs_mod = _load('rootfs_netd_test', 'platform/rootfs/build.py')
         self.assertEqual(rootfs_mod.NETD.name, 'w1700k-netd')
+
+        # Ensure BusyBox ip sets IFA_BROADCAST (brd +) and kernel enables CONFIG_IP_MULTICAST=y
+        netlink_src = (NETD_SRC / 'netlink.c').read_text(encoding='utf-8')
+        self.assertIn('"brd", "+"', netlink_src)
+        kcfg = (ROOT / 'platform/linux/receiver.config').read_text(encoding='utf-8').splitlines()
+        self.assertIn('CONFIG_IP_MULTICAST=y', kcfg)
 
     @unittest.skipUnless(CC, 'no C compiler')
     def test_hubd_exposes_netd_state_json_on_wildcard_bind(self):

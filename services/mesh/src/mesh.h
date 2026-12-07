@@ -27,6 +27,7 @@
 
 #define MESH_MAX_PEERS 16
 #define MESH_MAX_STATIC_PEERS 16
+#define MESH_MAX_LAN_IFACES 16
 #define MESH_NODE_ID_MAX 16
 #define MESH_HOST_MAX 48
 #define MESH_ROLE_MAX 24
@@ -120,6 +121,11 @@ struct mesh_peer {
 	struct mesh_replay_win replay;
 };
 
+struct mesh_local_subnet {
+	uint32_t ip;	/* host byte order */
+	uint32_t mask;	/* host byte order */
+};
+
 struct mesh_cluster {
 	/* Self identity */
 	char node_id[MESH_NODE_ID_MAX];
@@ -134,6 +140,10 @@ struct mesh_cluster {
 	uint32_t uptime_s;
 	char active_svc[MESH_ROLE_MAX];
 	char assigned_role[MESH_ROLE_MAX];
+
+	/* Active local LAN subnets (host byte order) for same-subnet open-trust checks */
+	struct mesh_local_subnet local_subnets[MESH_MAX_LAN_IFACES];
+	int local_subnet_count;
 
 	/* Security / key */
 	enum mesh_trust_mode trust_mode;
@@ -204,6 +214,11 @@ int mesh_parse_ipv4(const char *s, uint32_t *out);
 void mesh_cluster_init(struct mesh_cluster *c, const char *node_id,
 		       const uint8_t mac[6], const char *alias);
 void mesh_cluster_set_key(struct mesh_cluster *c, const uint8_t key[MESH_KEY_LEN]);
+void mesh_cluster_set_local_subnets(struct mesh_cluster *c,
+				    const struct mesh_local_subnet *subnets,
+				    int count);
+int mesh_cluster_ip_on_local_subnet(const struct mesh_cluster *c,
+				    uint32_t ip_host_order);
 int mesh_cluster_set_trust_mode(struct mesh_cluster *c, enum mesh_trust_mode mode,
 				uint64_t now_ms);
 uint16_t mesh_cluster_effective_prio(const struct mesh_cluster *c, uint64_t now_ms);

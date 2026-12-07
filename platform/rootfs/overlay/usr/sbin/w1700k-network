@@ -35,13 +35,13 @@ fi
 
 if [ "$NET_MODE" = static ] || [ ! -x "$NETD" ]; then
 	ip link set "$MGMT_IF" up || fail "cannot bring up $MGMT_IF"
-	ip address replace "$MGMT_ADDRESS" dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
+	ip address replace "$MGMT_ADDRESS" brd + dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
 
 	# The export pump sends 8 KiB slices in single datagrams, so the MTU must be set
 	# before the link carries traffic.
 	ip link set "$EXPORT_IF" mtu "$EXPORT_MTU" || fail "cannot set the $EXPORT_IF MTU"
 	ip link set "$EXPORT_IF" up || fail "cannot bring up $EXPORT_IF"
-	ip address replace "$EXPORT_ADDRESS" dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
+	ip address replace "$EXPORT_ADDRESS" brd + dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
 else
 	# Bring managed interfaces admin-UP at safe MTU 1500 so slow PHYs start auto-negotiation.
 	# Leave off and tap_passive secondary ports to w1700k-netd so off stays admin-down and

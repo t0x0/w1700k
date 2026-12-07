@@ -30,7 +30,8 @@ LINKED = ('airoha_probe', 'mtk_pcie_probe', 'an7581_phy_probe', 'airoha_snand_pr
           'spinand_probe', 'ubi_attach_mtd_dev', 'ubifs_read_superblock',
           'sdr_bmt_attach', 'airoha_bmt_translate', 'airoha_bmt_transaction_recover',
           'airoha_bmt_publish', 'rtl826x_probe', 'rtl8261x_probe', 'rtl8261x_config_init',
-          '_fw_rtl8261n_bin_bin', '_fw_rtl_nic_rtl8261c_bin_bin', 'w25n04lv_ooblayout_ecc')
+          '_fw_rtl8261n_bin_bin', '_fw_rtl_nic_rtl8261c_bin_bin', 'w25n04lv_ooblayout_ecc',
+          'ip_mc_join_group', 'igmp_rcv')
 NOT_LINKED = ('mtk_bmt_attach', 'airoha_npu_probe')
 
 

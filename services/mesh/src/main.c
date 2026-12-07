@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -35,8 +36,17 @@
 #define HTTP_CLIENTS_MAX 16
 #define HTTP_REQ_MAX 4096
 #define STATE_JSON_CAP 32768
+#define NET_STATE_BUF_CAP 8192
 #define ROLE_TIMEOUT_MS 15000u
-#define MESH_MAX_MCAST_IFACES 16
+
+struct mesh_lan_iface {
+	int ifindex;
+	uint32_t ip_be;		/* network byte order */
+	uint32_t mask_be;	/* network byte order */
+	uint32_t bcast_be;	/* network byte order; 0 for /31 or /32 */
+	unsigned flags;
+	int mcast_joined;
+};
 
 struct static_peer {
 	uint32_t ip;
@@ -83,8 +93,9 @@ struct mesh_daemon {
 	uint32_t mcast_ip;
 	int use_mcast;
 	int use_bcast;
-	uint32_t mcast_ifaces[MESH_MAX_MCAST_IFACES];	/* network byte order */
-	int mcast_iface_count;
+	struct mesh_lan_iface lan_ifaces[MESH_MAX_LAN_IFACES];
+	int lan_iface_count;
+	int mcast_err_logged;
 
 	char http_listen[32];
 	uint16_t http_port;
@@ -109,6 +120,7 @@ struct mesh_daemon {
 	uint64_t last_state_write_ms;
 
 	char state_buf[STATE_JSON_CAP];
+	char net_buf[NET_STATE_BUF_CAP];
 };
 
 static volatile sig_atomic_t stopping;
@@ -352,29 +364,254 @@ static int parse_mac_str(const char *s, uint8_t out[6])
 	return 0;
 }
 
+static int mac_is_valid_local(const uint8_t mac[6])
+{
+	if (mac[0] & 0x01u)
+		return 0;
+	return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
+}
+
+static int read_iface_mac_file(const char *ifname, uint8_t out[6])
+{
+	if (!ifname || !ifname[0] || strlen(ifname) > 64)
+		return -1;
+	char path[128], buf[32];
+	int pn = snprintf(path, sizeof(path), "/sys/class/net/%.64s/address", ifname);
+
+	if (pn < 0 || (size_t)pn >= sizeof(path))
+		return -1;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return -1;
+	int ok = (fgets(buf, sizeof(buf), f) != NULL &&
+		  parse_mac_str(buf, out) == 0 &&
+		  mac_is_valid_local(out));
+
+	fclose(f);
+	return ok ? 0 : -1;
+}
+
 static int read_sysfs_mac(uint8_t out[6])
 {
 	static const char *const ifaces[] = { "eth1", "lan3", "eth2", "lan4", "eth0" };
 
 	for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
-		char path[64], buf[32];
-
-		snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifaces[i]);
-		FILE *f = fopen(path, "r");
-
-		if (!f)
-			continue;
-		int ok = (fgets(buf, sizeof(buf), f) != NULL && parse_mac_str(buf, out) == 0);
-
-		fclose(f);
-		if (ok)
+		if (read_iface_mac_file(ifaces[i], out) == 0)
 			return 0;
 	}
-	return -1;
+
+	/* Fall back to scanning /sys/class/net for any non-loopback NIC */
+	DIR *dir = opendir("/sys/class/net");
+
+	if (dir) {
+		struct dirent *de;
+
+		while ((de = readdir(dir)) != NULL) {
+			if (de->d_name[0] == '.' || strcmp(de->d_name, "lo") == 0)
+				continue;
+			if (read_iface_mac_file(de->d_name, out) == 0) {
+				closedir(dir);
+				return 0;
+			}
+		}
+		closedir(dir);
+	}
+
+	/* Final fallback: random locally-administered unicast MAC (never static collision) */
+	if (mesh_random_bytes(out, 6) != 0) {
+		uint64_t seed[2] = { now_ms(), (uint64_t)getpid() };
+		uint8_t hash[32];
+
+		mesh_sha256((const uint8_t *)seed, sizeof(seed), hash);
+		memcpy(out, hash, 6);
+	}
+	out[0] = (uint8_t)((out[0] & 0xfeu) | 0x02u);
+	if (!mac_is_valid_local(out))
+		out[5] = 0x01u;
+	return 0;
 }
 
-static void refresh_local_telemetry(struct mesh_daemon *d)
+static int ip_shares_online_peer_subnet(const struct mesh_daemon *d,
+					uint32_t ip_ho, uint32_t mask_ho)
 {
+	if (!d || ip_ho == 0 || mask_ho == 0 || mask_ho == 0xffffffffu)
+		return 0;
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		const struct mesh_peer *p = &d->cl.peers[i];
+
+		if (!p->in_use || !p->online || p->ip == 0)
+			continue;
+		if ((p->ip & mask_ho) == (ip_ho & mask_ho))
+			return 1;
+	}
+	return 0;
+}
+
+static uint32_t prefix_to_mask_ho(int64_t prefix)
+{
+	if (prefix <= 0)
+		return 0u;
+	if (prefix >= 32)
+		return 0xffffffffu;
+	return ~((1u << (32u - (unsigned)prefix)) - 1u);
+}
+
+static int state_rank_for_own_ip(const char *st)
+{
+	if (!st || !st[0])
+		return 5;
+	if (strcmp(st, "dhcp") == 0)
+		return 30;
+	if (strcmp(st, "static") == 0)
+		return 20;
+	if (strcmp(st, "fallback") == 0)
+		return 10;
+	return 5;
+}
+
+/* Parse /run/w1700k-net/state.json "interfaces":[...] cleanly into best own_ip.
+ * Returns 1 if a complete "interfaces" array was parsed (*best_ip_out may be 0 if all null),
+ * or 0 if the file was unavailable or malformed. */
+static int select_ip_from_net_state(struct mesh_daemon *d, uint32_t *best_ip_out)
+{
+	*best_ip_out = 0;
+	if (!d->net_state_file[0])
+		return 0;
+	FILE *nf = fopen(d->net_state_file, "rb");
+
+	if (!nf)
+		return 0;
+	size_t n = fread(d->net_buf, 1, sizeof(d->net_buf) - 1, nf);
+
+	fclose(nf);
+	d->net_buf[n] = '\0';
+
+	const char *arr = json_find_val(d->net_buf, "interfaces");
+
+	if (!arr || *arr != '[')
+		return 0;
+
+	const char *p = arr + 1;
+	int best_score = -1;
+	uint32_t best_ip = 0;
+	int closed = 0;
+
+	while (*p) {
+		while (*p && (isspace((unsigned char)*p) || *p == ','))
+			p++;
+		if (*p == ']') {
+			closed = 1;
+			break;
+		}
+		if (*p != '{')
+			break;
+
+		/* Find matching '}' of this interface object respecting quoted strings */
+		const char *obj_start = p;
+		int depth = 0;
+		int in_str = 0;
+
+		while (*p) {
+			if (in_str) {
+				if (*p == '\\' && p[1])
+					p += 2;
+				else {
+					if (*p == '"')
+						in_str = 0;
+					p++;
+				}
+				continue;
+			}
+			if (*p == '"') {
+				in_str = 1;
+			} else if (*p == '{') {
+				depth++;
+			} else if (*p == '}') {
+				depth--;
+				if (depth == 0) {
+					p++;
+					break;
+				}
+			}
+			p++;
+		}
+		if (depth != 0)
+			break;
+
+		size_t obj_len = (size_t)(p - obj_start);
+
+		if (obj_len >= 1024)
+			continue;
+
+		char obj[1024];
+
+		memcpy(obj, obj_start, obj_len);
+		obj[obj_len] = '\0';
+
+		char ip_s[24] = "";
+		char st_s[24] = "";
+		int64_t prefix = 24;
+		uint32_t ip = 0;
+
+		if (!json_get_str(obj, "ip", ip_s, sizeof(ip_s)) ||
+		    mesh_parse_ipv4(ip_s, &ip) != 0 ||
+		    !mesh_ipv4_is_valid_unicast(ip))
+			continue;
+
+		(void)json_get_str(obj, "state", st_s, sizeof(st_s));
+		(void)json_get_i64(obj, "prefix", &prefix);
+		if (prefix < 1 || prefix > 32)
+			prefix = 24;
+
+		uint32_t mask_ho = prefix_to_mask_ho(prefix);
+		int score = state_rank_for_own_ip(st_s);
+
+		if (ip_shares_online_peer_subnet(d, ip, mask_ho))
+			score += 100;
+		if (score > best_score) {
+			best_score = score;
+			best_ip = ip;
+		}
+	}
+
+	if (!closed)
+		return 0;
+	*best_ip_out = best_ip;
+	return 1;
+}
+
+static uint32_t select_ip_from_lan_ifaces(const struct mesh_daemon *d)
+{
+	int best_score = -1;
+	uint32_t best_ip = 0;
+
+	for (int i = 0; i < d->lan_iface_count; i++) {
+		uint32_t ip_ho = ntohl(d->lan_ifaces[i].ip_be);
+		uint32_t mask_ho = ntohl(d->lan_ifaces[i].mask_be);
+
+		if (!mesh_ipv4_is_valid_unicast(ip_ho))
+			continue;
+		int score = 0;
+
+		if (ip_shares_online_peer_subnet(d, ip_ho, mask_ho))
+			score += 100;
+		if (!mesh_ipv4_is_fallback_lan(ip_ho) && (ip_ho & 0xffff0000u) != 0xa9fe0000u)
+			score += 30;
+		if (mesh_ipv4_is_private_lan(ip_ho))
+			score += 10;
+		if (score > best_score) {
+			best_score = score;
+			best_ip = ip_ho;
+		}
+	}
+	return best_ip;
+}
+
+static int refresh_local_telemetry(struct mesh_daemon *d)
+{
+	int ip_changed = 0;
+
 	/* Uptime */
 	FILE *uf = fopen("/proc/uptime", "r");
 
@@ -386,42 +623,24 @@ static void refresh_local_telemetry(struct mesh_daemon *d)
 		fclose(uf);
 	}
 
-	/* Own IPv4 from /run/w1700k-net/state.json unless pinned via --advertise-ip */
-	if (!d->explicit_adv_ip && d->net_state_file[0]) {
-		FILE *nf = fopen(d->net_state_file, "rb");
+	/* Own IPv4 from /run/w1700k-net/state.json (falling back to lan_ifaces[])
+	 * unless pinned via --advertise-ip */
+	if (!d->explicit_adv_ip) {
+		uint32_t best_ip = 0;
+		int parsed = select_ip_from_net_state(d, &best_ip);
 
-		if (nf) {
-			char nbuf[2048];
-			size_t n = fread(nbuf, 1, sizeof(nbuf) - 1, nf);
+		if (!parsed)
+			best_ip = select_ip_from_lan_ifaces(d);
 
-			fclose(nf);
-			nbuf[n] = '\0';
-			/* Pick first non-empty "ip":"..." entry */
-			const char *cur = nbuf;
-
-			while ((cur = strstr(cur, "\"ip\":\"")) != NULL) {
-				cur += 6;
-				const char *end = strchr(cur, '"');
-
-				if (!end)
-					break;
-				size_t len = (size_t)(end - cur);
-
-				if (len >= 7 && len < 20) {
-					char ip_s[20];
-					uint32_t ip = 0;
-
-					memcpy(ip_s, cur, len);
-					ip_s[len] = '\0';
-					if (mesh_parse_ipv4(ip_s, &ip) == 0 && ip != 0) {
-						d->cl.own_ip = ip;
-						if (d->cl.is_leader)
-							d->cl.leader_ip = ip;
-						break;
-					}
-				}
-				cur = end + 1;
-			}
+		if (best_ip != d->cl.own_ip) {
+			d->cl.own_ip = best_ip;
+			if (d->cl.is_leader)
+				d->cl.leader_ip = best_ip;
+			d->cl.state_json_dirty = 1;
+			ip_changed = 1;
+		} else if (d->cl.is_leader && d->cl.leader_ip != d->cl.own_ip) {
+			d->cl.leader_ip = d->cl.own_ip;
+			d->cl.state_json_dirty = 1;
 		}
 	}
 
@@ -441,6 +660,7 @@ static void refresh_local_telemetry(struct mesh_daemon *d)
 				snprintf(d->cl.active_svc, sizeof(d->cl.active_svc), "%s", sess);
 		}
 	}
+	return ip_changed;
 }
 
 /* ---- Config & static peers parser ------------------------------------------------------------ */
@@ -564,6 +784,26 @@ static void load_mesh_conf(struct mesh_daemon *d, const char *path)
 
 /* ---- UDP networking -------------------------------------------------------------------------- */
 
+static int is_loopback_bind(const struct mesh_daemon *d)
+{
+	uint32_t ip = 0;
+
+	if (!d || !d->udp_bind[0])
+		return 0;
+	if (mesh_parse_ipv4(d->udp_bind, &ip) != 0)
+		return 0;
+	return (ip & 0xff000000u) == 0x7f000000u;
+}
+
+static void log_mcast_error_once(struct mesh_daemon *d, const char *op, int err)
+{
+	if (!d || err == ENOPROTOOPT || d->mcast_err_logged)
+		return;
+	say("warning: multicast %s failed (%s); continuing with broadcast/unicast",
+	    op, strerror(err));
+	d->mcast_err_logged = 1;
+}
+
 static int open_udp_socket(struct mesh_daemon *d)
 {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -578,6 +818,7 @@ static int open_udp_socket(struct mesh_daemon *d)
 #endif
 	if (d->use_bcast)
 		setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+	setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
 
 	struct sockaddr_in sa;
 
@@ -600,19 +841,14 @@ static int open_udp_socket(struct mesh_daemon *d)
 		d->cl.mesh_port = d->udp_port;
 	}
 
-	if (d->use_mcast && d->mcast_ip != 0) {
-		struct ip_mreq mreq;
-
-		memset(&mreq, 0, sizeof(mreq));
-		mreq.imr_multiaddr.s_addr = htonl(d->mcast_ip);
-		mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-		(void)setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-
+	if (d->use_mcast && d->mcast_ip != 0 && !is_loopback_bind(d)) {
 		unsigned char ttl = 1;
 		unsigned char loop = 1;
 
-		(void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
-		(void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+		if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) != 0)
+			log_mcast_error_once(d, "IP_MULTICAST_TTL", errno);
+		if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop)) != 0)
+			log_mcast_error_once(d, "IP_MULTICAST_LOOP", errno);
 	}
 	return fd;
 }
@@ -632,66 +868,272 @@ static void send_udp_to(struct mesh_daemon *d, uint32_t ip, uint16_t port,
 		     (const struct sockaddr *)&dst, sizeof(dst));
 }
 
-static void refresh_mcast_ifaces(struct mesh_daemon *d)
+static int send_udp_if(struct mesh_daemon *d, int ifindex, uint32_t src_ip_be,
+		       uint32_t dst_ip_ho, uint16_t port,
+		       const uint8_t *raw, size_t raw_len)
 {
-	if (!d || !d->use_mcast || d->mcast_ip == 0 || d->udp_fd < 0)
-		return;
+	if (!d || d->udp_fd < 0 || ifindex <= 0 || dst_ip_ho == 0 || port == 0 ||
+	    !raw || raw_len == 0)
+		return -1;
+
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(dst_ip_ho);
+
+	struct iovec iov = { .iov_base = (void *)raw, .iov_len = raw_len };
+	union {
+		struct cmsghdr align;
+		uint8_t buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
+	} ctrl;
+	struct msghdr msg;
+
+	memset(&msg, 0, sizeof(msg));
+	memset(&ctrl, 0, sizeof(ctrl));
+	msg.msg_name = &sa;
+	msg.msg_namelen = sizeof(sa);
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = ctrl.buf;
+	msg.msg_controllen = sizeof(ctrl.buf);
+
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+
+	cm->cmsg_level = IPPROTO_IP;
+	cm->cmsg_type = IP_PKTINFO;
+	cm->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+
+	struct in_pktinfo pi;
+
+	memset(&pi, 0, sizeof(pi));
+	pi.ipi_ifindex = ifindex;
+	pi.ipi_spec_dst.s_addr = src_ip_be;
+	memcpy(CMSG_DATA(cm), &pi, sizeof(pi));
+
+	ssize_t n = sendmsg(d->udp_fd, &msg, MSG_NOSIGNAL);
+
+	return (n == (ssize_t)raw_len) ? 0 : -1;
+}
+
+static int lan_ifaces_has_mcast_ifindex(const struct mesh_lan_iface *arr, int n, int ifindex)
+{
+	for (int i = 0; i < n; i++) {
+		if (arr[i].ifindex == ifindex && (arr[i].flags & IFF_MULTICAST))
+			return 1;
+	}
+	return 0;
+}
+
+static int lan_ifaces_was_mcast_joined(const struct mesh_lan_iface *arr, int n, int ifindex)
+{
+	for (int i = 0; i < n; i++) {
+		if (arr[i].ifindex == ifindex && arr[i].mcast_joined)
+			return 1;
+	}
+	return 0;
+}
+
+/* Enumerate all active non-loopback AF_INET interfaces (eth1, eth2, lan3, lan4, br-lan, ...),
+ * maintain leak-free per-ifindex multicast memberships via struct ip_mreqn, sync local subnets
+ * into d->cl for same-subnet open-trust checks, and return 1 if any new interface/IP appeared. */
+static int refresh_lan_ifaces(struct mesh_daemon *d)
+{
+	if (!d || is_loopback_bind(d))
+		return 0;
 
 	struct ifaddrs *ifaddr = NULL;
 
 	if (getifaddrs(&ifaddr) != 0 || !ifaddr)
-		return;
+		return 0;
 
-	uint32_t found[MESH_MAX_MCAST_IFACES];
-	int count = 0;
+	struct mesh_lan_iface next[MESH_MAX_LAN_IFACES];
+	int next_count = 0;
 
 	for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+		if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
 			continue;
-		if ((ifa->ifa_flags & (IFF_UP | IFF_MULTICAST)) != (IFF_UP | IFF_MULTICAST))
+		if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
 			continue;
-		if (ifa->ifa_flags & IFF_LOOPBACK)
-			continue;
+
 		const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
 		uint32_t ip_be = sin->sin_addr.s_addr;
 		uint32_t ip_ho = ntohl(ip_be);
 
-		if (!mesh_ipv4_is_valid_unicast(ip_ho))
+		if (!mesh_ipv4_is_valid_unicast(ip_ho) || (ip_ho & 0xff000000u) == 0x7f000000u)
 			continue;
+
+		int ifindex = (int)if_nametoindex(ifa->ifa_name);
+
+		if (ifindex <= 0)
+			continue;
+
+		uint32_t mask_be = 0;
+
+		if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET)
+			mask_be = ((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+		uint32_t mask_ho = ntohl(mask_be);
+
+		/* Compute subnet directed broadcast; skip /31, /32, and P2P links */
+		uint32_t bcast_be = 0;
+
+		if (!(ifa->ifa_flags & IFF_POINTOPOINT) &&
+		    mask_ho != 0xfffffffeu && mask_ho != 0xffffffffu) {
+			if ((ifa->ifa_flags & IFF_BROADCAST) &&
+			    ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET) {
+				uint32_t b_be = ((const struct sockaddr_in *)ifa->ifa_broadaddr)->sin_addr.s_addr;
+				uint32_t b_ho = ntohl(b_be);
+
+				if (b_ho != 0 && b_ho != 0xffffffffu && b_ho != ip_ho)
+					bcast_be = b_be;
+			}
+			if (bcast_be == 0 && mask_ho != 0)
+				bcast_be = ip_be | ~mask_be;
+		}
 
 		int dup = 0;
 
-		for (int j = 0; j < count; j++) {
-			if (found[j] == ip_be) {
+		for (int j = 0; j < next_count; j++) {
+			if (next[j].ifindex == ifindex && next[j].ip_be == ip_be) {
 				dup = 1;
 				break;
 			}
 		}
-		if (!dup && count < MESH_MAX_MCAST_IFACES) {
-			found[count++] = ip_be;
-			struct ip_mreq mreq;
+		if (dup || next_count >= MESH_MAX_LAN_IFACES)
+			continue;
 
-			memset(&mreq, 0, sizeof(mreq));
-			mreq.imr_multiaddr.s_addr = htonl(d->mcast_ip);
-			mreq.imr_interface.s_addr = ip_be;
-			(void)setsockopt(d->udp_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-					 &mreq, sizeof(mreq));
+		struct mesh_lan_iface entry;
+
+		memset(&entry, 0, sizeof(entry));
+		entry.ifindex = ifindex;
+		entry.ip_be = ip_be;
+		entry.mask_be = mask_be;
+		entry.bcast_be = bcast_be;
+		entry.flags = ifa->ifa_flags;
+		entry.mcast_joined = 0;
+
+		/* Keep non-link-local primary IPs ahead of 169.254/16 aliases for the same ifindex */
+		int is_ll = ((ip_ho & 0xffff0000u) == 0xa9fe0000u);
+		int insert_at = next_count;
+
+		if (!is_ll) {
+			for (int j = 0; j < next_count; j++) {
+				if (next[j].ifindex == ifindex &&
+				    ((ntohl(next[j].ip_be) & 0xffff0000u) == 0xa9fe0000u)) {
+					insert_at = j;
+					break;
+				}
+			}
 		}
-		/* Fallback own_ip if net_state_file hasn't populated it yet */
-		if (!d->explicit_adv_ip && d->cl.own_ip == 0 && mesh_ipv4_is_private_lan(ip_ho)) {
-			d->cl.own_ip = ip_ho;
-			if (d->cl.is_leader)
-				d->cl.leader_ip = ip_ho;
-		}
+		if (insert_at < next_count)
+			memmove(&next[insert_at + 1], &next[insert_at],
+				(size_t)(next_count - insert_at) * sizeof(next[0]));
+		next[insert_at] = entry;
+		next_count++;
 	}
 	freeifaddrs(ifaddr);
 
-	if (count > 0) {
-		memcpy(d->mcast_ifaces, found, (size_t)count * sizeof(uint32_t));
-		d->mcast_iface_count = count;
-	} else {
-		d->mcast_iface_count = 0;
+	/* Drop multicast memberships for removed ifindexes (deduplicated per ifindex) */
+	if (d->udp_fd >= 0 && d->use_mcast && d->mcast_ip != 0) {
+		int dropped[MESH_MAX_LAN_IFACES];
+		int dropped_n = 0;
+
+		for (int i = 0; i < d->lan_iface_count; i++) {
+			const struct mesh_lan_iface *old = &d->lan_ifaces[i];
+
+			if (!old->mcast_joined)
+				continue;
+			if (lan_ifaces_has_mcast_ifindex(next, next_count, old->ifindex))
+				continue;
+			int already = 0;
+
+			for (int j = 0; j < dropped_n; j++) {
+				if (dropped[j] == old->ifindex) {
+					already = 1;
+					break;
+				}
+			}
+			if (already)
+				continue;
+			struct ip_mreqn mreq;
+
+			memset(&mreq, 0, sizeof(mreq));
+			mreq.imr_multiaddr.s_addr = htonl(d->mcast_ip);
+			mreq.imr_address.s_addr = htonl(INADDR_ANY);
+			mreq.imr_ifindex = old->ifindex;
+			(void)setsockopt(d->udp_fd, IPPROTO_IP, IP_DROP_MEMBERSHIP,
+					 &mreq, sizeof(mreq));
+			if (dropped_n < MESH_MAX_LAN_IFACES)
+				dropped[dropped_n++] = old->ifindex;
+		}
+
+		/* Join multicast only for newly appearing ifindexes via struct ip_mreqn */
+		for (int i = 0; i < next_count; i++) {
+			struct mesh_lan_iface *cur = &next[i];
+
+			if (!(cur->flags & IFF_MULTICAST))
+				continue;
+			if (lan_ifaces_was_mcast_joined(d->lan_ifaces, d->lan_iface_count, cur->ifindex) ||
+			    lan_ifaces_was_mcast_joined(next, i, cur->ifindex)) {
+				cur->mcast_joined = 1;
+				continue;
+			}
+			struct ip_mreqn mreq;
+
+			memset(&mreq, 0, sizeof(mreq));
+			mreq.imr_multiaddr.s_addr = htonl(d->mcast_ip);
+			mreq.imr_address.s_addr = htonl(INADDR_ANY);
+			mreq.imr_ifindex = cur->ifindex;
+			if (setsockopt(d->udp_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+				       &mreq, sizeof(mreq)) == 0 ||
+			    errno == EADDRINUSE) {
+				cur->mcast_joined = 1;
+			} else {
+				log_mcast_error_once(d, "IP_ADD_MEMBERSHIP", errno);
+			}
+		}
 	}
+
+	/* Detect whether any new (ifindex, ip_be) appeared (e.g., DHCP lease after slow PHY link-up) */
+	int new_iface_or_ip = 0;
+
+	for (int i = 0; i < next_count; i++) {
+		int seen = 0;
+
+		for (int j = 0; j < d->lan_iface_count; j++) {
+			if (d->lan_ifaces[j].ifindex == next[i].ifindex &&
+			    d->lan_ifaces[j].ip_be == next[i].ip_be) {
+				seen = 1;
+				break;
+			}
+		}
+		if (!seen) {
+			new_iface_or_ip = 1;
+			break;
+		}
+	}
+
+	if (next_count > 0)
+		memcpy(d->lan_ifaces, next, (size_t)next_count * sizeof(next[0]));
+	d->lan_iface_count = next_count;
+
+	/* Sync active local LAN subnets into cluster state for open-trust same-subnet check */
+	struct mesh_local_subnet subs[MESH_MAX_LAN_IFACES];
+	int sub_count = 0;
+
+	for (int i = 0; i < next_count; i++) {
+		uint32_t mask_ho = ntohl(next[i].mask_be);
+
+		if (mask_ho == 0 || mask_ho == 0xffffffffu)
+			continue;
+		subs[sub_count].ip = ntohl(next[i].ip_be);
+		subs[sub_count].mask = mask_ho;
+		sub_count++;
+	}
+	mesh_cluster_set_local_subnets(&d->cl, subs, sub_count);
+
+	return new_iface_or_ip;
 }
 
 static void broadcast_packet(struct mesh_daemon *d, const struct mesh_packet *pkt)
@@ -702,19 +1144,70 @@ static void broadcast_packet(struct mesh_daemon *d, const struct mesh_packet *pk
 			       d->cl.has_key, raw) != 0)
 		return;
 
-	if (d->use_mcast && d->mcast_ip != 0) {
-		if (d->mcast_iface_count > 0) {
-			for (int i = 0; i < d->mcast_iface_count; i++) {
-				struct in_addr ifa;
+	int mcast_sent_if[MESH_MAX_LAN_IFACES];
+	int mcast_sent_n = 0;
+	int lim_bcast_sent_if[MESH_MAX_LAN_IFACES];
+	int lim_bcast_sent_n = 0;
 
-				ifa.s_addr = d->mcast_ifaces[i];
-				(void)setsockopt(d->udp_fd, IPPROTO_IP, IP_MULTICAST_IF,
-						 &ifa, sizeof(ifa));
-				send_udp_to(d, d->mcast_ip, d->udp_port, raw);
+	if (d->lan_iface_count > 0) {
+		for (int i = 0; i < d->lan_iface_count; i++) {
+			const struct mesh_lan_iface *lif = &d->lan_ifaces[i];
+
+			/* 1. Per-interface Multicast via struct ip_mreqn (quiet on CONFIG_IP_MULTICAST=n) */
+			if (d->use_mcast && d->mcast_ip != 0 && (lif->flags & IFF_MULTICAST)) {
+				int already = 0;
+
+				for (int j = 0; j < mcast_sent_n; j++) {
+					if (mcast_sent_if[j] == lif->ifindex) {
+						already = 1;
+						break;
+					}
+				}
+				if (!already) {
+					struct ip_mreqn mreq;
+
+					memset(&mreq, 0, sizeof(mreq));
+					mreq.imr_ifindex = lif->ifindex;
+					mreq.imr_address.s_addr = lif->ip_be;
+					if (setsockopt(d->udp_fd, IPPROTO_IP, IP_MULTICAST_IF,
+						       &mreq, sizeof(mreq)) == 0) {
+						send_udp_to(d, d->mcast_ip, d->udp_port, raw);
+					} else {
+						log_mcast_error_once(d, "IP_MULTICAST_IF", errno);
+					}
+					if (mcast_sent_n < MESH_MAX_LAN_IFACES)
+						mcast_sent_if[mcast_sent_n++] = lif->ifindex;
+				}
 			}
-		} else {
-			send_udp_to(d, d->mcast_ip, d->udp_port, raw);
+
+			/* 2. Per-interface Subnet Directed Broadcast via IP_PKTINFO */
+			if (d->use_bcast && lif->bcast_be != 0) {
+				(void)send_udp_if(d, lif->ifindex, lif->ip_be,
+						  ntohl(lif->bcast_be), d->udp_port,
+						  raw, sizeof(raw));
+			}
+
+			/* 3. Per-interface Limited Broadcast (255.255.255.255) via IP_PKTINFO */
+			if (d->use_bcast && (lif->flags & IFF_BROADCAST)) {
+				int already = 0;
+
+				for (int j = 0; j < lim_bcast_sent_n; j++) {
+					if (lim_bcast_sent_if[j] == lif->ifindex) {
+						already = 1;
+						break;
+					}
+				}
+				if (!already) {
+					(void)send_udp_if(d, lif->ifindex, lif->ip_be,
+							  0xffffffffu, d->udp_port,
+							  raw, sizeof(raw));
+					if (lim_bcast_sent_n < MESH_MAX_LAN_IFACES)
+						lim_bcast_sent_if[lim_bcast_sent_n++] = lif->ifindex;
+				}
+			}
 		}
+	} else if (d->use_mcast && d->mcast_ip != 0 && !is_loopback_bind(d)) {
+		send_udp_to(d, d->mcast_ip, d->udp_port, raw);
 	}
 
 	for (int i = 0; i < d->static_peer_count; i++)
@@ -1428,7 +1921,7 @@ static int usage(void)
 		"       [--net-state FILE] [--radio-state FILE] [--role-script PATH]\n"
 		"       [--node-id ID] [--mac AA:BB:CC:DD:EE:FF] [--alias NAME]\n"
 		"       [--advertise-ip IP] [--hub-port PORT]\n"
-		"       [--udp-bind IP] [--udp-port PORT] [--mcast-addr IP] [--no-mcast] [--peers CSV]\n"
+		"       [--udp-bind IP] [--udp-port PORT] [--mcast-addr IP] [--no-mcast] [--no-bcast] [--peers CSV]\n"
 		"       [--http-listen IP] [--http-port PORT] [--http-port-file FILE]\n"
 		"       [--trust open|paired] [--prio N] [--beacon-ms N] [--lease-ms N] [--stepdown-ms N]\n"
 		"       [--allow-open-loopback] [--dry-run]\n");
@@ -1442,7 +1935,7 @@ static int dry_run_dump(const struct mesh_daemon *d)
 	mesh_format_ipv4(d->cl.own_ip, adv_ip, sizeof(adv_ip));
 	printf("{\"node_id\":\"%s\",\"perm_host\":\"%s\",\"floating_alias\":\"%s\","
 	       "\"advertise_ip\":\"%s\",\"hub_port\":%u,\"udp_bind\":\"%s\",\"udp_port\":%u,"
-	       "\"mcast_addr\":\"%s\",\"use_mcast\":%s,\"http_listen\":\"%s\",\"http_port\":%u,"
+	       "\"mcast_addr\":\"%s\",\"use_mcast\":%s,\"use_bcast\":%s,\"http_listen\":\"%s\",\"http_port\":%u,"
 	       "\"trust_mode\":\"%s\",\"leader_prio\":%u,\"beacon_ms\":%u,\"lease_ms\":%u,"
 	       "\"leader_file\":\"%s\",\"state_file\":\"%s\",\"key_file\":\"%s\","
 	       "\"static_peers\":%d}\n",
@@ -1450,6 +1943,7 @@ static int dry_run_dump(const struct mesh_daemon *d)
 	       d->cl.own_ip ? adv_ip : "", (unsigned)d->cl.hub_port,
 	       d->udp_bind, (unsigned)d->udp_port,
 	       d->mcast_addr, d->use_mcast ? "true" : "false",
+	       d->use_bcast ? "true" : "false",
 	       d->http_listen, (unsigned)d->http_port,
 	       d->cl.trust_mode == MESH_TRUST_OPEN ? "open" : "paired",
 	       (unsigned)d->cl.base_prio, (unsigned)d->cl.beacon_ms,
@@ -1485,7 +1979,7 @@ int main(int argc, char **argv)
 	snprintf(d->http_listen, sizeof(d->http_listen), "127.0.0.1");
 	d->http_port = MESH_HTTP_PORT_DEFAULT;
 
-	uint8_t mac[6] = { 0x02, 0x77, 0x00, 0x00, 0x00, 0x01 };
+	uint8_t mac[6] = { 0 };
 
 	(void)read_sysfs_mac(mac);
 	mesh_cluster_init(&d->cl, NULL, mac, "w1700k");
@@ -1575,6 +2069,7 @@ int main(int argc, char **argv)
 			snprintf(d->mcast_addr, sizeof(d->mcast_addr), "%s", argv[++i]);
 		} else if (strcmp(a, "--no-mcast") == 0) {
 			d->use_mcast = 0;
+		} else if (strcmp(a, "--no-bcast") == 0) {
 			d->use_bcast = 0;
 		} else if (strcmp(a, "--peers") == 0 && i + 1 < argc) {
 			parse_peers_csv(d, argv[++i]);
@@ -1706,14 +2201,13 @@ int main(int argc, char **argv)
 
 	ensure_dir(d->run_dir);
 	init_cluster_key(d);
-	refresh_local_telemetry(d);
 
 	d->udp_fd = open_udp_socket(d);
 	if (d->udp_fd < 0)
 		say("warning: UDP socket bind failed on %s:%u (%s)",
 		    d->udp_bind, (unsigned)d->udp_port, strerror(errno));
-	else
-		refresh_mcast_ifaces(d);
+	(void)refresh_lan_ifaces(d);
+	(void)refresh_local_telemetry(d);
 
 	d->http_fd = open_http_listener(d);
 	if (d->http_fd < 0)
@@ -1779,10 +2273,13 @@ int main(int argc, char **argv)
 				close_http_cli(&d->clients[i]);
 		}
 
-		if (now >= d->last_telemetry_ms + 2000u) {
-			refresh_local_telemetry(d);
-			refresh_mcast_ifaces(d);
+		if (now >= d->last_telemetry_ms + 1000u) {
+			int new_net = refresh_lan_ifaces(d);
+			int ip_changed = refresh_local_telemetry(d);
+
 			d->last_telemetry_ms = now;
+			if (new_net || ip_changed)
+				send_beacon(d, now);
 		}
 
 		int was_leader = d->cl.is_leader;

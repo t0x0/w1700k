@@ -541,6 +541,127 @@ static void test_open_mode_lan_subnets_and_live_trust_switch(void)
 	free(n);
 }
 
+static void test_bug_mesh_dhcp_01_regressions(void)
+{
+	/* 1. Replay-window reset on offline transition (1 -> 0 at lease_ms) so RTC-less
+	 *    hardware daemon restarts (tx_seq=1) reconnect immediately without 60s lockout. */
+	uint8_t key[MESH_KEY_LEN];
+
+	memset(key, 0x55, sizeof(key));
+	uint8_t mac_a[6] = { 0x02, 0x22, 0x33, 0x44, 0x00, 0x01 };
+	uint8_t mac_b[6] = { 0x02, 0x22, 0x33, 0x44, 0x00, 0x02 };
+
+	struct mesh_cluster *a = calloc(1, sizeof(*a));
+	struct mesh_cluster *b = calloc(1, sizeof(*b));
+
+	assert(a && b);
+	mesh_cluster_init(a, "rst-a", mac_a, "w1700k");
+	mesh_cluster_init(b, "rst-b", mac_b, "w1700k");
+	a->own_ip = 0xc0a8320au; /* 192.168.50.10 */
+	b->own_ip = 0xc0a8320bu; /* 192.168.50.11 */
+	a->tx_seq = 500;
+
+	struct mesh_packet pkt;
+	uint8_t wire[MESH_PACKET_SIZE];
+	uint64_t t = 10000;
+
+	/* B receives A's beacon with seq=501 */
+	mesh_cluster_build_beacon(a, t, &pkt);
+	assert(pkt.seq == 501);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t, NULL, NULL) == 1);
+	assert(b->is_leader == 0 && strcmp(b->leader_id, "rst-a") == 0);
+
+	/* Simulate RTC-less restart of A: tx_seq restarts at 1 */
+	a->tx_seq = 0;
+	mesh_cluster_build_beacon(a, t + 500, &pkt);
+	assert(pkt.seq == 1);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	/* While peer A is still online (< lease_ms), stale seq=1 MUST be rejected by replay defense */
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t + 500, NULL, NULL) == -1);
+
+	/* Once lease_ms elapses, peer A transitions online 1 -> 0 and resets p->replay */
+	uint64_t t_off = t + b->lease_ms + 10;
+
+	assert(mesh_cluster_elect(b, t_off) == 1);
+	assert(b->is_leader == 1);
+	assert(b->peers[0].in_use == 1 && b->peers[0].online == 0 && b->peers[0].replay.initialized == 0);
+
+	/* Immediately after offline transition (well before 60s peer_expire_ms), restarted A with seq=1 reconnects! */
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), a->own_ip, 57030, t_off + 100, NULL, NULL) == 1);
+	assert(b->peers[0].online == 1 && b->is_leader == 0 && strcmp(b->leader_id, "rst-a") == 0);
+
+	/* 2. Same-subnet open-trust acceptance for non-RFC1918 lab/corporate DHCP subnets
+	 *    (using RFC 5737 TEST-NET-2 198.51.100.0/24). */
+	struct mesh_local_subnet subs[1] = {
+		{ .ip = 0xc633640au, .mask = 0xffffff00u }, /* 198.51.100.10/24 */
+	};
+
+	mesh_cluster_set_local_subnets(b, subs, 1);
+	assert(mesh_cluster_ip_on_local_subnet(b, 0xc633640bu) == 1); /* 198.51.100.11 same subnet */
+	assert(mesh_cluster_ip_on_local_subnet(b, 0xc633650bu) == 0); /* 198.51.101.11 other subnet */
+	assert(mesh_cluster_ip_on_local_subnet(b, 0x7f000001u) == 0); /* loopback never matched */
+
+	struct mesh_cluster *lab = calloc(1, sizeof(*lab));
+	uint8_t mac_lab[6] = { 0x02, 0x22, 0x33, 0x44, 0x00, 0x03 };
+
+	assert(lab != NULL);
+	mesh_cluster_init(lab, "lab-1", mac_lab, "w1700k");
+	lab->own_ip = 0xc633640bu;
+	mesh_cluster_build_beacon(lab, t_off + 200, &pkt);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	/* Same-subnet non-RFC1918 peer IS trusted in open mode */
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), 0xc633640bu, 57030, t_off + 200, NULL, NULL) == 1);
+
+	/* Different non-RFC1918 subnet (203.0.113.5) is STILL NOT trusted in open mode */
+	struct mesh_cluster *ext = calloc(1, sizeof(*ext));
+	uint8_t mac_ext[6] = { 0x02, 0x22, 0x33, 0x44, 0x00, 0x04 };
+
+	assert(ext != NULL);
+	mesh_cluster_init(ext, "ext-1", mac_ext, "w1700k");
+	mesh_cluster_build_beacon(ext, t_off + 250, &pkt);
+	assert(mesh_packet_encode(&pkt, NULL, 0, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), 0xcb007105u, 57030, t_off + 250, NULL, NULL) == 0);
+
+	/* 3. Paired-mode src_ip preservation: peer's secondary fallback advertise_ip (10.77.0.1)
+	 *    MUST NOT override real reachable DHCP LAN UDP src_ip (192.168.50.10)! */
+	assert(mesh_cluster_set_trust_mode(a, MESH_TRUST_PAIRED, t_off + 300) == 0);
+	assert(mesh_cluster_set_trust_mode(b, MESH_TRUST_PAIRED, t_off + 300) == 0);
+	mesh_cluster_set_key(a, key);
+	mesh_cluster_set_key(b, key);
+
+	a->own_ip = 0x0a4d0001u; /* secondary fallback IP in pkt.advertise_ip */
+	mesh_cluster_build_beacon(a, t_off + 350, &pkt);
+	assert(pkt.advertise_ip == 0x0a4d0001u);
+	assert(mesh_packet_encode(&pkt, key, 1, wire) == 0);
+	/* Packet arrives over DHCP LAN from src_ip = 192.168.50.10 */
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), 0xc0a8320au, 57030, t_off + 350, NULL, NULL) == 1);
+	int found_a = 0;
+
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		if (b->peers[i].in_use && strcmp(b->peers[i].node_id, "rst-a") == 0) {
+			assert(b->peers[i].paired == 1 && b->peers[i].hmac_authed == 1);
+			assert(b->peers[i].ip == 0xc0a8320au); /* MUST stay 192.168.50.10, NOT 10.77.0.1! */
+			found_a = 1;
+		}
+	}
+	assert(found_a == 1);
+
+	/* When src_ip IS loopback (127.0.0.1) in paired mode, valid advertise_ip fallback still works */
+	mesh_cluster_build_beacon(a, t_off + 400, &pkt);
+	assert(mesh_packet_encode(&pkt, key, 1, wire) == 0);
+	assert(mesh_cluster_on_packet(b, wire, sizeof(wire), 0x7f000001u, 57030, t_off + 400, NULL, NULL) == 1);
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		if (b->peers[i].in_use && strcmp(b->peers[i].node_id, "rst-a") == 0)
+			assert(b->peers[i].ip == 0x0a4d0001u);
+	}
+
+	free(ext);
+	free(lab);
+	free(b);
+	free(a);
+}
+
 int main(void)
 {
 	test_sha256_and_hmac_vectors();
@@ -548,6 +669,7 @@ int main(void)
 	test_wire_encode_decode_and_hmac();
 	test_election_failover_stepdown_and_netd_interop();
 	test_open_mode_lan_subnets_and_live_trust_switch();
+	test_bug_mesh_dhcp_01_regressions();
 	puts("ALL mesh_check C tests passed!");
 	return 0;
 }

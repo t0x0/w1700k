@@ -277,14 +277,30 @@ int netd_sys_apply_ip(const char *ifname, uint32_t ip, uint8_t prefix,
 	snprintf(cidr, sizeof(cidr), "%s/%u", ipbuf, (unsigned)prefix);
 
 	netd_sys_flush_ip(ifname);
-	char *argv[] = { "ip", "-4", "address", "replace", cidr, "dev", (char *)ifname, NULL };
-	int rc = run_ip_cmd(argv);
+	int rc;
+
+	if (prefix <= 30) {
+		char *argv[] = {
+			"ip", "-4", "address", "replace", cidr, "brd", "+",
+			"dev", (char *)ifname, NULL
+		};
+		rc = run_ip_cmd(argv);
+	} else {
+		char *argv[] = {
+			"ip", "-4", "address", "replace", cidr,
+			"dev", (char *)ifname, NULL
+		};
+		rc = run_ip_cmd(argv);
+	}
 
 	if (rc == 0 && add_ll_alias) {
 		char ll[32];
 
 		snprintf(ll, sizeof(ll), "169.254.77.%d/16", 1 + (iface_idx & 0x3f));
-		char *largv[] = { "ip", "-4", "address", "add", ll, "dev", (char *)ifname, NULL };
+		char *largv[] = {
+			"ip", "-4", "address", "add", ll, "brd", "+",
+			"dev", (char *)ifname, NULL
+		};
 
 		run_ip_cmd(largv);
 	}

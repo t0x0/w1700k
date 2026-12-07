@@ -180,6 +180,43 @@ void mesh_cluster_set_key(struct mesh_cluster *c, const uint8_t key[MESH_KEY_LEN
 	c->state_json_dirty = 1;
 }
 
+void mesh_cluster_set_local_subnets(struct mesh_cluster *c,
+				    const struct mesh_local_subnet *subnets,
+				    int count)
+{
+	if (!c)
+		return;
+	if (!subnets || count <= 0) {
+		c->local_subnet_count = 0;
+		return;
+	}
+	int n = count;
+
+	if (n > MESH_MAX_LAN_IFACES)
+		n = MESH_MAX_LAN_IFACES;
+	memcpy(c->local_subnets, subnets, (size_t)n * sizeof(*subnets));
+	c->local_subnet_count = n;
+}
+
+int mesh_cluster_ip_on_local_subnet(const struct mesh_cluster *c,
+				    uint32_t ip_host_order)
+{
+	if (!c || !mesh_ipv4_is_valid_unicast(ip_host_order))
+		return 0;
+	if ((ip_host_order & 0xff000000u) == 0x7f000000u)
+		return 0;
+	for (int i = 0; i < c->local_subnet_count; i++) {
+		uint32_t mask = c->local_subnets[i].mask;
+		uint32_t sub_ip = c->local_subnets[i].ip;
+
+		if (mask == 0 || mask == 0xffffffffu)
+			continue;
+		if ((ip_host_order & mask) == (sub_ip & mask))
+			return 1;
+	}
+	return 0;
+}
+
 int mesh_cluster_set_trust_mode(struct mesh_cluster *c, enum mesh_trust_mode mode,
 				uint64_t now_ms)
 {
@@ -412,7 +449,8 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	/*
 	 * Open trust mode (default): auto-link sibling W1700K units across all active
 	 * private/disconnected LAN subnets (10/8 incl. 10.77.x.x, 172.16/12, 192.168/16,
-	 * 169.254/16, 100.64/10; plus loopback when explicitly enabled for local tests).
+	 * 169.254/16, 100.64/10), any directly attached local LAN interface subnet,
+	 * plus loopback when explicitly enabled for local tests.
 	 * Paired trust mode: open_ok is ALWAYS 0 — strict HMAC-SHA256 required!
 	 */
 	int open_ok = 0;
@@ -420,6 +458,7 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 	if (!hmac_ok && c->trust_mode == MESH_TRUST_OPEN &&
 	    (pkt.flags & MESH_FLAG_OPEN_TRUST)) {
 		if (mesh_ipv4_is_private_lan(src_ip) ||
+		    mesh_cluster_ip_on_local_subnet(c, src_ip) ||
 		    (c->allow_open_loopback && src_ip == 0x7f000001u))
 			open_ok = 1;
 	}
@@ -450,12 +489,16 @@ int mesh_cluster_on_packet(struct mesh_cluster *c, const uint8_t raw[MESH_PACKET
 			return -1;
 	}
 
-	/* Update peer metadata: only HMAC-authenticated peers may supply advertise_ip;
-	 * open-trust and untrusted beacons always bind strictly to the real UDP src_ip. */
+	/* Update peer metadata: always keep the actual reachable UDP src_ip when it is a
+	 * valid non-loopback unicast address so a peer's secondary/fallback advertise_ip
+	 * never breaks DHCP LAN unicast or Hub /peer/<id>/ proxying. Only fall back to
+	 * advertise_ip for HMAC-authenticated peers when src_ip is unspecified or loopback. */
 	memcpy(p->mac, pkt.mac, 6);
 	uint32_t eff_ip = src_ip;
 
-	if (hmac_ok && pkt.advertise_ip != 0 && mesh_ipv4_is_valid_unicast(pkt.advertise_ip))
+	if (hmac_ok &&
+	    (src_ip == 0 || (src_ip & 0xff000000u) == 0x7f000000u) &&
+	    pkt.advertise_ip != 0 && mesh_ipv4_is_valid_unicast(pkt.advertise_ip))
 		eff_ip = pkt.advertise_ip;
 
 	if (eff_ip != 0)
@@ -580,6 +623,10 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 			if (p->online) {
 				p->online = 0;
 				p->is_leader = 0;
+				/* Reset replay window on offline transition so RTC-less daemon
+				 * restarts (tx_seq=1) reconnect immediately instead of waiting
+				 * peer_expire_ms (60 s). */
+				memset(&p->replay, 0, sizeof(p->replay));
 				c->state_json_dirty = 1;
 			}
 		}
@@ -617,6 +664,7 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 	int prev_is_leader = c->is_leader;
 	int prev_lease = c->lease_valid;
 	uint64_t prev_epoch = c->epoch;
+	uint32_t prev_leader_ip = c->leader_ip;
 	char prev_leader_id[MESH_NODE_ID_MAX];
 
 	snprintf(prev_leader_id, sizeof(prev_leader_id), "%s", c->leader_id);
@@ -657,6 +705,8 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 		c->state_json_dirty = 1;
 		return 1;
 	}
+	if (c->leader_ip != prev_leader_ip)
+		c->state_json_dirty = 1;
 	return 0;
 }
 
