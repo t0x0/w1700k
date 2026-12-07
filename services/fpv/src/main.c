@@ -1309,20 +1309,14 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			}
 
 			uint32_t idx = (uint32_t)(seq % dev.n_slices);
-			uint32_t sbytes = dev.ctrl[idx];
+			uint32_t sbytes = (dev.ctrl[idx] >> 16) & 0x3fffu;
 			int n_pairs = 0;
 
 			seq++;
-			if (sbytes == 0)
+			if (sbytes != FPV_SLICE_BYTES)
 				continue;
-			if (sbytes > FPV_SLICE_BYTES)
-				sbytes = FPV_SLICE_BYTES;
 			fpv_unpack_mt7996_slice(dev.slices + (size_t)idx * FPV_SLICE_BYTES,
 						ch0, cur_div ? ch1 : NULL, cur_div, &n_pairs);
-			int max_pairs = (int)(sbytes / (cur_div ? 8u : 4u));
-
-			if (n_pairs > max_pairs)
-				n_pairs = max_pairs;
 			if (n_pairs <= 0)
 				continue;
 

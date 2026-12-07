@@ -423,7 +423,8 @@ static void accept_and_service_clients(struct ddc_app *app)
 			char probe[16];
 			ssize_t rn = recv(v->clients[c].fd, probe, sizeof(probe), MSG_DONTWAIT);
 
-			if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+			if ((!v->enabled && rn == 0) ||
+			    (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
 				ddc_tcp_client_close(&v->clients[c]);
 		}
 		if (v->listen_fd < 0)

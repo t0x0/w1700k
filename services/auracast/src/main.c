@@ -1011,20 +1011,16 @@ static int run_radio_loop(struct auracast_app *app, const struct auracast_cfg *c
 			seq = comp - 8u;
 
 		uint32_t idx = (uint32_t)(seq % dev.n_slices);
-		uint32_t sbytes = ring->ctrl[idx];
-
-		if (sbytes > AURACAST_SLICE_BYTES)
-			sbytes = AURACAST_SLICE_BYTES;
-		size_t n_words = (size_t)(sbytes / 4u);
+		uint32_t sbytes = (ring->ctrl[idx] >> 16) & 0x3fffu;
 		const uint32_t *w = (const uint32_t *)(dev.slices + (size_t)idx * AURACAST_SLICE_BYTES);
 
 		seq++;
-		if (n_words == 0)
+		if (sbytes != AURACAST_SLICE_BYTES)
 			continue;
-		auracast_unpack_mt7996_iq8(w, n_words, iq8);
+		auracast_unpack_mt7996_iq8(w, AURACAST_SLICE_SAMPLES, iq8);
 
 		pthread_mutex_lock(&app->mu);
-		auracast_process_iq_slice(&app->ble, iq8, n_words,
+		auracast_process_iq_slice(&app->ble, iq8, AURACAST_SLICE_SAMPLES,
 					  40000000u, cfg->freq_mhz, cfg->channel,
 					  auracast_now_ms());
 		pthread_mutex_unlock(&app->mu);

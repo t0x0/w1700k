@@ -1037,32 +1037,19 @@ static int run_radio_loop(struct ism_app *app, const struct ism_cfg *cfg)
 		}
 
 		uint32_t idx = (uint32_t)(seq % dev.n_slices);
-		uint32_t sbytes = ring->ctrl[idx];
-
-		seq++;
-		if (sbytes == 0)
-			continue;
-		if (sbytes > ISM_SLICE_BYTES)
-			sbytes = ISM_SLICE_BYTES;
-		size_t n_words = (size_t)(sbytes / 4u);
+		uint32_t sbytes = (ring->ctrl[idx] >> 16) & 0x3fffu;
 		const uint32_t *w = (const uint32_t *)(dev.slices + (size_t)idx * ISM_SLICE_BYTES);
 
-		if (cfg->dual_rx) {
-			size_t n_pairs = n_words / 2u;
+		seq++;
+		if (sbytes != ISM_SLICE_BYTES)
+			continue;
 
-			if (n_pairs > ISM_SLICE_SAMPLES_2RX)
-				n_pairs = ISM_SLICE_SAMPLES_2RX;
-			if (n_pairs > 0) {
-				ism_unpack_mt7996_2rx(w, n_pairs * 2u, iq0, iq1);
-				ism_detector_feed_i16(det, iq0, iq1, n_pairs, last_now_ms, last_ts_ns);
-			}
+		if (cfg->dual_rx) {
+			ism_unpack_mt7996_2rx(w, ISM_SLICE_SAMPLES_1RX, iq0, iq1);
+			ism_detector_feed_i16(det, iq0, iq1, ISM_SLICE_SAMPLES_2RX, last_now_ms, last_ts_ns);
 		} else {
-			if (n_words > ISM_SLICE_SAMPLES_1RX)
-				n_words = ISM_SLICE_SAMPLES_1RX;
-			if (n_words > 0) {
-				ism_unpack_mt7996_1rx(w, n_words, iq0);
-				ism_detector_feed_i16(det, iq0, NULL, n_words, last_now_ms, last_ts_ns);
-			}
+			ism_unpack_mt7996_1rx(w, ISM_SLICE_SAMPLES_1RX, iq0);
+			ism_detector_feed_i16(det, iq0, NULL, ISM_SLICE_SAMPLES_1RX, last_now_ms, last_ts_ns);
 		}
 		atomic_fetch_add(&app->slices, 1u);
 	}

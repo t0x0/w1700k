@@ -4293,8 +4293,11 @@ int main(int argc, char **argv)
 		snprintf(d->state_file, sizeof(d->state_file), "%.255s/state.json", d->run_dir);
 	if (!have_key_file)
 		snprintf(d->key_file, sizeof(d->key_file), "%.255s/mesh.key", d->run_dir);
-	if (d->use_mcast)
-		(void)mesh_parse_ipv4(d->mcast_addr, &d->mcast_ip);
+	if (d->use_mcast) {
+		if (mesh_parse_ipv4(d->mcast_addr, &d->mcast_ip) != 0 ||
+		    (d->mcast_ip & 0xf0000000u) != 0xe0000000u)
+			d->mcast_ip = 0;
+	}
 
 	if (dry_run) {
 		int rc = dry_run_dump(d);
