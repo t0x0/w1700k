@@ -19,6 +19,7 @@ Zero SquashFS footprint (host-side tool only).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 SANDBOX_DEPLOY = ROOT / 'tools/sandbox_deploy.py'
+SANDBOX_IMAGE_REL = Path('provision/rootfs-10.77.0.1.squashfs')
 IPV4_RE = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}$')
 
 
@@ -123,16 +125,51 @@ def fetch_fleet_plan(leader_spec: str, fetcher: Callable[[str, int, str], dict] 
 
 
 def parse_verify_storage_ok(output: str) -> tuple[bool, str]:
-    """Validate mandatory zero-NAND boot storage gate output."""
+    """Validate mandatory zero-NAND boot storage gate output (fail-closed)."""
     if 'W1700K_STORAGE_READY' not in output:
         return False, 'missing W1700K_STORAGE_READY'
     m_er = re.search(r'erase_completed\s*=\s*(\d+)', output)
-    if m_er and int(m_er.group(1)) != 0:
+    if not m_er:
+        return False, 'missing erase_completed counter'
+    if int(m_er.group(1)) != 0:
         return False, f'erase_completed={m_er.group(1)} != 0'
     m_pr = re.search(r'program_completed\s*=\s*(\d+)', output)
-    if m_pr and int(m_pr.group(1)) != 0:
+    if not m_pr:
+        return False, 'missing program_completed counter'
+    if int(m_pr.group(1)) != 0:
         return False, f'program_completed={m_pr.group(1)} != 0'
-    return True, 'W1700K_STORAGE_READY (erase_completed=0)'
+    return True, 'W1700K_STORAGE_READY (erase_completed=0, program_completed=0)'
+
+
+def resolve_sandbox_scratch(image: Path | None, scratch: Path | None = None) -> tuple[Path, Path]:
+    """Resolve (scratch_dir, image_path) compatible with tools/sandbox_deploy.py push."""
+    if scratch is not None:
+        sc = Path(scratch).resolve()
+        img = sc / SANDBOX_IMAGE_REL
+        if image is not None and Path(image).resolve() != img:
+            raise ValueError(
+                f'--image ({image}) must match <scratch>/{SANDBOX_IMAGE_REL} ({img}) for sandbox_deploy.py push'
+            )
+        return sc, img
+    if image is None:
+        raise ValueError('either --scratch or --image (<scratch>/provision/rootfs-10.77.0.1.squashfs) is required')
+    img = Path(image).resolve()
+    if img.name != SANDBOX_IMAGE_REL.name or img.parent.name != SANDBOX_IMAGE_REL.parent.name:
+        raise ValueError(
+            f'image path {img} is not a sandbox_deploy.py staging path '
+            f'(<scratch>/{SANDBOX_IMAGE_REL}); pass --scratch <dir>'
+        )
+    return img.parent.parent, img
+
+
+def build_sandbox_push_cmd(ip: str, scratch: Path, key: str | None = None) -> list[str]:
+    """Build exact tools/sandbox_deploy.py push command using supported flags (--ip, --scratch, --no-reboot)."""
+    if not _valid_ipv4(ip):
+        raise ValueError(f'invalid target IPv4: {ip!r}')
+    cmd = ['uv', 'run', str(SANDBOX_DEPLOY), 'push', '--ip', ip, '--scratch', str(scratch), '--no-reboot']
+    if key:
+        cmd += ['--key', key]
+    return cmd
 
 
 def _ssh_cmd(ip: str, key: str | None, remote_cmd: str, timeout: int = 20) -> subprocess.CompletedProcess:
@@ -152,33 +189,79 @@ def _default_stage_and_reboot(node: dict, image: Path, key: str | None) -> None:
     ip = node['ip']
     if not _valid_ipv4(ip):
         raise RuntimeError(f"node {node['node_id']} has invalid IP {ip!r}")
-    cmd = ['uv', 'run', str(SANDBOX_DEPLOY), 'push', '--host', ip, '--image', str(image), '--no-confirm']
-    if key:
-        cmd += ['--key', key]
+    scratch_override = node.get('_scratch')
+    scratch_dir, img_path = resolve_sandbox_scratch(image, Path(scratch_override) if scratch_override else None)
+    if not img_path.is_file():
+        raise RuntimeError(f'image not found: {img_path}')
+
+    raw = img_path.read_bytes()
+    node['_expected_sha'] = hashlib.sha256(raw).hexdigest()
+    node['_expected_size'] = len(raw)
+
+    # Capture pre-reboot boot_id so post-reboot verification never races the shutting-down kernel
+    r_bid = _ssh_cmd(ip, key, 'cat /proc/sys/kernel/random/boot_id', timeout=10)
+    pre_boot_id = r_bid.stdout.strip()
+    if r_bid.returncode != 0 or not pre_boot_id:
+        raise RuntimeError(f"failed to read pre-reboot boot_id on {node['node_id']} ({ip})")
+    node['_pre_boot_id'] = pre_boot_id
+
+    cmd = build_sandbox_push_cmd(ip, scratch_dir, key)
     r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"stage failed on {node['node_id']} ({ip}): {r.stderr.strip() or r.stdout.strip()}")
-    _ssh_cmd(ip, key, 'reboot', timeout=10)
+
+    r_reb = _ssh_cmd(ip, key, 'sync && (sleep 1; reboot) >/dev/null 2>&1 </dev/null &', timeout=10)
+    if r_reb.returncode != 0:
+        raise RuntimeError(f"reboot command failed on {node['node_id']} ({ip}): {r_reb.stderr.strip()}")
 
 
 def _default_verify_storage(node: dict, key: str | None, timeout: int) -> tuple[bool, str]:
     ip = node['ip']
+    pre_boot_id = node.get('_pre_boot_id')
+    expected_sha = node.get('_expected_sha')
+    expected_size = node.get('_expected_size')
     deadline = time.monotonic() + timeout
     last_err = 'unreachable'
     while time.monotonic() < deadline:
         try:
+            r_bid = _ssh_cmd(ip, key, 'cat /proc/sys/kernel/random/boot_id', timeout=10)
+            if r_bid.returncode != 0 or not r_bid.stdout.strip():
+                last_err = r_bid.stderr.strip() or f'boot_id rc={r_bid.returncode}'
+                time.sleep(3.0)
+                continue
+            cur_boot_id = r_bid.stdout.strip()
+            if pre_boot_id and cur_boot_id == pre_boot_id:
+                last_err = 'waiting for reboot (boot_id unchanged)'
+                time.sleep(3.0)
+                continue
+
+            # Unit is now on a new kernel: enforce fail-closed verify-storage + BMT counters (no `|| true`)
             r = _ssh_cmd(
                 ip, key,
-                '/usr/sbin/verify-storage && cat /sys/kernel/sdr_bmt/counters 2>/dev/null || true',
+                '/usr/sbin/verify-storage && cat /sys/kernel/sdr_bmt/counters',
                 timeout=15,
             )
-            if r.returncode == 0:
-                return parse_verify_storage_ok(r.stdout)
-            last_err = r.stderr.strip() or r.stdout.strip() or f'rc={r.returncode}'
+            if r.returncode != 0:
+                return False, f'verify-storage/BMT check exited rc={r.returncode}: {r.stderr.strip() or r.stdout.strip()}'
+            ok, msg = parse_verify_storage_ok(r.stdout)
+            if not ok:
+                return False, msg
+
+            if expected_sha and expected_size:
+                r_sha = _ssh_cmd(
+                    ip, key,
+                    f'head -c {int(expected_size)} /dev/ubi0_3 | sha256sum',
+                    timeout=30,
+                )
+                tokens = r_sha.stdout.strip().split()
+                if r_sha.returncode != 0 or not tokens or tokens[0] != expected_sha:
+                    got = tokens[0] if tokens else (r_sha.stderr.strip() or f'rc={r_sha.returncode}')
+                    return False, f'read-only /dev/ubi0_3 sha256 mismatch: expected {expected_sha}, got {got}'
+            return True, msg
         except Exception as exc:
             last_err = str(exc)
         time.sleep(3.0)
-    return False, f'timeout waiting for verify-storage: {last_err}'
+    return False, f'timeout waiting for post-reboot verify-storage: {last_err}'
 
 
 def _default_confirm(node: dict, key: str | None) -> None:
@@ -210,6 +293,7 @@ def run_rolling_ota(
     plan: list[dict],
     leader_spec: str,
     image: Path | None,
+    scratch: Path | None = None,
     key: str | None = None,
     dry_run: bool = False,
     skip_confirm: bool = False,
@@ -232,21 +316,33 @@ def run_rolling_ota(
     }
     if dry_run:
         return report
-    if image is None or not Path(image).is_file():
+
+    img_path: Path | None = Path(image) if image is not None else None
+    if scratch is not None:
+        try:
+            _, img_path = resolve_sandbox_scratch(img_path, scratch)
+        except ValueError as exc:
+            report['ok'] = False
+            report['error'] = str(exc)
+            return report
+    if img_path is None or not img_path.is_file():
         report['ok'] = False
-        report['error'] = f'image not found: {image}'
+        report['error'] = f'image not found: {img_path}'
         return report
 
     for node in ordered:
         nid = node['node_id']
+        run_node = dict(node)
+        if scratch is not None:
+            run_node['_scratch'] = str(scratch)
         try:
-            stage_fn(node, Path(image), key)
-            ok, msg = verify_fn(node, key, timeout)
+            stage_fn(run_node, img_path, key)
+            ok, msg = verify_fn(run_node, key, timeout)
             if not ok:
                 raise RuntimeError(f'verify-storage gate failed on {nid}: {msg}')
             if not skip_confirm:
-                confirm_fn(node, key)
-            if not rejoin_fn(leader_spec, node, timeout):
+                confirm_fn(run_node, key)
+            if not rejoin_fn(leader_spec, run_node, timeout):
                 raise RuntimeError(f'node {nid} did not rejoin mesh within {timeout}s')
             report['completed'].append(nid)
         except Exception as exc:
@@ -260,7 +356,8 @@ def run_rolling_ota(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--leader', default='10.77.0.1:80', help='Leader Hub host[:port] (default 10.77.0.1:80)')
-    parser.add_argument('--image', type=Path, help='Path to rootfs.squashfs image')
+    parser.add_argument('--scratch', type=Path, default=None, help='sandbox_deploy.py scratch dir (containing provision/rootfs-10.77.0.1.squashfs)')
+    parser.add_argument('--image', type=Path, default=None, help='Path to <scratch>/provision/rootfs-10.77.0.1.squashfs')
     parser.add_argument('--key', default=None, help='SSH private key path')
     parser.add_argument('--dry-run', action='store_true', help='Print follower-first rolling plan and exit 0')
     parser.add_argument('--skip-confirm', action='store_true', help='Stage & verify without system-update confirm')
@@ -277,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         plan=plan,
         leader_spec=args.leader,
         image=args.image,
+        scratch=args.scratch,
         key=args.key,
         dry_run=args.dry_run,
         skip_confirm=args.skip_confirm,

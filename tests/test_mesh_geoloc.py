@@ -373,20 +373,167 @@ class MeshGeolocE2ETest(unittest.TestCase):
         self.assertTrue(dry_json['ok'])
         self.assertEqual([n['node_id'] for n in dry_json['order']], ['g02', 'g03', 'g01'])
 
-        # 5) Input hardening checks via Hub
+        # 5) Input hardening checks via Hub (strict present-key rejection, atomic batch AoA, lag-only iq_calibrated)
         st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/aoa', {
             'category': 'sigwatch', 'key': 'BAD', 'node_id': 'g01',
             'lat': 10.0, 'lon': 20.0, 'bearing_deg': 999.0, 'coherence': 0.8,
         })
         self.assertEqual(st, 400)
-        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/tdoa', {
-            'category': 'sigwatch', 'key': 'BAD', 'fs_hz': 0, 'nodes': [],
+        # Malformed optional fields must return 400 instead of silently falling back to defaults
+        for bad_aoa in (
+            {'category': 'sigwatch', 'key': 'BADH', 'node_id': 'g01', 'lat': 10.0, 'lon': 20.0,
+             'bearing_deg': 10.0, 'heading_deg': 'not-a-num'},
+            {'category': 'sigwatch', 'key': 'BADC', 'node_id': 'g01', 'lat': 10.0, 'lon': 20.0,
+             'bearing_deg': 10.0, 'coherence': 'bad'},
+            {'category': 'sigwatch', 'key': 'BADM', 'node_id': 'g01', 'lat': 10.0, 'lon': 20.0,
+             'bearing_deg': 10.0, 'mirror_ambiguous': 'yes'},
+        ):
+            st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/aoa', bad_aoa)
+            self.assertEqual(st, 400, f'{bad_aoa} -> {st} {raw}')
+
+        # Atomic batch AoA: if obs[1] fails validation, obs[0] MUST NOT be ingested!
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/aoa', {
+            'category': 'sigwatch', 'key': 'ATOMIC-FAIL', 'label': 'ShouldNotExist',
+            'obs': [
+                {'node_id': 'g01', 'lat': 10.0, 'lon': 20.0, 'bearing_deg': 20.0},
+                {'node_id': 'g02', 'lat': 10.001, 'lon': 20.0, 'bearing_deg': 999.0},
+            ],
         })
         self.assertEqual(st, 400)
+        st, _, raw = _http_req(hub_port, 'GET', '/api/mesh/geoloc')
+        self.assertEqual(st, 200)
+        self.assertNotIn(b'ATOMIC-FAIL', raw)
+
+        # Malformed optional TDOA fields & node-0 oversized/bad target_iq_b64 MUST return 400
+        for bad_tdoa in (
+            {'category': 'sigwatch', 'key': 'BAD', 'fs_hz': 0, 'nodes': []},
+            {'category': 'sigwatch', 'key': 'BAD', 'fs_hz': 'bad', 'nodes': []},
+            {'category': 'sigwatch', 'key': 'BAD', 'ref_lat': 'NaN', 'ref_lon': 20.0, 'nodes': []},
+            {'category': 'sigwatch', 'key': 'BAD', 'nodes': [
+                {'node_id': 'g01', 'lat': 10.0, 'lon': 20.0, 'target_iq_b64': 12345},
+                {'node_id': 'g02', 'lat': 10.002, 'lon': 20.0, 'target_lag_ns': 0.0},
+                {'node_id': 'g03', 'lat': 10.0, 'lon': 20.002, 'target_lag_ns': 0.0},
+            ]},
+            {'category': 'sigwatch', 'key': 'BAD', 'nodes': [
+                {'node_id': 'g01', 'lat': 10.0, 'lon': 20.0, 'ref_lag_ns': 'bad'},
+                {'node_id': 'g02', 'lat': 10.002, 'lon': 20.0, 'target_lag_ns': 0.0},
+                {'node_id': 'g03', 'lat': 10.0, 'lon': 20.002, 'target_lag_ns': 0.0},
+            ]},
+        ):
+            st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/tdoa', bad_tdoa)
+            self.assertEqual(st, 400, f'{bad_tdoa} -> {st} {raw}')
+
+        # Lag-only TDOA with ref_lat/ref_lon MUST report iq_calibrated == False
+        lag_nodes = []
+        for idx, (nid, nx, ny) in enumerate(node_xy):
+            ri = math.hypot(nx - ref_x, ny - ref_y) / c_ns
+            ti = math.hypot(nx - tx, ny - ty) / c_ns
+            lag_nodes.append({
+                'node_id': nid,
+                'lat': base_lat + ny / m_lat, 'lon': base_lon + nx / m_lon,
+                'ref_lag_ns': (ri - r0) + true_clk[idx],
+                'target_lag_ns': (ti - t0) + true_clk[idx],
+            })
+        st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/tdoa', {
+            'category': 'sigwatch', 'key': 'LAG-ONLY-01',
+            'ref_lat': base_lat + ref_y / m_lat, 'ref_lon': base_lon + ref_x / m_lon,
+            'nodes': lag_nodes,
+        })
+        self.assertEqual(st, 200, raw)
+        self.assertFalse(json.loads(raw)['fix']['iq_calibrated'])
+
         st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/rtk', {
             'base_node_id': 'bad\nid', 'enabled': True,
         })
         self.assertEqual(st, 400)
+        st, _, _ = _http_req(hub_port, 'POST', '/api/mesh/rtk', {
+            'enabled': 'not-a-bool',
+        })
+        self.assertEqual(st, 400)
+
+    def test_fleet_ota_cli_compat_and_fail_closed_verify(self):
+        fleet_ota = _load_fleet_ota()
+        # 1) Fail-closed parse_verify_storage_ok: missing erase_completed or program_completed MUST fail
+        ok, _ = fleet_ota.parse_verify_storage_ok('W1700K_STORAGE_READY\nerase_completed=0\nprogram_completed=0\n')
+        self.assertTrue(ok)
+        for bad_out in (
+            'W1700K_STORAGE_READY\n',
+            'W1700K_STORAGE_READY\nerase_completed=0\n',
+            'W1700K_STORAGE_READY\nprogram_completed=0\n',
+            'W1700K_STORAGE_READY\nerase_completed=1\nprogram_completed=0\n',
+            'W1700K_STORAGE_READY\nerase_completed=0\nprogram_completed=2\n',
+            'erase_completed=0\nprogram_completed=0\n',
+        ):
+            ok_b, _ = fleet_ota.parse_verify_storage_ok(bad_out)
+            self.assertFalse(ok_b, f'must fail closed on {bad_out!r}')
+
+        # 2) Verify build_sandbox_push_cmd flags are 100% accepted by real tools/sandbox_deploy.py argparse
+        sc = self.tmp / 'sc'
+        img = sc / 'provision' / 'rootfs-10.77.0.1.squashfs'
+        img.parent.mkdir(parents=True)
+        img.write_bytes(b'sqsh-test')
+        got_sc, got_img = fleet_ota.resolve_sandbox_scratch(img)
+        self.assertEqual(got_sc, sc.resolve())
+        self.assertEqual(got_img, img.resolve())
+        cmd = fleet_ota.build_sandbox_push_cmd('10.77.0.2', got_sc, '/tmp/id_key')
+        self.assertNotIn('--host', cmd)
+        self.assertNotIn('--image', cmd)
+        self.assertNotIn('--no-confirm', cmd)
+        self.assertIn('--ip', cmd)
+        self.assertIn('--scratch', cmd)
+        self.assertIn('--no-reboot', cmd)
+        # Validate directly via sandbox_deploy.py push --help / argparse dry parse
+        idx = cmd.index('push')
+        r_help = subprocess.run(
+            [sys.executable, str(ROOT / 'tools/sandbox_deploy.py'), 'push', '--help'],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        for flag in ('--ip', '--scratch', '--no-reboot', '--key'):
+            self.assertIn(flag, r_help.stdout)
+        # Confirm non-sandbox image path fails closed unless --scratch is passed
+        with self.assertRaises(ValueError):
+            fleet_ota.resolve_sandbox_scratch(self.tmp / 'random.squashfs')
+
+        # 3) Verify _default_verify_storage waits for boot_id change before accepting verify-storage
+        import hashlib
+        from unittest import mock
+
+        expected_sha = hashlib.sha256(b'sqsh-test').hexdigest()
+        node = {
+            'node_id': 'fol1', 'ip': '10.77.0.2',
+            '_pre_boot_id': 'boot-old-111',
+            '_expected_sha': expected_sha,
+            '_expected_size': len(b'sqsh-test'),
+        }
+        calls = []
+
+        def fake_ssh(ip, key, remote_cmd, timeout=20):
+            calls.append(remote_cmd)
+            if 'boot_id' in remote_cmd:
+                # First poll sees old kernel; second poll sees new kernel!
+                bid_polls = sum(1 for c in calls if 'boot_id' in c)
+                return subprocess.CompletedProcess(
+                    ['ssh'], 0, stdout=('boot-old-111\n' if bid_polls == 1 else 'boot-new-222\n'), stderr=''
+                )
+            if 'verify-storage' in remote_cmd:
+                self.assertNotIn('|| true', remote_cmd)
+                return subprocess.CompletedProcess(
+                    ['ssh'], 0,
+                    stdout='W1700K_STORAGE_READY\nerase_completed=0\nprogram_completed=0\n',
+                    stderr='',
+                )
+            if '/dev/ubi0_3' in remote_cmd:
+                return subprocess.CompletedProcess(['ssh'], 0, stdout=f'{expected_sha}  -\n', stderr='')
+            raise AssertionError(f'unexpected ssh cmd: {remote_cmd}')
+
+        with mock.patch.object(fleet_ota, '_ssh_cmd', side_effect=fake_ssh), \
+             mock.patch.object(fleet_ota.time, 'sleep', return_value=None):
+            ok_v, msg_v = fleet_ota._default_verify_storage(node, None, timeout=30)
+        self.assertTrue(ok_v, msg_v)
+        self.assertEqual(sum(1 for c in calls if 'boot_id' in c), 2)
+        self.assertEqual(sum(1 for c in calls if 'verify-storage' in c), 1)
+        self.assertEqual(sum(1 for c in calls if '/dev/ubi0_3' in c), 1)
 
     def test_fleet_ota_abort_on_verify_storage_failure(self):
         fleet_ota = _load_fleet_ota()

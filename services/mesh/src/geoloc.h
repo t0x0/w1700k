@@ -72,6 +72,11 @@ void mesh_geoloc_init(struct mesh_geoloc_mgr *g);
 int mesh_geoloc_solve_aoa(const struct mesh_aoa_obs *obs, int n,
 			  struct mesh_geoloc_fix *out);
 
+/* Validate a single AoA observation (category, key, node_id, finite ranges, GPS availability)
+ * without mutating manager state. Returns 0 if valid, -1 otherwise. */
+int mesh_geoloc_validate_aoa(const struct mesh_cluster *c, const char *category,
+			     const char *key, const struct mesh_aoa_obs *obs);
+
 /* Ingest a single AoA observation for (category, key) and re-solve cross-bearing fix.
  * Returns track slot >= 0 on success, -1 on invalid input. */
 int mesh_geoloc_ingest_aoa(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,

@@ -1910,7 +1910,7 @@ function renderGeolocRtkOta(geoData, rtkData, otaData) {
         lbl.textContent = '[' + String(b.method || '?').toUpperCase() + '] ' + (f.key || '?');
         const badge = document.createElement('span');
         badge.className = b.method === 'tdoa' ? 'pill ok' : (b.method === 'aoa' ? 'pill ok' : 'pill dim');
-        badge.textContent = b.lat.toFixed(5) + ', ' + b.lon.toFixed(5) + ' (±' + Number(b.err_m || 0).toFixed(1) + 'm · ' + (b.nodes_used || 0) + 'n)';
+        badge.textContent = Number(b.lat || 0).toFixed(5) + ', ' + Number(b.lon || 0).toFixed(5) + ' (±' + Number(b.err_m || 0).toFixed(1) + 'm · ' + (b.nodes_used || 0) + 'n)';
         line.appendChild(lbl);
         line.appendChild(badge);
         row.appendChild(line);

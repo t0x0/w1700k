@@ -254,10 +254,101 @@ static void test_ambient_common_beacon_gcc_phat_tdoa(void)
 	struct mesh_tdoa_fix fix4;
 
 	assert(mesh_tdoa_solve(req, &fix4) == 0 && fix4.valid);
+	assert(fix4.iq_calibrated == 1);
 	assert(fabs(fix4.clk_offset_ns[3] - true_clk_ns[3]) < 1.5);
 	double err4 = mesh_trilat_dist_m(fix4.lat, fix4.lon, true_lat, true_lon);
 
 	assert(err4 < 2.0);
+
+	/* Mixed IQ + lag-only nodes MUST be rejected */
+	struct mesh_tdoa_req *mix = calloc(1, sizeof(*mix));
+
+	assert(mix != NULL);
+	*mix = *req;
+	mix->node_count = 3;
+	mix->nodes[2].tgt_iq = NULL;
+	mix->nodes[2].n_tgt_samples = 0;
+	mix->nodes[2].has_lags = 1;
+	mix->nodes[2].target_lag_ns = 10.0;
+	struct mesh_tdoa_fix mix_fix;
+
+	assert(mesh_tdoa_solve(mix, &mix_fix) != 0 && !mix_fix.valid);
+
+	/* Pure uncorrelated noise bursts MUST fail GCC-PHAT peak_snr gate */
+	float *noise_a = calloc((size_t)nsamp * 2u, sizeof(float));
+	float *noise_b = calloc((size_t)nsamp * 2u, sizeof(float));
+	float *noise_c = calloc((size_t)nsamp * 2u, sizeof(float));
+
+	assert(noise_a && noise_b && noise_c);
+	uint32_t s1 = 0x12345678u, s2 = 0x9abcdef0u, s3 = 0x55aa33ccu;
+
+	for (int n = 0; n < nsamp * 2; n++) {
+		s1 = s1 * 1664525u + 1013904223u;
+		s2 = s2 * 1664525u + 1013904223u;
+		s3 = s3 * 1664525u + 1013904223u;
+		noise_a[n] = ((float)(int32_t)s1) / 2147483648.0f;
+		noise_b[n] = ((float)(int32_t)s2) / 2147483648.0f;
+		noise_c[n] = ((float)(int32_t)s3) / 2147483648.0f;
+	}
+	*mix = *req;
+	mix->node_count = 3;
+	mix->has_ref_emitter = 0;
+	mix->nodes[0].tgt_iq = noise_a; mix->nodes[0].n_tgt_samples = nsamp;
+	mix->nodes[1].tgt_iq = noise_b; mix->nodes[1].n_tgt_samples = nsamp;
+	mix->nodes[2].tgt_iq = noise_c; mix->nodes[2].n_tgt_samples = nsamp;
+	struct mesh_tdoa_fix noise_fix;
+
+	assert(mesh_tdoa_solve(mix, &noise_fix) != 0 && !noise_fix.valid);
+	free(noise_a);
+	free(noise_b);
+	free(noise_c);
+
+	/* Pre-computed lag-only TDOA with ref_emitter MUST report iq_calibrated == 0 */
+	memset(mix, 0, sizeof(*mix));
+	mix->fs_hz = fs_hz;
+	mix->node_count = 4;
+	mix->has_ref_emitter = 1;
+	mix->ref_lat = req->ref_lat;
+	mix->ref_lon = req->ref_lon;
+	for (int i = 0; i < 4; i++) {
+		snprintf(mix->nodes[i].node_id, sizeof(mix->nodes[i].node_id), "n0%d", i + 1);
+		mix->nodes[i].lat = base_lat + ny[i] / m_lat;
+		mix->nodes[i].lon = base_lon + nx[i] / m_lon;
+		mix->nodes[i].has_lags = 1;
+		double d_ref_i = hypot(nx[i] - ref_x, ny[i] - ref_y) / MESH_TDOA_C_M_PER_NS;
+		double d_ref_0 = hypot(nx[0] - ref_x, ny[0] - ref_y) / MESH_TDOA_C_M_PER_NS;
+		double d_tgt_i = hypot(nx[i] - tgt_x, ny[i] - tgt_y) / MESH_TDOA_C_M_PER_NS;
+		double d_tgt_0 = hypot(nx[0] - tgt_x, ny[0] - tgt_y) / MESH_TDOA_C_M_PER_NS;
+
+		mix->nodes[i].ref_lag_ns = (d_ref_i - d_ref_0) + true_clk_ns[i];
+		mix->nodes[i].target_lag_ns = (d_tgt_i - d_tgt_0) + true_clk_ns[i];
+	}
+	struct mesh_tdoa_fix lag_fix;
+
+	assert(mesh_tdoa_solve(mix, &lag_fix) == 0 && lag_fix.valid);
+	assert(lag_fix.iq_calibrated == 0);
+	assert(mesh_trilat_dist_m(lag_fix.lat, lag_fix.lon, true_lat, true_lon) < 1.0);
+
+	/* Inconsistent 4-node hyperbolas MUST fail RMS residual check */
+	mix->has_ref_emitter = 0;
+	mix->nodes[1].target_lag_ns = 900.0;
+	mix->nodes[2].target_lag_ns = -900.0;
+	mix->nodes[3].target_lag_ns = 950.0;
+	struct mesh_tdoa_fix bad_rms;
+
+	assert(mesh_tdoa_solve(mix, &bad_rms) != 0 && !bad_rms.valid);
+	free(mix);
+
+	/* mesh_geoloc_store_tdoa must reject non-finite err_m */
+	struct mesh_geoloc_mgr *gm_chk = calloc(1, sizeof(*gm_chk));
+
+	assert(gm_chk != NULL);
+	mesh_geoloc_init(gm_chk);
+	struct mesh_tdoa_fix bad_tfix = lag_fix;
+
+	bad_tfix.err_m = NAN;
+	assert(mesh_geoloc_store_tdoa(gm_chk, "droneid", "K", "L", &bad_tfix, 1000) < 0);
+	free(gm_chk);
 
 	/* Collinear anchors must be rejected cleanly */
 	req->node_count = 3;

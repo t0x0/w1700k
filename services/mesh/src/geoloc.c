@@ -413,6 +413,7 @@ int mesh_geoloc_solve_aoa(const struct mesh_aoa_obs *obs, int n,
 	double out_lon = lon0 + (best_x / (GEO_EARTH_R * cos_lat0)) * GEO_RAD2DEG;
 
 	if (!isfinite(out_lat) || !isfinite(out_lon) ||
+	    !isfinite(best_err) || !isfinite(best_gdop) ||
 	    out_lat < -90.0 || out_lat > 90.0 || out_lon < -180.0 || out_lon > 180.0)
 		return -1;
 
@@ -502,11 +503,10 @@ static int lookup_node_gps(const struct mesh_cluster *c, const char *node_id,
 	return 0;
 }
 
-int mesh_geoloc_ingest_aoa(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
-			   const char *category, const char *key, const char *label,
-			   const struct mesh_aoa_obs *obs)
+int mesh_geoloc_validate_aoa(const struct mesh_cluster *c, const char *category,
+			     const char *key, const struct mesh_aoa_obs *obs)
 {
-	if (!g || !cat_valid(category) || !key || !key[0] || !obs ||
+	if (!cat_valid(category) || !key || !key[0] || !obs ||
 	    !mesh_node_id_valid(obs->node_id))
 		return -1;
 	if (!isfinite(obs->bearing_deg) || !isfinite(obs->heading_deg) ||
@@ -514,6 +514,23 @@ int mesh_geoloc_ingest_aoa(struct mesh_geoloc_mgr *g, const struct mesh_cluster 
 		return -1;
 	if (fabs(obs->bearing_deg) > 360.0 || fabs(obs->heading_deg) > 360.0 ||
 	    obs->coherence < 0.0f || obs->coherence > 1.0f)
+		return -1;
+
+	double lat = obs->lat, lon = obs->lon;
+
+	if (!geo_coord_valid(lat, lon)) {
+		if (!lookup_node_gps(c, obs->node_id, &lat, &lon) ||
+		    !geo_coord_valid(lat, lon))
+			return -1;
+	}
+	return 0;
+}
+
+int mesh_geoloc_ingest_aoa(struct mesh_geoloc_mgr *g, const struct mesh_cluster *c,
+			   const char *category, const char *key, const char *label,
+			   const struct mesh_aoa_obs *obs)
+{
+	if (!g || mesh_geoloc_validate_aoa(c, category, key, obs) != 0)
 		return -1;
 
 	struct mesh_aoa_obs copy = *obs;
@@ -567,7 +584,9 @@ int mesh_geoloc_store_tdoa(struct mesh_geoloc_mgr *g, const char *category,
 			   const char *key, const char *label,
 			   const struct mesh_tdoa_fix *tfix, uint64_t ts_ms)
 {
-	if (!g || !cat_valid(category) || !key || !key[0] || !tfix || !tfix->valid)
+	if (!g || !cat_valid(category) || !key || !key[0] || !tfix || !tfix->valid ||
+	    !geo_coord_valid(tfix->lat, tfix->lon) || !isfinite(tfix->err_m) ||
+	    tfix->err_m < 0.0 || tfix->nodes_used < 3)
 		return -1;
 	int slot = find_or_alloc_track(g, category, key, label, ts_ms);
 	struct mesh_geoloc_track *tr = &g->tracks[slot];
@@ -798,7 +817,7 @@ int mesh_geoloc_format_rtk_json(const struct mesh_geoloc_mgr *g, const struct me
 	gsb_json_str(&s, ip_s);
 	gsb_printf(&s, ",\"rtcm3_port\":%u,\"rtcm3_endpoint\":", (unsigned)port);
 	gsb_json_str(&s, ep_s);
-	if (base_has_gps)
+	if (base_has_gps && geo_coord_valid(base_lat, base_lon))
 		gsb_printf(&s, ",\"base_lat\":%.6f,\"base_lon\":%.6f", base_lat, base_lon);
 	gsb_puts(&s, ",\"nodes\":[");
 

@@ -474,11 +474,14 @@ int mesh_tdoa_solve(const struct mesh_tdoa_req *req, struct mesh_tdoa_fix *out)
 
 	/* Compute per-node calibrated clock offset & clock-free range difference dd[i] = d_i - d_0 */
 	double dd[MESH_TDOA_MAX_NODES];
+	double max_base = 0.0;
 
 	dd[0] = 0.0;
 	out->clk_offset_ns[0] = 0.0;
 	out->tdoa_ns[0] = 0.0;
 
+	const double min_peak_snr = 4.5;
+	int expect_iq = (req->nodes[0].tgt_iq != NULL && req->nodes[0].n_tgt_samples > 0) ? 1 : 0;
 	int used_iq = 0;
 
 	for (int i = 1; i < m; i++) {
@@ -486,20 +489,29 @@ int mesh_tdoa_solve(const struct mesh_tdoa_req *req, struct mesh_tdoa_fix *out)
 		const struct mesh_tdoa_node_in *ni = &req->nodes[i];
 		double ref_lag = 0.0;
 		double tgt_lag = 0.0;
+		int node_has_iq = (ni->tgt_iq != NULL && ni->n_tgt_samples > 0) ? 1 : 0;
 
-		if (ni->tgt_iq && n0->tgt_iq && ni->n_tgt_samples > 0 && n0->n_tgt_samples > 0) {
+		/* Reject mixed IQ + lag-only submissions */
+		if (node_has_iq != expect_iq)
+			return -1;
+
+		if (expect_iq) {
 			int n_t = ni->n_tgt_samples < n0->n_tgt_samples ? ni->n_tgt_samples : n0->n_tgt_samples;
+			double tgt_snr = 0.0;
 
 			if (mesh_tdoa_gcc_phat(ni->tgt_iq, n0->tgt_iq, n_t, req->fs_hz,
-					       &tgt_lag, NULL) != 0)
+					       &tgt_lag, &tgt_snr) != 0 ||
+			    !isfinite(tgt_snr) || tgt_snr < min_peak_snr)
 				return -1;
 			if (req->has_ref_emitter) {
 				if (!ni->ref_iq || !n0->ref_iq || ni->n_ref_samples <= 0 || n0->n_ref_samples <= 0)
 					return -1;
 				int n_r = ni->n_ref_samples < n0->n_ref_samples ? ni->n_ref_samples : n0->n_ref_samples;
+				double ref_snr = 0.0;
 
 				if (mesh_tdoa_gcc_phat(ni->ref_iq, n0->ref_iq, n_r, req->fs_hz,
-						       &ref_lag, NULL) != 0)
+						       &ref_lag, &ref_snr) != 0 ||
+				    !isfinite(ref_snr) || ref_snr < min_peak_snr)
 					return -1;
 			}
 			used_iq = 1;
@@ -524,6 +536,8 @@ int mesh_tdoa_solve(const struct mesh_tdoa_req *req, struct mesh_tdoa_fix *out)
 		/* Physical triangle-inequality check: |d_i - d_0| <= baseline(i, 0) (+ margin) */
 		double base_m = tdoa_hypot(ax[i] - ax[0], ay[i] - ay[0]);
 
+		if (base_m > max_base)
+			max_base = base_m;
 		if (fabs(ddist) > base_m + 50.0)
 			return -1;
 
@@ -562,6 +576,7 @@ int mesh_tdoa_solve(const struct mesh_tdoa_req *req, struct mesh_tdoa_fix *out)
 	double out_lon = lon0 + (best_x / (TDOA_EARTH_R * cos_lat0)) * TDOA_RAD2DEG;
 
 	if (!isfinite(out_lat) || !isfinite(out_lon) || !isfinite(rms) ||
+	    rms > 100.0 || rms > 0.25 * max_base + 25.0 ||
 	    out_lat < -90.0 || out_lat > 90.0 || out_lon < -180.0 || out_lon > 180.0)
 		return -1;
 
@@ -570,7 +585,7 @@ int mesh_tdoa_solve(const struct mesh_tdoa_req *req, struct mesh_tdoa_fix *out)
 	out->lon = out_lon;
 	out->err_m = rms;
 	out->nodes_used = m;
-	out->iq_calibrated = (used_iq && req->has_ref_emitter) ? 1 : (req->has_ref_emitter ? 1 : 0);
+	out->iq_calibrated = (used_iq && req->has_ref_emitter) ? 1 : 0;
 	return 0;
 }
 
