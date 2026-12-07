@@ -419,6 +419,18 @@ class RootfsPruningAndSafetyTest(unittest.TestCase):
             self.assertTrue((root / 'usr/sbin/w1700k-elrsd').is_file())
             self.assertTrue((root / pm.PACKAGES_STAMP_PATH).is_file())
 
+    @unittest.skipUnless(os.name == 'posix', 'symlink test requires POSIX')
+    def test_apply_rootfs_selection_rejects_symlink_ancestor_before_mkdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'rootfs'
+            outside = Path(td) / 'outside_etc'
+            outside.mkdir()
+            (root / 'usr/sbin').mkdir(parents=True)
+            (root / 'etc').symlink_to(outside)
+            with self.assertRaisesRegex(pm.PackageError, 'symlink'):
+                pm.apply_rootfs_selection(root, ['sdr'], prune_unselected=False, profile='minimal')
+            self.assertFalse((outside / 'w1700k').exists())
+
     def test_hardcoded_anti_brick_protection_blocks_adversarial_manifest(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / 'rootfs'

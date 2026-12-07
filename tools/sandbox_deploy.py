@@ -63,7 +63,10 @@ DEFAULT_SCRATCH = Path(
     os.environ.get('W1700K_SANDBOX_SCRATCH')
     or (Path(tempfile.gettempdir()) / 'w1700k-sandbox-scratch')
 )
-MODE_LINE_RE = re.compile(r'^[dlcbps-][rwxstST-]{9}\s+(\S+)\s+')
+MODE_LINE_RE = re.compile(
+    r'^([dlcbps-])([rwxstST-]{9})\s+(\S+)\s+\S+(?:,\s*\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(.+)$'
+)
+MODE_LINE_FALLBACK_RE = re.compile(r'^([dlcbps-])([rwxstST-]{9})\s+(\S+)\s+')
 PROVISIONED_FILES = (
     ('root/.ssh/authorized_keys', 'authorized_keys', 0o600),
     ('etc/w1700k/network.conf', 'network.conf', 0o644),
@@ -140,8 +143,18 @@ def find_squashfs_tool(scratch, name):
     )
 
 
+def _normalize_sq_member(raw_path):
+    # Strip trailing symlink target ("a -> b") and leading squashfs-root/ prefix
+    path = raw_path.split(' -> ', 1)[0].strip()
+    if path.startswith('squashfs-root/'):
+        return path[len('squashfs-root/'):]
+    if path == 'squashfs-root':
+        return ''
+    return path.lstrip('./')
+
+
 def verify_squashfs_ownership(unsq, img):
-    """Gate #1: verify 100% of SquashFS entries are owned by root/root (non-empty listing)."""
+    """Gate #1: verify 100% of SquashFS entries are owned by root/root and Dropbear SSH paths have safe modes."""
     listing = subprocess.check_output(
         [str(unsq), '-ll', str(img)],
         text=True,
@@ -150,26 +163,53 @@ def verify_squashfs_ownership(unsq, img):
     )
     entries = 0
     bad_own = []
+    bad_ssh_modes = []
     for line in listing.splitlines():
         m = MODE_LINE_RE.match(line)
-        if not m:
-            continue
+        member = None
+        if m:
+            ftype, perms, owner, raw_path = m.group(1), m.group(2), m.group(3), m.group(4)
+            member = _normalize_sq_member(raw_path)
+        else:
+            mf = MODE_LINE_FALLBACK_RE.match(line)
+            if not mf:
+                continue
+            ftype, perms, owner = mf.group(1), mf.group(2), mf.group(3)
         entries += 1
-        if m.group(1) != 'root/root':
+        if owner != 'root/root':
             bad_own.append(line)
+        if member in ('root', 'root/.ssh'):
+            # Dropbear refuses pubkey auth if /root or /root/.ssh is symlinked or group/world-writable
+            if ftype != 'd' or perms[4] == 'w' or perms[7] == 'w':
+                bad_ssh_modes.append(line)
+        elif member == 'root/.ssh/authorized_keys':
+            # Dropbear requires regular file with zero group/other permission bits (e.g. 0600/0400)
+            if ftype != '-' or perms[3:9] != '------':
+                bad_ssh_modes.append(line)
     if entries == 0:
         raise SystemExit(f'SAFETY ABORT: unsquashfs -ll produced zero parseable entries for {img}')
     if bad_own:
         raise SystemExit(f'SAFETY ABORT: non-root files in SquashFS: {bad_own[:5]}')
+    if bad_ssh_modes:
+        raise SystemExit(f'SAFETY ABORT: unsafe Dropbear SSH path mode/type in SquashFS: {bad_ssh_modes[:5]}')
     return entries
 
 
-def verify_squashfs_provisioned(unsq, img, prov):
-    """Gate #2: verify provisioned credentials inside SquashFS match backups byte-for-byte."""
-    for _, prov_name, _ in PROVISIONED_FILES:
-        backup = Path(prov) / prov_name
-        if not backup.is_file():
-            raise SystemExit(f'SAFETY ABORT: missing provisioned backup {backup}')
+def _assert_no_symlink_components(base_dir, rel_path):
+    """Reject any symlink along `base_dir / rel_path` (including parent dirs and final file)."""
+    cur = Path(base_dir)
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(f'SAFETY ABORT: symlink component forbidden at {cur}')
+    if not cur.is_file():
+        raise SystemExit(f'SAFETY ABORT: required regular file missing: {cur}')
+    return cur
+
+
+def extract_squashfs_provision_hashes(unsq, img):
+    """Extract provisioned files from SquashFS `img` and return `{rel_path: sha256_hex}` (fail-closed)."""
+    hashes = {}
     with tempfile.TemporaryDirectory(prefix='w1700k-verify-') as td:
         extract_dir = Path(td) / 'root'
         members = [rel for rel, _, _ in PROVISIONED_FILES]
@@ -177,13 +217,81 @@ def verify_squashfs_provisioned(unsq, img, prov):
             [str(unsq), '-no-xattrs', '-quiet', '-no-progress', '-d', str(extract_dir), str(img), *members],
             stdout=subprocess.DEVNULL,
         )
-        for rel, prov_name, _ in PROVISIONED_FILES:
-            extracted = extract_dir / rel
-            backup = Path(prov) / prov_name
-            if not extracted.is_file():
-                raise SystemExit(f'SAFETY ABORT: {rel} missing from SquashFS image {img}')
-            if extracted.read_bytes() != backup.read_bytes():
-                raise SystemExit(f'SAFETY ABORT: {rel} inside SquashFS differs from provisioned backup {backup}')
+        for rel, _, _ in PROVISIONED_FILES:
+            extracted = _assert_no_symlink_components(extract_dir, rel)
+            hashes[rel] = hashlib.sha256(extracted.read_bytes()).hexdigest()
+    return hashes
+
+
+def verify_squashfs_provisioned(unsq, img, prov):
+    """Gate #2: verify provisioned credentials inside SquashFS match backups byte-for-byte."""
+    backup_hashes = {}
+    for rel, prov_name, _ in PROVISIONED_FILES:
+        backup = Path(prov) / prov_name
+        if backup.is_symlink() or not backup.is_file():
+            raise SystemExit(f'SAFETY ABORT: missing provisioned backup {backup}')
+        backup_hashes[rel] = hashlib.sha256(backup.read_bytes()).hexdigest()
+    img_hashes = extract_squashfs_provision_hashes(unsq, img)
+    for rel, prov_name, _ in PROVISIONED_FILES:
+        if img_hashes.get(rel) != backup_hashes[rel]:
+            raise SystemExit(f'SAFETY ABORT: {rel} inside SquashFS differs from provisioned backup {Path(prov) / prov_name}')
+    return img_hashes
+
+
+def parse_kv_status(text):
+    """Parse `key=value` status lines (e.g. `system-update status`) into a dict."""
+    out = {}
+    for line in (text or '').splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def parse_remote_sha256sum(text):
+    """Parse BusyBox/coreutils `sha256sum` output into `{path: sha256_hex}`."""
+    out = {}
+    for line in (text or '').splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and len(parts[0]) == 64 and all(c in '0123456789abcdefABCDEF' for c in parts[0]):
+            path_tok = parts[1].lstrip('*').strip()
+            out[path_tok] = parts[0].lower()
+    return out
+
+
+def verify_live_provision_match(ssh_client, ip, expected_hashes):
+    """Gate #2b: verify live target unit's `/root/.ssh/authorized_keys` (preferring `/.lower/...`
+    when present so an active paperclip keyslot entry in RAM overlay does not false-block) and
+    `/etc/w1700k/network.conf` match the SquashFS image's baked-in digests before uploading/staging."""
+    probe = (
+        'auth=/root/.ssh/authorized_keys; '
+        '[ -f /.lower/root/.ssh/authorized_keys ] && auth=/.lower/root/.ssh/authorized_keys; '
+        'sha256sum "$auth" /etc/w1700k/network.conf'
+    )
+    rc, out, err = ssh_run(ssh_client, probe)
+    if rc != 0:
+        raise SystemExit(
+            f'SAFETY ABORT: failed to read live provisioned file hashes on {ip} (rc={rc}): '
+            f'{(err or out).strip()}'
+        )
+    live_hashes = parse_remote_sha256sum(out)
+    mismatches = []
+    for rel, _, _ in PROVISIONED_FILES:
+        abs_path = f'/{rel.lstrip("/")}'
+        want = expected_hashes.get(rel)
+        if rel == 'root/.ssh/authorized_keys':
+            got = live_hashes.get('/.lower/root/.ssh/authorized_keys') or live_hashes.get('/root/.ssh/authorized_keys')
+        else:
+            got = live_hashes.get(abs_path)
+        if not want or not got or got != want:
+            mismatches.append(f'{abs_path} (live={got or "missing"}, image={want or "missing"})')
+    if mismatches:
+        raise SystemExit(
+            f'SAFETY ABORT: refusing to stage mismatched provisioned file(s) onto {ip}: '
+            + '; '.join(mismatches)
+            + ' (use per-unit --scratch or pass --allow-provision-change if intentional)'
+        )
+    return live_hashes
 
 
 def verify_squashfs_image(unsq, img, prov):
@@ -253,8 +361,11 @@ def pack_firmware(unit_dir):
     dst_dir = unit_dir / 'usr/share/w1700k/firmware'
     dst_dir.mkdir(parents=True, exist_ok=True)
     lines = []
+    expected_bins = set()
     for entry in described['containers']:
         name = entry['file']
+        if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
+            raise SystemExit(f'SAFETY ABORT: unsafe firmware filename {name!r} in firmware.json')
         src = fw_dir / name
         data = src.read_bytes()
         if len(data) != entry['size'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
@@ -262,7 +373,11 @@ def pack_firmware(unit_dir):
         dst = dst_dir / name
         dst.write_bytes(data)
         dst.chmod(0o644)
+        expected_bins.add(name)
         lines.append(' '.join([entry['role'], name, entry['sha256'], *entry.get('flags', [])]))
+    for stale in dst_dir.glob('*.bin'):
+        if stale.name not in expected_bins:
+            stale.unlink(missing_ok=True)
     manifest = (
         '# Generated from firmware.json by tools/sandbox_deploy.py; read by w1700k-sniffer load.\n'
         f'SCHEMA={described["schema"]}\n'
@@ -484,6 +599,7 @@ def cmd_pack(
                 src = ROOT / b
                 if src.is_file():
                     dst = unit_dir / 'usr/sbin' / src.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
                     dst.chmod(0o755)
 
@@ -494,12 +610,14 @@ def cmd_pack(
             src = ov / 'usr/sbin' / s
             if src.is_file():
                 dst = unit_dir / 'usr/sbin' / s
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 dst.chmod(0o755)
         for c in confs:
             src = ov / 'etc/w1700k' / c
             if src.is_file():
                 dst = unit_dir / 'etc/w1700k' / c
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 dst.chmod(0o644)
     else:
@@ -541,6 +659,7 @@ def cmd_pack(
                 missing_inittab.update(e.strip() for e in pkg.inittab_entries)
         if missing_inittab:
             inittab_lines = [ln for ln in inittab_lines if ln.strip() not in missing_inittab]
+    (unit_dir / 'etc').mkdir(parents=True, exist_ok=True)
     (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n', encoding='utf-8', newline='\n')
 
     if selection is not None:
@@ -559,11 +678,12 @@ def cmd_pack(
             + (f', {len(apply_res.removed_files)} pruned file(s)' if prune_unselected else ' (prune disabled)')
         )
 
-    # Ensure provisioned unit credentials are intact in staging tree
+    # Ensure provisioned unit credentials are intact in staging tree (no symlink components)
     for rel, prov_name, mode in PROVISIONED_FILES:
-        if (unit_dir / rel).read_bytes() != (prov / prov_name).read_bytes():
+        stg = _assert_no_symlink_components(unit_dir, rel)
+        if stg.read_bytes() != (prov / prov_name).read_bytes():
             raise SystemExit(f'SAFETY ABORT: {rel} differs from provisioned backup {prov / prov_name}')
-        (unit_dir / rel).chmod(mode)
+        stg.chmod(mode)
     (unit_dir / 'root/.ssh').chmod(0o700)
     (unit_dir / 'root').chmod(0o700)
 
@@ -613,7 +733,7 @@ def ssh_run(c, cmd):
         ch.close()
 
 
-def cmd_push(scratch, ip, key_path, no_reboot=False):
+def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=False):
     scratch = Path(scratch)
     prov = scratch / 'provision'
     img = prov / 'rootfs-10.77.0.1.squashfs'
@@ -623,32 +743,44 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
 
     # Re-verify Gates #1, #2, and #3 even if `push` is invoked standalone
     data, sha = verify_squashfs_image(unsq, img, prov)
+    img_prov_hashes = extract_squashfs_provision_hashes(unsq, img)
 
     c = ssh_connect(ip, key_path)
     try:
-        rc, st, _ = ssh_run(c, 'system-update status')
-        if f'running={sha}' in st and 'staged=\n' in st:
+        # Gate #2b: prevent flashing one unit's network.conf/authorized_keys onto a different unit
+        if not allow_provision_change:
+            verify_live_provision_match(c, ip, img_prov_hashes)
+
+        rc, st, err_st = ssh_run(c, 'system-update status')
+        if rc != 0:
+            raise SystemExit(f'system-update status failed on {ip} (rc={rc}): {(err_st or st).strip()}')
+        status = parse_kv_status(st)
+        if status.get('running') == sha and not status.get('staged'):
             print(f'Unit {ip} is already running and confirmed on {sha}.')
             return
 
-        # If a previous unconfirmed update is running, confirm it before staging over it
-        if 'staged=' in st:
-            for line in st.splitlines():
-                if line.startswith('staged=') and line != 'staged=':
-                    print('Confirming currently running update before staging next...')
-                    rc_c, out_c, err_c = ssh_run(c, 'system-update confirm')
-                    if rc_c != 0:
-                        raise SystemExit(f'confirm failed: {out_c}{err_c}')
+        # If a previous unconfirmed update is currently running, confirm it before staging over it.
+        # (If a different unbooted image is staged, system-update stage replaces it cleanly.)
+        staged_hash = status.get('staged', '')
+        if staged_hash and staged_hash == status.get('running'):
+            print('Confirming currently running update before staging next...')
+            rc_c, out_c, err_c = ssh_run(c, 'system-update confirm')
+            if rc_c != 0:
+                raise SystemExit(f'confirm failed: {out_c}{err_c}')
+        elif staged_hash:
+            print(f'Replacing previously staged (unbooted) update {staged_hash[:12]}...')
 
         print(f'Uploading {len(data):,} B to {ip}:/work/system-update.squashfs ...')
         ch = c.get_transport().open_session()
-        ch.exec_command('mkdir -p /work && cat > /work/system-update.squashfs && sha256sum /work/system-update.squashfs')
-        mv = memoryview(data)
-        for off in range(0, len(data), 65536):
-            ch.sendall(mv[off:off + 65536])
-        ch.shutdown_write()
-        rc, out, err = _drain_channel(ch)
-        ch.close()
+        try:
+            ch.exec_command('mkdir -p /work && cat > /work/system-update.squashfs && sha256sum /work/system-update.squashfs')
+            mv = memoryview(data)
+            for off in range(0, len(data), 65536):
+                ch.sendall(mv[off:off + 65536])
+            ch.shutdown_write()
+            rc, out, err = _drain_channel(ch)
+        finally:
+            ch.close()
         tokens = out.strip().split()
         if rc != 0 or not tokens or tokens[0] != sha:
             raise SystemExit(f'Upload checksum mismatch (rc={rc}): {out}{err}')
@@ -667,8 +799,21 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
             print('Staged (skipping reboot due to --no-reboot).')
             return
 
+        rc_bid, pre_bid_out, _ = ssh_run(c, 'cat /proc/sys/kernel/random/boot_id')
+        pre_boot_id = pre_bid_out.strip() if rc_bid == 0 else ''
+
         print('Rebooting unit and waiting for SSH reconnect...')
-        c.exec_command('sync && (sleep 1; reboot) >/dev/null 2>&1 </dev/null &')
+        try:
+            rc_r, out_r, err_r = ssh_run(c, 'sync && (sleep 1; reboot) >/dev/null 2>&1 </dev/null &')
+            if rc_r not in (0, -1, 255):
+                raise SystemExit(f'Reboot command failed (rc={rc_r}): {out_r}{err_r}')
+        except (EOFError, OSError):
+            pass
+        except Exception as exc:
+            if paramiko is not None and isinstance(exc, paramiko.SSHException):
+                pass
+            else:
+                raise
     finally:
         c.close()
 
@@ -677,8 +822,13 @@ def cmd_push(scratch, ip, key_path, no_reboot=False):
         try:
             c2 = ssh_connect(ip, key_path, timeout=4)
             try:
+                if pre_boot_id:
+                    rc_b, cur_bid_out, _ = ssh_run(c2, 'cat /proc/sys/kernel/random/boot_id')
+                    if rc_b != 0 or cur_bid_out.strip() == pre_boot_id:
+                        print(f'  waiting (attempt {attempt + 1}): kernel boot_id unchanged')
+                        continue
                 rc, st, _ = ssh_run(c2, 'system-update status')
-                if f'running={sha}' in st:
+                if rc == 0 and parse_kv_status(st).get('running') == sha:
                     rc_c, out_c, err_c = ssh_run(c2, 'system-update confirm && system-update status')
                     if rc_c != 0:
                         raise SystemExit(f'Post-reboot confirm failed: {out_c}{err_c}')
@@ -742,6 +892,7 @@ def main(argv=None):
     common.add_argument('--exclude-packages', action='append', default=argparse.SUPPRESS)
     common.add_argument('--profile', default=argparse.SUPPRESS)
     common.add_argument('--prune-unselected', action='store_true', default=argparse.SUPPRESS)
+    common.add_argument('--allow-provision-change', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--tui', action='store_true', default=argparse.SUPPRESS)
     common_tx = common.add_mutually_exclusive_group()
     common_tx.add_argument('--with-tx', action='store_true', default=argparse.SUPPRESS)
@@ -756,9 +907,11 @@ def main(argv=None):
     p.add_argument('--exclude-packages', action='append', default=None, metavar='PKG[,PKG...]',
                    help='Exclude optional service packages from the selected set')
     p.add_argument('--profile', default=None, metavar='PROFILE',
-                   help='Select a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, full)')
+                   help='Select a named package profile (minimal, default, counter-uas, ism-esb, rf-survey, fpv, audio, netops, full)')
     p.add_argument('--prune-unselected', action='store_true', default=False,
                    help='Prune unselected optional service binaries/scripts/inittab lines when packing')
+    p.add_argument('--allow-provision-change', action='store_true', default=False,
+                   help='Allow push even if live unit /etc/w1700k/network.conf or /root/.ssh/authorized_keys differ from image')
     p.add_argument('--tui', action='store_true', default=False,
                    help='Launch the interactive Textual TUI manager (tools/w1700k_tui.py)')
     tx_mode = p.add_mutually_exclusive_group()
@@ -814,6 +967,8 @@ def main(argv=None):
             tui_args += ['--profile', args.profile]
         for pkg in (args.packages or ()):
             tui_args += ['--packages', pkg]
+        for exc in (args.exclude_packages or ()):
+            tui_args += ['--exclude-packages', exc]
         cmd = ['uv', 'run', tui_script, *tui_args] if shutil.which('uv') else [sys.executable, tui_script, *tui_args]
         rc = subprocess.run(cmd, cwd=ROOT).returncode
         if rc:
@@ -836,11 +991,19 @@ def main(argv=None):
         cmd_pack(args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected, **pkg_kwargs)
     elif args.cmd == 'push':
         _resolve_deploy_selection(with_tx=with_tx, require_implemented=True, **pkg_kwargs)
-        cmd_push(args.scratch, args.ip, args.key, no_reboot=args.no_reboot)
+        cmd_push(
+            args.scratch, args.ip, args.key,
+            no_reboot=args.no_reboot,
+            allow_provision_change=args.allow_provision_change,
+        )
     elif args.cmd == 'all':
         cmd_build(args.services, with_tx=with_tx, **pkg_kwargs)
         cmd_pack(args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected, **pkg_kwargs)
-        cmd_push(args.scratch, args.ip, args.key, no_reboot=args.no_reboot)
+        cmd_push(
+            args.scratch, args.ip, args.key,
+            no_reboot=args.no_reboot,
+            allow_provision_change=args.allow_provision_change,
+        )
 
 
 if __name__ == '__main__':

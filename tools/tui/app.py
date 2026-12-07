@@ -379,22 +379,46 @@ class W1700KTuiApp(App[None]):
         self._supports_pkg_flags_override = supports_pkg_flags_override
         self._serial_ports_override = serial_ports_override
 
-        self.active_profile: str = initial_profile or ('full' if initial_with_tx else 'default')
+        requested_profile = initial_profile or ('full' if initial_with_tx else 'default')
+        invalid_profile_warn: str | None = None
         if initial_packages:
             self.active_profile = 'custom'
             seed = list(initial_packages)
         else:
-            prof = self.catalog.get_profile(self.active_profile)
-            seed = list(prof.packages) if prof else self.catalog.default_selection()
+            prof = self.catalog.get_profile(requested_profile)
+            if prof is not None:
+                self.active_profile = prof.id
+                seed = list(prof.packages)
+            else:
+                self.active_profile = 'custom'
+                seed = self.catalog.default_selection()
+                if initial_profile:
+                    invalid_profile_warn = (
+                        f'Unknown profile "{initial_profile}" ignored; using custom selection.'
+                    )
         if initial_with_tx and 'tx' not in seed:
             seed.append('tx')
 
         self.selection_result: SelectionResult = self.catalog.resolve_selection(seed)
         self.selected_ids: set[str] = set(self.selection_result.resolved_ids)
+        # Re-match active_profile against resolved package set (e.g. --profile default --with-tx
+        # adds 'tx', which no longer equals 'default', so it must become 'custom' or a matching profile).
+        if self.active_profile != 'custom':
+            prof_res = self.catalog.resolve_selection(profile=self.active_profile)
+            if set(prof_res.resolved_ids) != self.selected_ids:
+                matched = 'custom'
+                for candidate in self.catalog.list_profiles():
+                    if set(self.catalog.resolve_selection(profile=candidate.id).resolved_ids) == self.selected_ids:
+                        matched = candidate.id
+                        break
+                self.active_profile = matched
         self.budget_report: BudgetReport = self.catalog.estimate_squashfs_budget(self.selection_result.resolved_ids)
         self._feedback_message: str = (
-            f'Catalog: {self.catalog.source} ({len(self.catalog.list_packages())} pkgs) · '
-            'Space: toggle · /: filter · ?: help'
+            invalid_profile_warn
+            or (
+                f'Catalog: {self.catalog.source} ({len(self.catalog.list_packages())} pkgs) · '
+                'Space: toggle · /: filter · ?: help'
+            )
         )
         self._build_runner = AsyncCommandRunner(runner_override=runner_override)
         self._ota_runner = AsyncCommandRunner(runner_override=runner_override)
@@ -1417,7 +1441,7 @@ class W1700KTuiApp(App[None]):
             )
         else:
             scratch_raw = self.query_one('#ota-scratch', Input).value.strip()
-            scratch_path = Path(scratch_raw) if scratch_raw else self.initial_scratch
+            scratch_path = Path(scratch_raw).expanduser() if scratch_raw else self.initial_scratch
             gates = inspect_ota_safety_gates(
                 scratch_path,
                 self.budget_report.projected_bytes,

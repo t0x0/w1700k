@@ -261,6 +261,10 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
             def close(self):
                 self.closed = True
 
+        auth_sha = hashlib.sha256(self.auth_bytes).hexdigest()
+        net_sha = hashlib.sha256(self.net_bytes).hexdigest()
+        live_probe_out = f'{auth_sha}  /root/.ssh/authorized_keys\n{net_sha}  /etc/w1700k/network.conf\n'
+
         fake_ch = FakeChannel(
             [sha[:20].encode(), sha[20:].encode(), b'  /work/system-update.squashfs\n'],
             [b'warning: transient stderr\n'],
@@ -270,6 +274,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         fake_client.get_transport.return_value.open_session.return_value = fake_ch
         with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
                 mock.patch.object(sd, 'ssh_run', side_effect=[
+                    (0, live_probe_out, ''),
                     (0, 'running=old\nstaged=\n', ''),
                     (0, 'staged ok\n', ''),
                 ]):
@@ -282,9 +287,151 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         err_ch = FakeChannel([], [b'No space left on device\n'], 1)
         fake_client.get_transport.return_value.open_session.return_value = err_ch
         with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
-                mock.patch.object(sd, 'ssh_run', return_value=(0, 'running=old\nstaged=\n', '')):
+                mock.patch.object(sd, 'ssh_run', side_effect=[
+                    (0, live_probe_out, ''),
+                    (0, 'running=old\nstaged=\n', ''),
+                ]):
             with self.assertRaisesRegex(SystemExit, 'No space left on device'):
                 sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+
+        # Gate #2b: live target mismatch must abort before upload unless --allow-provision-change
+        wrong_live = f'{auth_sha}  /root/.ssh/authorized_keys\n{"0" * 64}  /etc/w1700k/network.conf\n'
+        with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
+                mock.patch.object(sd, 'ssh_run', return_value=(0, wrong_live, '')):
+            with self.assertRaisesRegex(SystemExit, 'refusing to stage mismatched provisioned'):
+                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+
+        # Gate #2b: active paperclip keyslot (/.lower/root/.ssh/authorized_keys) matches cleanly
+        paperclip_live = f'{auth_sha}  /.lower/root/.ssh/authorized_keys\n{net_sha}  /etc/w1700k/network.conf\n'
+        ok_ch2 = FakeChannel([f'{sha}  /work/system-update.squashfs\n'.encode()], [], 0)
+        fake_client.get_transport.return_value.open_session.return_value = ok_ch2
+        with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
+                mock.patch.object(sd, 'ssh_run', side_effect=[
+                    (0, paperclip_live, ''),
+                    (0, 'running=old\nstaged=unbooted_prior_sha\n', ''),
+                    (0, 'staged ok\n', ''),
+                ]) as run_mock:
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+        # Prior unbooted staged != running must NOT trigger `system-update confirm`
+        self.assertFalse(any('system-update confirm' in str(c) for c in run_mock.call_args_list))
+
+        # Gate #2b: --allow-provision-change bypasses live mismatch gate intentionally
+        ok_ch3 = FakeChannel([f'{sha}  /work/system-update.squashfs\n'.encode()], [], 0)
+        fake_client.get_transport.return_value.open_session.return_value = ok_ch3
+        with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
+                mock.patch.object(sd, 'ssh_run', side_effect=[
+                    (0, 'running=old\nstaged=\n', ''),
+                    (0, 'staged ok\n', ''),
+                ]):
+            sd.cmd_push(
+                self.scratch, '10.77.0.1', self.tmp / 'id',
+                no_reboot=True, allow_provision_change=True,
+            )
+
+    def test_verify_ownership_enforces_dropbear_ssh_permissions(self):
+        # Group-writable /root/.ssh must fail Dropbear strict-mode gate
+        bad_ssh_dir = (
+            'drwxr-xr-x root/root   128 2026-01-01 00:00 squashfs-root\n'
+            'drwxrwxr-x root/root    64 2026-01-01 00:00 squashfs-root/root/.ssh\n'
+            '-rw------- root/root   104 2026-01-01 00:00 squashfs-root/root/.ssh/authorized_keys\n'
+        )
+        with mock.patch.object(sd.subprocess, 'check_output', return_value=bad_ssh_dir):
+            with self.assertRaisesRegex(SystemExit, 'unsafe Dropbear SSH'):
+                sd.verify_squashfs_ownership(Path('unsquashfs'), Path('img'))
+
+        # Symlink authorized_keys must fail
+        sym_auth = (
+            'drwxr-xr-x root/root   128 2026-01-01 00:00 squashfs-root\n'
+            'lrwxrwxrwx root/root    10 2026-01-01 00:00 squashfs-root/root/.ssh/authorized_keys -> /tmp/k\n'
+        )
+        with mock.patch.object(sd.subprocess, 'check_output', return_value=sym_auth):
+            with self.assertRaisesRegex(SystemExit, 'unsafe Dropbear SSH'):
+                sd.verify_squashfs_ownership(Path('unsquashfs'), Path('img'))
+
+    @unittest.skipUnless(os.name == 'posix', 'symlink test uses POSIX symlinks')
+    def test_pack_rejects_symlink_in_provisioned_path(self):
+        outside = self.tmp / 'outside_auth'
+        outside.write_bytes(self.auth_bytes)
+        auth_p = self.unit_dir / 'root/.ssh/authorized_keys'
+        auth_p.unlink()
+        auth_p.symlink_to(outside)
+        self._make_fake_sqtools('drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n', image_bytes=b'hsqsOK')
+        with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
+            sd.cmd_pack(self.scratch, with_tx=False)
+
+    def test_pack_firmware_rejects_traversal_and_purges_stale_bins(self):
+        fake_root = self.tmp / 'repo_fw'
+        fw_dir = fake_root / 'firmware/build'
+        fw_dir.mkdir(parents=True)
+        payload = b'NEWBIN'
+        sha = hashlib.sha256(payload).hexdigest()
+        (fw_dir / 'good.bin').write_bytes(payload)
+        stale_dir = self.unit_dir / 'usr/share/w1700k/firmware'
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / 'stale_old.bin').write_bytes(b'OLD')
+        meta = {
+            'schema': 4,
+            'rom': {'base': 0x00800000, 'size': 65536, 'sha256': ['0' * 64]},
+            'containers': [{'role': 'patch', 'file': 'good.bin', 'size': len(payload), 'sha256': sha, 'flags': []}],
+        }
+        (fw_dir / 'firmware.json').write_text(json.dumps(meta), encoding='utf-8')
+        with mock.patch.object(sd, 'ROOT', fake_root):
+            sd.pack_firmware(self.unit_dir)
+        self.assertFalse((stale_dir / 'stale_old.bin').exists())
+        self.assertTrue((stale_dir / 'good.bin').is_file())
+
+        # Path traversal filename in firmware.json must abort
+        meta['containers'][0]['file'] = '../escape.bin'
+        (fw_dir / 'firmware.json').write_text(json.dumps(meta), encoding='utf-8')
+        with mock.patch.object(sd, 'ROOT', fake_root):
+            with self.assertRaisesRegex(SystemExit, 'unsafe firmware filename'):
+                sd.pack_firmware(self.unit_dir)
+
+    def test_cmd_push_reboot_verifies_boot_id_change(self):
+        img_bytes = b'hsqsREBOOT'
+        sha = hashlib.sha256(img_bytes).hexdigest()
+        img = self.prov / 'rootfs-10.77.0.1.squashfs'
+        img.write_bytes(img_bytes)
+        self._make_fake_sqtools('drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n', image_bytes=img_bytes)
+        auth_sha = hashlib.sha256(self.auth_bytes).hexdigest()
+        net_sha = hashlib.sha256(self.net_bytes).hexdigest()
+        live_probe_out = f'{auth_sha}  /root/.ssh/authorized_keys\n{net_sha}  /etc/w1700k/network.conf\n'
+
+        class OkCh:
+            def __init__(self, out):
+                self._out = [out]
+            def exec_command(self, _c): pass
+            def sendall(self, _d): pass
+            def shutdown_write(self): pass
+            def recv_ready(self): return bool(self._out)
+            def recv(self, _n): return self._out.pop(0) if self._out else b''
+            def recv_stderr_ready(self): return False
+            def recv_stderr(self, _n): return b''
+            def exit_status_ready(self): return not self._out
+            def recv_exit_status(self): return 0
+            def close(self): pass
+
+        c1, c2 = mock.MagicMock(), mock.MagicMock()
+        c1.get_transport.return_value.open_session.return_value = OkCh(f'{sha}  /work/system-update.squashfs\n'.encode())
+
+        # Pre-reboot boot_id='boot-A'; first reconnect still returns 'boot-A' (not rebooted yet!),
+        # second reconnect returns 'boot-B' + matching running sha -> confirm succeeds!
+        run_seq = [
+            (0, live_probe_out, ''),                                  # Gate #2b
+            (0, 'running=old\nstaged=\n', ''),                        # status
+            (0, 'staged ok\n', ''),                                   # stage
+            (0, 'boot-A\n', ''),                                      # pre-reboot boot_id
+            (-1, '', ''),                                             # reboot drops SSH channel (expected)
+            (0, 'boot-A\n', ''),                                      # reconnect #1: still old boot_id
+            (0, 'boot-B\n', ''),                                      # reconnect #2: new boot_id
+            (0, f'running={sha}\nstaged={sha}\n', ''),                # post-reboot status
+            (0, 'confirmed\n', ''),                                   # confirm
+            (0, '0\n0\n', ''),                                        # nand ecc
+        ]
+        with mock.patch.object(sd, 'ssh_connect', side_effect=[c1, c2, c2]), \
+                mock.patch.object(sd, 'ssh_run', side_effect=run_seq), \
+                mock.patch.object(sd.time, 'sleep', return_value=None):
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=False)
 
     def test_ssh_connect_uses_o_binary_and_fdopen(self):
         key_file = self.tmp / 'test_key'
@@ -333,6 +480,30 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         self.assertIn('°C'.encode('utf-8'), raw)
         self.assertIn('…'.encode('utf-8'), raw)
         self.assertNotIn(b'\r\n', raw)
+
+    def test_hardware_report_schema4_containers_and_secret_redaction(self):
+        # Regression for #6 defect #2: schema 4 uses 'containers' (not 'images')
+        sections = {
+            'cmdline': 'w1700k.board=w1700k w1700k.key=supersecretkey123',
+            'ps': '101 root w1700k-hubd --ctl-token mysecrettoken --code 998877\n'
+                  '102 root w1700k-meshd --psk=topsecretpsk --password hunter2\n',
+            'firmware_json': json.dumps({
+                'schema': 4,
+                'containers': [
+                    {'role': 'patch', 'file': 'w1700k_patch.bin', 'sha256': 'b' * 64},
+                    {'role': 'wm', 'file': 'w1700k_wm.bin', 'sha256': 'c' * 64},
+                ],
+            }),
+        }
+        data = hw.build_report_data(sections, '10.77.0.1', redact=True)
+        md = hw.render_markdown(data)
+        self.assertIn('**Staged Firmware Bundle**', md)
+        self.assertIn('`w1700k_patch.bin`', md)
+        self.assertIn('`w1700k_wm.bin`', md)
+        # Secrets must be redacted in sanitized output (both structured JSON and Markdown)
+        serialized = json.dumps(data) + '\n' + md
+        for secret in ('supersecretkey123', 'mysecrettoken', '998877', 'topsecretpsk', 'hunter2'):
+            self.assertNotIn(secret, serialized)
 
 
 if __name__ == '__main__':

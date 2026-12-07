@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -36,6 +37,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 OUTCOMES = ('failed', 'error', 'skipped', 'passed')     # the order a module's tests are listed in
 LABEL = {'passed': 'passed', 'failed': 'failed', 'error': 'error', 'skipped': 'skipped'}
+SERIAL_RE = re.compile(r'\b(W1700K|W1701K|XR1710G)[A-Z0-9]{6,}\b', re.I)
+MAC_RE = re.compile(r'\b([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b')
+
+
+def _sanitize_unit(raw):
+    text = str(raw or '?')
+    text = SERIAL_RE.sub(lambda m: f'{m.group(1).upper()}<REDACTED>', text)
+    return MAC_RE.sub('XX:XX:XX:XX:XX:XX', text)
 
 
 class Recorder(unittest.TextTestResult):
@@ -219,8 +228,8 @@ def sweep_html(sweep):
             f'<td class="t">{mode.get("level_dbfs", 0):.1f}</td><td class="t">{html.escape(mode.get("led", ""))}</td></tr>')
     passed = sum(m['ok'] for m in sweep['modes'])
     return (f'<h2>On a unit</h2><p class="sub">{passed} of {len(sweep["modes"])} stream modes passed on unit '
-            f'{html.escape(sweep.get("unit", "?"))}, {html.escape(sweep["when"])}, commit {html.escape(sweep.get("commit", "?"))}, '
-            f'link {sweep.get("link_mbps", "?")} Mbit/s. Each mode: configure, start, {sweep.get("seconds", "?")} s of '
+            f'{html.escape(_sanitize_unit(sweep.get("unit", "?")))}, {html.escape(str(sweep["when"]))}, commit {html.escape(str(sweep.get("commit", "?")))}, '
+            f'link {html.escape(str(sweep.get("link_mbps", "?")))} Mbit/s. Each mode: configure, start, {html.escape(str(sweep.get("seconds", "?")))} s of '
             f'the stream read from the host\'s ring, stop.</p>'
             '<details open><summary><span class="name">Stream modes</span><span class="about">Every sample rate, every '
             'packing the link carries, every band: the samples arrive at the rate set, none lost beyond the '

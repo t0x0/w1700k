@@ -21,6 +21,7 @@ separately, driven by `w1700k-led` on the unit from the moment it has booted.
 | <img src="images/led/warning.svg" width="48" height="20" alt="yellow, blinking"> | **Yellow, blinking** | Look: the radio is loaded, but the synthesizer of the band being captured is out of lock. |
 | <img src="images/led/fault.svg" width="48" height="20" alt="red, blinking"> | **Red, blinking** | Stop: the stream ended by itself. The host's next request clears it. |
 | <img src="images/led/heard.svg" width="48" height="20" alt="a short lift towards white"> | A short lift towards white | The host has just changed something: the unit heard it. One lift for one operation, however many steps it takes. |
+| **Identify** | **Red and blue, alternating** (60 s) | Device Identify active (triggered via Control Hub `POST /api/identify` or `/peer/<node_id>/api/identify` to locate a unit physically). Yields to the reset button and clears automatically when the timer expires. |
 
 The swatches move as the LED does: they breathe, blink and turn at its pace (the one for a stream's
 brightness is drawn in cyan, and stands for any of the stream colours). Green, yellow and red mean go, look and stop wherever they stand still or blink on their own. The
@@ -80,7 +81,10 @@ Every quarter of a second `w1700k-led` looks at what the unit knows of itself:
   still says a stream is running.
 
 - what the reset button is doing, which `w1700k-key` writes down the moment it changes
-  (`/run/w1700k-key`): this one is looked at every frame, and read when it has changed.
+  (`/run/w1700k-key`): this one is looked at every frame, and read when it has changed;
+- whether Device Identify is active (`/run/w1700k-led/identify`, overrideable via `--identify` or
+  `W1700K_LED_IDENTIFY_FILE`): polled every 0.25 s, alternates red and blue until expiry, and unlinks
+  stale expired files automatically.
 
 `w1700k-led /dev/w1700k-sdr --status` prints the first three and the look that goes with it;
 `--demo` walks through every look, and `--show H S B` sets one colour.

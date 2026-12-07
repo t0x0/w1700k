@@ -81,7 +81,7 @@ host/stream/build/w1700k-stream --bind 10.77.0.10 --port 7700 --report 2
 | `--report S` | `0` | Print JSON health counters every `S` seconds |
 | `--share-irq-cpu`, `--deep-idle`, `--own-priority` | Off | Disable automatic IRQ-CPU avoidance, `/dev/cpu_dma_latency` wake lock, or `nice -10` elevation |
 | `--measure-plans` | Off | Benchmark and cache FFTW wisdom (`$XDG_CACHE_HOME/w1700k/stream-fftwf-wisdom`) |
-| `--decimate N`, `--offset-hz HZ` | `1`, `0` | Optional host-side DDC frequency shift (`Hz`) and power-of-two decimation (`1`, `2`, `4`, `8`, `16`) |
+| `--decimate N`, `--offset-hz HZ` | `1`, `0` | Optional host-side DDC frequency shift (`Hz`) and power-of-two decimation (`1`, `2`, `4`, `8`, `16`, `32`) |
 
 - **Wire Formats & Integrity:** Accepts lossless `SDR1` (`8192 B` raw 14-bit or `7168 B` 28-bit packed), SoC-reduced `SDR2` (`16/14/8/7`-bit per I/Q pair with per-slice scale), `split` (radio-reduced `3588 B` + SoC-reduced `SDR2`), and fragmented `--piece` slices. Checks spare bits (`spare_words`) and ring-lap repeats (`stale_slices`, `stale_lines`).
 - **Shared-Memory ABI (`host/stream/include/w1700k_stream.h`, v2):** 4 KiB header + 64-bit per-slot tags (`TAG_EVENT`, `TAG_LOST`, `TAG_FLAT`) + `2048` complex `int16` samples per slot (full scale `8192`). In two-channel runs, each slot carries `1024` samples of channel 0 followed by `1024` samples of channel 1.
@@ -148,7 +148,7 @@ python3 host/soapy/examples/gnuradio_capture.py --freq 5250e6
 ```
 
 - **Capabilities:** 1 or 2 RX channels (`CS16` native full-scale `8192`, or `CF32`), rates `40 / 80 / 160 / 320 Msps`, antennas `2.4G / 5G / 6G`, `LNA` (`0–24 dB`) & `LPF` (`0–18 dB`) or AGC, analog bandwidth `20–320 MHz` (`0` = auto), settings `flatten` and `capture_640`, and live status sensors.
-- **Full-Duplex TX (`--with-tx` images):** Pass `tx_host=<ip>` (or `tx=true`, defaulting to `10.77.0.1`) with optional `tx_port=7701`, `tx_ctl_port=7702`, and `tx_mode=loopback|digital` (defaulting strictly to `loopback`, ePA OFF) to enable `SOAPY_SDR_TX` channel 0 (`CS8` / `CS16` / `CF32`, `0.05–17.78 Msps`, `TX_DIGITAL` gain `-16.0..+15.875 dB`, `2.4G / 5G / 6G`) backed by `w1700k-txd`. Combine with `controller=none,service=none` for pure TX without running `w1700k-stream`. See [tx-sdr.md](tx-sdr.md#7-sdr-ecosystem-tx-api--network-server).
+- **Full-Duplex TX (`--with-tx` images):** Pass `tx_host=<ip>` (or `tx=true`, defaulting to `10.77.0.1`) with optional `tx_port=7701`, `tx_ctl_port=7702`, and `tx_mode=loopback|digital` (defaulting strictly to `loopback`, ePA OFF) to enable `SOAPY_SDR_TX` channel 0 (`CS8` / `CS16` / `CF32`, `0.05–17.78 Msps`, `TX_DIGITAL` gain `-16.0..+15.875 dB`, `2.4G / 5G / 6G`) backed by `w1700k-txd`. Combine with `controller=none,service=none` for pure TX without running `w1700k-stream`. See [tx-sdr.md](tx-sdr.md#7-standard-sdr-tx-api-compatibility-w1700k-tx-serve--soapysdr).
 - **Device Arguments:** `stream=/w1700k-stream`, `packing=<mode>`, `controller=none` (read-only listener), `service=none` (do not auto-launch `w1700k-stream`), plus optional `tx_host`, `tx`, `tx_port`, `tx_ctl_port`, `tx_mode`. External commands are configured strictly via environment variables (`W1700K_CONTROLLER`, `W1700K_STREAM_SERVICE`), never via device arguments (safe under SoapyRemote).
 - **Gap Semantics:** Lost or overwritten slices return `SOAPY_SDR_OVERFLOW` with monotonic sample-clock timestamps rather than silent zero-padding.
 

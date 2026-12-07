@@ -43,7 +43,7 @@ DEFAULT_SCRATCH = Path(
 )
 
 SANDBOX_UNIT_TARGETS = (
-    'firmware', 'netd', 'mesh', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'radar',
+    'firmware', 'led', 'netd', 'mesh', 'sniffer', 'sigwatch', 'gps', 'spectrum', 'radar',
     'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'elrs', 'esb', 'esb-video', 'droneid', 'hub', 'tx',
 )
 HOST_SERVICE_TARGETS = (
@@ -357,6 +357,35 @@ def discover_serial_ports(root: Path = ROOT) -> list[tuple[str, str, bool]]:
     return sorted(seen.values(), key=lambda item: (not item[2], serial_port_sort_key(item[0])))
 
 
+_HASH_CACHE: dict[Path, tuple[int, int, str]] = {}
+
+
+def _sha256_file_cached(path: Path) -> tuple[int, str] | None:
+    """Return `(size_bytes, sha256_hex)` using chunked reads cached by `(mtime_ns, size)`."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cached = _HASH_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return st.st_size, cached[2]
+    h = hashlib.sha256()
+    try:
+        with path.open('rb') as fh:
+            while True:
+                chunk = fh.read(131_072)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return None
+    digest = h.hexdigest()
+    if len(_HASH_CACHE) >= 32:
+        _HASH_CACHE.clear()
+    _HASH_CACHE[path] = (st.st_mtime_ns, st.st_size, digest)
+    return st.st_size, digest
+
+
 def inspect_ota_safety_gates(
     scratch: Path,
     projected_bytes: int,
@@ -364,7 +393,7 @@ def inspect_ota_safety_gates(
     rollback_threshold: int = ROLLBACK_SAFE_THRESHOLD,
 ) -> list[SafetyGateStatus]:
     """Read-only inspection of the 4 pre-flash safety gates enforced by sandbox_deploy.py."""
-    scratch = Path(scratch)
+    scratch = Path(scratch).expanduser()
     unit_dir = scratch / 'rootfs_new_unit'
     prov = scratch / 'provision'
     img = prov / 'rootfs-10.77.0.1.squashfs'
@@ -387,34 +416,60 @@ def inspect_ota_safety_gates(
             detail='No rootfs_new_unit — run sandbox bootstrap or point --scratch to initialized tree',
         ))
 
-    # Gate 2: Provisioned authorized_keys & network.conf byte-for-byte match
+    # Gate 2: Provisioned authorized_keys & network.conf byte-for-byte match (reject symlink components)
+    def _has_symlink_component(base: Path, rel: str) -> bool:
+        cur = base
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+
     auth_bak = prov / 'authorized_keys'
     net_bak = prov / 'network.conf'
     auth_stg = unit_dir / 'root/.ssh/authorized_keys'
     net_stg = unit_dir / 'etc/w1700k/network.conf'
     if auth_bak.is_file() and net_bak.is_file():
-        if auth_stg.is_file() and net_stg.is_file():
-            auth_ok = auth_bak.read_bytes() == auth_stg.read_bytes()
-            net_ok = net_bak.read_bytes() == net_stg.read_bytes()
-            if auth_ok and net_ok:
+        if _has_symlink_component(unit_dir, 'root/.ssh/authorized_keys') or _has_symlink_component(
+            unit_dir, 'etc/w1700k/network.conf'
+        ):
+            gates.append(SafetyGateStatus(
+                id='provisioned',
+                label='2. Provisioned',
+                status='fail',
+                detail='Symlink component detected under staging rootfs provisioned paths',
+            ))
+        elif auth_stg.is_file() and net_stg.is_file():
+            try:
+                auth_ok = auth_bak.read_bytes() == auth_stg.read_bytes()
+                net_ok = net_bak.read_bytes() == net_stg.read_bytes()
+            except OSError as exc:
                 gates.append(SafetyGateStatus(
                     id='provisioned',
                     label='2. Provisioned',
-                    status='pass',
-                    detail='authorized_keys & network.conf match backups byte-for-byte',
+                    status='warn',
+                    detail=f'Could not read provisioned files: {exc}',
                 ))
             else:
-                bad = []
-                if not auth_ok:
-                    bad.append('authorized_keys')
-                if not net_ok:
-                    bad.append('network.conf')
-                gates.append(SafetyGateStatus(
-                    id='provisioned',
-                    label='2. Provisioned',
-                    status='fail',
-                    detail=f'Mismatch in {", ".join(bad)} vs {prov.name}/',
-                ))
+                if auth_ok and net_ok:
+                    gates.append(SafetyGateStatus(
+                        id='provisioned',
+                        label='2. Provisioned',
+                        status='pass',
+                        detail='authorized_keys & network.conf match backups byte-for-byte',
+                    ))
+                else:
+                    bad = []
+                    if not auth_ok:
+                        bad.append('authorized_keys')
+                    if not net_ok:
+                        bad.append('network.conf')
+                    gates.append(SafetyGateStatus(
+                        id='provisioned',
+                        label='2. Provisioned',
+                        status='fail',
+                        detail=f'Mismatch in {", ".join(bad)} vs {prov.name}/',
+                    ))
         else:
             gates.append(SafetyGateStatus(
                 id='provisioned',
@@ -431,7 +486,8 @@ def inspect_ota_safety_gates(
         ))
 
     # Gate 3: Size <= 7,618,560 B (plus rollback threshold <= 5.25 MiB / 5.50 MB)
-    disk_size = img.stat().st_size if img.is_file() else None
+    img_info = _sha256_file_cached(img) if img.is_file() else None
+    disk_size = img_info[0] if img_info is not None else None
     effective = max(projected_bytes, disk_size) if disk_size is not None else projected_bytes
     cap_str = format_bytes(hard_limit)
     rb_str = format_bytes(rollback_threshold)
@@ -465,8 +521,8 @@ def inspect_ota_safety_gates(
         ))
 
     # Gate 4: Remote SHA-256 verification before system-update stage
-    if img.is_file():
-        digest = hashlib.sha256(img.read_bytes()).hexdigest()
+    if img_info is not None:
+        digest = img_info[1]
         gates.append(SafetyGateStatus(
             id='sha256',
             label='4. SHA-256',
@@ -511,10 +567,9 @@ def inspect_flash_ota_gates(
         img_label = 'platform/build/images/rootfs.squashfs'
 
     img_size: int | None = None
-    if img_path.is_file():
-        raw = img_path.read_bytes()
-        img_size = len(raw)
-        digest = hashlib.sha256(raw).hexdigest()
+    img_info = _sha256_file_cached(img_path) if img_path.is_file() else None
+    if img_info is not None:
+        img_size, digest = img_info
         gates.append(SafetyGateStatus(
             id='image',
             label='1. Built Image',

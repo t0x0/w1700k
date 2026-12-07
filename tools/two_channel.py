@@ -110,8 +110,12 @@ def estimate(a, b, sample_rate, segment=4096, band=None, min_coherence=0.5, max_
         fine = np.clip(best + np.arange(-12, 13) * step * period, -limit, limit)
         best = fine[int(np.argmax(score(fine)))]
     rotated = np.sum(s_used * np.exp(2j * np.pi * f_used * best))
-    h1 = abs(rotated) / np.sum(sxx[use])                   # low when channel a is noisy
-    h2 = np.sum(syy[use]) / abs(rotated)                   # high when channel b is noisy
+    sxx_sum = float(np.sum(sxx[use]))
+    syy_sum = float(np.sum(syy[use]))
+    if abs(rotated) <= 0.0 or sxx_sum <= 0.0 or syy_sum <= 0.0:
+        raise NoReference('zero correlated power in the selected band')
+    h1 = abs(rotated) / sxx_sum                            # low when channel a is noisy
+    h2 = syy_sum / abs(rotated)                            # high when channel b is noisy
     level = lambda x: 10 * math.log10(max(float(np.mean(np.abs(x) ** 2)), 1e-12) / FULL_SCALE ** 2)
     return {
         'gain_db': 10 * math.log10(h1 * h2),
@@ -119,7 +123,7 @@ def estimate(a, b, sample_rate, segment=4096, band=None, min_coherence=0.5, max_
         'phase_deg': math.degrees(math.atan2(rotated.imag, rotated.real)),
         'delay_ns': best * 1e9,
         'delay_samples': best * sample_rate,
-        'coherence': float(abs(rotated) / math.sqrt(np.sum(sxx[use]) * np.sum(syy[use]))),
+        'coherence': float(abs(rotated) / math.sqrt(sxx_sum * syy_sum)),
         'bandwidth_hz': float(use.sum() * sample_rate / n),
         'level_dbfs': [level(a), level(b)],
         'dc': [[dc[0].real, dc[0].imag], [dc[1].real, dc[1].imag]],
@@ -204,6 +208,8 @@ class Noise:
         self._cut(a, b)
 
     def _quiet(self, pa, pb):
+        if not self.powers[0]:
+            return np.zeros(len(pa), dtype=bool)
         if len(self.powers[0]) - self.floor_at >= 128 or not self.floor_at:
             self.floor = tuple(float(np.percentile(p, FLOOR_PERCENTILE)) for p in self.powers)
             self.floor_at = len(self.powers[0])
@@ -253,9 +259,14 @@ class Noise:
             return {'correlation': 0.0, 'phase_deg': 0.0, 'chance': 1.0, 'segments': 0, 'quiet': 0.0}
 
         floor = (self.sxx < 3 * np.median(self.sxx)) & (self.syy < 3 * np.median(self.syy))
-        c = np.sum(self.sxy[floor]) / math.sqrt(np.sum(self.sxx[floor]) * np.sum(self.syy[floor]))
+        floor_count = int(floor.sum())
+        denom = math.sqrt(float(np.sum(self.sxx[floor])) * float(np.sum(self.syy[floor])))
+        if floor_count == 0 or denom <= 0.0:
+            return {'correlation': 0.0, 'phase_deg': 0.0, 'chance': 1.0,
+                    'segments': self.segments, 'quiet': self.segments / self.seen}
+        c = np.sum(self.sxy[floor]) / denom
         # (the window makes neighbouring bins half the same: 1.5 bins to an independent one)
-        chance = math.sqrt(1.5 / (self.segments * int(floor.sum())))
+        chance = math.sqrt(1.5 / (self.segments * floor_count))
         return {'correlation': float(abs(c)), 'phase_deg': math.degrees(math.atan2(c.imag, c.real)), 'chance': chance,
                 'segments': self.segments, 'quiet': self.segments / self.seen}
 

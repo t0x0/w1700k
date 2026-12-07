@@ -32,6 +32,7 @@ import datetime
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -49,6 +50,16 @@ RATES = (40_000_000, 80_000_000, 160_000_000, 320_000_000)
 BAND_NAME = {0: '2.4 GHz', 1: '5 GHz', 2: '6 GHz'}
 LED_HUE = {40: 180, 80: 240, 160: 300}          # kernel/w1700k_sdr/ledd.h; 320 Msps is the rainbow
 STREAM_NAME = '/w1700k-stream'
+SERIAL_RE = re.compile(r'\b(W1700K|W1701K|XR1710G)[A-Z0-9]{6,}\b', re.I)
+MAC_RE = re.compile(r'\b([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b')
+
+
+def sanitize_unit_label(raw):
+    """Redact factory unit serial numbers and MAC addresses before writing report artifacts."""
+    text = str(raw or '?')
+    text = SERIAL_RE.sub(lambda m: f'{m.group(1).upper()}<REDACTED>', text)
+    text = MAC_RE.sub('XX:XX:XX:XX:XX:XX', text)
+    return text
 # The service's counters are brought up to date about ten times a second: over a few seconds
 # that alone is a few percent (seen: three modes of thirty reading 3.25 % low with nothing lost).
 RATE_TOLERANCE, RATE_SLACK_SECONDS, LOSS_ALLOWED = 0.015, 0.15, 0.002
@@ -254,8 +265,9 @@ def main():
     ctl = Controller(cfg, emit=events.append)
     ctl.attach()
     found = ctl.state()
-    was = (found['radio']['band'], found['radio']['sample_rate'], found['radio']['lo_hz'],
-           found['radio']['capture_rate'], found['stream']['running'])
+    was = (found['radio']['loaded'], found['radio']['band'], found['radio']['sample_rate'],
+           found['radio']['lo_hz'], found['radio']['capture_rate'], found['stream']['running'],
+           found['stream'].get('packing'), found['stream'].get('channels') or 1)
     if found['stream']['running']:
         ctl.stop()
     if not found['radio']['loaded']:
@@ -278,10 +290,11 @@ def main():
                   + (f'\n        {result["what"]}' if result['ok'] and result['packing'] == REFUSED else ''), flush=True)
     finally:
         try:                                        # as it was found
-            band, rate, lo, capture, running = was
-            ctl.configure(band, rate, lo, capture if capture != rate else None)
-            if running:
-                ctl.start()
+            was_loaded, band, rate, lo, capture, running, was_packing, was_channels = was
+            if was_loaded and band is not None and rate is not None:
+                ctl.configure(band, rate, lo, capture if capture != rate else None)
+                if running:
+                    ctl.start(was_packing, was_channels)
         except Exception as error:
             print(f'unit_sweep: the receiver could not be put back as it was: {error}')
         ctl.close()
@@ -290,8 +303,9 @@ def main():
     units = sorted(p.name for p in (Path('~/.local/share/w1700k/units').expanduser()).glob('*') if p.is_dir())
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    raw_unit = units[0] if len(units) == 1 else cfg.unit.host
     sweep = {'when': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
-             'unit': units[0] if len(units) == 1 else cfg.unit.host, 'link_mbps': link, 'seconds': args.seconds,
+             'unit': sanitize_unit_label(raw_unit), 'link_mbps': link, 'seconds': args.seconds,
              'commit': test_report.git('rev-parse', '--short', 'HEAD'), 'modes': results}
     (out / 'unit-sweep.json').write_text(json.dumps(sweep, indent=1) + '\n')
     if (out / 'report.json').is_file():             # the page beside it shows the sweep too

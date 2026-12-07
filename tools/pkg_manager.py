@@ -931,6 +931,16 @@ def apply_rootfs_selection(
         },
     }
     stamp_path = root_path / PACKAGES_STAMP_PATH
+    # Verify no ancestor directory component is a symlink escaping root_resolved BEFORE mkdir()
+    cur = root_path
+    for part in Path(PACKAGES_STAMP_PATH).parent.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise PackageError(f'Refused to traverse symlinked directory for packages stamp: {cur}')
+        if cur.exists():
+            cur_res = cur.resolve()
+            if cur_res != root_resolved and root_resolved not in cur_res.parents:
+                raise PackageError(f'Refused to write out-of-tree packages stamp directory: {cur}')
     stamp_path.parent.mkdir(parents=True, exist_ok=True)
     stamp_parent_resolved = stamp_path.parent.resolve()
     if (

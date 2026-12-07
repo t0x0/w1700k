@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 # /// script
 # requires-python = ">=3.10"
-# dependencies = []
+# dependencies = [
+#     "paramiko>=3.4",
+# ]
 # ///
 """Closed-loop on-die loopback RF self-test & hardware CI runner (T3-06).
 
@@ -35,6 +37,11 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+try:
+    import paramiko
+except ImportError:
+    paramiko = None
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TXD = ROOT / 'services/tx/build/host/w1700k-txd'
 DEFAULT_ESBD = ROOT / 'services/esb/build/host/w1700k-esbd'
@@ -47,7 +54,7 @@ EXPECTED_ELRS_RAW_HEX = '060000142233449c'
 
 RADIO_SERVICES = (
     'sniffer', 'elrs', 'esb', 'droneid', 'spectrum',
-    'radar', 'sdr', 'ddc', 'fpv', 'auracast', 'tx',
+    'radar', 'sdr', 'ddc', 'fpv', 'auracast', 'ism', 'tx',
 )
 
 
@@ -93,8 +100,14 @@ def verify_esb_offline(esbd: Path, iq_path: Path, lo_hz: int = 2_442_000_000, ra
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             return {'ok': False, 'err': f'w1700k-esbd rc={res.returncode}: {res.stderr.strip()}', 'bit_errors': -1}
-        summary = json.loads(res.stdout.strip().splitlines()[-1])
-        devices_doc = json.loads(jout.read_text(encoding='utf-8')) if jout.is_file() else {'devices': []}
+        lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+        if not lines:
+            return {'ok': False, 'err': 'w1700k-esbd produced empty stdout', 'bit_errors': -1}
+        try:
+            summary = json.loads(lines[-1])
+            devices_doc = json.loads(jout.read_text(encoding='utf-8')) if jout.is_file() else {'devices': []}
+        except ValueError as exc:
+            return {'ok': False, 'err': f'w1700k-esbd invalid JSON: {exc}', 'bit_errors': -1}
         matched = [d for d in devices_doc.get('devices', []) if d.get('addr', '').lower() == EXPECTED_ESB_ADDR]
         if not matched:
             return {
@@ -138,12 +151,21 @@ def verify_elrs_offline(elrsd: Path, iq_path: Path, lo_hz: int = 2_442_000_000, 
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             return {'ok': False, 'err': f'w1700k-elrsd rc={res.returncode}: {res.stderr.strip()}', 'bit_errors': -1}
-        summary = json.loads(res.stdout.strip().splitlines()[-1])
+        lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+        if not lines:
+            return {'ok': False, 'err': 'w1700k-elrsd produced empty stdout', 'bit_errors': -1}
+        try:
+            summary = json.loads(lines[-1])
+        except ValueError as exc:
+            return {'ok': False, 'err': f'w1700k-elrsd invalid JSON: {exc}', 'bit_errors': -1}
         events = []
         if ev_path.is_file():
             for line in ev_path.read_text(encoding='utf-8').splitlines():
                 if line.strip():
-                    events.append(json.loads(line))
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        continue
         syncs = [e for e in events if e.get('event') == 'packet' and e.get('type') == 'SYNC']
         if not syncs:
             return {
@@ -190,7 +212,10 @@ def run_synthetic_ci(
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if not res.stdout.strip():
             raise RuntimeError(f'w1700k-txd produced no JSON output (rc={res.returncode}): {res.stderr}')
-        report = json.loads(res.stdout)
+        try:
+            report = json.loads(res.stdout)
+        except ValueError as exc:
+            raise RuntimeError(f'w1700k-txd produced invalid JSON (rc={res.returncode}): {exc}') from exc
 
         # Fail-closed safety interlock verification
         if not (report.get('lpbk_guard_verified') is True and report.get('epa_off') is True
@@ -215,7 +240,8 @@ def run_synthetic_ci(
 
 
 def _http_json(host: str, port: int, method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> tuple[int, dict]:
-    url = f'http://{host}:{port}{path}'
+    host_fmt = f'[{host}]' if (':' in host and not host.startswith('[')) else host
+    url = f'http://{host_fmt}:{port}{path}'
     data = json.dumps(body).encode('utf-8') if body is not None else None
     headers = {'Accept': 'application/json'}
     if data is not None:
@@ -294,14 +320,90 @@ def _validate_band(band: str) -> str:
     return band
 
 
+def _drain_paramiko_channel(ch, timeout: float) -> tuple[int, str, str]:
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    deadline = time.monotonic() + timeout
+    while True:
+        progressed = False
+        if ch.recv_ready():
+            chunk = ch.recv(4096)
+            if chunk:
+                out_chunks.append(chunk)
+                progressed = True
+        if ch.recv_stderr_ready():
+            chunk = ch.recv_stderr(4096)
+            if chunk:
+                err_chunks.append(chunk)
+                progressed = True
+        if not progressed:
+            if ch.exit_status_ready():
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'SSH command timed out after {timeout}s')
+            time.sleep(0.01)
+    while ch.recv_ready():
+        chunk = ch.recv(4096)
+        if not chunk:
+            break
+        out_chunks.append(chunk)
+    while ch.recv_stderr_ready():
+        chunk = ch.recv_stderr(4096)
+        if not chunk:
+            break
+        err_chunks.append(chunk)
+    return ch.recv_exit_status(), b''.join(out_chunks).decode(errors='replace'), b''.join(err_chunks).decode(errors='replace')
+
+
+def _ssh_cmd_paramiko(safe_host: str, safe_user: str, key: str | None, remote_cmd: str, timeout: float) -> subprocess.CompletedProcess:
+    assert paramiko is not None
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    connect_timeout = min(8.0, max(1.0, float(timeout)))
+    if key:
+        with tempfile.TemporaryDirectory(prefix='w1700k-lpbk-ssh-') as td:
+            os.chmod(td, 0o700)
+            tmp_key = Path(td) / 'id'
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+            fd = os.open(tmp_key, flags, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(Path(key).read_bytes())
+            client.connect(safe_host, username=safe_user, key_filename=str(tmp_key), timeout=connect_timeout)
+    else:
+        client.connect(safe_host, username=safe_user, look_for_keys=True, allow_agent=True, timeout=connect_timeout)
+    try:
+        ch = client.get_transport().open_session()
+        try:
+            ch.exec_command(remote_cmd)
+            rc, out, err = _drain_paramiko_channel(ch, timeout=timeout)
+        finally:
+            ch.close()
+        return subprocess.CompletedProcess(['paramiko', safe_host, remote_cmd], rc, stdout=out, stderr=err)
+    finally:
+        client.close()
+
+
 def _ssh_cmd(host: str, user: str, key: str | None, remote_cmd: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
     safe_host = _validate_ssh_token('host', host, allow_colon=True)
     safe_user = _validate_ssh_token('user', user, allow_colon=False)
-    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+    if key and key.startswith('-'):
+        raise ValueError('invalid SSH key path: must not start with "-"')
+    ssh_bin = shutil.which('ssh')
+    if ssh_bin is None:
+        if paramiko is not None:
+            return _ssh_cmd_paramiko(safe_host, safe_user, key, remote_cmd, timeout=timeout)
+        raise RuntimeError('neither OpenSSH `ssh` CLI nor `paramiko` is available')
+    cmd = [ssh_bin, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
     if key:
-        if key.startswith('-'):
-            raise ValueError('invalid SSH key path: must not start with "-"')
-        cmd += ['-i', key]
+        with tempfile.TemporaryDirectory(prefix='w1700k-lpbk-ssh-') as td:
+            os.chmod(td, 0o700)
+            tmp_key = Path(td) / 'id'
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+            fd = os.open(tmp_key, flags, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(Path(key).read_bytes())
+            full_cmd = [*cmd, '-i', str(tmp_key), '--', f'{safe_user}@{safe_host}', remote_cmd]
+            return subprocess.run(full_cmd, capture_output=True, text=True, timeout=timeout)
     cmd += ['--', f'{safe_user}@{safe_host}', remote_cmd]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
@@ -359,7 +461,15 @@ def run_host_ssh_ci(host: str, user: str, key: str | None, band: str, timeout: f
                 'err': f'remote selftest produced no output (rc={run.returncode}): {run.stderr.strip()}',
                 'bands': [],
             }
-        report = json.loads(run.stdout)
+        try:
+            report = json.loads(run.stdout)
+        except ValueError as exc:
+            return 1, {
+                'ok': False, 'pass': False, 'ci_pass': False,
+                'lpbk_guard_verified': False, 'epa_off': False,
+                'err': f'remote selftest produced invalid JSON (rc={run.returncode}): {exc}',
+                'bands': [],
+            }
         if not (report.get('lpbk_guard_verified') is True and report.get('epa_off') is True
                 and report.get('tx_mode') == 'loopback'):
             report['ci_pass'] = False

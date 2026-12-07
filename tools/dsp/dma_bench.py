@@ -12,10 +12,18 @@ The helper polls descriptor completion and never copies payload words.
 import argparse
 import json
 from pathlib import Path
-from common import read, write, packed, unpack, healthy, emit, ready
-from w1700k import config
-from w1700k.unit import Unit
-from w1700k.wm import Wm
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+for p in (str(HERE), str(ROOT / 'host')):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from common import read, write, packed, unpack, healthy, emit, ready  # noqa: E402
+from w1700k import config  # noqa: E402
+from w1700k.unit import Unit  # noqa: E402
+from w1700k.wm import Wm  # noqa: E402
 
 FIELDS = 'completed sum minimum maximum total tx rx irq error'.split()
 
@@ -63,8 +71,8 @@ def main():
                         raise RuntimeError('DMA payload or guards differ')
                     record = {'bytes': size, 'repeats': 128, 'seed': seed, 'stats': stats,
                               'mean_transfer_us': stats['sum']/128/720,
-                              'payload_MBps': size*128*720/stats['sum'],
-                              'including_control_MBps': size*128*720/stats['total'],
+                              'payload_MBps': (size*128*720/stats['sum']) if stats['sum'] else 0.0,
+                              'including_control_MBps': (size*128*720/stats['total']) if stats['total'] else 0.0,
                               'wm_clock_assumed_hz': 720000000, 'content_and_guards_passed': True}
                     results.append(record); emit(event='dma_benchmark', **record)
         finally:

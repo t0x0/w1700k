@@ -49,7 +49,8 @@ def strip_comments(text):
 
 def directives(path):
     """(line, directive text) for each preprocessor line, continuations joined."""
-    lines = strip_comments(open(path, encoding='utf-8').read()).split('\n')
+    with open(path, encoding='utf-8') as fh:
+        lines = strip_comments(fh.read()).split('\n')
     i = 0
     while i < len(lines):
         start, cur = i, lines[i]

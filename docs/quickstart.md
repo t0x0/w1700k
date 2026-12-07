@@ -63,7 +63,7 @@ uv run tools/w1700k_tui.py --profile counter-uas --tab ota
 - **Keyboard shortcuts:** `1`–`4` switch tabs, `j`/`k` (or `↑`/`↓`) navigate packages, `Space`/`Enter` toggle package or option checkboxes (clicking any checkbox or label also toggles it), `/` quick-filters packages (`Esc` clears), `r` refreshes safety gates and USB UARTs, `?` opens the help reference, and `q` quits. Fits cleanly down to `80x24` terminals and 16-color ANSI SSH sessions.
 - **Cross-platform log copy & paste:** The Build, OTA Deploy, and Serial Flash output logs support drag or `Shift+Arrow` text selection with `Ctrl+C` (copies selection, or the full log if nothing is selected), `y` or the **Copy Log** button (copies the full log), `Ctrl+A` (select all), and **Clear**. Copying writes to both terminal OSC 52 (works over SSH/tmux/Windows Terminal) and native OS clipboards (`pbcopy`, `wl-copy`, `xclip`/`xsel`, `clip.exe`), while `Ctrl+V` inside any input field pastes from the native OS clipboard (`pbpaste`, `wl-paste`, `xclip`/`xsel`, PowerShell `Get-Clipboard`) or the in-session clipboard.
 - All existing non-interactive CLI switches in `build.py`, `tools/sandbox_deploy.py`, `init/flash.py`, `init/install.py`, and `init/provision` remain 100% unchanged.
-- OTA operations in the TUI delegate strictly to `uv run tools/sandbox_deploy.py` (enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf`, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
+- OTA operations in the TUI delegate strictly to either **Standard SSH OTA** (`uv run init/flash.py`) or **Dev Sandbox Repack** (`uv run tools/sandbox_deploy.py`, enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf` including live target verification, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
 
 ### Hardware-Free Local Multi-Service Dev Sandbox (`tools/dev_sandbox.py`)
 
@@ -110,7 +110,7 @@ sudo init/host/link keep IFACE_10G 10.77.0.10/24 9216
 sudo sysctl -w net.core.rmem_max=67108864
 ```
 
-> **Tip:** The unit runs `w1700k-dhcp` on both `eth1` (`10.77.0.100–199`) and `lan3` (`192.168.1.100–199`) with no default route/DNS, so a laptop plugged into either port automatically gets an IP for SSH and the Control Hub. For Wideband SDR UDP streaming, either keep the conventional host IP `10.77.0.10/24` (with MTU `9216` for jumbo slices) or enter your laptop's `10.77.0.x` IP in the Hub's Wideband SDR card.
+> **Tip:** `w1700k-netd` runs DHCP-client-first on both `eth1` and `lan3` so the unit joins an existing LAN automatically when plugged into a router/switch; when no upstream DHCP server responds, it falls back to static `10.77.0.1` (`eth1`) and `192.168.1.1` (`lan3`) and runs `w1700k-dhcp` (`10.77.0.100–199` / `192.168.1.100–199`, no default route/DNS) so a direct-attached laptop automatically gets an IP for SSH and the Control Hub. For Wideband SDR UDP streaming, either keep the conventional host IP `10.77.0.10/24` (with MTU `9216` for jumbo slices) or enter your laptop's `10.77.0.x` IP in the Hub's Wideband SDR card.
 
 ---
 
@@ -154,7 +154,7 @@ uv run init/flash.py --rootfs --ssh
 uv run init/flash.py --rootfs --ssh --no-rollback --device-ip 10.77.0.1
 ```
 
-- Both `eth1` (`10.77.0.100–199`) and `lan3` (`192.168.1.100–199`) serve subnet-only DHCP leases (no router/DNS) and accept SSH on port 22.
+- Both `eth1` and `lan3` accept SSH on port 22 (via DHCP LAN lease when connected to a router, or static fallback `10.77.0.1` / `192.168.1.1` with subnet-only DHCP `10.77.0.100–199` / `192.168.1.100–199` when direct-attached).
 - By default, our U-Boot keeps `rootfs.old` beside `rootfs.new` in `/durable` and automatically rolls back to the previous rootfs if a new image fails to boot or is not confirmed.
 - **W25N04LV 256 KiB-block NAND (`--no-rollback`):** On W1700K2 units equipped with the W25N04LV NAND, UBIFS metadata on the 28 MiB `durable` partition leaves ~11.6 MiB usable—enough for `rootfs.new` (~6.3–6.5 MiB), but not two simultaneous rootfs copies. Pass `--no-rollback` (works with `--rootfs --ssh`, `--ssh`, and `--bundle`) to stage `rootfs.new` without keeping `rootfs.old`. U-Boot still SHA-256-verifies `rootfs.new` before and after writing NAND, but if the new rootfs fails to come up over SSH, recovery requires the serial console (`init/flash.py --rootfs`).
 - Use `uv run init/flash.py --ssh --device-ip 10.77.0.1` to update both loader and rootfs in one reboot, or `--system` (over serial) when updating the Linux kernel FIT itself.
@@ -183,12 +183,14 @@ Once the unit boots, the **Control Hub** (`w1700k-hubd`) is always listening on 
 | **DJI OcuSync DroneID SPA** | `http://10.77.0.1:57016/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-droneid start` |
 | **RF Spectrum Analyzer SPA** | `http://10.77.0.1:57022/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-spectrum start` (viewer-gated, ~0% idle CPU) |
 | **Wi-Fi Micro-Doppler Radar SPA** | `http://10.77.0.1:57023/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-radar start` (Detail PC1 vitals & Range multi-AP spatial sensing) |
+| **Multi-Channel DDC Receiver** | `http://10.77.0.1:57025/` | Launch from Hub or `ssh root@10.77.0.1 w1700k-ddc start` (up to 4 simultaneous narrowband demodulators; see [services.md](services.md)) |
+| **Analog FPV Scanner & WFB-ng / Auracast / ISM / TAP** | Hub or SSH (`w1700k-fpv`, `w1700k-wfb`, `w1700k-auracast`, `w1700k-ism`, `w1700k-tap`) | Optional modular services selectable via `--profile` / `--packages`; see [services.md](services.md) |
 | **Wideband SDR IQ Stream** | Launch from Hub (`http://10.77.0.1/`) or `w1700k-sdr start` | Exports 40–320 Msps IQ on 2.4 / 5 / 6 GHz to `10.77.0.10:7700` (see Section 6 below) |
 | **Full-Duplex TX SDR** *(`--with-tx` only)* | `ssh root@10.77.0.1 w1700k-tx ...` | Off at boot (`TX_ENABLE=0`), loopback ePA OFF default; TCP/UDP `:7701` (IQ) & TCP `:7702` (JSON); see [tx-sdr.md](tx-sdr.md) |
 
 ### Unit Configuration & SSH CLI
 
-Default unit configs live in `platform/rootfs/overlay/etc/w1700k/` before building (`hub.conf`, `sdr.conf`, `sniffer.conf`, `sigwatch.conf`, `gpsview.conf`, `elrs.conf`, `esb.conf`, `esb-video.conf`, `droneid.conf`, `spectrum.conf`, `radar.conf`, `network.conf`, and `tx.conf` on `--with-tx` builds). By default `droneid.conf` uses `DRONEID_BAND=auto` (auto-hopping 2.4 and 5.8 GHz); set `DRONEID_BAND=0` or `1` to pin a single band.
+Default unit configs live in `platform/rootfs/overlay/etc/w1700k/` before building (`hub.conf`, `sdr.conf`, `sniffer.conf`, `sigwatch.conf`, `gpsview.conf`, `elrs.conf`, `esb.conf`, `esb-video.conf`, `droneid.conf`, `spectrum.conf`, `radar.conf`, `mesh.conf`, `ddc.conf`, `fpv.conf`, `wfb.conf`, `auracast.conf`, `tap.conf`, `ism.conf`, `network.conf`, and `tx.conf` on `--with-tx` builds). By default `droneid.conf` uses `DRONEID_BAND=auto` (auto-hopping 2.4 and 5.8 GHz); set `DRONEID_BAND=0` or `1` to pin a single band.
 
 ```sh
 # CLI control on the unit over SSH (mirrors the Control Hub buttons):

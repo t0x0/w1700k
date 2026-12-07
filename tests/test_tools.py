@@ -90,7 +90,8 @@ class Report(unittest.TestCase):
                       'problem': '71.0 Msps arrived, not 80', 'packing': '8', 'msps': 71.0, 'lost': 12,
                       'level_dbfs': -28.0, 'led': 'hue 240, breathing'}]}
         page = test_report.page(self.report, sweep)
-        self.assertIn('1 of 2 stream modes passed on unit W1700K0000000001', page)
+        self.assertIn('1 of 2 stream modes passed on unit W1700K&lt;REDACTED&gt;', page)
+        self.assertNotIn('W1700K0000000001', page)
         self.assertIn('71.0 Msps arrived, not 80', page)
         self.assertIn('rainbow, breathing', page)
 
@@ -257,6 +258,176 @@ class HostBench(unittest.TestCase):
                      'w1700k-stream 259 %'):
             self.assertIn(part, text)
         self.assertIn('  10 s', self.bench.progress_line([self.sample()] * 10, 10.2))
+
+    def test_text_report_handles_zero_seconds_without_zero_division(self):
+        report = {
+            'when': '2026-11-13T15:00:00-08:00', 'commit': 'abc1234', 'interface': 'enx0', 'mtu': 9216,
+            'link_mbps': 5000, 'placement': {'queues': 1, 'irq': None, 'irq_cpu': None, 'steering': None},
+            'power_limits': {}, 'cpus': 4,
+            'runs': [{'rate_msps': 40, 'packing': 'raw', 'problem': '', 'watched': True, 'idle_seconds': 0,
+                      'samples': [], 'totals': self.bench.summarise([self.sample(missed=2, dt=0.0)], 0.0),
+                      'cpus': {}, 'busiest': []}],
+        }
+        text = self.bench.text_report(report)
+        self.assertIn('40 Msps, packing raw', text)
+
+
+class Batch6ToolsRegressionTest(unittest.TestCase):
+    """Regression tests for unit_sweep, mac_monitor_probe, loopback_selftest, two_channel, rfbench, cbuild."""
+
+    def test_unit_sweep_redacts_factory_serial_and_mac(self):
+        import unit_sweep
+        self.assertEqual(unit_sweep.sanitize_unit_label('W1700K0000000001'), 'W1700K<REDACTED>')
+        self.assertEqual(unit_sweep.sanitize_unit_label('W1701K1234567890'), 'W1701K<REDACTED>')
+        self.assertEqual(unit_sweep.sanitize_unit_label('aa:bb:cc:dd:ee:ff'), 'XX:XX:XX:XX:XX:XX')
+        self.assertEqual(unit_sweep.sanitize_unit_label('lab-bench-1'), 'lab-bench-1')
+
+    def test_mac_monitor_probe_ring_en_precedence_and_relock(self):
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location('mac_monitor_probe', ROOT / 'tools/mac_monitor_probe.py')
+        mmp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mmp)
+
+        # Operator precedence: ICAP0_CR0=0x0001 has bit 0 set but lacks 0x2003 -> ring_active MUST be False
+        class FakeWM:
+            def __init__(self, cr0_val):
+                self.cr0_val = cr0_val
+                self.ctl_calls = []
+                self._probe_relock = True
+                self.wm_closed = False
+                self.session = type('Sess', (), {'ctl': lambda _s, pairs: self.ctl_calls.extend(pairs)})()
+
+            def read(self, addrs):
+                return [self.cr0_val if a == mmp.ICAP0_CR0 else 0 for a in addrs]
+
+            def locked(self):
+                return True
+
+            def close(self):
+                self.wm_closed = True
+
+        closed = []
+        fake_unit = type('Unit', (), {'close': lambda self: closed.append(True)})()
+        args = type('Args', (), {'dry_run': False, 'json': False})()
+
+        fw1 = FakeWM(0x0001)
+        buf1 = io.StringIO()
+        with mock.patch.object(mmp, 'open_wm', return_value=(fake_unit, fw1)), \
+                mock.patch.object(mmp.time, 'sleep', return_value=None), \
+                redirect_stdout(buf1):
+            rc1 = mmp.cmd_profile5(args)
+        self.assertEqual(rc1, 0)
+        self.assertIn('ring_active=False', buf1.getvalue())
+        # close_wm re-locks WM_UNLOCK=0 when _probe_relock=True
+        self.assertEqual(fw1.ctl_calls, [(mmp.wm.UNLOCK, 0)])
+        self.assertTrue(fw1.wm_closed)
+        self.assertEqual(closed, [True])
+
+        fw2 = FakeWM(0x2003)
+        buf2 = io.StringIO()
+        with mock.patch.object(mmp, 'open_wm', return_value=(fake_unit, fw2)), \
+                mock.patch.object(mmp.time, 'sleep', return_value=None), \
+                redirect_stdout(buf2):
+            rc2 = mmp.cmd_profile5(args)
+        self.assertEqual(rc2, 0)
+        self.assertIn('ring_active=True', buf2.getvalue())
+
+    def test_loopback_selftest_includes_ism_and_handles_bad_json_and_ipv6(self):
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location('loopback_selftest', ROOT / 'tools/loopback_selftest.py')
+        ls = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ls)
+
+        self.assertIn('ism', ls.RADIO_SERVICES)
+        seen_urls = []
+
+        class FakeResp:
+            status = 200
+            def read(self):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=30.0):
+            seen_urls.append(req.full_url)
+            return FakeResp()
+
+        with mock.patch.object(ls.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            st, body = ls._http_json('::1', 8080, 'GET', '/api/status')
+        self.assertEqual(st, 200)
+        self.assertEqual(body, {'ok': True})
+        self.assertEqual(seen_urls, ['http://[::1]:8080/api/status'])
+
+    def test_cbuild_have_empty_command_returns_false(self):
+        import cbuild
+        self.assertFalse(cbuild.have([]))
+        self.assertFalse(cbuild.have(''))
+
+    def test_two_channel_muted_channel_no_zero_division(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy not installed in this Python interpreter')
+        import two_channel
+        zeros = np.zeros(2048, dtype=np.complex64)
+        tone = np.exp(1j * 2 * np.pi * np.arange(2048) / 16).astype(np.complex64)
+        with self.assertRaises(two_channel.NoReference):
+            two_channel.estimate(tone, zeros, 40_000_000)
+        noise = two_channel.Noise(40_000_000)
+        # Short chunk (< segment) must not crash percentile; full-segment zero chunk must not zero-divide
+        noise.add(zeros, zeros)
+        z_full = np.zeros(noise.segment * 2, dtype=np.complex64)
+        noise.add(z_full, z_full)
+        res = noise.result()
+        self.assertEqual(res['correlation'], 0.0)
+        self.assertEqual(res['segments'], 2)
+
+    def test_rfbench_ring_validation_and_flatten_restore(self):
+        try:
+            import numpy as np  # noqa: F401
+        except ImportError:
+            self.skipTest('numpy not installed in this Python interpreter')
+        import importlib.util
+        import struct
+        spec = importlib.util.spec_from_file_location('rfbench_bench', ROOT / 'tools/rfbench/bench.py')
+        rb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rb)
+
+        with tempfile.TemporaryDirectory() as td:
+            shm_path = Path(td) / 'w1700k-stream'
+            slots = 4
+            buf = bytearray(4096 + slots * 8 + slots * 2048 * 4)
+            # Write valid SHM v2 header
+            struct.pack_into('<4I', buf, 0, rb.SHM_MAGIC, rb.SHM_VERSION, 4096, rb.SLICE)
+            struct.pack_into('<3Q', buf, 16, slots, 4096, 4096 + slots * 8)
+            struct.pack_into('<Q', buf, rb.POS_SEQ_AT, 2)        # even -> stable
+            struct.pack_into('<Q', buf, rb.POS_SEQ_AT + 8, 1)    # run
+            struct.pack_into('<Q', buf, rb.POS_SEQ_AT + 16, 4)   # newest
+            struct.pack_into('<Q', buf, rb.RUN_CHANNELS_AT, 2)   # 2-channel -> must be rejected
+            struct.pack_into('<Q', buf, rb.FLATTEN_AT, 1)
+            shm_path.write_bytes(buf)
+
+            ring = rb.Ring(str(shm_path))
+            try:
+                # Flatten was cleared to 0 on open, and restored to 1 on close
+                self.assertEqual(struct.unpack_from('<Q', ring.m, rb.FLATTEN_AT)[0], 0)
+                with self.assertRaises(ValueError):
+                    ring.grab(1000)  # unaligned count
+                with self.assertRaisesRegex(RuntimeError, '2-channel'):
+                    ring.grab(rb.SLICE)
+            finally:
+                ring.close()
+            # Verify original flatten=1 restored cleanly
+            after = shm_path.read_bytes()
+            self.assertEqual(struct.unpack_from('<Q', after, rb.FLATTEN_AT)[0], 1)
 
 
 
