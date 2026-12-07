@@ -439,7 +439,12 @@ static void ctl_step(struct ctl *c)
 			R32(MT7996_PROBE_CTL_CALLS) = c->calls;
 			R32(MT7996_PROBE_CTL_SEEN) = v;
 			ctl_rate(c);
-			occ_step(&c->occ, c->chunk);
+#ifdef WM_WITH_TX
+			if (R32(MT7996_PROBE_TXBR_CTRL) != MT7996_PROBE_TXBR_CTRL_IDLE)
+				occ_stop(&c->occ);
+			else
+#endif
+				occ_step(&c->occ, c->chunk);
 		}
 		if (v == c->req || !v)
 			return;

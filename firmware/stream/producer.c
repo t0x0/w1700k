@@ -230,6 +230,8 @@ __attribute__((used)) void producer(uint32_t packing)
 #ifdef WM_WITH_TX
 			if (!ctl.active && R32(MT7996_PROBE_TXBR_CTRL)) {
 				uint32_t fn = R32(MT7996_PROBE_TXBR_STEP_FN);
+				if (ctl.occ.state != OCC_OFF && ctl.occ.state != OCC_DEAD)
+					occ_settle(&ctl.occ);
 				if (fn)
 					((void (*)(void))(uintptr_t)fn)();
 			}

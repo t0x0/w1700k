@@ -41,12 +41,22 @@ static int txbr_dsp_core_ready(uint32_t b)
 	return (R32(MT7996_DSP_CORE_ENABLE) & bit) && !(R32(MT7996_DSP_CORE_RESET) & bit);
 }
 
-/* Guard any address in the 0x86000000..0x86ffffff DSP aperture against disabled cores. */
-static int txbr_dsp_window_safe(uint32_t addr, uint32_t bytes)
+/* Guard any address in the 0x86000000..0x86ffffff DSP aperture against disabled cores,
+ * enforce 4-byte alignment, and when !unlocked reject guard.h read-forbidden apertures
+ * (eFuse controller 0x70021000..+0x1000 and CONN semaphores 0x7c070000..+0x400). */
+static int txbr_addr_safe(uint32_t addr, uint32_t bytes, int unlocked)
 {
-	if (!bytes || addr > 0xffffffffu - bytes)
+	if (!bytes || (addr & 3u) || (bytes & 3u) || addr > 0xffffffffu - bytes)
 		return 0;
 	uint32_t end = addr + bytes - 1u;
+	if (!unlocked) {
+		/* Reject eFuse controller (0x70021000..0x70021fff) and CONN semaphores
+		 * (0x7c070000..0x7c0703ff, where reads acquire hardware semaphores). */
+		if (addr < 0x70022000u && end >= 0x70021000u)
+			return 0;
+		if (addr < 0x7c070400u && end >= 0x7c070000u)
+			return 0;
+	}
 	if ((addr & 0xff000000u) != 0x86000000u && (end & 0xff000000u) != 0x86000000u)
 		return 1;
 	for (uint32_t b = 0; b < MT7996_DSP_NUM; b++) {
@@ -62,18 +72,28 @@ static int txbr_dsp_window_safe(uint32_t addr, uint32_t bytes)
 }
 
 /* True iff [addr, addr + bytes) is 4-byte aligned and strictly inside an enabled
- * DSP core's DTCM (when !unlocked, restricted to TX mailbox/buffer [0x20..0xfc00)). */
+ * DSP core's DTCM (when !unlocked, restricted strictly to DSP_TX_MB_OFFSET
+ * [0x0080..0x0100) or DSP_TX_UNIFIED_BUF [0x8000..0xfc00) so OCC_BOX/REQ and
+ * occ.c .data/.bss/twiddles in 0x0000..0x007f and 0x0100..0x7fff stay untouched). */
 static int txbr_dsp_dtcm_ok(uint32_t addr, uint32_t bytes, int unlocked)
 {
 	if (!bytes || (addr & 3u) || (bytes & 3u) || addr > 0xffffffffu - bytes)
 		return 0;
 	for (uint32_t b = 0; b < MT7996_DSP_NUM; b++) {
 		uint32_t base = MT7996_DSP_MCU_DTCM(b);
-		uint32_t lo = unlocked ? 0u : 0x0020u;
-		uint32_t hi = unlocked ? MT7996_DSP_DTCM_SIZE : 0xfc00u;
 
-		if (addr >= base + lo && addr + bytes <= base + hi)
-			return txbr_dsp_core_ready(b);
+		if (addr < base || addr + bytes > base + MT7996_DSP_DTCM_SIZE)
+			continue;
+		if (!unlocked) {
+			uint32_t off = addr - base;
+			uint32_t end = off + bytes;
+			int in_mb = (off >= 0x0080u && end <= 0x0100u);
+			int in_buf = (off >= 0x8000u && end <= 0xfc00u);
+
+			if (!in_mb && !in_buf)
+				return 0;
+		}
+		return txbr_dsp_core_ready(b);
 	}
 	return 0;
 }
@@ -135,14 +155,29 @@ static uint32_t txbr_mem_dma_copy(uint32_t src, uint32_t dst, uint32_t bytes)
 	asm volatile("fence" ::: "memory");
 
 	R32(MT7996_MCU_DMA_TX_CIDX(base, 0)) = 1u;
+	uint32_t ret = TXBR_STATUS_TIMEOUT;
 	for (uint32_t i = 0; i < 200000u; i++) {
 		if (rx_desc[1] & (1u << 31)) {	/* DDONE */
-			R32(MT7996_PROBE_TXBR_CYCLES) = rdcycle() - t0;
-			return 0u;
+			ret = TXBR_STATUS_OK;
+			break;
 		}
 	}
 	R32(MT7996_PROBE_TXBR_CYCLES) = rdcycle() - t0;
-	return 2u;	/* timeout */
+	/* Quiesce MEM_DMA back to idle (TX/RX disabled, pointers reset) so occ_start()
+	 * never sees DMA_BUSY or a stale TX_CIDX != TX_DIDX after TXBR finishes. */
+	R32(MT7996_MCU_DMA_GLO_CFG(base)) =
+		glo & ~(MT7996_MCU_DMA_GLO_TX_DMA_EN | MT7996_MCU_DMA_GLO_RX_DMA_EN |
+			MT7996_MCU_DMA_GLO_TX_DMA_BUSY | MT7996_MCU_DMA_GLO_RX_DMA_BUSY);
+	for (uint32_t i = 0; i < 10000u; i++) {
+		if (!(R32(MT7996_MCU_DMA_GLO_CFG(base)) &
+		      (MT7996_MCU_DMA_GLO_TX_DMA_BUSY | MT7996_MCU_DMA_GLO_RX_DMA_BUSY)))
+			break;
+	}
+	R32(MT7996_MCU_DMA_RST_DTX_PTR(base)) = 1u;
+	R32(MT7996_MCU_DMA_RST_DRX_PTR(base)) = 1u;
+	R32(MT7996_MCU_DMA_TX_CIDX(base, 0)) = 0u;
+	R32(MT7996_MCU_DMA_RX_CIDX(base, 0)) = 0u;
+	return ret;
 }
 
 static void tx_bridge_step(void);
@@ -256,8 +291,8 @@ static void tx_bridge_step(void)
 		uint32_t len = R32(MT7996_PROBE_TXBR_LEN);
 		uint32_t err;
 
-		if (!txbr_dsp_window_safe(src, len) ||
-		    !(unlocked ? txbr_dsp_window_safe(dst, len) : txbr_dsp_dtcm_ok(dst, len, 0))) {
+		if (!txbr_addr_safe(src, len, unlocked) ||
+		    !(unlocked ? txbr_addr_safe(dst, len, 1) : txbr_dsp_dtcm_ok(dst, len, 0))) {
 			err = TXBR_STATUS_BAD_ADDR;
 		} else {
 			err = txbr_mem_dma_copy(src, dst, len);
