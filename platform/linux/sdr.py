@@ -206,6 +206,14 @@ def auracast():
     return ROOT / 'services/auracast/build/unit/w1700k-auracastd'
 
 
+def tap():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/tap/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the L2 network tap daemon did not build')
+    return ROOT / 'services/tap/build/unit/w1700k-tapd'
+
+
 def tx():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -214,7 +222,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'fpv': fpv, 'wfb': wfb, 'auracast': auracast, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'spectrum': spectrum, 'radar': radar, 'ddc': ddc, 'fpv': fpv, 'wfb': wfb, 'auracast': auracast, 'tap': tap, 'elrs': elrs, 'esb': esb, 'esb_video': esb_video, 'droneid': droneid, 'hub': hub, 'netd': netd, 'mesh': mesh}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 TARGET_TO_STEP = {'esb-video': 'esb_video', 'ddcd': 'ddc', 'fpvd': 'fpv'}

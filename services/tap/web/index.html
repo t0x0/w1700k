@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W1700K L2 Network Tap &amp; Passive LAN Recon</title>
+<style>
+:root{--bg:#0b0f14;--card:#121923;--bd:#223042;--fg:#e5eef7;--mut:#8fa3b8;--acc:#38bdf8;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif;padding:16px}
+.wrap{max-width:1180px;margin:0 auto}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+h1{margin:0;font-size:19px;letter-spacing:.2px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--bd);color:var(--mut)}
+.pill.ok{border-color:var(--ok);color:var(--ok)}
+.pill.warn{border-color:var(--warn);color:var(--warn)}
+.pill.bad{border-color:var(--bad);color:var(--bad)}
+.pill.acc{border-color:var(--acc);color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;margin-bottom:14px}
+.k{font-size:11px;text-transform:uppercase;color:var(--mut);letter-spacing:.5px}
+.v{font-size:18px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+button,input{background:#182230;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:6px 11px;font:inherit}
+button{cursor:pointer}
+button:hover{border-color:var(--acc)}
+button.primary{background:#0e3a53;border-color:var(--acc);color:#e0f2fe}
+button.active{background:#0d3b2c;border-color:var(--ok);color:#d1fae5}
+button.danger{background:#3b1419;border-color:var(--bad);color:#fee2e2}
+button.tab.on{background:#143047;border-color:var(--acc);color:#e0f2fe}
+.panel{display:none}
+.panel.on{display:block}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--bd);font-size:13px;white-space:nowrap}
+th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase}
+td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+tr.alert td{background:#2b1216}
+.empty{color:var(--mut);text-align:center;padding:18px}
+.note{font-size:12px;color:var(--mut);margin-top:6px}
+.gauge{width:180px;height:10px;background:#090d12;border:1px solid var(--bd);border-radius:6px;overflow:hidden}
+.gauge-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--ok),var(--warn),var(--bad))}
+a.btn-link{display:inline-block;padding:4px 9px;border:1px solid var(--acc);border-radius:6px;color:#e0f2fe;background:#0e3a53;text-decoration:none;font-size:12px;margin-right:6px}
+a.btn-link:hover{border-color:#7dd3fc}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>W1700K L2 Network Tap &amp; Passive LAN Recon</h1>
+      <div class="note">Strictly Passive AF_PACKET (ETH_P_ALL) · Zero TX · Zero Radio Conflict (:57033)</div>
+    </div>
+    <div class="bar">
+      <span id="connPill" class="pill">Connecting...</span>
+      <span id="modePill" class="pill">mode: --</span>
+      <span id="bridgePill" class="pill">bridge: --</span>
+      <span class="pill ok">SDR: 0 conflict</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="k">Frames / Bytes</div><div id="mFrames" class="v">0 / 0 B</div></div>
+    <div class="card"><div class="k">Switches / VLANs</div><div id="mTopo" class="v">0 / 0</div></div>
+    <div class="card"><div class="k">Hosts (ARP/DHCP)</div><div id="mHosts" class="v">0</div></div>
+    <div class="card"><div class="k">ARP Spoof Alerts</div><div id="mSpoof" class="v">0</div></div>
+    <div class="card"><div class="k">DNS / mDNS</div><div id="mDns" class="v">0 / 0</div></div>
+    <div class="card"><div class="k">TLS JA4 Flows</div><div id="mJa4" class="v">0</div></div>
+  </div>
+
+  <div class="card">
+    <div class="bar">
+      <label class="note" style="margin:0" for="ifaceInput">Tap Interfaces:</label>
+      <input id="ifaceInput" type="text" value="eth2,lan4" maxlength="64" placeholder="eth2,lan4" style="width:160px">
+      <button id="btnApplyIface" type="button" class="primary">Apply</button>
+      <button id="btnDemo" type="button">Demo: Off</button>
+      <button id="btnReset" type="button">Reset Tables</button>
+      <span style="flex:1"></span>
+      <span id="ifaceBadges" class="bar"></span>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab on" data-tab="topo">Topology (LLDP / CDP / VLANs)</button>
+    <button type="button" class="tab" data-tab="hosts">Hosts (ARP / DHCP / DNS)</button>
+    <button type="button" class="tab" data-tab="ja4">TLS JA4 Fingerprints</button>
+    <button type="button" class="tab" data-tab="capture">PCAPng Capture Ring</button>
+  </div>
+
+  <section id="tab-topo" class="panel on">
+    <div class="card">
+      <div class="k" style="margin-bottom:8px">Discovered Switches (LLDP &amp; CDP)</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Proto</th><th>Iface</th><th>System / Device</th><th>Port</th><th>Mgmt IP</th><th>Native VLAN</th><th>Platform / Desc</th><th>TTL</th><th>Seen</th></tr>
+          </thead>
+          <tbody id="swBody"><tr><td colspan="9" class="empty">No LLDP or CDP neighbors observed yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="k" style="margin-bottom:8px">Observed 802.1Q / 802.1ad VLANs</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>VLAN ID</th><th>Outer (QinQ)</th><th>TPID</th><th>Iface</th><th>Packets</th><th>Bytes</th></tr>
+          </thead>
+          <tbody id="vlanBody"><tr><td colspan="6" class="empty">No 802.1Q/802.1ad tagged frames observed yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-hosts" class="panel">
+    <div class="card">
+      <div class="k" style="margin-bottom:8px">LAN Hosts (ARP &amp; DHCP Inventory)</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>IPv4</th><th>MAC</th><th>VLAN</th><th>Hostname</th><th>DHCP Vendor</th><th>ARP / Grat</th><th>Spoof Alerts</th><th>Iface</th></tr>
+          </thead>
+          <tbody id="hostBody"><tr><td colspan="8" class="empty">No ARP or DHCP hosts observed yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="k" style="margin-bottom:8px">DHCP Servers</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Server IP</th><th>MAC</th><th>Subnet</th><th>Router</th><th>DNS</th><th>Offers/ACKs</th><th>Iface</th></tr>
+          </thead>
+          <tbody id="dhcpBody"><tr><td colspan="7" class="empty">No DHCP servers observed yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="k" style="margin-bottom:8px">Passive DNS &amp; mDNS Queries / Names</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Proto</th><th>Kind</th><th>Name</th><th>QType</th><th>Source IP</th><th>Answer IP</th><th>Hits</th><th>Iface</th></tr>
+          </thead>
+          <tbody id="dnsBody"><tr><td colspan="8" class="empty">No DNS or mDNS traffic observed yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-ja4" class="panel">
+    <div class="card">
+      <div class="k" style="margin-bottom:8px">Passive TLS ClientHello JA4 Fingerprints</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>JA4 Fingerprint</th><th>TLS</th><th>SNI</th><th>ALPN</th><th>Ciphers / Exts</th><th>Client</th><th>Server</th><th>Hits</th></tr>
+          </thead>
+          <tbody id="ja4Body"><tr><td colspan="8" class="empty">No TLS ClientHello handshakes observed yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-capture" class="panel">
+    <div class="card">
+      <div class="bar" style="margin-bottom:10px">
+        <button id="btnCapStart" type="button" class="primary">Start PCAPng Ring</button>
+        <button id="btnCapStop" type="button" class="danger">Stop Capture</button>
+        <span id="capStatePill" class="pill">Idle</span>
+        <div class="gauge" title="RAM tmpfs capture ring usage"><div id="capGauge" class="gauge-fill"></div></div>
+        <span id="capUsageText" class="note" style="margin:0">0 B / 64 MiB</span>
+      </div>
+      <div class="note" style="margin-bottom:10px">Captures are written strictly to tmpfs RAM (<span id="capDirText">/work/captures/tap</span>) with automatic oldest-segment eviction and zero NAND writes.</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Filename</th><th>Size</th><th>Status</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="capBody"><tr><td colspan="4" class="empty">No PCAPng files in capture ring.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const els = {
+    connPill: document.getElementById('connPill'),
+    modePill: document.getElementById('modePill'),
+    bridgePill: document.getElementById('bridgePill'),
+    mFrames: document.getElementById('mFrames'),
+    mTopo: document.getElementById('mTopo'),
+    mHosts: document.getElementById('mHosts'),
+    mSpoof: document.getElementById('mSpoof'),
+    mDns: document.getElementById('mDns'),
+    mJa4: document.getElementById('mJa4'),
+    ifaceInput: document.getElementById('ifaceInput'),
+    btnApplyIface: document.getElementById('btnApplyIface'),
+    btnDemo: document.getElementById('btnDemo'),
+    btnReset: document.getElementById('btnReset'),
+    ifaceBadges: document.getElementById('ifaceBadges'),
+    swBody: document.getElementById('swBody'),
+    vlanBody: document.getElementById('vlanBody'),
+    hostBody: document.getElementById('hostBody'),
+    dhcpBody: document.getElementById('dhcpBody'),
+    dnsBody: document.getElementById('dnsBody'),
+    ja4Body: document.getElementById('ja4Body'),
+    btnCapStart: document.getElementById('btnCapStart'),
+    btnCapStop: document.getElementById('btnCapStop'),
+    capStatePill: document.getElementById('capStatePill'),
+    capGauge: document.getElementById('capGauge'),
+    capUsageText: document.getElementById('capUsageText'),
+    capDirText: document.getElementById('capDirText'),
+    capBody: document.getElementById('capBody'),
+  };
+
+  let lastDemo = false;
+  let ifaceTouched = false;
+
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (v >= 1048576) return (v / 1048576).toFixed(2) + ' MiB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KiB';
+    return v + ' B';
+  }
+
+  function makeCell(text, cls) {
+    const td = document.createElement('td');
+    td.textContent = text == null || text === '' ? '—' : String(text);
+    if (cls) td.className = cls;
+    return td;
+  }
+
+  function emptyRow(tbody, cols, msg) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = cols;
+    td.className = 'empty';
+    td.textContent = msg;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+  }
+
+  function setPill(el, text, cls) {
+    el.textContent = text;
+    el.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  async function postJson(url, payload) {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let msg = 'HTTP ' + resp.status;
+      try {
+        const err = await resp.json();
+        if (err && err.error) msg = err.error;
+      } catch (_e) { /* ignore */ }
+      throw new Error(msg);
+    }
+    return resp.json();
+  }
+
+  function renderStatus(st) {
+    if (!st) return;
+    lastDemo = Boolean(st.demo_mode);
+    setPill(els.modePill, 'mode: ' + (st.mode || 'passive'), st.mode === 'bridge' ? 'ok' : 'acc');
+    if (st.bridge_supported) {
+      setPill(els.bridgePill, 'bridge: supported', 'ok');
+    } else {
+      setPill(els.bridgePill, 'bridge: off (passive mirror)', 'warn');
+    }
+    els.btnDemo.textContent = lastDemo ? 'Demo: On' : 'Demo: Off';
+    els.btnDemo.className = lastDemo ? 'active' : '';
+
+    const tot = st.totals || {};
+    els.mFrames.textContent = (tot.frames || 0) + ' / ' + fmtBytes(tot.bytes || 0);
+    els.mSpoof.textContent = String(tot.arp_spoof_anomalies || 0);
+    els.mSpoof.style.color = (tot.arp_spoof_anomalies || 0) > 0 ? 'var(--bad)' : 'var(--fg)';
+    els.mDns.textContent = (tot.dns || 0) + ' / ' + (tot.mdns || 0);
+
+    const ifaces = Array.isArray(st.ifaces) ? st.ifaces : [];
+    if (!ifaceTouched && ifaces.length > 0) {
+      els.ifaceInput.value = ifaces.map(function (x) { return x.name; }).join(',');
+    }
+    const badges = [];
+    for (let i = 0; i < ifaces.length; i++) {
+      const f = ifaces[i];
+      const sp = document.createElement('span');
+      const cls = f.state === 'up' || f.state === 'virtual' ? 'ok' : (f.state === 'missing' ? 'warn' : 'bad');
+      sp.className = 'pill ' + cls;
+      sp.textContent = f.name + ': ' + f.state + ' (' + (f.pps || 0) + ' pps)';
+      badges.push(sp);
+    }
+    els.ifaceBadges.replaceChildren.apply(els.ifaceBadges, badges);
+
+    renderCapture(st.capture || {});
+  }
+
+  function renderCapture(cap) {
+    const active = Boolean(cap.active);
+    setPill(els.capStatePill, active ? 'Recording: ' + (cap.active_file || '') : 'Idle', active ? 'ok' : '');
+    els.capDirText.textContent = cap.dir || '/work/captures/tap';
+    const used = Number(cap.used_bytes || 0);
+    const limit = Number(cap.cap_bytes || 1);
+    const pct = Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
+    els.capGauge.style.width = pct + '%';
+    els.capUsageText.textContent = fmtBytes(used) + ' / ' + fmtBytes(limit) + ' (' + (cap.frames_written || 0) + ' frames)';
+
+    const files = Array.isArray(cap.files) ? cap.files : [];
+    if (files.length === 0) {
+      emptyRow(els.capBody, 4, 'No PCAPng files in capture ring.');
+      return;
+    }
+    const rows = [];
+    for (let i = files.length - 1; i >= 0; i--) {
+      const f = files[i];
+      const tr = document.createElement('tr');
+      tr.appendChild(makeCell(f.name, 'mono'));
+      tr.appendChild(makeCell(fmtBytes(f.size_bytes)));
+      tr.appendChild(makeCell(f.active ? 'Recording' : 'Closed'));
+      const act = document.createElement('td');
+      const dl = document.createElement('a');
+      dl.className = 'btn-link';
+      dl.href = './api/capture/' + encodeURIComponent(f.name);
+      dl.download = f.name;
+      dl.textContent = 'Download';
+      act.appendChild(dl);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'danger';
+      del.textContent = 'Delete';
+      del.addEventListener('click', function () {
+        postJson('./api/capture', { action: 'delete', file: f.name })
+          .then(renderStatus)
+          .catch(function () {});
+      });
+      act.appendChild(del);
+      tr.appendChild(act);
+      rows.push(tr);
+    }
+    els.capBody.replaceChildren.apply(els.capBody, rows);
+  }
+
+  function renderInventory(inv) {
+    if (!inv) return;
+    const sw = Array.isArray(inv.switches) ? inv.switches : [];
+    const vl = Array.isArray(inv.vlans) ? inv.vlans : [];
+    const hs = Array.isArray(inv.hosts) ? inv.hosts : [];
+    const ds = Array.isArray(inv.dhcp_servers) ? inv.dhcp_servers : [];
+    const dn = Array.isArray(inv.dns) ? inv.dns : [];
+    const j4 = Array.isArray(inv.ja4) ? inv.ja4 : [];
+
+    els.mTopo.textContent = sw.length + ' / ' + vl.length;
+    els.mHosts.textContent = String(hs.length);
+    els.mJa4.textContent = String(j4.length);
+
+    if (sw.length === 0) {
+      emptyRow(els.swBody, 9, 'No LLDP or CDP neighbors observed yet.');
+    } else {
+      const rows = sw.map(function (s) {
+        const tr = document.createElement('tr');
+        tr.appendChild(makeCell((s.proto || '').toUpperCase()));
+        tr.appendChild(makeCell(s.iface));
+        tr.appendChild(makeCell(s.sys_name || s.chassis_id));
+        tr.appendChild(makeCell(s.port_id, 'mono'));
+        tr.appendChild(makeCell(s.mgmt_ip, 'mono'));
+        tr.appendChild(makeCell(s.native_vlan ? String(s.native_vlan) : '—'));
+        tr.appendChild(makeCell(s.platform || s.sys_desc));
+        tr.appendChild(makeCell(s.ttl + 's'));
+        tr.appendChild(makeCell(String(s.seen_count || 0)));
+        return tr;
+      });
+      els.swBody.replaceChildren.apply(els.swBody, rows);
+    }
+
+    if (vl.length === 0) {
+      emptyRow(els.vlanBody, 6, 'No 802.1Q/802.1ad tagged frames observed yet.');
+    } else {
+      const rows = vl.map(function (v) {
+        const tr = document.createElement('tr');
+        tr.appendChild(makeCell(String(v.vid)));
+        tr.appendChild(makeCell(v.outer_vid ? String(v.outer_vid) : '—'));
+        tr.appendChild(makeCell(v.tpid, 'mono'));
+        tr.appendChild(makeCell(v.iface));
+        tr.appendChild(makeCell(String(v.packets || 0)));
+        tr.appendChild(makeCell(fmtBytes(v.bytes || 0)));
+        return tr;
+      });
+      els.vlanBody.replaceChildren.apply(els.vlanBody, rows);
+    }
+
+    if (hs.length === 0) {
+      emptyRow(els.hostBody, 8, 'No ARP or DHCP hosts observed yet.');
+    } else {
+      const rows = hs.map(function (h) {
+        const tr = document.createElement('tr');
+        if ((h.spoof_count || 0) > 0) tr.className = 'alert';
+        tr.appendChild(makeCell(h.ip, 'mono'));
+        tr.appendChild(makeCell(h.mac, 'mono'));
+        tr.appendChild(makeCell(h.vlan_id ? String(h.vlan_id) : '—'));
+        tr.appendChild(makeCell(h.hostname));
+        tr.appendChild(makeCell(h.dhcp_vendor));
+        tr.appendChild(makeCell((h.arp_count || 0) + ' / ' + (h.gratuitous_count || 0)));
+        const spoofText = (h.spoof_count || 0) > 0
+          ? (h.spoof_count + ' (was ' + (h.prev_mac || '?') + ')')
+          : '0';
+        tr.appendChild(makeCell(spoofText, (h.spoof_count || 0) > 0 ? 'mono' : ''));
+        tr.appendChild(makeCell(h.iface));
+        return tr;
+      });
+      els.hostBody.replaceChildren.apply(els.hostBody, rows);
+    }
+
+    if (ds.length === 0) {
+      emptyRow(els.dhcpBody, 7, 'No DHCP servers observed yet.');
+    } else {
+      const rows = ds.map(function (d) {
+        const tr = document.createElement('tr');
+        tr.appendChild(makeCell(d.server_ip, 'mono'));
+        tr.appendChild(makeCell(d.mac, 'mono'));
+        tr.appendChild(makeCell(d.subnet, 'mono'));
+        tr.appendChild(makeCell(d.router, 'mono'));
+        tr.appendChild(makeCell(d.dns, 'mono'));
+        tr.appendChild(makeCell(String(d.offer_ack_count || 0)));
+        tr.appendChild(makeCell(d.iface));
+        return tr;
+      });
+      els.dhcpBody.replaceChildren.apply(els.dhcpBody, rows);
+    }
+
+    if (dn.length === 0) {
+      emptyRow(els.dnsBody, 8, 'No DNS or mDNS traffic observed yet.');
+    } else {
+      const rows = dn.map(function (d) {
+        const tr = document.createElement('tr');
+        tr.appendChild(makeCell((d.proto || '').toUpperCase()));
+        tr.appendChild(makeCell(d.kind));
+        tr.appendChild(makeCell(d.qname, 'mono'));
+        tr.appendChild(makeCell(String(d.qtype || 0)));
+        tr.appendChild(makeCell(d.src_ip, 'mono'));
+        tr.appendChild(makeCell(d.answer_ip, 'mono'));
+        tr.appendChild(makeCell(String(d.count || 0)));
+        tr.appendChild(makeCell(d.iface));
+        return tr;
+      });
+      els.dnsBody.replaceChildren.apply(els.dnsBody, rows);
+    }
+
+    if (j4.length === 0) {
+      emptyRow(els.ja4Body, 8, 'No TLS ClientHello handshakes observed yet.');
+    } else {
+      const rows = j4.map(function (j) {
+        const tr = document.createElement('tr');
+        tr.appendChild(makeCell(j.ja4, 'mono'));
+        tr.appendChild(makeCell('TLS ' + (j.tls_ver || '?')));
+        tr.appendChild(makeCell(j.sni, 'mono'));
+        tr.appendChild(makeCell(j.alpn || '—'));
+        tr.appendChild(makeCell((j.cipher_count || 0) + ' / ' + (j.ext_count || 0)));
+        tr.appendChild(makeCell((j.src_ip || '') + ':' + (j.src_port || 0), 'mono'));
+        tr.appendChild(makeCell((j.dst_ip || '') + ':' + (j.dst_port || 0), 'mono'));
+        tr.appendChild(makeCell(String(j.hits || 0)));
+        return tr;
+      });
+      els.ja4Body.replaceChildren.apply(els.ja4Body, rows);
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      const [sResp, iResp] = await Promise.all([
+        fetch('./api/status', { cache: 'no-store' }),
+        fetch('./api/inventory', { cache: 'no-store' }),
+      ]);
+      if (sResp.ok) renderStatus(await sResp.json());
+      if (iResp.ok) renderInventory(await iResp.json());
+      setPill(els.connPill, 'Live', 'ok');
+    } catch (_e) {
+      setPill(els.connPill, 'Reconnecting...', 'warn');
+    }
+  }
+
+  /* Tab navigation */
+  const tabBtns = document.querySelectorAll('.tab');
+  for (let i = 0; i < tabBtns.length; i++) {
+    tabBtns[i].addEventListener('click', function () {
+      const tgt = this.getAttribute('data-tab');
+      for (let k = 0; k < tabBtns.length; k++) {
+        tabBtns[k].classList.toggle('on', tabBtns[k] === this);
+      }
+      const panels = document.querySelectorAll('.panel');
+      for (let k = 0; k < panels.length; k++) {
+        panels[k].classList.toggle('on', panels[k].id === 'tab-' + tgt);
+      }
+    });
+  }
+
+  els.ifaceInput.addEventListener('input', function () { ifaceTouched = true; });
+  els.btnApplyIface.addEventListener('click', function () {
+    const val = els.ifaceInput.value.trim();
+    if (!val) return;
+    postJson('./api/control', { action: 'select_iface', ifaces: val })
+      .then(function (st) { ifaceTouched = false; renderStatus(st); })
+      .catch(function () {});
+  });
+  els.btnDemo.addEventListener('click', function () {
+    postJson('./api/control', { action: 'demo', enable: !lastDemo })
+      .then(function (st) { renderStatus(st); return refreshAll(); })
+      .catch(function () {});
+  });
+  els.btnReset.addEventListener('click', function () {
+    postJson('./api/control', { action: 'reset' })
+      .then(function (st) { renderStatus(st); return refreshAll(); })
+      .catch(function () {});
+  });
+  els.btnCapStart.addEventListener('click', function () {
+    postJson('./api/capture', { action: 'start' }).then(renderStatus).catch(function () {});
+  });
+  els.btnCapStop.addEventListener('click', function () {
+    postJson('./api/capture', { action: 'stop' }).then(renderStatus).catch(function () {});
+  });
+
+  function startSse() {
+    if (typeof EventSource === 'undefined') return;
+    const es = new EventSource('./events');
+    es.addEventListener('status', function (ev) {
+      try {
+        renderStatus(JSON.parse(ev.data));
+        setPill(els.connPill, 'Live (SSE)', 'ok');
+      } catch (_e) { /* ignore */ }
+    });
+    es.onerror = function () {
+      setPill(els.connPill, 'Reconnecting...', 'warn');
+    };
+  }
+
+  refreshAll();
+  startSse();
+  setInterval(refreshAll, 2000);
+})();
+</script>
+</body>
+</html>

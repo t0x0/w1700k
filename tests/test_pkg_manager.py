@@ -39,9 +39,9 @@ class ManifestValidationTest(unittest.TestCase):
 
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
-            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'auracast', 'tx',
+            'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd', 'wfb', 'auracast', 'tap', 'tx',
         }
-        expected_planned = {'tapd'}
+        expected_planned = set()
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}
         all_ids = {p.id for p in pm.list_packages(mf, include_planned=True)}
         self.assertEqual(impl_ids, expected_impl)
@@ -51,7 +51,7 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertEqual(mf.packages['esb-video'].est_squashfs_bytes, 95_000)
         self.assertEqual(
             set(mf.profiles),
-            {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'fpv', 'audio', 'full'},
+            {'minimal', 'default', 'counter-uas', 'ism-esb', 'rf-survey', 'fpv', 'audio', 'netops', 'full'},
         )
 
     def test_manifest_sync_with_overlay_inittab_build_and_sandbox_deploy(self):
@@ -135,7 +135,7 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertFalse(res.requires_tx)
         self.assertNotIn('tx', res.resolved)
         self.assertNotIn('auracast', res.resolved)
-        self.assertNotIn('tapd', res.resolved)
+        self.assertNotIn('tap', res.resolved)
         self.assertIn('fpvd', res.resolved)
         self.assertIn('base', res.resolved)
         self.assertIn('hub', res.resolved)
@@ -170,8 +170,29 @@ class SelectionResolutionTest(unittest.TestCase):
         self.assertEqual(res_aura.resolved, ('base', 'hub', 'netd', 'auracast'))
         self.assertFalse(any('planned' in w for w in res_aura.warnings))
 
-        res_plan = pm.resolve_selection(['tapd'])
-        self.assertTrue(any('planned' in w for w in res_plan.warnings))
+        res_tap = pm.resolve_selection(['tap'])
+        self.assertEqual(res_tap.resolved, ('base', 'hub', 'netd', 'tap'))
+        self.assertFalse(any('planned' in w for w in res_tap.warnings))
+
+        with tempfile.TemporaryDirectory() as td:
+            syn_path = Path(td) / 'planned.json'
+            syn_path.write_text(json.dumps({
+                'schema_version': 1,
+                'packages': [
+                    {
+                        'id': 'base', 'name': 'Base', 'description': 'Base', 'category': 'core',
+                        'required': True, 'default_selected': True, 'radio_owner': False, 'est_squashfs_bytes': 1000,
+                    },
+                    {
+                        'id': 'future', 'name': 'Future', 'description': 'Roadmap', 'category': 'net',
+                        'required': False, 'default_selected': False, 'radio_owner': False,
+                        'status': 'planned', 'roadmap_id': 'T9-99', 'est_squashfs_bytes': 100,
+                    },
+                ],
+            }), encoding='utf-8')
+            syn_mf = pm.load_manifest(syn_path)
+            res_plan = pm.resolve_selection(['future'], manifest=syn_mf)
+            self.assertTrue(any('planned' in w for w in res_plan.warnings))
 
     def test_excluding_required_or_dependency_retains_with_warning(self):
         res = pm.resolve_selection(['sigwatch'], exclude_ids=['base', 'hub', 'netd', 'sniffer'])
@@ -589,13 +610,13 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertEqual(r_tx.returncode, 1)
         self.assertIn('--with-tx', r_tx.stderr)
 
-        # Reject planned package
-        r_plan = subprocess.run(
-            [sys.executable, str(ROOT / 'build.py'), '--packages', 'tapd', 'firmware'],
+        # Reject unknown package cleanly
+        r_unk = subprocess.run(
+            [sys.executable, str(ROOT / 'build.py'), '--packages', 'nonexistent_pkg', 'firmware'],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(r_plan.returncode, 1)
-        self.assertIn('planned', r_plan.stderr)
+        self.assertEqual(r_unk.returncode, 1)
+        self.assertIn('Unknown package', r_unk.stderr)
 
         # Order filtering with profile
         _, _, svc_targets = build_mod._resolve_package_selection(profile='counter-uas')
@@ -645,7 +666,7 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertEqual(r_list.returncode, 0, r_list.stderr)
         data = json.loads(r_list.stdout)
         self.assertGreaterEqual(len(data['packages']), 14)
-        self.assertEqual(len(data['profiles']), 8)
+        self.assertEqual(len(data['profiles']), 9)
 
         # Ambient W1700K_TX=1 must NOT silently inject tx into --profile minimal
         env_tx = dict(os.environ, W1700K_TX='1')

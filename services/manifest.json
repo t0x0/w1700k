@@ -631,22 +631,22 @@
       "est_squashfs_bytes": 95000
     },
     {
-      "id": "tapd",
-      "name": "Inline 1G/10G L2 Network Tap",
-      "description": "Roadmap (T2-21): Transparent L2 switch tap with /work RAM PCAPNG ring and passive LLDP/CDP/VLAN/ARP/DHCP/mDNS inventory.",
+      "id": "tap",
+      "name": "Inline 1G/10G L2 Network Tap & LAN Recon",
+      "description": "Strictly passive AF_PACKET L2/L3/L4/TLS tap (zero TX, zero SDR contention) with /work/captures/tap PCAPng RAM ring and live LLDP/CDP/VLAN/ARP/DHCP/DNS/mDNS/JA4 SPA on :57033 (T2-21).",
       "category": "networking",
       "required": false,
       "default_selected": false,
       "radio_owner": false,
       "opt_in": false,
-      "status": "planned",
+      "status": "implemented",
       "roadmap_id": "T2-21",
-      "ports": [57027],
+      "ports": [57033],
       "binaries": [
         "usr/sbin/w1700k-tapd"
       ],
       "built_artifacts": [
-        "services/tapd/build/unit/w1700k-tapd"
+        "services/tap/build/unit/w1700k-tapd"
       ],
       "overlay_files": [
         "usr/sbin/w1700k-tap",
@@ -655,12 +655,12 @@
       "inittab_entries": [
         "::respawn:/usr/sbin/w1700k-tap run"
       ],
-      "build_target": "tapd",
-      "build_script": "services/tapd/build.py",
-      "depends_on": ["base", "netd"],
+      "build_target": "tap",
+      "build_script": "services/tap/build.py",
+      "depends_on": ["base"],
       "recommends": [],
       "conflicts_with": [],
-      "est_squashfs_bytes": 55000
+      "est_squashfs_bytes": 75000
     }
   ],
   "profiles": [
@@ -776,6 +776,22 @@
       ]
     },
     {
+      "id": "netops",
+      "name": "Network Tap & Passive Recon Suite",
+      "description": "Inline 1G/10G L2 Network Tap & LAN Recon (tap), Multi-Unit Mesh, Tri-Band Wi-Fi Sniffer, SigWatch, Wideband SDR, and GNSS viewer.",
+      "packages": [
+        "base",
+        "hub",
+        "netd",
+        "mesh",
+        "tap",
+        "sdr",
+        "sniffer",
+        "sigwatch",
+        "gps"
+      ]
+    },
+    {
       "id": "full",
       "name": "Full Suite (RX + Opt-In TX)",
       "description": "Every implemented receive-only service plus the opt-in 3-band TX SDR daemon (requires --with-tx to build/pack).",
@@ -798,6 +814,7 @@
         "fpvd",
         "wfb",
         "auracast",
+        "tap",
         "tx"
       ]
     }

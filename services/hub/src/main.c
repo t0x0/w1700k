@@ -62,7 +62,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 15
+#define NUM_SERVICES 16
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -78,8 +78,9 @@ enum svc_idx {
 	SVC_FPV = 10,
 	SVC_WFB = 11,
 	SVC_AURACAST = 12,
-	SVC_SDR = 13,
-	SVC_TX = 14
+	SVC_TAP = 13,
+	SVC_SDR = 14,
+	SVC_TX = 15
 };
 
 struct service_cfg {
@@ -1764,8 +1765,8 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
-		/* Optional --with-tx, wfb, and auracast services are omitted when their wrapper is absent. */
-		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST) &&
+		/* Optional --with-tx, wfb, auracast, and tap services are omitted when their wrapper is absent. */
+		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST || i == SVC_TAP) &&
 		    (!sc->script || access(sc->script, X_OK) != 0))
 			continue;
 		char status_path[PATH_MAX];
@@ -1783,13 +1784,13 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		if (running) {
 			if (!has_status || !json_get_str(svc_json, "state", state, sizeof(state)))
 				snprintf(state, sizeof(state), i == SVC_SDR ? "streaming" : "running");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB)
+			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB && i != SVC_TAP)
 				active_id = sc->id;
 		} else if (held) {
 			snprintf(state, sizeof(state), "stopped");
 		} else if (wanted) {
 			snprintf(state, sizeof(state), "starting");
-			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB)
+			if (!active_id && i != SVC_ESB_VIDEO && i != SVC_SIGWATCH && i != SVC_GPSVIEW && i != SVC_WFB && i != SVC_TAP)
 				active_id = sc->id;
 		} else {
 			snprintf(state, sizeof(state), "not running");
@@ -2407,7 +2408,7 @@ static int svc_is_radio_owner(int idx)
 {
 	if (idx < 0 || idx >= NUM_SERVICES)
 		return 0;
-	return idx != SVC_SIGWATCH && idx != SVC_GPSVIEW && idx != SVC_ESB_VIDEO && idx != SVC_WFB;
+	return idx != SVC_SIGWATCH && idx != SVC_GPSVIEW && idx != SVC_ESB_VIDEO && idx != SVC_WFB && idx != SVC_TAP;
 }
 
 static void hub_patrol_manual_override(struct hub_server *h, const char *svc, const char *action)
@@ -2542,7 +2543,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, auracast, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, auracast, tap, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2561,6 +2562,12 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	}
 	if (idx == SVC_AURACAST && (!h->cfg.svcs[SVC_AURACAST].script || access(h->cfg.svcs[SVC_AURACAST].script, X_OK) != 0)) {
 		const char *err = "{\"ok\":false,\"error\":\"auracast service is not installed (select profile audio/full or package auracast)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (idx == SVC_TAP && (!h->cfg.svcs[SVC_TAP].script || access(h->cfg.svcs[SVC_TAP].script, X_OK) != 0)) {
+		const char *err = "{\"ok\":false,\"error\":\"tap service is not installed (select profile netops/full or package tap)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -4078,6 +4085,7 @@ static int usage(void)
 		"       [--fpv-script PATH] [--fpv-run DIR] [--fpv-port N]\n"
 		"       [--wfb-script PATH] [--wfb-run DIR] [--wfb-port N]\n"
 		"       [--auracast-script PATH] [--auracast-run DIR] [--auracast-port N]\n"
+		"       [--tap-script PATH] [--tap-run DIR] [--tap-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n"
 		"       [--captures-dir DIR] [--captures-cap-mb N] [--captures-cap-bytes N]\n"
@@ -4241,6 +4249,13 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->svcs[SVC_AURACAST].run_dir = v;
 		} else if (!strcmp(a, "--auracast-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_AURACAST].spa_port))
+				return -1;
+		} else if (!strcmp(a, "--tap-script")) {
+			c->svcs[SVC_TAP].script = v;
+		} else if (!strcmp(a, "--tap-run")) {
+			c->svcs[SVC_TAP].run_dir = v;
+		} else if (!strcmp(a, "--tap-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_TAP].spa_port))
 				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
@@ -4464,6 +4479,16 @@ int main(int argc, char **argv)
 				.script = "/usr/sbin/w1700k-auracast",
 				.run_dir = "/run/w1700k-auracast",
 				.spa_port = 57032,
+				.pcap_port = 0,
+			},
+			[SVC_TAP] = {
+				.id = "tap",
+				.name = "Inline 1G/10G L2 Network Tap",
+				.daemon = "w1700k-tapd",
+				.description = "Strictly passive AF_PACKET L2/L3/L4/TLS tap (zero TX, zero radio conflict) with /work/captures/tap PCAPng RAM ring & LLDP/CDP/VLAN/ARP/DHCP/DNS/JA4 SPA",
+				.script = "/usr/sbin/w1700k-tap",
+				.run_dir = "/run/w1700k-tap",
+				.spa_port = 57033,
 				.pcap_port = 0,
 			},
 			[SVC_SDR] = {

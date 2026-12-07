@@ -448,6 +448,14 @@ function serviceMetrics(s, radio) {
         ['SPA / PCM', ':' + (s.spa_port || 57032)],
       ];
     }
+    if (s.id === 'tap') {
+      return [
+        ['State', s.state],
+        ['Mode', 'Passive AF_PACKET (Zero TX)'],
+        ['Radio', 'Zero SDR Conflict'],
+        ['SPA / Ring', ':' + (s.spa_port || 57033)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -598,6 +606,13 @@ function serviceMetrics(s, radio) {
       ['Mode', st.mode || 'radio'],
       ['Port', ':' + (st.port || s.spa_port || 57032)],
       ['Pipeline', 'BLE 5.x BIS · LC3'],
+    ];
+  }
+  if (s.id === 'tap') {
+    return [
+      ['Mode', st.mode || 'passive'],
+      ['Frames', String(st.frames ?? 0)],
+      ['Spoof / Ring', (st.arp_spoof_anomalies ?? 0) + ' · ' + (st.capture_active ? 'REC' : 'idle')],
     ];
   }
   if (s.id === 'tx') {

@@ -62,15 +62,18 @@ DDC = ROOT / 'services/ddc/build/unit/w1700k-ddcd'
 FPV = ROOT / 'services/fpv/build/unit/w1700k-fpvd'
 WFB = ROOT / 'services/wfb/build/unit/w1700k-wfbd'
 AURACAST = ROOT / 'services/auracast/build/unit/w1700k-auracastd'
+TAP = ROOT / 'services/tap/build/unit/w1700k-tapd'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
 # Overlay files and inittab lines omitted from the default image unless explicitly selected.
 OPTIONAL_DEFAULT_OFF_OVERLAY = {
     'usr/sbin/w1700k-wfb', 'etc/w1700k/wfb.conf',
     'usr/sbin/w1700k-auracast', 'etc/w1700k/auracast.conf',
+    'usr/sbin/w1700k-tap', 'etc/w1700k/tap.conf',
 }
 OPTIONAL_DEFAULT_OFF_INITTAB = {
     '::respawn:/usr/sbin/w1700k-wfb run',
     '::respawn:/usr/sbin/w1700k-auracast run',
+    '::respawn:/usr/sbin/w1700k-tap run',
 }
 # Overlay files and inittab line included only when building the --with-tx path.
 TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
@@ -316,6 +319,8 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             service_bins.append(('wfb', WFB))
         if installed_set is not None and 'auracast' in installed_set:
             service_bins.append(('auracast', AURACAST))
+        if installed_set is not None and 'tap' in installed_set:
+            service_bins.append(('tap', TAP))
         if with_tx:
             service_bins.append(('tx', TX))
         if installed_set is not None:
