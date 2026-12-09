@@ -321,6 +321,95 @@ static void test_esb_dedup_and_pcap_relay(void)
 	assert(strstr(jbuf, "\"unique_packets\":5") != NULL);
 	assert(strstr(jbuf, "\"dedup_dropped\":1") != NULL);
 	free(fed);
+
+	/* High-rate 600-packet cross-node overlap burst (exceeding old 128-slot ring) with 80 ms skew
+	 * + RTC-less 214 s clock offset normalization & exact RF-duplicate lock + ring wrap (>2500 pkts) */
+	struct mesh_federate *hf = calloc(1, sizeof(*hf));
+
+	assert(hf != NULL);
+	mesh_fed_init(hf);
+	const uint64_t loc_base_us = 1200000000ull; /* leader uptime 1200 s */
+	const uint64_t peer_base_us = 986000000ull; /* follower uptime 986 s (214 s behind) */
+
+	for (int i = 0; i < 600; i++) {
+		struct mesh_esb_pkt loc;
+
+		memset(&loc, 0, sizeof(loc));
+		snprintf(loc.node_id, sizeof(loc.node_id), "esb-a");
+		snprintf(loc.addr_hex, sizeof(loc.addr_hex), "A1B2C3D4CC");
+		loc.channel = 87;
+		loc.pid = (uint8_t)(i & 3);
+		loc.crc = (uint16_t)(0x2000u + (unsigned)i);
+		loc.rssi_dbm = -68;
+		loc.payload_len = 4;
+		loc.payload[0] = (uint8_t)(i & 0xff);
+		loc.payload[1] = (uint8_t)((i >> 8) & 0xff);
+		loc.payload[2] = 0x55;
+		loc.payload[3] = 0xaa;
+		loc.ts_ms = 50000ull + (uint64_t)(i / 10); /* 60 ms burst */
+		loc.rf_ts_us = loc_base_us + (uint64_t)i * 100ull;
+		assert(mesh_fed_ingest_esb_ex(hf, &loc, 1, &best) == 1);
+	}
+	/* All 600 sibling duplicates arrive 80 ms later -> MUST 100% deduplicate and lock exact 214 s offset */
+	for (int i = 0; i < 600; i++) {
+		struct mesh_esb_pkt rem;
+
+		memset(&rem, 0, sizeof(rem));
+		snprintf(rem.node_id, sizeof(rem.node_id), "esb-b");
+		snprintf(rem.addr_hex, sizeof(rem.addr_hex), "A1B2C3D4CC");
+		rem.channel = 87;
+		rem.pid = (uint8_t)(i & 3);
+		rem.crc = (uint16_t)(0x2000u + (unsigned)i);
+		rem.rssi_dbm = -62;
+		rem.payload_len = 4;
+		rem.payload[0] = (uint8_t)(i & 0xff);
+		rem.payload[1] = (uint8_t)((i >> 8) & 0xff);
+		rem.payload[2] = 0x55;
+		rem.payload[3] = 0xaa;
+		rem.ts_ms = 50080ull + (uint64_t)(i / 10);
+		rem.rf_ts_us = peer_base_us + (uint64_t)i * 100ull;
+		assert(mesh_fed_ingest_esb_ex(hf, &rem, 0, &best) == 0);
+	}
+	assert(hf->esb_unique_pkts == 600);
+	assert(hf->esb_dedup_dropped == 600);
+
+	/* Peer-only unique packet now emits with EXACT leader-domain RF timestamp (within 1 us!) */
+	struct mesh_esb_pkt rem_u;
+
+	memset(&rem_u, 0, sizeof(rem_u));
+	snprintf(rem_u.node_id, sizeof(rem_u.node_id), "esb-b");
+	snprintf(rem_u.addr_hex, sizeof(rem_u.addr_hex), "A1B2C3D4CC");
+	rem_u.channel = 87;
+	rem_u.pid = 2;
+	rem_u.crc = 0x9999;
+	rem_u.rssi_dbm = -64;
+	rem_u.payload_len = 4;
+	rem_u.payload[0] = 0xde;
+	rem_u.ts_ms = 50200ull;
+	rem_u.rf_ts_us = peer_base_us + 75000ull;
+	assert(mesh_fed_ingest_esb_ex(hf, &rem_u, 0, &best) == 1);
+	assert(best.rf_ts_us == loc_base_us + 75000ull);
+
+	/* Stress ring wraparound (>2500 unique packets) verifying hash unlink/link integrity */
+	for (int i = 0; i < 2500; i++) {
+		struct mesh_esb_pkt w;
+
+		memset(&w, 0, sizeof(w));
+		snprintf(w.node_id, sizeof(w.node_id), "esb-a");
+		snprintf(w.addr_hex, sizeof(w.addr_hex), "A1B2C3D4CD");
+		w.channel = (uint8_t)(i % 120);
+		w.pid = (uint8_t)(i & 3);
+		w.crc = (uint16_t)(0x4000u + (unsigned)i);
+		w.rssi_dbm = -70;
+		w.payload_len = 2;
+		w.payload[0] = (uint8_t)(i & 0xff);
+		w.payload[1] = (uint8_t)((i >> 8) & 0xff);
+		w.ts_ms = 60000ull + (uint64_t)i;
+		w.rf_ts_us = loc_base_us + 10000000ull + (uint64_t)i * 1000ull;
+		assert(mesh_fed_ingest_esb_ex(hf, &w, 1, NULL) == 1);
+	}
+	assert(hf->esb_ring_count == MESH_ESB_RING_MAX);
+	free(hf);
 }
 
 static void test_trilat_and_federated_tracks(void)

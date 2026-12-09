@@ -13,8 +13,9 @@
 #include "mesh.h"
 #include "trilat.h"
 
-#define MESH_ESB_DEDUP_WINDOW_MS 120u
-#define MESH_ESB_RING_MAX        128
+#define MESH_ESB_DEDUP_WINDOW_MS 160u
+#define MESH_ESB_RING_MAX        2048
+#define MESH_ESB_HASH_BUCKETS    4096
 #define MESH_ESB_TRACKS_MAX      48
 #define MESH_ESB_ADDR_HEX_MAX    16
 #define MESH_ESB_PAYLOAD_MAX     32
@@ -47,6 +48,9 @@ struct mesh_esb_pkt {
 struct mesh_esb_node_counter {
 	char node_id[MESH_NODE_ID_MAX];
 	uint64_t pkts;
+	int rf_off_valid;
+	int rf_off_locked;
+	int64_t rf_off_us;
 };
 
 struct mesh_esb_node_stat {
@@ -138,8 +142,18 @@ struct mesh_federate {
 	uint64_t esb_relayed_out;
 	int esb_node_counter_n;
 	struct mesh_esb_node_counter esb_node_counters[MESH_FED_NODE_OBS_MAX];
+	uint64_t esb_local_rf_ref_us;
+	uint64_t esb_local_mono_ref_ms;
 	struct mesh_esb_pkt esb_ring[MESH_ESB_RING_MAX];
+	uint64_t esb_ring_raw_rf_us[MESH_ESB_RING_MAX];
 	uint32_t esb_ring_node_mask[MESH_ESB_RING_MAX];
+	uint8_t esb_ring_is_local[MESH_ESB_RING_MAX];
+	int8_t esb_ring_node_idx[MESH_ESB_RING_MAX];
+	uint16_t esb_ring_bucket[MESH_ESB_RING_MAX];
+	int16_t esb_hash_head[MESH_ESB_HASH_BUCKETS];
+	int16_t esb_hash_next[MESH_ESB_RING_MAX];
+	int16_t esb_hash_prev[MESH_ESB_RING_MAX];
+	int esb_hash_inited;
 	int esb_ring_head;
 	int esb_ring_count;
 	struct mesh_esb_track esb_tracks[MESH_ESB_TRACKS_MAX];
