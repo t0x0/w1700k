@@ -605,7 +605,7 @@ static int find_zc_pair(struct did_ofdm *o, const cf *iq, int nsamp,
 		}
 		dit_fft(ore, oim, CORR_FFT, o->tw16k_re, o->tw16k_im);
 
-		float peak_p = 0.0f;
+		float peak_p = -1.0f;
 		int peak_i = lo;
 		double sum_p = 0.0;
 		int i = lo;
@@ -613,26 +613,34 @@ static int find_zc_pair(struct did_ofdm *o, const cf *iq, int nsamp,
 #if defined(__ARM_NEON)
 		{
 			float32x4_t v_sum = vdupq_n_f32(0.0f);
-			float32x4_t v_max = vdupq_n_f32(0.0f);
+			float32x4_t v_max = vdupq_n_f32(-1.0f);
+			int32_t init_idx[4] = { lo, lo + 1, lo + 2, lo + 3 };
+			int32x4_t v_idx = vld1q_s32(init_idx);
+			int32x4_t v_best_idx = v_idx;
+			const int32x4_t v_four = vdupq_n_s32(4);
 
 			for (; i + 4 <= hi + 1; i += 4) {
 				float32x4_t vr = vld1q_f32(ore + i);
 				float32x4_t vi = vld1q_f32(oim + i);
 				float32x4_t vp = vfmaq_f32(vmulq_f32(vr, vr), vi, vi);
+				uint32x4_t gt = vcgtq_f32(vp, v_max);
 
 				v_sum = vaddq_f32(v_sum, vp);
-				v_max = vmaxq_f32(v_max, vp);
+				v_max = vbslq_f32(gt, vp, v_max);
+				v_best_idx = vbslq_s32(gt, v_idx, v_best_idx);
+				v_idx = vaddq_s32(v_idx, v_four);
 			}
 			sum_p = (double)vaddvq_f32(v_sum);
-			peak_p = vmaxvq_f32(v_max);
-			/* Find exact index of peak_p across [lo, i). */
-			for (int j = lo; j < i; j++) {
-				float v = ore[j] * ore[j] + oim[j] * oim[j];
+			float max_lanes[4];
+			int32_t idx_lanes[4];
 
-				if (v >= peak_p) {
-					peak_p = v;
-					peak_i = j;
-					break;
+			vst1q_f32(max_lanes, v_max);
+			vst1q_s32(idx_lanes, v_best_idx);
+			for (int lane = 0; lane < 4; lane++) {
+				if (max_lanes[lane] > peak_p ||
+				    (max_lanes[lane] == peak_p && idx_lanes[lane] < peak_i)) {
+					peak_p = max_lanes[lane];
+					peak_i = idx_lanes[lane];
 				}
 			}
 		}
@@ -646,6 +654,8 @@ static int find_zc_pair(struct did_ofdm *o, const cf *iq, int nsamp,
 				peak_i = i;
 			}
 		}
+		if (peak_p < 0.0f)
+			peak_p = 0.0f;
 		double mean_p = sum_p / (double)(hi - lo + 1);
 		float snr_db = mean_p > 1e-20 ? (float)(10.0 * log10((double)peak_p / mean_p)) : 0.0f;
 
