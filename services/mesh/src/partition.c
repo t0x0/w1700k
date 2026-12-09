@@ -121,25 +121,25 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count)
 	}
 
 	if (count == 2) {
-		p->overlap_mhz = 10;
+		p->overlap_mhz = 9;
 		if (slot == 0) {
 			p->freq_start_mhz = 2400;
-			p->freq_end_mhz = 2475;
-			p->lo_mhz = 2438;
+			p->freq_end_mhz = 2470;
+			p->lo_mhz = 2435;
 			p->filter_mhz = 80;
 			p->chan_start = 0;
-			p->chan_end = 75;
+			p->chan_end = 70;
 			snprintf(p->band_mode, sizeof(p->band_mode), "ism");
-			snprintf(p->label, sizeof(p->label), "ism 2400-2475 MHz");
+			snprintf(p->label, sizeof(p->label), "ism 2400-2470 MHz");
 		} else {
-			p->freq_start_mhz = 2465;
+			p->freq_start_mhz = 2462;
 			p->freq_end_mhz = 2525;
-			p->lo_mhz = 2495;
+			p->lo_mhz = 2494;
 			p->filter_mhz = 80;
-			p->chan_start = 65;
+			p->chan_start = 62;
 			p->chan_end = 125;
 			snprintf(p->band_mode, sizeof(p->band_mode), "oob");
-			snprintf(p->label, sizeof(p->label), "oob 2465-2525 MHz");
+			snprintf(p->label, sizeof(p->label), "oob 2462-2525 MHz");
 		}
 		return;
 	}

@@ -64,18 +64,24 @@ static void test_esb_partitioning(void)
 	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2525);
 	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 125);
 
-	/* 2-node ESB: ism (2400-2475) + oob (2465-2525), 10 MHz overlap guard */
+	/* 2-node ESB: ism (2400-2470, lo=2435) + oob (2462-2525, lo=2494), 9-channel overlap guard, both within +-36 MHz */
 	add_online_peer(&cl, 0, "n002", 0x02, "esb", 1, 48);
 	assert(mesh_partition_compute(&cl, 1, NULL, &plan) == 2);
 	assert(strcmp(plan.items[0].node_id, "n001") == 0);
 	assert(strcmp(plan.items[1].node_id, "n002") == 0);
 	assert(strcmp(plan.items[0].band_mode, "ism") == 0);
-	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2475);
-	assert(plan.items[0].lo_mhz == 2438 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2470);
+	assert(plan.items[0].lo_mhz == 2435 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 70 && plan.items[0].overlap_mhz == 9);
+	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 36);
+	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 36);
 	assert(strcmp(plan.items[1].band_mode, "oob") == 0);
-	assert(plan.items[1].freq_start_mhz == 2465 && plan.items[1].freq_end_mhz == 2525);
-	assert(plan.items[1].lo_mhz == 2495 && plan.items[1].filter_mhz == 80);
-	assert(plan.items[0].freq_end_mhz - plan.items[1].freq_start_mhz == 10);
+	assert(plan.items[1].freq_start_mhz == 2462 && plan.items[1].freq_end_mhz == 2525);
+	assert(plan.items[1].lo_mhz == 2494 && plan.items[1].filter_mhz == 80);
+	assert(plan.items[1].chan_start == 62 && plan.items[1].chan_end == 125 && plan.items[1].overlap_mhz == 9);
+	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 36);
+	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 36);
+	assert(plan.items[0].freq_end_mhz - plan.items[1].freq_start_mhz == 8);
 
 	/* Auto-partition disabled -> both revert to legacy 1-node wide */
 	assert(mesh_partition_compute(&cl, 0, NULL, &plan) == 2);
@@ -173,48 +179,65 @@ static void test_esb_dedup_and_pcap_relay(void)
 	assert(fed != NULL);
 	mesh_fed_init(fed);
 
-	struct mesh_esb_pkt p1, p2, p3, p4, best;
+	struct mesh_esb_pkt p1, p2, p3, p4, p_same, best;
 
 	memset(&p1, 0, sizeof(p1));
 	snprintf(p1.node_id, sizeof(p1.node_id), "esb-a");
 	snprintf(p1.addr_hex, sizeof(p1.addr_hex), "aa:bb:cc:dd:ee");
-	p1.channel = 70; /* inside 10 MHz overlap zone 65..75 */
+	p1.channel = 66; /* inside overlap zone 62..70 */
 	p1.pid = 2;
 	p1.crc = 0x1234;
 	p1.rssi_dbm = -72;
 	p1.payload_len = 4;
 	p1.payload[0] = 0xde; p1.payload[1] = 0xad; p1.payload[2] = 0xbe; p1.payload[3] = 0xef;
 	p1.ts_ms = 10000;
+	p1.rf_ts_us = 1712345678ull * 1000000ull + 654321ull;
 
 	/* First packet accepted as unique */
 	assert(mesh_fed_ingest_esb(fed, &p1, &best) == 1);
 	assert(strcmp(best.addr_hex, "AABBCCDDEE") == 0);
 	assert(best.rssi_dbm == -72);
+	assert(best.rf_ts_us == p1.rf_ts_us);
+
+	/* Identical packet from SAME node within 120 ms (e.g. ARQ retransmit) MUST NOT be deduped */
+	p_same = p1;
+	p_same.ts_ms = 10010;
+	p_same.rf_ts_us = 1712345678ull * 1000000ull + 664321ull;
+	assert(mesh_fed_ingest_esb(fed, &p_same, &best) == 1);
+	assert(fed->esb_unique_pkts == 2 && fed->esb_dedup_dropped == 0);
 
 	/* Overlapping duplicate from sibling node 50 ms later with stronger RSSI (-58 dBm) */
 	p2 = p1;
 	snprintf(p2.node_id, sizeof(p2.node_id), "esb-b");
 	p2.rssi_dbm = -58;
 	p2.ts_ms = 10050;
+	p2.rf_ts_us = 1712345678ull * 1000000ull + 664400ull;
 	assert(mesh_fed_ingest_esb(fed, &p2, &best) == 0);
 	assert(best.rssi_dbm == -58);
 	assert(strcmp(best.node_id, "esb-b") == 0);
-	assert(fed->esb_unique_pkts == 1 && fed->esb_dedup_dropped == 1);
+	assert(best.rf_ts_us == p2.rf_ts_us);
+	assert(fed->esb_unique_pkts == 2 && fed->esb_dedup_dropped == 1);
 
-	/* Same tuple > 120 ms later -> preserved as distinct packet */
-	p3 = p1;
-	p3.ts_ms = 10200;
+	/* Subsequent same-node packet from esb-a AFTER esb-b won best_node_id MUST still not be deduped */
+	p_same = p1;
+	p_same.ts_ms = 10060;
+	assert(mesh_fed_ingest_esb(fed, &p_same, &best) == 1);
+	assert(fed->esb_unique_pkts == 3 && fed->esb_dedup_dropped == 1);
+
+	/* Same tuple > 120 ms later from sibling node -> preserved as distinct packet */
+	p3 = p2;
+	p3.ts_ms = 10250;
 	assert(mesh_fed_ingest_esb(fed, &p3, &best) == 1);
-	assert(fed->esb_unique_pkts == 2);
+	assert(fed->esb_unique_pkts == 4);
 
 	/* Different PID within 20 ms -> preserved as distinct packet */
 	p4 = p1;
 	p4.pid = 3;
 	p4.ts_ms = 10020;
 	assert(mesh_fed_ingest_esb(fed, &p4, &best) == 1);
-	assert(fed->esb_unique_pkts == 3 && fed->esb_dedup_dropped == 1);
+	assert(fed->esb_unique_pkts == 5 && fed->esb_dedup_dropped == 1);
 
-	/* Verify PCAP global header + record encoding */
+	/* Verify PCAP global header + record encoding with exact RF microsecond timestamp */
 	uint8_t gh[24], rec[128];
 
 	mesh_fed_esb_pcap_global_hdr(gh);
@@ -224,15 +247,29 @@ static void test_esb_dedup_and_pcap_relay(void)
 	int rlen = mesh_fed_esb_pcap_record(&best, rec, sizeof(rec));
 
 	assert(rlen == 16 + 18 + 4);
+	uint32_t got_sec = (uint32_t)rec[0] | ((uint32_t)rec[1] << 8) |
+			   ((uint32_t)rec[2] << 16) | ((uint32_t)rec[3] << 24);
+	uint32_t got_usec = (uint32_t)rec[4] | ((uint32_t)rec[5] << 8) |
+			    ((uint32_t)rec[6] << 16) | ((uint32_t)rec[7] << 24);
+	assert(got_sec == 1712345678u);
+	assert(got_usec == 654321u);
 	assert(rec[16] == 1); /* ESB hdr version */
-	assert(rec[17] == 70); /* channel */
+	assert(rec[17] == 66); /* channel */
 	assert(rec[18] == 5); /* 5-byte address */
 	assert(rec[16 + 12] == 0xaa && rec[16 + 16] == 0xee);
+
+	/* Fallback to CLOCK_REALTIME when rf_ts_us == 0 */
+	best.rf_ts_us = 0;
+	rlen = mesh_fed_esb_pcap_record(&best, rec, sizeof(rec));
+	assert(rlen == 16 + 18 + 4);
+	uint32_t fb_sec = (uint32_t)rec[0] | ((uint32_t)rec[1] << 8) |
+			  ((uint32_t)rec[2] << 16) | ((uint32_t)rec[3] << 24);
+	assert(fb_sec > 1700000000u);
 
 	char jbuf[4096];
 
 	assert(mesh_fed_format_esb_json(fed, "/tmp/esb-mesh.sock", 1, jbuf, sizeof(jbuf)) > 0);
-	assert(strstr(jbuf, "\"unique_packets\":3") != NULL);
+	assert(strstr(jbuf, "\"unique_packets\":5") != NULL);
 	assert(strstr(jbuf, "\"dedup_dropped\":1") != NULL);
 	free(fed);
 }

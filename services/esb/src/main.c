@@ -54,17 +54,28 @@
 #define GAIN_AGC 1
 #define GAIN_FIXED 2
 #define CLIP 7800
-#define CLIP_LOOKS_STEP 1000		/* >= ~5% sustained clipping before stepping LNA down */
-#define CLIP_LOOKS_UP 20		/* < ~0.1% clipping required to step LNA back up */
-#define HOT_LOOKS_UP 400		/* < ~2% looks >= 3800 (~7410 after +5.8 dB step) to step up */
-#define QUIET_SECONDS 4
+#define GAIN_POLL_US 100000		/* 10 Hz auto-gain control loop (100 ms tick) */
+#define STATUS_TICKS 10			/* write status.json at ~1 Hz (every 10 ticks) */
+#define CLIP_LOOKS_STEP 100		/* >= ~4% sustained clipping in 100 ms before stepping down */
+#define CLIP_LOOKS_UP 3			/* < ~0.1% clipping in 100 ms required to step back up */
+#define HOT_LOOKS_UP 40			/* < ~1.5% looks >= 3800 in 100 ms to step back up */
+#define QUIET_TICKS 30			/* 3.0 s of quiet 100 ms ticks before stepping gain up */
 #define GPS_AGAIN_S 2
 #define GPS_SILENT_NS 5000000000ull
 #define GPS_FRESH_NS 250000000ull
 
-static const int ladder[][2] = { { 4, 9 }, { 3, 9 }, { 2, 9 }, { 1, 9 }, { 0, 9 }, { 0, 5 }, { 0, 0 } };
+/* LPF-first measured gain ladder (include/hw/mt7996/phy.h:136-138):
+ * Preserves LNA=4 noise figure through -8 dB before stepping LNA down, with finer 1.6-6.8 dB steps. */
+static const int ladder[][2] = {
+	{ 4, 9 }, { 4, 7 }, { 4, 5 }, { 3, 7 }, { 3, 5 },
+	{ 2, 7 }, { 2, 5 }, { 1, 5 }, { 0, 5 }, { 0, 0 },
+};
 #define RUNGS ((int)(sizeof(ladder) / sizeof(ladder[0])))
-static const float ladder_less_db[] = { 0.0f, 5.6f, 11.4f, 17.5f, 24.3f, 32.3f, ESB_GAIN_UNKNOWN };
+static const float ladder_less_db[] = {
+	0.0f, 4.0f, 8.0f, 9.6f, 13.6f, 15.4f, 19.4f, 25.5f, 32.3f, ESB_GAIN_UNKNOWN,
+};
+_Static_assert(sizeof(ladder) / sizeof(ladder[0]) == sizeof(ladder_less_db) / sizeof(ladder_less_db[0]),
+	       "ladder and ladder_less_db length mismatch");
 
 enum replay_fmt {
 	FMT_RAW14 = 0,
@@ -2241,10 +2252,17 @@ static int read_eeprom(const char *path, uint8_t *image)
 
 static float fixed_gain_less_db(int lna, int lpf)
 {
+	/* Measured MT7996 RXGAIN steps from phy.h:136-138:
+	 * LNA 4->3 -5.6 dB, 3->2 -5.8 dB, 2->1 -6.1 dB, 1->0 -6.8 dB;
+	 * LPF 9->1 ~2 dB/step; LPF 0 does not follow the 2 dB slope. */
+	static const float lna_less_db[5] = { 24.3f, 17.5f, 11.4f, 5.6f, 0.0f };
+
 	for (int i = 0; i < RUNGS; i++)
 		if (ladder[i][0] == lna && ladder[i][1] == lpf)
 			return ladder_less_db[i];
-	return ESB_GAIN_UNKNOWN;
+	if (lna < 0 || lna > 4 || lpf < 1 || lpf > 9)
+		return ESB_GAIN_UNKNOWN;
+	return lna_less_db[lna] + 2.0f * (float)(9 - lpf);
 }
 
 static int session(struct app_ctx *app)
@@ -2360,13 +2378,19 @@ static int session(struct app_ctx *app)
 		app->error[0] = '\0';
 		pthread_mutex_unlock(&app->lock);
 		esb_pipe_set_emit_events(p, esb_http_has_clients(app->sink->http));
+		write_status(app);
+
+		int status_tick = 0;
 
 		while (!stopping && !atomic_load(&d->done)) {
-			sleep(1);
+			usleep(GAIN_POLL_US);
+			if (stopping || atomic_load(&d->done))
+				break;
 			esb_pipe_set_emit_events(p, esb_http_has_clients(app->sink->http));
 			int peak = esb_pipe_take_peak(p);
 			int clips = esb_pipe_take_clips(p);
 			int hots = esb_pipe_take_hots(p);
+			int gain_stepped = 0;
 
 			pthread_mutex_lock(&app->lock);
 			int do_gain = app->pending_gain_change;
@@ -2436,13 +2460,14 @@ static int session(struct app_ctx *app)
 				quiet = (clips < CLIP_LOOKS_UP && hots < HOT_LOOKS_UP) ? quiet + 1 : 0;
 				if (peak >= CLIP && clips >= CLIP_LOOKS_STEP && rung + 1 < RUNGS)
 					to = rung + 1;
-				else if (quiet >= QUIET_SECONDS && rung > 0)
+				else if (quiet >= QUIET_TICKS && rung > 0)
 					to = rung - 1;
 				if (to != rung) {
 					esb_pipe_gain(p, esb_pipe_newest(p), ladder_less_db[to]);
 					if (!radio_gain(&io, ladder[to][0], ladder[to][1], &err)) {
 						rung = to;
 						quiet = 0;
+						gain_stepped = 1;
 					} else {
 						esb_pipe_gain(p, esb_pipe_newest(p), ladder_less_db[rung]);
 					}
@@ -2451,7 +2476,10 @@ static int session(struct app_ctx *app)
 			pthread_mutex_lock(&app->lock);
 			app->rung = rung;
 			pthread_mutex_unlock(&app->lock);
-			write_status(app);
+			if (++status_tick >= STATUS_TICKS || do_filter || do_gain || gain_stepped) {
+				status_tick = 0;
+				write_status(app);
+			}
 			if (do_filter || do_gain)
 				publish_state(app, 1);
 		}

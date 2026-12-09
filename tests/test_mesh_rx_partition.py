@@ -73,10 +73,11 @@ def _pcap_global_hdr():
     return struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147)
 
 
-def _pcap_esb_record(channel, addr_bytes, pid, crc, rssi_dbm, payload=b'\xaa\xbb\xcc\xdd', flags=0x13):
+def _pcap_esb_record(channel, addr_bytes, pid, crc, rssi_dbm, payload=b'\xaa\xbb\xcc\xdd', flags=0x13,
+                     ts_sec=None, ts_usec=1000):
     incl = 18 + len(payload)
-    ts_s = int(time.time())
-    rec_hdr = struct.pack('<IIII', ts_s, 1000, incl, incl)
+    ts_s = int(time.time()) if ts_sec is None else int(ts_sec)
+    rec_hdr = struct.pack('<IIII', ts_s, int(ts_usec), incl, incl)
     esb_hdr = bytearray(18)
     esb_hdr[0] = 1
     esb_hdr[1] = channel
@@ -121,17 +122,23 @@ int main(void)
 	uint8_t mac1[6] = { 0x02, 0, 0, 0, 0, 1 };
 	struct mesh_partition_plan plan;
 
-	/* 1. ESB 2-node split: ism (0..75, lo=2438, flt=80) vs oob (65..125, lo=2495, flt=80) */
+	/* 1. ESB 2-node split: ism (0..70, lo=2435, flt=80) vs oob (62..125, lo=2494, flt=80), both within +-36 MHz */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "esb");
 	add_peer(&c, 0, "n02", 2, "esb");
 	assert(mesh_partition_compute(&c, 1, "esb", &plan) == 2);
 	assert(strcmp(plan.items[0].band_mode, "ism") == 0);
-	assert(plan.items[0].lo_mhz == 2438 && plan.items[0].filter_mhz == 80);
-	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 75);
+	assert(plan.items[0].lo_mhz == 2435 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 70);
+	assert(plan.items[0].overlap_mhz == 9);
+	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 36);
+	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 36);
 	assert(strcmp(plan.items[1].band_mode, "oob") == 0);
-	assert(plan.items[1].lo_mhz == 2495 && plan.items[1].filter_mhz == 80);
-	assert(plan.items[1].chan_start == 65 && plan.items[1].chan_end == 125);
+	assert(plan.items[1].lo_mhz == 2494 && plan.items[1].filter_mhz == 80);
+	assert(plan.items[1].chan_start == 62 && plan.items[1].chan_end == 125);
+	assert(plan.items[1].overlap_mhz == 9);
+	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 36);
+	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 36);
 
 	/* 2. DroneID 2-node split: band 0 vs band 1 */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
@@ -263,11 +270,11 @@ class WrapperSliceArgsTests(unittest.TestCase):
         # 1. ESB
         parts_esb = [
             {'node_id': 'aa01', 'role': 'esb', 'slot': 0, 'slots': 2, 'band_mode': 'ism',
-             'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2400, 'freq_end_mhz': 2475,
-             'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 0, 'chan_end': 75, 'overlap_mhz': 10},
+             'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2400, 'freq_end_mhz': 2470,
+             'lo_mhz': 2435, 'filter_mhz': 80, 'chan_start': 0, 'chan_end': 70, 'overlap_mhz': 9},
             {'node_id': 'aa02', 'role': 'esb', 'slot': 1, 'slots': 2, 'band_mode': 'oob',
-             'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2465, 'freq_end_mhz': 2525,
-             'lo_mhz': 2495, 'filter_mhz': 80, 'chan_start': 65, 'chan_end': 125, 'overlap_mhz': 10},
+             'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2462, 'freq_end_mhz': 2525,
+             'lo_mhz': 2494, 'filter_mhz': 80, 'chan_start': 62, 'chan_end': 125, 'overlap_mhz': 9},
         ]
         s1 = self._write_state('aa01', 2, True, parts_esb)
         s2 = self._write_state('aa02', 2, True, parts_esb)
@@ -275,12 +282,12 @@ class WrapperSliceArgsTests(unittest.TestCase):
         a0 = self._run_args('w1700k-esb', s1)
         a1 = self._run_args('w1700k-esb', s2)
         aa = self._run_args('w1700k-esb', s_alone)
-        self.assertEqual(self._arg_val(a0, '--lo'), '2438e6')
+        self.assertEqual(self._arg_val(a0, '--lo'), '2435e6')
         self.assertEqual(self._arg_val(a0, '--filter'), '80')
-        self.assertEqual(self._arg_val(a0, '--channels'), '0-75')
-        self.assertEqual(self._arg_val(a1, '--lo'), '2495e6')
+        self.assertEqual(self._arg_val(a0, '--channels'), '0-70')
+        self.assertEqual(self._arg_val(a1, '--lo'), '2494e6')
         self.assertEqual(self._arg_val(a1, '--filter'), '80')
-        self.assertEqual(self._arg_val(a1, '--channels'), '65-125')
+        self.assertEqual(self._arg_val(a1, '--channels'), '62-125')
         self.assertEqual(self._arg_val(aa, '--lo'), '2462.5e6')
         self.assertEqual(self._arg_val(aa, '--filter'), '320')
         self.assertEqual(self._arg_val(aa, '--channels'), 'all')
@@ -578,29 +585,38 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(magic, 0xa1b2c3d4)
         self.assertEqual(dlt, 147)
 
-        # Leader sees ch 20 (unique, Legacy ShockBurst flags=0) + ch 70 overlap (-75 dBm)
-        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68, b'\x01\x02\x03\x04', flags=0x00))
-        conn1[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75, b'\xde\xad\xbe\xef', flags=0x13))
+        # Leader sees ch 20 (unique, Legacy ShockBurst flags=0) + same-node retransmit on ch 20
+        # (MUST NOT be dropped by cross-node-only dedup!) + ch 66 overlap (-75 dBm), all with exact RF timestamps
+        ts_base = 1712345678
+        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68,
+                                          b'\x01\x02\x03\x04', flags=0x00, ts_sec=ts_base, ts_usec=111222))
+        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -67,
+                                          b'\x01\x02\x03\x04', flags=0x00, ts_sec=ts_base, ts_usec=112000))
+        conn1[0].sendall(_pcap_esb_record(66, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75,
+                                          b'\xde\xad\xbe\xef', flags=0x13, ts_sec=ts_base, ts_usec=222333))
         time.sleep(0.03)
-        # Follower sees SAME ch 70 overlap with STRONGER RSSI (-55 dBm) + ch 100 (unique OOB, ESB_EXT9 flags=0x33)
-        conn2[0].sendall(_pcap_esb_record(70, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55, b'\xde\xad\xbe\xef', flags=0x13))
-        conn2[0].sendall(_pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62, b'\xca\xfe\xba\xbe', flags=0x33))
+        # Follower sees SAME ch 66 overlap with STRONGER RSSI (-55 dBm) -> cross-node deduped!
+        # + ch 100 (unique OOB, ESB_EXT9 flags=0x33) with exact RF microsecond timestamp preserved over W17E v2 UDP!
+        conn2[0].sendall(_pcap_esb_record(66, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55,
+                                          b'\xde\xad\xbe\xef', flags=0x13, ts_sec=ts_base, ts_usec=222350))
+        conn2[0].sendall(_pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62,
+                                          b'\xca\xfe\xba\xbe', flags=0x33, ts_sec=ts_base, ts_usec=333444))
 
-        # Wait until leader reports all 4 rx (2 local, 2 peer, 1 dedup_dropped, 3 unique)
+        # Wait until leader reports all 5 rx (3 local, 2 peer, 1 cross-node dedup_dropped, 4 unique)
         def esb_merged_ready():
             st, _, raw = _http_req(n1['http_port'], 'GET', '/api/esb')
             if st != 200:
                 return None
             d = json.loads(raw)
-            return d if d.get('total_rx', 0) >= 4 else None
+            return d if d.get('total_rx', 0) >= 5 else None
 
         esb_data = _wait_until(esb_merged_ready, timeout=4.0)
-        self.assertEqual(esb_data['local_rx'], 2)
+        self.assertEqual(esb_data['local_rx'], 3)
         self.assertEqual(esb_data['peer_rx'], 2)
         self.assertEqual(esb_data['dedup_dropped'], 1)
-        self.assertEqual(esb_data['unique_packets'], 3)
-        self.assertEqual(esb_data['relayed_out'], 3)
-        self.assertEqual(esb_data['per_node_counts'].get('aa01'), 2)
+        self.assertEqual(esb_data['unique_packets'], 4)
+        self.assertEqual(esb_data['relayed_out'], 4)
+        self.assertEqual(esb_data['per_node_counts'].get('aa01'), 3)
         self.assertEqual(esb_data['per_node_counts'].get('aa02'), 2)
 
         # Overlap track AABBCCDDEE must keep strongest RSSI (-55 dBm from aa02)
@@ -610,57 +626,69 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(ov_tracks[0]['best_node_id'], 'aa02')
         self.assertEqual(ov_tracks[0]['dedup_pkts'], 1)
 
-        # Read merged PCAP stream from /tmp/esb-mesh.sock: MUST have exactly 3 records (ch 20, 70, 100)
-        # Also verify DLT_USER0 flags fidelity (0x00 preserved, 0x33 -> h[17]=1) and CLOCK_REALTIME ts_sec
-        got_recs = {}
+        # Read merged PCAP stream from /tmp/esb-mesh.sock: MUST have 4 records (2x ch 20, 1x ch 66, 1x ch 100)
+        # Verify exact RF microsecond timestamps (both local and peer-relayed) + DLT_USER0 flags fidelity
+        got_recs = []
         buf = b''
         deadline = time.monotonic() + 2.0
-        while len(got_recs) < 3 and time.monotonic() < deadline:
+        while len(got_recs) < 4 and time.monotonic() < deadline:
             chunk = relay_cli.recv(4096)
             if not chunk:
                 break
             buf += chunk
             while len(buf) >= 16:
-                ts_sec, _, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                ts_sec, ts_usec, incl, _ = struct.unpack_from('<IIII', buf, 0)
                 if len(buf) < 16 + incl:
                     break
                 ch = buf[16 + 1]
                 fl = buf[16 + 3]
                 ext9 = buf[16 + 17]
-                got_recs[ch] = (ts_sec, fl, ext9)
+                got_recs.append((ch, ts_sec, ts_usec, fl, ext9))
                 buf = buf[16 + incl:]
-        self.assertEqual(sorted(got_recs.keys()), [20, 70, 100])
-        # Verify CLOCK_REALTIME wall timestamp (not CLOCK_MONOTONIC)
-        for ch_k, (ts_s, _, _) in got_recs.items():
-            self.assertGreater(ts_s, 1700000000, f'ch {ch_k} PCAP ts_sec not CLOCK_REALTIME: {ts_s}')
+        self.assertEqual(len(got_recs), 4)
+        by_ch = {}
+        for rec in got_recs:
+            by_ch.setdefault(rec[0], []).append(rec)
+        self.assertEqual(sorted(by_ch.keys()), [20, 66, 100])
+        # Both same-node ch 20 packets preserved with exact RF microsecond timestamps (778 us apart, not bunched!)
+        self.assertEqual(len(by_ch[20]), 2)
+        self.assertEqual((by_ch[20][0][1], by_ch[20][0][2]), (ts_base, 111222))
+        self.assertEqual((by_ch[20][1][1], by_ch[20][1][2]), (ts_base, 112000))
+        # Local ch 66 packet preserves exact RF microsecond timestamp
+        self.assertEqual(len(by_ch[66]), 1)
+        self.assertEqual((by_ch[66][0][1], by_ch[66][0][2]), (ts_base, 222333))
+        # Peer-relayed OOB ch 100 packet preserves exact RF microsecond timestamp across W17E v2 UDP
+        self.assertEqual(len(by_ch[100]), 1)
+        self.assertEqual((by_ch[100][0][1], by_ch[100][0][2]), (ts_base, 333444))
         # Verify Legacy ShockBurst flags==0 preserved and ESB_EXT9 sets h[17]==1
-        self.assertEqual(got_recs[20][1], 0x00)
-        self.assertEqual(got_recs[20][2], 0)
-        self.assertEqual(got_recs[100][1], 0x33)
-        self.assertEqual(got_recs[100][2], 1)
-        # Verify no 4th duplicate record arrives
+        self.assertEqual(by_ch[20][0][3], 0x00)
+        self.assertEqual(by_ch[20][0][4], 0)
+        self.assertEqual(by_ch[100][0][3], 0x33)
+        self.assertEqual(by_ch[100][0][4], 1)
+        # Verify no 5th duplicate record arrives
         relay_cli.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             extra = relay_cli.recv(256)
             if extra:
                 raise AssertionError(f'Unexpected extra duplicate PCAP bytes: {len(extra)}')
 
-        # Verify spoofed W17E UDP packet from unknown node_id is strictly rejected
+        # Verify spoofed W17E v1 (100B) and v2 (108B) UDP packets from unknown node_id are strictly rejected
         spoof_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(spoof_sock.close)
-        spoof = bytearray(100)
-        spoof[0:4] = b'W17E'
-        spoof[4] = 1
-        spoof[6] = 42
-        spoof[8:13] = b'evil9'
-        spoof[16:21] = b'\x99\x99\x99\x99\x99'
-        spoof[21] = 5
-        spoof[22] = (-50) & 0xff
-        spoof_sock.sendto(bytes(spoof), ('127.0.0.1', p1))
+        for ver, sz in ((1, 100), (2, 108)):
+            spoof = bytearray(sz)
+            spoof[0:4] = b'W17E'
+            spoof[4] = ver
+            spoof[6] = 42
+            spoof[8:13] = b'evil9'
+            spoof[16:21] = b'\x99\x99\x99\x99\x99'
+            spoof[21] = 5
+            spoof[22] = (-50) & 0xff
+            spoof_sock.sendto(bytes(spoof), ('127.0.0.1', p1))
         time.sleep(0.15)
         st, _, raw = _http_req(n1['http_port'], 'GET', '/api/esb')
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(raw)['total_rx'], 4)
+        self.assertEqual(json.loads(raw)['total_rx'], 5)
 
         for c in conn1 + conn2:
             c.close()
@@ -921,12 +949,12 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(p2_self['band_mode'], 'oob')
 
         # w1700k-esb args computed from that state.json MUST produce exact ism / oob flags!
-        self.assertIn('--lo 2438e6', args1)
+        self.assertIn('--lo 2435e6', args1)
         self.assertIn('--filter 80', args1)
-        self.assertIn('--channels 0-75', args1)
-        self.assertIn('--lo 2495e6', args2)
+        self.assertIn('--channels 0-70', args1)
+        self.assertIn('--lo 2494e6', args2)
         self.assertIn('--filter 80', args2)
-        self.assertIn('--channels 65-125', args2)
+        self.assertIn('--channels 62-125', args2)
 
         # Wait > debounce + cooldown -> MUST NOT flap (exact count == 1 on both nodes!)
         time.sleep(2.0)

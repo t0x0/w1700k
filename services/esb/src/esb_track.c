@@ -55,7 +55,7 @@ struct esb_device {
 	float rc_pkt_rate_hz;
 };
 
-#define TRACK_HTAB_SIZE 2048
+#define TRACK_HTAB_SIZE 8192
 #define TRACK_HTAB_MASK (TRACK_HTAB_SIZE - 1u)
 
 struct esb_tracker {

@@ -41,6 +41,7 @@ struct mesh_esb_pkt {
 	uint8_t payload[MESH_ESB_PAYLOAD_MAX];
 	uint32_t payload_hash;
 	uint64_t ts_ms;
+	uint64_t rf_ts_us;	/* exact RF capture epoch microseconds (0 = wall-clock fallback) */
 };
 
 struct mesh_esb_node_counter {
@@ -138,6 +139,7 @@ struct mesh_federate {
 	int esb_node_counter_n;
 	struct mesh_esb_node_counter esb_node_counters[MESH_FED_NODE_OBS_MAX];
 	struct mesh_esb_pkt esb_ring[MESH_ESB_RING_MAX];
+	uint32_t esb_ring_node_mask[MESH_ESB_RING_MAX];
 	int esb_ring_head;
 	int esb_ring_count;
 	struct mesh_esb_track esb_tracks[MESH_ESB_TRACKS_MAX];

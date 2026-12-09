@@ -95,10 +95,17 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
           <option value="auto">auto</option>
           <option value="agc">agc</option>
           <option value="4,9">4,9 (max)</option>
+          <option value="4,7">4,7 (-4.0 dB)</option>
           <option value="3,9">3,9 (-5.6 dB)</option>
+          <option value="4,5">4,5 (-8.0 dB)</option>
+          <option value="3,7">3,7 (-9.6 dB)</option>
           <option value="2,9">2,9 (-11.4 dB)</option>
+          <option value="3,5">3,5 (-13.6 dB)</option>
+          <option value="2,7">2,7 (-15.4 dB)</option>
           <option value="1,9">1,9 (-17.5 dB)</option>
+          <option value="2,5">2,5 (-19.4 dB)</option>
           <option value="0,9">0,9 (-24.3 dB)</option>
+          <option value="1,5">1,5 (-25.5 dB)</option>
           <option value="0,5">0,5 (-32.3 dB)</option>
         </select>
       </label>
@@ -330,9 +337,9 @@ function renderStatus(s){
   if(['auto','agc'].includes(s.gain)) $('c-gain').value = s.gain;
   else if(s.gain === 'fixed' && s.lna != null && s.lpf != null) {
     const k = `${s.lna},${s.lpf}`;
-    if(['4,9','3,9','2,9','1,9','0,9','0,5'].includes(k)) $('c-gain').value = k;
+    if(Array.from($('c-gain').options).some(o => o.value === k)) $('c-gain').value = k;
   }
-  if(s.filter_mhz === 320 || s.filter_mhz === 160) $('c-filter').value = String(s.filter_mhz);
+  if([20,40,80,160,320].includes(s.filter_mhz)) $('c-filter').value = String(s.filter_mhz);
   syncing = false;
   renderAoa(s.aoa);
   renderDevices(s.devices || []);

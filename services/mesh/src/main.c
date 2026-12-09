@@ -56,7 +56,8 @@
 #define PART_REBALANCE_COOLDOWN_MS 10000u
 #define SSE_STALL_TIMEOUT_MS 15000u
 #define ESB_RELAY_STALL_MS 15000u
-#define MESH_ESB_UDP_SIZE 100u
+#define MESH_ESB_UDP_V1_SIZE 100u
+#define MESH_ESB_UDP_SIZE 108u
 #define MESH_RADAR_UDP_SIZE 104u
 #define MESH_RADAR_MODE_UDP_SIZE 64u
 #define ESB_ACTIVE_WINDOW_MS 10000u
@@ -1927,7 +1928,7 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 		uint32_t src_ip = ntohl(src.sin_addr.s_addr);
 		uint16_t src_port = ntohs(src.sin_port);
 
-		if ((size_t)n == MESH_ESB_UDP_SIZE &&
+		if (((size_t)n == MESH_ESB_UDP_SIZE || (size_t)n == MESH_ESB_UDP_V1_SIZE) &&
 		    buf[0] == 'W' && buf[1] == '1' && buf[2] == '7' && buf[3] == 'E') {
 			handle_esb_udp_rx(d, buf, (size_t)n, src_ip, now);
 			continue;
@@ -2620,7 +2621,7 @@ static void send_esb_udp_to_leader(struct mesh_daemon *d, const struct mesh_esb_
 	frame[1] = '1';
 	frame[2] = '7';
 	frame[3] = 'E';
-	frame[4] = 1u;
+	frame[4] = 2u;
 	uint8_t fl = (d->cl.trust_mode == MESH_TRUST_OPEN) ? MESH_FLAG_OPEN_TRUST : 0u;
 
 	if (d->cl.has_key)
@@ -2647,8 +2648,10 @@ static void send_esb_udp_to_leader(struct mesh_daemon *d, const struct mesh_esb_
 	mesh_put_be32_u(frame + 32, (uint32_t)(seq & 0xffffffffu));
 	if (plen > 0)
 		memcpy(frame + 36, pkt->payload, plen);
+	mesh_put_be32_u(frame + 68, (uint32_t)(pkt->rf_ts_us >> 32));
+	mesh_put_be32_u(frame + 72, (uint32_t)(pkt->rf_ts_us & 0xffffffffu));
 	if (d->cl.has_key)
-		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 68u, frame + 68u);
+		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 76u, frame + 76u);
 
 	uint16_t dport = leader->mesh_port ? leader->mesh_port : d->udp_port;
 
@@ -2662,8 +2665,20 @@ static int compute_partition_plan(struct mesh_daemon *d, const char *role_filter
 static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 			      uint32_t src_ip, uint64_t now)
 {
-	if (!d || !buf || len != MESH_ESB_UDP_SIZE || buf[4] != 1u)
+	if (!d || !buf)
 		return;
+	size_t auth_len = 0;
+	uint64_t rf_ts_us = 0;
+
+	if (len == MESH_ESB_UDP_SIZE && buf[4] == 2u) {
+		auth_len = 76u;
+		rf_ts_us = ((uint64_t)mesh_get_be32_u(buf + 68) << 32) |
+			   (uint64_t)mesh_get_be32_u(buf + 72);
+	} else if (len == MESH_ESB_UDP_V1_SIZE && buf[4] == 1u) {
+		auth_len = 68u;
+	} else {
+		return;
+	}
 	char nid[MESH_NODE_ID_MAX];
 	size_t n = 0;
 
@@ -2673,7 +2688,8 @@ static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t 
 	}
 	nid[n] = '\0';
 
-	struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5], buf, 68u, buf + 68u);
+	struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5],
+						      buf, auth_len, buf + auth_len);
 
 	if (!peer)
 		return;
@@ -2708,6 +2724,7 @@ static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t 
 	if (plen > 0)
 		memcpy(pkt.payload, buf + 36, plen);
 	pkt.ts_ms = now;
+	pkt.rf_ts_us = rf_ts_us;
 
 	if (!d->cl.is_leader)
 		return;
@@ -2796,6 +2813,8 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 		int progressed = 0;
 
 		while (d->esb_in_len >= 16u) {
+			uint32_t ts_sec = mesh_get_le32(d->esb_in_buf + 0);
+			uint32_t ts_usec = mesh_get_le32(d->esb_in_buf + 4);
 			uint32_t incl = mesh_get_le32(d->esb_in_buf + 8);
 
 			if (incl < 18u || incl > 18u + MESH_ESB_PAYLOAD_MAX) {
@@ -2804,6 +2823,12 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 			}
 			if (d->esb_in_len < 16u + (size_t)incl)
 				break;
+
+			if (ts_usec >= 1000000u)
+				ts_usec = 999999u;
+			uint64_t rf_ts_us = (ts_sec > 0u || ts_usec > 0u)
+					    ? ((uint64_t)ts_sec * 1000000ull + (uint64_t)ts_usec)
+					    : 0ull;
 
 			const uint8_t *h = d->esb_in_buf + 16;
 			uint8_t ver = h[0];
@@ -2839,6 +2864,7 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 				if (plen > 0)
 					memcpy(pkt.payload, h + 18, plen);
 				pkt.ts_ms = now;
+				pkt.rf_ts_us = rf_ts_us;
 
 				d->esb_last_activity_ms = now;
 				if (d->cl.is_leader) {

@@ -231,10 +231,16 @@ class MeshCoordE2ETest(unittest.TestCase):
         parts = {pt['node_id']: pt for pt in state['partitions']}
         self.assertEqual(parts['aa01']['band_mode'], 'ism')
         self.assertEqual(parts['aa01']['freq_start_mhz'], 2400)
-        self.assertEqual(parts['aa01']['freq_end_mhz'], 2475)
+        self.assertEqual(parts['aa01']['freq_end_mhz'], 2470)
+        self.assertEqual(parts['aa01']['lo_mhz'], 2435)
+        self.assertLessEqual(max(parts['aa01']['lo_mhz'] - parts['aa01']['freq_start_mhz'],
+                                 parts['aa01']['freq_end_mhz'] - parts['aa01']['lo_mhz']), 36)
         self.assertEqual(parts['aa02']['band_mode'], 'oob')
-        self.assertEqual(parts['aa02']['freq_start_mhz'], 2465)
+        self.assertEqual(parts['aa02']['freq_start_mhz'], 2462)
         self.assertEqual(parts['aa02']['freq_end_mhz'], 2525)
+        self.assertEqual(parts['aa02']['lo_mhz'], 2494)
+        self.assertLessEqual(max(parts['aa02']['lo_mhz'] - parts['aa02']['freq_start_mhz'],
+                                 parts['aa02']['freq_end_mhz'] - parts['aa02']['lo_mhz']), 36)
 
         # Toggle auto-partition off -> reverts both to legacy wide; then back on
         st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/partition', {'enabled': False})

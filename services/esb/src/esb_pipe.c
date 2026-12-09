@@ -1057,7 +1057,7 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 
 		if (seg_esb_hits == 0 && w->rc_sc && (en_gfsk || en_dsss) &&
 		    (act_last - act_first) >= 4800 && fabs(cfo_hz) <= 850000.0 &&
-		    (p->cfg.drop_s >= 1e8 || atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 12)) {
+		    (p->cfg.drop_s >= 1e8 || atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 6)) {
 			struct rc_gfsk_ctx rcx = {
 				.p = p,
 				.b = &j->b,
@@ -1168,7 +1168,7 @@ static void *worker_main(void *arg)
 
 	/* Keep workers at default nice 0 and off pump_cpu so they never contend with the nice -20 pump. */
 	exclude_pump_cpu(p->cfg.pump_cpu);
-	const int64_t lo_max_lag = (int64_t)llround(0.008 * p->cfg.fs);
+	const int64_t lo_max_lag = (int64_t)llround(0.040 * p->cfg.fs);
 	const int64_t batch_min_len = (int64_t)llround(0.0005 * p->cfg.fs);
 	const int can_batch = (p->cfg.fs >= 150000000.0 && p->cfg.drop_s < 1e8);
 	unsigned int rr = 0;
@@ -1394,20 +1394,20 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 			}
 		}
 	} else {
-		/* Live-mode early throttling of non-ESB channels (no confirmed packet in last 30s):
+		/* Live-mode early throttling of non-ESB channels (no confirmed packet in last 45s):
 		 * - Fresh/quiet channels (!dead_ch) promote sustained (>= 1.0 ms) narrowband bursts
 		 *   >= +9 dB SNR (8x floor) immediately into q_hi so weaker (-80 dBm) FHSS video hop
 		 *   channels lock on their very first burst.
-		 * - Proven zero-packet Wi-Fi/BLE/DC channels (dead_ch: >=16 demodulated bursts with
-		 *   <5% yield) probe 1-in-4 on sustained (>=1 ms) bursts when workers have headroom
-		 *   (so new FHSS hops wake up in <10 ms), and 1-in-16 / 1-in-32 on short clutter. */
+		 * - NEVER drop dead_ch bursts when workers have idle headroom (q_tot < 8); only engage
+		 *   dead_ch throttling once queue backlog reaches q_tot >= 8 (probing 1-in-4 on sustained
+		 *   bursts and 1-in-16 / 1-in-32 on short clutter under load). */
 		int long_nb = (double)(b->last - b->first) >= 0.0010 * p->cfg.fs;
 		int q_tot = p->q_lo_count + p->q_hi_count;
 		unsigned int dead_mask = (long_nb && q_tot < 16) ? 3u : (q_tot < 16 ? 15u : 31u);
 		unsigned int mask = dead_ch ? dead_mask : (long_nb ? 3u : 15u);
 
 		if (p->cfg.drop_s < 1e8 &&
-		    ((dead_ch && (cb & dead_mask) != 0) ||
+		    ((dead_ch && q_tot >= 8 && (cb & dead_mask) != 0) ||
 		     (q_tot >= 16 && cb >= 8 && (cb & mask) != 0))) {
 			atomic_fetch_add_explicit(&p->bursts_dropped, 1, memory_order_relaxed);
 			if (b->channel >= 0 && b->channel < ESB_NCHAN)

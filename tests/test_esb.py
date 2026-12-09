@@ -313,7 +313,8 @@ int main(void)
     cfg.require_preamble = 0;
     assert(esb_scan(frame, k, &cfg, on_hit, &hl) == 1);
 
-    /* 3. Tracker two-hit confirmation & >512 unconfirmed eviction safety. */
+    /* 3. Tracker two-hit confirmation & >ESB_TRACK_MAX (2048) unconfirmed eviction safety. */
+    assert(ESB_TRACK_MAX == 2048);
     struct esb_track_cfg tcfg;
     esb_track_cfg_default(&tcfg);
     struct esb_tracker *trk = esb_track_new(&tcfg);
@@ -325,8 +326,8 @@ int main(void)
     meta.t_ns += 5000000ull; meta.channel = 55;
     assert(esb_track_add(trk, &hl.pkts[0], &meta) == 1); /* confirmed on 2nd hit */
 
-    /* Flood 600 unique unconfirmed devices: confirmed device must survive! */
-    for (int i = 0; i < 600; i++) {
+    /* Flood ESB_TRACK_MAX + 200 unique unconfirmed devices: confirmed device must survive! */
+    for (int i = 0; i < ESB_TRACK_MAX + 200; i++) {
         struct esb_packet u = hl.pkts[0];
         u.addr[0] = (uint8_t)(i & 0xff);
         u.addr[1] = (uint8_t)((i >> 8) & 0xff);
@@ -829,6 +830,38 @@ class WidebandReplayTest(unittest.TestCase):
         self.assertEqual(summary['devices_total'], 2, summary)
         self.assertEqual(summary['devices_confirmed'], 2, summary)
 
+    def test_dead_ch_idle_queue_bypass_zero_drops(self):
+        """With live-mode throttling enabled (--drop-ms), a channel with >=16 zero-packet bursts
+        (dead_ch=1) must NOT drop bursts while workers have idle headroom (q_tot < 8), so a newly
+        arriving ESB device on that same channel still decodes cleanly with zero dropped bursts."""
+        fs, lo = 80e6, 2435e6
+        scene = self.make_scene(dur_s=0.055, fs=fs)
+        ch = 54  # 2454 MHz = LO + 19 MHz (cleanly inside +-36 MHz at 80 Msps)
+
+        # 20 non-ESB narrowband CW/FSK clutter bursts (200 us each, 1.8 ms apart) -> pushes ch into dead_ch (wb >= 16, wp == 0)
+        burst_len = int(round(0.00020 * fs))
+        clutter_iq = np.ones(burst_len, dtype=np.complex64)
+        for i in range(20):
+            mix_into_scene(scene, clutter_iq, 0.002 + i * 0.0018, fs, ch, lo, amp=0.16)
+
+        # Followed immediately by 2 real 2 Mbps ESB packets on the exact same dead_ch channel
+        addr = bytes.fromhex('55aa778899')
+        for idx in range(2):
+            bits = esb_frame_bits(addr, b'wake-dead-ch', pid=idx, crc_len=2, enhanced=True)
+            iq = gfsk_modulate(bits, fs, 2_000_000)
+            mix_into_scene(scene, iq, 0.042 + idx * 0.004, fs, ch, lo, amp=0.16)
+
+        iq_path = self.tmp / 'dead_ch.iq'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '80', '--lo', str(int(lo)),
+                      '--drop-ms', '500', '--workers', '2', '--no-follow')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        s = json.loads(res.stdout)
+        self.assertGreaterEqual(s['bursts'], 22, s)
+        self.assertEqual(s['bursts_dropped'], 0, f'idle workers dropped dead_ch bursts: {s}')
+        self.assertEqual(s['packets'], 2, s)
+        self.assertEqual(s['devices_confirmed'], 1, s)
+
     def test_pure_noise_zero_false_positives(self):
         scene = self.make_scene(dur_s=0.05, fs=160e6, noise_amp=0.01, seed=99)
         iq_path = self.tmp / 'noise.iq'
@@ -1130,6 +1163,79 @@ class SourceAndCliTest(unittest.TestCase):
         self.assertIn('wtap_encap.USER0', text)
         self.assertIn('esb.rssi_is_dbm', text)
 
+    def test_lpf_first_gain_ladder_10hz_and_fixed_gain_fallback(self):
+        """Verify LPF-first gain ladder order, phy.h-matched dB steps, 10 Hz poll constants,
+        analytic fixed_gain_less_db() fallback, and full UI filter sync in index.html."""
+        main_c = (ESB_SRC / 'main.c').read_text()
+        m_lad = re.search(r'static\s+const\s+int\s+ladder\[\]\[2\]\s*=\s*\{(.*?)\};', main_c, re.S)
+        m_db = re.search(r'static\s+const\s+float\s+ladder_less_db\[\]\s*=\s*\{(.*?)\};', main_c, re.S)
+        self.assertIsNotNone(m_lad)
+        self.assertIsNotNone(m_db)
+        rungs = [(int(a), int(b)) for a, b in re.findall(r'\{\s*(\d+)\s*,\s*(\d+)\s*\}', m_lad.group(1))]
+        expected_rungs = [(4, 9), (4, 7), (4, 5), (3, 7), (3, 5), (2, 7), (2, 5), (1, 5), (0, 5), (0, 0)]
+        self.assertEqual(rungs, expected_rungs)
+
+        # Verify 10 Hz polling and scaled thresholds
+        self.assertRegex(main_c, r'#define\s+GAIN_POLL_US\s+100000\b')
+        self.assertRegex(main_c, r'#define\s+STATUS_TICKS\s+10\b')
+        self.assertRegex(main_c, r'#define\s+CLIP_LOOKS_STEP\s+100\b')
+        self.assertRegex(main_c, r'#define\s+CLIP_LOOKS_UP\s+3\b')
+        self.assertRegex(main_c, r'#define\s+HOT_LOOKS_UP\s+40\b')
+        self.assertRegex(main_c, r'#define\s+QUIET_TICKS\s+30\b')
+
+        # Compile and execute the exact ladder + fixed_gain_less_db() from main.c
+        cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+        if cc:
+            m_fn = re.search(r'static\s+float\s+fixed_gain_less_db\(int\s+lna,\s*int\s+lpf\)\s*\{.*?\n\}', main_c, re.S)
+            self.assertIsNotNone(m_fn)
+            harness = (
+                '#include <assert.h>\n#include <math.h>\n#include <stdio.h>\n'
+                '#include "esb.h"\n'
+                f'{m_lad.group(0)}\n'
+                '#define RUNGS ((int)(sizeof(ladder) / sizeof(ladder[0])))\n'
+                f'{m_db.group(0)}\n'
+                f'{m_fn.group(0)}\n'
+                'static int approx(float a, float b) { return fabsf(a - b) < 1e-4f; }\n'
+                'int main(void) {\n'
+                '    /* Every ladder rung matches analytic LNA+LPF steps and is strictly monotonic */\n'
+                '    for (int i = 0; i < RUNGS - 1; i++) {\n'
+                '        assert(approx(fixed_gain_less_db(ladder[i][0], ladder[i][1]), ladder_less_db[i]));\n'
+                '        if (i > 0) assert(ladder_less_db[i] > ladder_less_db[i - 1]);\n'
+                '    }\n'
+                '    assert(fixed_gain_less_db(0, 0) == ESB_GAIN_UNKNOWN);\n'
+                '    /* Non-ladder pairs use analytic fallback */\n'
+                '    assert(approx(fixed_gain_less_db(3, 9), 5.6f));\n'
+                '    assert(approx(fixed_gain_less_db(2, 9), 11.4f));\n'
+                '    assert(approx(fixed_gain_less_db(1, 9), 17.5f));\n'
+                '    assert(approx(fixed_gain_less_db(0, 9), 24.3f));\n'
+                '    assert(approx(fixed_gain_less_db(4, 1), 16.0f));\n'
+                '    assert(approx(fixed_gain_less_db(0, 1), 40.3f));\n'
+                '    assert(fixed_gain_less_db(4, 0) == ESB_GAIN_UNKNOWN);\n'
+                '    assert(fixed_gain_less_db(-1, 9) == ESB_GAIN_UNKNOWN);\n'
+                '    assert(fixed_gain_less_db(5, 9) == ESB_GAIN_UNKNOWN);\n'
+                '    puts("OK");\n'
+                '    return 0;\n'
+                '}\n'
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / 'gain.c'
+                exe = Path(tmp) / 'gain'
+                src.write_text(harness)
+                res = subprocess.run([cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                                      f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                                      str(src), '-lm', '-o', str(exe)],
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                run = subprocess.run([str(exe)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn('OK', run.stdout)
+
+        # Verify UI exposes and syncs all valid filter_mhz values (20, 40, 80, 160, 320)
+        html = (ROOT / 'services/esb/web/index.html').read_text()
+        for bw in ('20', '40', '80', '160', '320'):
+            self.assertIn(f'<option value="{bw}">', html)
+        self.assertIn('[20,40,80,160,320].includes(s.filter_mhz)', html)
+
 
 # ---- 5. Unit Scripts, Coexistence & Rootfs Integration --------------------------------------
 
@@ -1165,6 +1271,87 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertIn('--xn297-crc-init', lines)
         self.assertIn('--single-rx', lines)
         self.assertIn('--no-follow', lines)
+
+    def test_esb_mesh_slice_80msps_rate_selection(self):
+        """Mesh slices fitting within +-36 MHz of LO and filter <= 80 MHz auto-select 80 Msps;
+        wider slices, standalone mode, and explicit overrides keep their configured rate."""
+        net = self.tmp / 'network.conf'
+        net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
+        conf_default = self.tmp / 'esb_default.conf'
+        conf_default.write_text('ESB_RATE=160\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
+
+        def run_with_slice(slice_text, conf_path=conf_default, exit_code=0):
+            ms = self.tmp / 'mock-mesh-slice'
+            ms.write_text(f'#!/bin/sh\ncat <<\'EOF\'\n{slice_text}EOF\nexit {exit_code}\n')
+            ms.chmod(0o755)
+            res = self._run_sh(ESB_SCRIPT, 'args', env_extra={
+                'W1700K_ESB_CONF': str(conf_path),
+                'W1700K_NETWORK_CONF': str(net),
+                'W1700K_MESH_SLICE': str(ms),
+            })
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = res.stdout.splitlines()
+            kv = {}
+            for i in range(len(lines) - 1):
+                if lines[i].startswith('--'):
+                    kv[lines[i]] = lines[i + 1]
+            return kv
+
+        # 1. 2-node slot 0: 2400-2470 MHz, LO=2435 (+-35 MHz <= 36), filter=80 -> rate=80
+        kv0 = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=80\n'
+            'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
+            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n'
+        )
+        self.assertEqual(kv0['--rate'], '80')
+        self.assertEqual(kv0['--lo'], '2435e6')
+        self.assertEqual(kv0['--filter'], '80')
+        self.assertEqual(kv0['--channels'], '0-70')
+
+        # 2. 2-node slot 1: 2462-2525 MHz, LO=2494 (-32/+31 MHz <= 36), filter=80 -> rate=80
+        kv1 = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2494\nMESH_SLICE_FILTER_MHZ=80\n'
+            'MESH_SLICE_FREQ_START=2462\nMESH_SLICE_FREQ_END=2525\n'
+            'MESH_SLICE_CHAN_START=62\nMESH_SLICE_CHAN_END=125\n'
+        )
+        self.assertEqual(kv1['--rate'], '80')
+        self.assertEqual(kv1['--lo'], '2494e6')
+        self.assertEqual(kv1['--filter'], '80')
+        self.assertEqual(kv1['--channels'], '62-125')
+
+        # 3. Wide slice exceeding +-36 MHz (|2438 - 2400| = 38 > 36) -> stays 160 Msps
+        kv_wide = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2438\nMESH_SLICE_FILTER_MHZ=80\n'
+            'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2475\n'
+            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=75\n'
+        )
+        self.assertEqual(kv_wide['--rate'], '160')
+
+        # 4. Slice with filter > 80 MHz -> stays 160 Msps
+        kv_flt = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=160\n'
+            'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
+            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n'
+        )
+        self.assertEqual(kv_flt['--rate'], '160')
+
+        # 5. Standalone (no mesh partition) -> keeps 160 Msps / 320 MHz / 2462.5e6 / all
+        kv_sa = run_with_slice('', exit_code=1)
+        self.assertEqual(kv_sa['--rate'], '160')
+        self.assertEqual(kv_sa['--lo'], '2462.5e6')
+        self.assertEqual(kv_sa['--filter'], '320')
+        self.assertEqual(kv_sa['--channels'], 'all')
+
+        # 6. Explicit user override ESB_RATE=40 is respected
+        conf_40 = self.tmp / 'esb_40.conf'
+        conf_40.write_text('ESB_RATE=40\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
+        kv_40 = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=80\n'
+            'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
+            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n',
+            conf_path=conf_40,
+        )
+        self.assertEqual(kv_40['--rate'], '40')
 
     def test_three_way_mutual_exclusion(self):
         """Starting any of w1700k-esb, w1700k-elrs, or w1700k-sniffer stops the other two."""

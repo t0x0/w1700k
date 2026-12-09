@@ -202,21 +202,24 @@ static uint32_t fnv1a_hash(const uint8_t *data, size_t len)
 	return h;
 }
 
-static void inc_esb_node_counter(struct mesh_federate *f, const char *node_id)
+static int inc_esb_node_counter(struct mesh_federate *f, const char *node_id)
 {
 	for (int i = 0; i < f->esb_node_counter_n; i++) {
 		if (strcmp(f->esb_node_counters[i].node_id, node_id) == 0) {
 			f->esb_node_counters[i].pkts++;
-			return;
+			return i;
 		}
 	}
 	if (f->esb_node_counter_n < MESH_FED_NODE_OBS_MAX) {
-		struct mesh_esb_node_counter *nc = &f->esb_node_counters[f->esb_node_counter_n++];
+		int idx = f->esb_node_counter_n++;
+		struct mesh_esb_node_counter *nc = &f->esb_node_counters[idx];
 
 		memset(nc, 0, sizeof(*nc));
 		snprintf(nc->node_id, sizeof(nc->node_id), "%s", node_id);
 		nc->pkts = 1;
+		return idx;
 	}
+	return -1;
 }
 
 int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *pkt,
@@ -239,7 +242,8 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 		f->esb_local_rx++;
 	else
 		f->esb_peer_rx++;
-	inc_esb_node_counter(f, pkt->node_id);
+	int node_idx = inc_esb_node_counter(f, pkt->node_id);
+	uint32_t node_bit = (node_idx >= 0 && node_idx < 32) ? (1u << (unsigned)node_idx) : 0u;
 
 	struct mesh_esb_track *tr = find_or_alloc_esb_track(f, norm_addr, pkt->ts_ms);
 
@@ -256,10 +260,17 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 		snprintf(tr->best_node_id, sizeof(tr->best_node_id), "%s", pkt->node_id);
 	}
 
-	/* Scan ring buffer for boundary-overlap duplicate within 120 ms */
+	/* Scan ring buffer for cross-node boundary-overlap duplicate within 120 ms.
+	 * Never deduplicate two packets from the same node_id (legitimate ARQ retransmissions
+	 * or repeated telemetry/video payloads). */
 	for (int i = 0; i < f->esb_ring_count; i++) {
 		int idx = (f->esb_ring_head - 1 - i + MESH_ESB_RING_MAX) % MESH_ESB_RING_MAX;
 		struct mesh_esb_pkt *e = &f->esb_ring[idx];
+
+		if (strcmp(e->node_id, pkt->node_id) == 0)
+			continue;
+		if (node_bit != 0u && (f->esb_ring_node_mask[idx] & node_bit) != 0u)
+			continue;
 
 		int pay_match = (e->payload_len == 0 || pkt->payload_len == 0 ||
 				 (e->payload_len == pkt->payload_len && e->payload_hash == phash));
@@ -272,6 +283,7 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 		    abs_diff_u64(e->ts_ms, pkt->ts_ms) <= MESH_ESB_DEDUP_WINDOW_MS) {
 			f->esb_dedup_dropped++;
 			tr->dedup_pkts++;
+			f->esb_ring_node_mask[idx] |= node_bit;
 			/* Keep strongest RSSI copy */
 			if (pkt->rssi_dbm > e->rssi_dbm) {
 				e->rssi_dbm = pkt->rssi_dbm;
@@ -281,6 +293,8 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 					e->payload_hash = phash;
 					memcpy(e->payload, pkt->payload, pkt->payload_len);
 				}
+				if (pkt->rf_ts_us > 0)
+					e->rf_ts_us = pkt->rf_ts_us;
 			}
 			if (best_out)
 				*best_out = *e;
@@ -289,13 +303,15 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 	}
 
 	/* Unique packet: append to ring */
-	struct mesh_esb_pkt *dst = &f->esb_ring[f->esb_ring_head];
+	int dst_idx = f->esb_ring_head;
+	struct mesh_esb_pkt *dst = &f->esb_ring[dst_idx];
 
 	*dst = *pkt;
 	dst->payload_hash = phash;
 	snprintf(dst->addr_hex, sizeof(dst->addr_hex), "%s", norm_addr);
 	if (dst->rate_code > 2)
 		dst->rate_code = 2; /* 2M */
+	f->esb_ring_node_mask[dst_idx] = node_bit;
 	f->esb_ring_head = (f->esb_ring_head + 1) % MESH_ESB_RING_MAX;
 	if (f->esb_ring_count < MESH_ESB_RING_MAX)
 		f->esb_ring_count++;
@@ -347,7 +363,12 @@ int mesh_fed_esb_pcap_record(const struct mesh_esb_pkt *pkt, uint8_t *out, size_
 	uint32_t ts_sec = 0;
 	uint32_t ts_usec = 0;
 
-	if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && rt.tv_sec >= 0) {
+	if (pkt->rf_ts_us > 0) {
+		uint64_t sec64 = pkt->rf_ts_us / 1000000ull;
+
+		ts_sec = (sec64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)sec64;
+		ts_usec = (uint32_t)(pkt->rf_ts_us % 1000000ull);
+	} else if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && rt.tv_sec >= 0) {
 		ts_sec = (uint32_t)rt.tv_sec;
 		ts_usec = (uint32_t)(rt.tv_nsec / 1000L);
 	} else {

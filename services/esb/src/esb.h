@@ -261,7 +261,7 @@ int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq_scratch, float 
 
 /* ---- thread-safe per-device tracker (esb_track.c) --------------------------------------------- */
 
-#define ESB_TRACK_MAX 512
+#define ESB_TRACK_MAX 2048
 
 struct esb_track_cfg {
 	int confirm_crc16;		/* hits before enhanced CRC-16 device confirmed (default 2) */
