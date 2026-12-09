@@ -728,7 +728,7 @@ int main(void)
     /* 2d. Target-lock -2.5 dB sensitivity boost & +-1 MHz neighbor bypass. */
     double f42 = (2442e6 - dcfg.lo_hz) / dcfg.fs;
     double f43 = (2443e6 - dcfg.lo_hz) / dcfg.fs;
-    /* Weak tone (~8.5 dB SNR, below normal 10 dB open_db): missed when unlocked, caught when target-locked. */
+    /* Weak tone (~9.0 dB SNR, below normal 10 dB open_db): missed when unlocked, caught when target-locked (-1.5 dB). */
     for (int lock = 0; lock < 2; lock++) {
         memset(&dh, 0, sizeof(dh));
         esb_detect_set_focus(det, (1ull << 42), 0);
@@ -740,8 +740,8 @@ int main(void)
                     float r0 = rand_gauss() * 20.0f, i0 = rand_gauss() * 20.0f;
                     float r1 = rand_gauss() * 20.0f, i1 = rand_gauss() * 20.0f;
                     if (s >= 2 && s < 14) {
-                        float sr = 11.8f * (float)cos(6.283185307179586 * f42 * t);
-                        float si = 11.8f * (float)sin(6.283185307179586 * f42 * t);
+                        float sr = 12.6f * (float)cos(6.283185307179586 * f42 * t);
+                        float si = 12.6f * (float)sin(6.283185307179586 * f42 * t);
                         r0 += sr; i0 += si;
                         r1 += sr; i1 += si;
                     }
@@ -1732,7 +1732,7 @@ class LiveServerTest(unittest.TestCase):
                 code, j = post_ctrl(bad)
                 self.assertEqual(code, 400, f'expected 400 for {bad}, got {code}: {j}')
 
-            # Lock 4B prefix + tight channels around LO=2435 -> narrows 160 -> 20 MHz
+            # Lock 4B prefix + tight channels around LO=2435 (max_off = 1 MHz <= 6) -> narrows 160 -> 20 MHz
             code, j = post_ctrl('{"focus_addr":"A1B2C3D4","focus_channels":"34-36"}')
             self.assertEqual(code, 200, j)
             self.assertTrue(j['focus']['active'])
@@ -1741,14 +1741,14 @@ class LiveServerTest(unittest.TestCase):
             self.assertEqual(j['focus']['filter_mhz'], 20)
             self.assertEqual(j['filter_mhz'], 20)
 
-            # Expand channels: max_off = 18 MHz (ch 53 vs 35) -> 40 MHz
-            code, j = post_ctrl('{"focus_channels":"21,36,53"}')
+            # Expand channels: max_off = 14 MHz (ch 21, 36, 49 vs 35) -> 40 MHz flat passband
+            code, j = post_ctrl('{"focus_channels":"21,36,49"}')
             self.assertEqual(code, 200, j)
-            self.assertEqual(j['focus']['channels'], [21, 36, 53])
+            self.assertEqual(j['focus']['channels'], [21, 36, 49])
             self.assertEqual(j['focus']['filter_mhz'], 40)
 
-            # Expand channels: max_off = 25 MHz (ch 10, 60 vs 35) -> 80 MHz
-            code, j = post_ctrl('{"focus_channels":"10,60"}')
+            # Expand channels: max_off = 18 MHz (ch 21, 36, 53 vs 35, > 14 MHz skirt) -> 80 MHz
+            code, j = post_ctrl('{"focus_channels":"21,36,53"}')
             self.assertEqual(code, 200, j)
             self.assertEqual(j['focus']['filter_mhz'], 80)
 
@@ -1964,9 +1964,10 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertIn('--single-rx', lines)
         self.assertIn('--no-follow', lines)
 
-    def test_esb_mesh_slice_80msps_rate_selection(self):
-        """Mesh slices fitting within +-36 MHz of LO and filter <= 80 MHz auto-select 80 Msps;
-        wider slices, standalone mode, and explicit overrides keep their configured rate."""
+    def test_esb_mesh_slice_160msps_with_analog_filter(self):
+        """Mesh slices keep --rate 160 (fast Q15 NEON CIC-2 + dual-channel batched DDC) while
+        applying the narrow analog RF filter (--filter 80), LO, and channel subset; explicit
+        ESB_RATE overrides are still respected."""
         net = self.tmp / 'network.conf'
         net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
         conf_default = self.tmp / 'esb_default.conf'
@@ -1989,61 +1990,45 @@ class UnitCoexistenceTest(unittest.TestCase):
                     kv[lines[i]] = lines[i + 1]
             return kv
 
-        # 1. 2-node slot 0: 2400-2470 MHz, LO=2435 (+-35 MHz <= 36), filter=80 -> rate=80
+        # 1. 2-node slot 0: 2400-2470 MHz, LO=2435, filter=80 -> keeps fast rate=160 + analog filter=80
         kv0 = run_with_slice(
             'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=80\n'
             'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
             'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n'
         )
-        self.assertEqual(kv0['--rate'], '80')
+        self.assertEqual(kv0['--rate'], '160')
         self.assertEqual(kv0['--lo'], '2435e6')
         self.assertEqual(kv0['--filter'], '80')
         self.assertEqual(kv0['--channels'], '0-70')
 
-        # 2. 2-node slot 1: 2462-2525 MHz, LO=2494 (-32/+31 MHz <= 36), filter=80 -> rate=80
+        # 2. 2-node slot 1: 2462-2525 MHz, LO=2494, filter=80 -> keeps fast rate=160 + analog filter=80
         kv1 = run_with_slice(
             'MESH_SLICE_LO_MHZ=2494\nMESH_SLICE_FILTER_MHZ=80\n'
             'MESH_SLICE_FREQ_START=2462\nMESH_SLICE_FREQ_END=2525\n'
             'MESH_SLICE_CHAN_START=62\nMESH_SLICE_CHAN_END=125\n'
         )
-        self.assertEqual(kv1['--rate'], '80')
+        self.assertEqual(kv1['--rate'], '160')
         self.assertEqual(kv1['--lo'], '2494e6')
         self.assertEqual(kv1['--filter'], '80')
         self.assertEqual(kv1['--channels'], '62-125')
 
-        # 3. Wide slice exceeding +-36 MHz (|2438 - 2400| = 38 > 36) -> stays 160 Msps
-        kv_wide = run_with_slice(
-            'MESH_SLICE_LO_MHZ=2438\nMESH_SLICE_FILTER_MHZ=80\n'
-            'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2475\n'
-            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=75\n'
-        )
-        self.assertEqual(kv_wide['--rate'], '160')
-
-        # 4. Slice with filter > 80 MHz -> stays 160 Msps
-        kv_flt = run_with_slice(
-            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=160\n'
-            'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
-            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n'
-        )
-        self.assertEqual(kv_flt['--rate'], '160')
-
-        # 5. Standalone (no mesh partition) -> keeps 160 Msps / 320 MHz / 2462.5e6 / all
+        # 3. Standalone (no mesh partition) -> keeps 160 Msps / 320 MHz / 2462.5e6 / all
         kv_sa = run_with_slice('', exit_code=1)
         self.assertEqual(kv_sa['--rate'], '160')
         self.assertEqual(kv_sa['--lo'], '2462.5e6')
         self.assertEqual(kv_sa['--filter'], '320')
         self.assertEqual(kv_sa['--channels'], 'all')
 
-        # 6. Explicit user override ESB_RATE=40 is respected
-        conf_40 = self.tmp / 'esb_40.conf'
-        conf_40.write_text('ESB_RATE=40\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
-        kv_40 = run_with_slice(
+        # 4. Explicit user override ESB_RATE=80 / 40 is respected
+        conf_80 = self.tmp / 'esb_80.conf'
+        conf_80.write_text('ESB_RATE=80\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
+        kv_80 = run_with_slice(
             'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=80\n'
             'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
             'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n',
-            conf_path=conf_40,
+            conf_path=conf_80,
         )
-        self.assertEqual(kv_40['--rate'], '40')
+        self.assertEqual(kv_80['--rate'], '80')
 
     def test_three_way_mutual_exclusion(self):
         """Starting any of w1700k-esb, w1700k-elrs, or w1700k-sniffer stops the other two."""

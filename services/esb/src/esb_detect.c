@@ -81,8 +81,9 @@ struct esb_detect {
 	_Atomic uint64_t focus_lo, focus_hi;	/* 126-bit dynamic track mask (0,0 = all usable) */
 	uint64_t cur_focus_lo, cur_focus_hi;
 	int focused;
-	_Atomic int target_lock;		/* 1 = target-lock mode (-2.5 dB open_thr, no +-1 MHz suppr) */
+	_Atomic int target_lock;		/* 1 = target-lock mode (-1.5 dB quiet open_thr, no +-1 MHz suppr) */
 	int cur_target_lock;
+	float tl_unboost_mul;			/* cfg.open_db / eff_open (>= 1.0f), disables boost on Wi-Fi ch */
 	int scan_ch[ESB_NCHAN];		/* currently scanned channel subset (usable_ch or focused) */
 	int n_scan;
 	float window[N_MAX], scale, keep, quarter_fac;
@@ -547,10 +548,13 @@ static void refresh_ch_qsum(struct esb_detect *d)
 	float eff_open = d->cfg.open_db;
 
 	if (d->cur_target_lock && d->focused) {
-		eff_open *= 0.56f;		/* -2.5 dB target-lock sensitivity boost */
-		if (eff_open < 3.9810717f)	/* clamp >= 6.0 dB equivalent */
-			eff_open = 3.9810717f;
+		eff_open *= 0.71f;		/* -1.5 dB target-lock sensitivity boost on quiet channels */
+		if (eff_open < 6.3095734f)	/* clamp >= 8.0 dB equivalent */
+			eff_open = 6.3095734f;
 	}
+	d->tl_unboost_mul = (eff_open > 0.0f && eff_open < d->cfg.open_db)
+				    ? (d->cfg.open_db / eff_open)
+				    : 1.0f;
 	const float open_thr = eff_open * inv_q;
 	const float keep_thr = d->keep * inv_q;
 	const float open1_thr = open_thr * NARROW1_PENALTY;
@@ -1250,8 +1254,11 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		int c = d->centre[ch];
 		float pc = p[c];
 		float s = p[c - 1] + pc + p[c + 1];
-		int allow1 = d->focused || !d->wide_prev[ch];
-		int is_solid = (s > d->ch_open_thr[ch]) || (allow1 && pc > d->ch_open1_thr[ch]);
+		/* Never apply 1-bin or target-lock -1.5 dB boost on channels with active Wi-Fi OFDM. */
+		int wifi_ch = d->wide_prev[ch] != 0;
+		int allow1 = !wifi_ch;
+		float open_thr_ch = wifi_ch ? (d->ch_open_thr[ch] * d->tl_unboost_mul) : d->ch_open_thr[ch];
+		int is_solid = (s > open_thr_ch) || (allow1 && pc > d->ch_open1_thr[ch]);
 
 		if (is_solid || (d->at[ch].open && (s > d->ch_keep_thr[ch] || (allow1 && pc > d->ch_keep1_thr[ch])))) {
 			int lo = d->bin_lo[ch];

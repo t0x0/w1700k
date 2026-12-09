@@ -64,23 +64,23 @@ static void test_esb_partitioning(void)
 	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2525);
 	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 125);
 
-	/* 2-node ESB: ism (2400-2470, lo=2435) + oob (2462-2525, lo=2494), 9-channel overlap guard, both within +-36 MHz */
+	/* 2-node ESB: ism (2400-2470, lo=2440) + oob (2462-2525, lo=2494), 9-channel overlap guard, both within +-40 MHz */
 	add_online_peer(&cl, 0, "n002", 0x02, "esb", 1, 48);
 	assert(mesh_partition_compute(&cl, 1, NULL, &plan) == 2);
 	assert(strcmp(plan.items[0].node_id, "n001") == 0);
 	assert(strcmp(plan.items[1].node_id, "n002") == 0);
 	assert(strcmp(plan.items[0].band_mode, "ism") == 0);
 	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2470);
-	assert(plan.items[0].lo_mhz == 2435 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].lo_mhz == 2440 && plan.items[0].filter_mhz == 80);
 	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 70 && plan.items[0].overlap_mhz == 9);
-	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 36);
-	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 36);
+	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 40);
+	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 40);
 	assert(strcmp(plan.items[1].band_mode, "oob") == 0);
 	assert(plan.items[1].freq_start_mhz == 2462 && plan.items[1].freq_end_mhz == 2525);
 	assert(plan.items[1].lo_mhz == 2494 && plan.items[1].filter_mhz == 80);
 	assert(plan.items[1].chan_start == 62 && plan.items[1].chan_end == 125 && plan.items[1].overlap_mhz == 9);
-	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 36);
-	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 36);
+	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 40);
+	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 40);
 	assert(plan.items[0].freq_end_mhz - plan.items[1].freq_start_mhz == 8);
 
 	/* Auto-partition disabled -> both revert to legacy 1-node wide */
@@ -155,7 +155,7 @@ static void test_esb_partitioning(void)
 	cl.peers[1].in_use = 0;
 	cl.peers[2].in_use = 0;
 	assert(mesh_partition_compute_full(&cl, 1, "esb", NULL, &div, &plan) == 2);
-	assert(strcmp(plan.items[0].band_mode, "ism") == 0 && plan.items[0].lo_mhz == 2435);
+	assert(strcmp(plan.items[0].band_mode, "ism") == 0 && plan.items[0].lo_mhz == 2440);
 	assert(strcmp(plan.items[1].band_mode, "oob") == 0 && plan.items[1].lo_mhz == 2494);
 }
 

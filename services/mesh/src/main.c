@@ -48,6 +48,9 @@
 #define HTTP_TDOA_REQ_MAX 131072u
 #define SSE_BUF_MAX 8192
 #define ESB_RELAY_CLIENTS_MAX 4
+#define ESB_RELAY_OUTBUF_CAP 65536u
+#define ESB_IN_BUF_CAP 16384u
+#define ESB_SOCK_BUF_BYTES (1024 * 1024)
 #define STATE_JSON_CAP 32768
 #define NET_STATE_BUF_CAP 8192
 #define ROLE_TIMEOUT_MS 15000u
@@ -172,11 +175,14 @@ struct mesh_daemon {
 	int esb_sock_fd;
 	int esb_cli_fds[ESB_RELAY_CLIENTS_MAX];
 	uint64_t esb_cli_stall_ms[ESB_RELAY_CLIENTS_MAX];
+	uint8_t esb_cli_out[ESB_RELAY_CLIENTS_MAX][ESB_RELAY_OUTBUF_CAP];
+	size_t esb_cli_out_off[ESB_RELAY_CLIENTS_MAX];
+	size_t esb_cli_out_len[ESB_RELAY_CLIENTS_MAX];
 
 	char esb_in_sock_path[108];
 	int esb_in_fd;
 	int esb_in_hdr_done;
-	uint8_t esb_in_buf[512];
+	uint8_t esb_in_buf[ESB_IN_BUF_CAP];
 	size_t esb_in_len;
 	uint64_t esb_in_next_conn_ms;
 	uint64_t esb_last_activity_ms;
@@ -1440,6 +1446,14 @@ static void log_mcast_error_once(struct mesh_daemon *d, const char *op, int err)
 	d->mcast_err_logged = 1;
 }
 
+static void set_sock_bufs(int fd, int sz)
+{
+	if (fd < 0 || sz <= 0)
+		return;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+}
+
 static int open_udp_socket(struct mesh_daemon *d)
 {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1448,6 +1462,7 @@ static int open_udp_socket(struct mesh_daemon *d)
 		return -1;
 	int one = 1;
 
+	set_sock_bufs(fd, ESB_SOCK_BUF_BYTES);
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #ifdef SO_REUSEPORT
 	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
@@ -2300,15 +2315,23 @@ static int esb_relay_client_count(const struct mesh_daemon *d)
 	return n;
 }
 
+static void esb_relay_close_cli(struct mesh_daemon *d, int slot)
+{
+	if (!d || slot < 0 || slot >= ESB_RELAY_CLIENTS_MAX)
+		return;
+	if (d->esb_cli_fds[slot] >= 0) {
+		close(d->esb_cli_fds[slot]);
+		d->esb_cli_fds[slot] = -1;
+	}
+	d->esb_cli_stall_ms[slot] = 0;
+	d->esb_cli_out_off[slot] = 0;
+	d->esb_cli_out_len[slot] = 0;
+}
+
 static void esb_relay_close(struct mesh_daemon *d)
 {
-	for (int i = 0; i < ESB_RELAY_CLIENTS_MAX; i++) {
-		if (d->esb_cli_fds[i] >= 0) {
-			close(d->esb_cli_fds[i]);
-			d->esb_cli_fds[i] = -1;
-			d->esb_cli_stall_ms[i] = 0;
-		}
-	}
+	for (int i = 0; i < ESB_RELAY_CLIENTS_MAX; i++)
+		esb_relay_close_cli(d, i);
 	if (d->esb_sock_fd >= 0) {
 		close(d->esb_sock_fd);
 		d->esb_sock_fd = -1;
@@ -2424,6 +2447,7 @@ static void esb_relay_accept(struct mesh_daemon *d)
 			close(fd);
 			continue;
 		}
+		set_sock_bufs(fd, ESB_SOCK_BUF_BYTES);
 		uint8_t gh[24];
 
 		mesh_fed_esb_pcap_global_hdr(gh);
@@ -2435,6 +2459,42 @@ static void esb_relay_accept(struct mesh_daemon *d)
 		}
 		d->esb_cli_fds[slot] = fd;
 		d->esb_cli_stall_ms[slot] = 0;
+		d->esb_cli_out_off[slot] = 0;
+		d->esb_cli_out_len[slot] = 0;
+	}
+}
+
+static void esb_relay_flush_cli(struct mesh_daemon *d, int slot, uint64_t now)
+{
+	if (!d || slot < 0 || slot >= ESB_RELAY_CLIENTS_MAX)
+		return;
+	int fd = d->esb_cli_fds[slot];
+
+	if (fd < 0)
+		return;
+	while (d->esb_cli_out_len[slot] > 0) {
+		ssize_t w = send(fd, d->esb_cli_out[slot] + d->esb_cli_out_off[slot],
+				 d->esb_cli_out_len[slot], MSG_NOSIGNAL);
+
+		if (w > 0) {
+			d->esb_cli_out_off[slot] += (size_t)w;
+			d->esb_cli_out_len[slot] -= (size_t)w;
+			d->esb_cli_stall_ms[slot] = 0;
+			if (d->esb_cli_out_len[slot] == 0)
+				d->esb_cli_out_off[slot] = 0;
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (d->esb_cli_stall_ms[slot] == 0)
+				d->esb_cli_stall_ms[slot] = now ? now : 1u;
+			else if (now >= d->esb_cli_stall_ms[slot] + ESB_RELAY_STALL_MS)
+				esb_relay_close_cli(d, slot);
+			return;
+		}
+		esb_relay_close_cli(d, slot);
+		return;
 	}
 }
 
@@ -2455,24 +2515,56 @@ static void esb_relay_emit(struct mesh_daemon *d, const struct mesh_esb_pkt *pkt
 
 		if (fd < 0)
 			continue;
-		ssize_t w = send(fd, rec, (size_t)rlen, MSG_NOSIGNAL);
-
-		if (w == (ssize_t)rlen) {
-			d->esb_cli_stall_ms[i] = 0;
-			continue;
+		if (d->esb_cli_out_len[i] > 0) {
+			esb_relay_flush_cli(d, i, now);
+			fd = d->esb_cli_fds[i];
+			if (fd < 0)
+				continue;
 		}
-		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-			if (d->esb_cli_stall_ms[i] == 0) {
+		if (d->esb_cli_out_len[i] == 0) {
+			ssize_t w = send(fd, rec, (size_t)rlen, MSG_NOSIGNAL);
+
+			if (w == (ssize_t)rlen) {
+				d->esb_cli_stall_ms[i] = 0;
+				continue;
+			}
+			if (w > 0 && w < (ssize_t)rlen) {
+				/* Preserve PCAP record framing: buffer unsent tail for POLLOUT drain */
+				size_t rem = (size_t)rlen - (size_t)w;
+
+				memcpy(d->esb_cli_out[i], rec + w, rem);
+				d->esb_cli_out_off[i] = 0;
+				d->esb_cli_out_len[i] = rem;
 				d->esb_cli_stall_ms[i] = now ? now : 1u;
 				continue;
 			}
-			if (now < d->esb_cli_stall_ms[i] + ESB_RELAY_STALL_MS)
+			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+				memcpy(d->esb_cli_out[i], rec, (size_t)rlen);
+				d->esb_cli_out_off[i] = 0;
+				d->esb_cli_out_len[i] = (size_t)rlen;
+				if (d->esb_cli_stall_ms[i] == 0)
+					d->esb_cli_stall_ms[i] = now ? now : 1u;
 				continue;
+			}
+			esb_relay_close_cli(d, i);
+			continue;
 		}
-		/* Close on EOF, hard error, stall timeout, OR partial write (0 < w < rlen) to avoid PCAP framing desync */
-		close(fd);
-		d->esb_cli_fds[i] = -1;
-		d->esb_cli_stall_ms[i] = 0;
+		/* Backlog active: compact if needed and queue whole record without breaking framing */
+		size_t off = d->esb_cli_out_off[i];
+		size_t len = d->esb_cli_out_len[i];
+
+		if (off > 0 && off + len + (size_t)rlen > ESB_RELAY_OUTBUF_CAP) {
+			memmove(d->esb_cli_out[i], d->esb_cli_out[i] + off, len);
+			d->esb_cli_out_off[i] = 0;
+			off = 0;
+		}
+		if (off + len + (size_t)rlen <= ESB_RELAY_OUTBUF_CAP) {
+			memcpy(d->esb_cli_out[i] + off + len, rec, (size_t)rlen);
+			d->esb_cli_out_len[i] = len + (size_t)rlen;
+		} else if (d->esb_cli_stall_ms[i] > 0 &&
+			   now >= d->esb_cli_stall_ms[i] + ESB_RELAY_STALL_MS) {
+			esb_relay_close_cli(d, i);
+		}
 	}
 }
 
@@ -2740,7 +2832,8 @@ static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t 
 	if (!d->cl.is_leader)
 		return;
 	d->esb_last_activity_ms = now;
-	esb_relay_sync(d);
+	if (d->esb_sock_fd < 0)
+		esb_relay_sync(d);
 
 	struct mesh_esb_pkt best;
 	int rc = mesh_fed_ingest_esb_ex(&d->fed, &pkt, 0, &best);
@@ -2767,6 +2860,7 @@ static void esb_in_step(struct mesh_daemon *d, uint64_t now)
 		d->esb_in_next_conn_ms = now + 1000u;
 		return;
 	}
+	set_sock_bufs(fd, ESB_SOCK_BUF_BYTES);
 	struct sockaddr_un sun;
 
 	memset(&sun, 0, sizeof(sun));
@@ -2790,7 +2884,7 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 {
 	if (!d || d->esb_in_fd < 0)
 		return;
-	for (int iter = 0; iter < 64; iter++) {
+	for (int iter = 0; iter < 512; iter++) {
 		if (d->esb_in_len < sizeof(d->esb_in_buf)) {
 			ssize_t n = recv(d->esb_in_fd, d->esb_in_buf + d->esb_in_len,
 					 sizeof(d->esb_in_buf) - d->esb_in_len, MSG_DONTWAIT);
@@ -2800,10 +2894,13 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 			} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 				esb_in_close(d, now);
 				return;
-			} else {
+			} else if (d->esb_in_len == 0) {
 				break;
 			}
 		}
+
+		size_t pos = 0;
+		int progressed = 0;
 
 		if (!d->esb_in_hdr_done) {
 			if (d->esb_in_len < 24u)
@@ -2815,24 +2912,24 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 				esb_in_close(d, now);
 				return;
 			}
-			d->esb_in_len -= 24u;
-			if (d->esb_in_len > 0)
-				memmove(d->esb_in_buf, d->esb_in_buf + 24u, d->esb_in_len);
+			pos = 24u;
 			d->esb_in_hdr_done = 1;
+			progressed = 1;
 		}
 
-		int progressed = 0;
-
-		while (d->esb_in_len >= 16u) {
-			uint32_t ts_sec = mesh_get_le32(d->esb_in_buf + 0);
-			uint32_t ts_usec = mesh_get_le32(d->esb_in_buf + 4);
-			uint32_t incl = mesh_get_le32(d->esb_in_buf + 8);
+		while (d->esb_in_len - pos >= 16u) {
+			const uint8_t *rec = d->esb_in_buf + pos;
+			uint32_t ts_sec = mesh_get_le32(rec + 0);
+			uint32_t ts_usec = mesh_get_le32(rec + 4);
+			uint32_t incl = mesh_get_le32(rec + 8);
 
 			if (incl < 18u || incl > 18u + MESH_ESB_PAYLOAD_MAX) {
 				esb_in_close(d, now);
 				return;
 			}
-			if (d->esb_in_len < 16u + (size_t)incl)
+			size_t rec_len = 16u + (size_t)incl;
+
+			if (d->esb_in_len - pos < rec_len)
 				break;
 
 			if (ts_usec >= 1000000u)
@@ -2841,7 +2938,7 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 					    ? ((uint64_t)ts_sec * 1000000ull + (uint64_t)ts_usec)
 					    : 0ull;
 
-			const uint8_t *h = d->esb_in_buf + 16;
+			const uint8_t *h = rec + 16;
 			uint8_t ver = h[0];
 			uint8_t ch = h[1];
 			uint8_t alen = h[2];
@@ -2879,7 +2976,8 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 
 				d->esb_last_activity_ms = now;
 				if (d->cl.is_leader) {
-					esb_relay_sync(d);
+					if (d->esb_sock_fd < 0)
+						esb_relay_sync(d);
 					struct mesh_esb_pkt best;
 					int rc = mesh_fed_ingest_esb_ex(&d->fed, &pkt, 1, &best);
 
@@ -2891,12 +2989,13 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 				}
 			}
 
-			size_t rec_len = 16u + (size_t)incl;
-
-			d->esb_in_len -= rec_len;
-			if (d->esb_in_len > 0)
-				memmove(d->esb_in_buf, d->esb_in_buf + rec_len, d->esb_in_len);
+			pos += rec_len;
 			progressed = 1;
+		}
+		if (pos > 0) {
+			d->esb_in_len -= pos;
+			if (d->esb_in_len > 0)
+				memmove(d->esb_in_buf, d->esb_in_buf + pos, d->esb_in_len);
 		}
 		if (!progressed)
 			break;
@@ -6133,7 +6232,9 @@ int main(int argc, char **argv)
 		}
 		for (int i = 0; i < ESB_RELAY_CLIENTS_MAX; i++) {
 			if (d->esb_cli_fds[i] >= 0) {
-				pfds[nfds] = (struct pollfd){ .fd = d->esb_cli_fds[i], .events = POLLIN };
+				short ev = (short)(POLLIN | (d->esb_cli_out_len[i] > 0 ? POLLOUT : 0));
+
+				pfds[nfds] = (struct pollfd){ .fd = d->esb_cli_fds[i], .events = ev };
 				pmap[nfds++] = -(10 + i);
 			}
 		}
@@ -6174,14 +6275,16 @@ int main(int argc, char **argv)
 					int ei = -(kind + 10);
 
 					if (ei >= 0 && ei < ESB_RELAY_CLIENTS_MAX && d->esb_cli_fds[ei] >= 0) {
-						char drain[32];
-						ssize_t rn = recv(d->esb_cli_fds[ei], drain, sizeof(drain), MSG_DONTWAIT);
+						if (pfds[k].revents & POLLOUT)
+							esb_relay_flush_cli(d, ei, now);
+						if (d->esb_cli_fds[ei] >= 0 &&
+						    (pfds[k].revents & (POLLIN | POLLHUP | POLLERR))) {
+							char drain[32];
+							ssize_t rn = recv(d->esb_cli_fds[ei], drain, sizeof(drain), MSG_DONTWAIT);
 
-						if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-						    (pfds[k].revents & (POLLHUP | POLLERR))) {
-							close(d->esb_cli_fds[ei]);
-							d->esb_cli_fds[ei] = -1;
-							d->esb_cli_stall_ms[ei] = 0;
+							if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+							    (pfds[k].revents & (POLLHUP | POLLERR)))
+								esb_relay_close_cli(d, ei);
 						}
 					}
 				} else if (kind == -4)

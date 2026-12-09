@@ -262,8 +262,9 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 
 	/* Scan ring buffer for cross-node boundary-overlap duplicate within 120 ms.
 	 * Never deduplicate two packets from the same node_id (legitimate ARQ retransmissions
-	 * or repeated telemetry/video payloads). */
-	for (int i = 0; i < f->esb_ring_count; i++) {
+	 * or repeated telemetry/video payloads). Skip the ring scan entirely when only 1 node
+	 * has been seen (e.g. follower-side local stats). */
+	for (int i = 0; f->esb_node_counter_n > 1 && i < f->esb_ring_count; i++) {
 		int idx = (f->esb_ring_head - 1 - i + MESH_ESB_RING_MAX) % MESH_ESB_RING_MAX;
 		struct mesh_esb_pkt *e = &f->esb_ring[idx];
 

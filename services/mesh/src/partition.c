@@ -168,7 +168,7 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 		if (slot == 0) {
 			p->freq_start_mhz = 2400;
 			p->freq_end_mhz = 2470;
-			p->lo_mhz = 2435;
+			p->lo_mhz = 2440;
 			p->filter_mhz = 80;
 			p->chan_start = 0;
 			p->chan_end = 70;

@@ -122,23 +122,23 @@ int main(void)
 	uint8_t mac1[6] = { 0x02, 0, 0, 0, 0, 1 };
 	struct mesh_partition_plan plan;
 
-	/* 1. ESB 2-node split: ism (0..70, lo=2435, flt=80) vs oob (62..125, lo=2494, flt=80), both within +-36 MHz */
+	/* 1. ESB 2-node split: ism (0..70, lo=2440, flt=80) vs oob (62..125, lo=2494, flt=80), both within +-40 MHz */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "esb");
 	add_peer(&c, 0, "n02", 2, "esb");
 	assert(mesh_partition_compute(&c, 1, "esb", &plan) == 2);
 	assert(strcmp(plan.items[0].band_mode, "ism") == 0);
-	assert(plan.items[0].lo_mhz == 2435 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].lo_mhz == 2440 && plan.items[0].filter_mhz == 80);
 	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 70);
 	assert(plan.items[0].overlap_mhz == 9);
-	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 36);
-	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 36);
+	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 40);
+	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 40);
 	assert(strcmp(plan.items[1].band_mode, "oob") == 0);
 	assert(plan.items[1].lo_mhz == 2494 && plan.items[1].filter_mhz == 80);
 	assert(plan.items[1].chan_start == 62 && plan.items[1].chan_end == 125);
 	assert(plan.items[1].overlap_mhz == 9);
-	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 36);
-	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 36);
+	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 40);
+	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 40);
 
 	/* 2. DroneID 2-node split: band 0 vs band 1 */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
@@ -271,7 +271,7 @@ class WrapperSliceArgsTests(unittest.TestCase):
         parts_esb = [
             {'node_id': 'aa01', 'role': 'esb', 'slot': 0, 'slots': 2, 'band_mode': 'ism',
              'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2400, 'freq_end_mhz': 2470,
-             'lo_mhz': 2435, 'filter_mhz': 80, 'chan_start': 0, 'chan_end': 70, 'overlap_mhz': 9},
+             'lo_mhz': 2440, 'filter_mhz': 80, 'chan_start': 0, 'chan_end': 70, 'overlap_mhz': 9},
             {'node_id': 'aa02', 'role': 'esb', 'slot': 1, 'slots': 2, 'band_mode': 'oob',
              'band_mask': 1, 'band_id': 0, 'freq_start_mhz': 2462, 'freq_end_mhz': 2525,
              'lo_mhz': 2494, 'filter_mhz': 80, 'chan_start': 62, 'chan_end': 125, 'overlap_mhz': 9},
@@ -282,7 +282,7 @@ class WrapperSliceArgsTests(unittest.TestCase):
         a0 = self._run_args('w1700k-esb', s1)
         a1 = self._run_args('w1700k-esb', s2)
         aa = self._run_args('w1700k-esb', s_alone)
-        self.assertEqual(self._arg_val(a0, '--lo'), '2435e6')
+        self.assertEqual(self._arg_val(a0, '--lo'), '2440e6')
         self.assertEqual(self._arg_val(a0, '--filter'), '80')
         self.assertEqual(self._arg_val(a0, '--channels'), '0-70')
         self.assertEqual(self._arg_val(a1, '--lo'), '2494e6')
@@ -949,7 +949,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(p2_self['band_mode'], 'oob')
 
         # w1700k-esb args computed from that state.json MUST produce exact ism / oob flags!
-        self.assertIn('--lo 2435e6', args1)
+        self.assertIn('--lo 2440e6', args1)
         self.assertIn('--filter 80', args1)
         self.assertIn('--channels 0-70', args1)
         self.assertIn('--lo 2494e6', args2)
@@ -1155,6 +1155,40 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
             return None
 
         _wait_until(follower_restored, timeout=4.0)
+
+        # 7. High-rate burst relay test: 600 back-to-back 32B-payload PCAP records from follower
+        #    MUST arrive intact at /tmp/esb-mesh.sock with 0 drops and 0 framing desyncs!
+        burst_n = 600
+        burst_blob = bytearray()
+        for bi in range(burst_n):
+            pay = bytes([bi & 0xff, (bi >> 8) & 0xff]) + b'\x5a' * 30
+            burst_blob += _pcap_esb_record(
+                112, b'\x10\x20\x30\x40\x50', bi & 3, (0x1000 + bi) & 0xffff, -60,
+                pay, flags=0x33, ts_sec=ts_base + 1, ts_usec=bi * 161,
+            )
+        conn2[0].sendall(bytes(burst_blob))
+
+        got_burst = []
+        deadline = time.monotonic() + 5.0
+        while len(got_burst) < burst_n and time.monotonic() < deadline:
+            chunk = relay_cli.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 16:
+                ts_s, ts_u, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                if len(buf) < 16 + incl:
+                    break
+                ch = buf[16 + 1]
+                plen = struct.unpack_from('<H', buf, 16 + 10)[0]
+                self.assertEqual(ch, 112)
+                self.assertEqual(plen, 32)
+                idx_b = buf[16 + 18] | (buf[16 + 19] << 8)
+                got_burst.append((idx_b, ts_s, ts_u))
+                buf = buf[16 + incl:]
+        self.assertEqual(len(got_burst), burst_n, f'expected {burst_n} burst records, got {len(got_burst)}')
+        self.assertEqual(got_burst[0], (0, ts_base + 1, 0))
+        self.assertEqual(got_burst[-1], (burst_n - 1, ts_base + 1, (burst_n - 1) * 161))
 
         for c in conn1 + conn2:
             c.close()

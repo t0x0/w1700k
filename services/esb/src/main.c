@@ -432,9 +432,9 @@ static int focus_narrow_filter_mhz(double lo_hz, uint64_t ch_lo, uint64_t ch_hi,
 	}
 	int need = 320;
 
-	if (max_off <= 8.0)
+	if (max_off <= 6.0)
 		need = 20;
-	else if (max_off <= 18.0)
+	else if (max_off <= 14.0)
 		need = 40;
 	else if (max_off <= 36.0)
 		need = 80;
