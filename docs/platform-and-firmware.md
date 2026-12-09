@@ -6,7 +6,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 
 ## 1. Build System (`build.py`)
 
-`uv run build.py` orchestrates all targets in dependency order with pinned SHA-256 upstream archives ([`platform/sources.json`](../platform/sources.json)). On macOS or Windows (or with `--docker`), Linux-only targets — including `check` when Docker or Podman is installed — automatically run inside the Debian container defined by [`platform/docker/Dockerfile`](../platform/docker/Dockerfile) and copy built artifacts back into the checkout. Pass `--native` to force local execution of portable targets/tests without a container.
+`uv run build.py` orchestrates all targets in dependency order with pinned SHA-256 upstream archives ([`platform/sources.json`](../platform/sources.json)). On macOS or Windows (or with `--docker`), all compiled targets (`firmware`, `dsp`, `host`, services, platform images) and `check` automatically run inside the Debian container defined by [`platform/docker/Dockerfile`](../platform/docker/Dockerfile) and copy built artifacts back into the checkout (failing closed if Docker/Podman is not running; `tools/sandbox_deploy.py` and `tools/fleet_ota.py` delegate cross-compilation and `mksquashfs`/`unsquashfs` gates into the same container). Pass `--native` to force local execution of portable targets/tests without a container; `bench` requires a Linux host.
 
 | Target | Script | Output |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 | `linux` | `platform/linux/build.py` | Linux 6.18 `Image` + `an7581-w1700k-sdr.dtb` |
 | `sdr` | `platform/linux/sdr.py [--with-tx \| --without-tx]` | `w1700k_sdr.ko`, static `mt7996-*`/`w1700k-*` clients, RX unit services (`services/*/build/unit/`), plus `w1700k-txd` when `--with-tx` |
 | `firmware` | `firmware/build.py` | `firmware/build/`: `w1700k_rom_patch.bin`, `w1700k_wm.bin`, `w1700k_dsp.bin`, `w1700k_wa.bin`, `firmware.json` |
+| `dsp` | `tools/dsp/build.py` | `tools/dsp/build/`: MEM_DMA helper (`wm-dma.bin`) and idle DSP test container (`w1700k_dma_test.bin`) |
 | `rootfs` | `platform/rootfs/build.py image [--with-tx \| --without-tx]` | `rootfs.squashfs` (128 KiB block zstd; omits TX files & inittab line unless `--with-tx`) |
 | `loader` | `platform/loader/build.py` | `w1700k-loader.itb` & `w1700k-loader-b.itb` |
 | `images` | `platform/images.py` | `w1700k-system.itb`, `w1700k-recovery.itb`, `rootfs.squashfs`, `durable-*.ubifs`, `w1700k-update.tar` |

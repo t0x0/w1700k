@@ -51,7 +51,7 @@ import test_report  # noqa: E402
 STREAM_NAME = '/w1700k-stream'
 SERVICE = ROOT / 'host' / 'stream' / 'build' / 'w1700k-stream'
 SERVICE_COUNTERS = ('datagrams', 'slices', 'lost', 'late', 'socket_drops', 'bad', 'overruns', 'reduced', 'packed')
-TICK = os.sysconf('SC_CLK_TCK')
+TICK = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
 
 
 def read(path, default=''):
@@ -419,7 +419,7 @@ def drive(cfg, interface, mtu, rates, seconds_first, out):
     return 0 if all(not run['problem'] for run in report['runs']) else 1
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--seconds', type=float,
                         help='how long to measure (default: until Ctrl-C; with --run, 300 for the first rate '
@@ -427,7 +427,14 @@ def main():
     parser.add_argument('--run', metavar='RATES',
                         help='start the streams itself: sample rates in Msps, in order (for example 320,160)')
     parser.add_argument('--out', default=str(ROOT / 'tests' / 'build'), help='where the results go')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if sys.platform != 'linux':
+        print(
+            'host_bench: requires a Linux host (uses /proc, /sys, ethtool, and the native Linux w1700k-stream daemon); '
+            'run on Linux or WSL',
+            file=sys.stderr,
+        )
+        return 1
     cfg = host_config.load()
     interface, _, mtu = host_config.local_link_for(cfg.export.dst_ip)
     if args.run:

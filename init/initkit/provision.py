@@ -134,11 +134,48 @@ def fingerprint(public_line):
     return 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')
 
 
+def _docker_config_bin_dir(env=None):
+    cfg = (env or os.environ).get('DOCKER_CONFIG')
+    base = Path(cfg).expanduser() if cfg else (Path.home() / '.docker')
+    bin_dir = base / 'bin'
+    return str(bin_dir) if bin_dir.is_dir() else None
+
+
+def _container_env(tool=None):
+    env = dict(os.environ)
+    prepend = []
+    if tool:
+        found = tool if os.path.isabs(tool) else shutil.which(tool, path=env.get('PATH'))
+        if found:
+            try:
+                real_dir = str(Path(found).resolve().parent)
+            except OSError:
+                real_dir = None
+            if real_dir and os.path.isdir(real_dir):
+                prepend.append(real_dir)
+    docker_bin = _docker_config_bin_dir(env)
+    if docker_bin and docker_bin not in prepend:
+        prepend.append(docker_bin)
+    if prepend:
+        existing = [p for p in env.get('PATH', '').split(os.pathsep) if p]
+        missing = [d for d in prepend if d not in existing]
+        if missing:
+            env['PATH'] = os.pathsep.join([*missing, *existing])
+    return env
+
+
 def _container_engine():
     """Container runtime (W1700K_CONTAINER_ENGINE, docker, or podman), or None."""
     for name in filter(None, (os.environ.get('W1700K_CONTAINER_ENGINE'), 'docker', 'podman')):
-        if shutil.which(name):
-            return name
+        found = shutil.which(name)
+        if found:
+            return found
+    docker_bin = _docker_config_bin_dir()
+    if docker_bin:
+        for name in filter(None, (os.environ.get('W1700K_CONTAINER_ENGINE'), 'docker', 'podman')):
+            found = shutil.which(name, path=docker_bin)
+            if found:
+                return found
     return None
 
 
@@ -148,10 +185,11 @@ def _container_tag():
 
 def _ensure_container_image(tool):
     tag = _container_tag()
-    if subprocess.run([tool, 'image', 'inspect', tag], capture_output=True).returncode:
+    cenv = _container_env(tool)
+    if subprocess.run([tool, 'image', 'inspect', tag], capture_output=True, env=cenv).returncode:
         print(f'provision: making the build image {tag} (once per Dockerfile)', flush=True)
         result = subprocess.run([tool, 'build', '-t', tag, '-f', str(DOCKERFILE),
-                                 str(DOCKERFILE.parent)])
+                                 str(DOCKERFILE.parent)], env=cenv)
         if result.returncode:
             raise ProvisionError('could not build the container image for rootfs provisioning')
     return tag
@@ -186,7 +224,8 @@ def generate_host_key():
                 [tool, 'run', '--rm', '-v', f'{temporary}:/work/key', *_container_user_args(tool),
                  tag, 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'w1700k',
                  '-f', '/work/key/id_ed25519'],
-                capture_output=True, text=True, encoding='utf-8', errors='replace')
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                env=_container_env(tool))
             if result.returncode:
                 raise ProvisionError(f'ssh-keygen in {tool} failed: {result.stderr.strip()}')
             return dropbear_from_openssh((Path(temporary) / 'id_ed25519').read_text(encoding='utf-8'))
@@ -386,7 +425,8 @@ def _build_in_container(unit_directory, files, generic, output, tool):
         result = subprocess.run(
             [tool, 'run', '--rm', '-v', f'{work}:/work/prov', *_container_user_args(tool),
              tag, 'python3', '/work/prov/repack.py'],
-            capture_output=True, text=True, encoding='utf-8', errors='replace')
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            env=_container_env(tool))
         if result.returncode:
             raise ProvisionError(f'rootfs provisioning in {tool} failed: '
                                  f'{(result.stderr or result.stdout).strip()}')

@@ -19,6 +19,11 @@ can be staged or flashed:
   4. Verifies total image size <= 7,618,560 bytes (NAND rootfs UBI volume limit).
   5. Verifies remote SHA-256 after upload, stages cleanly, reboots, and confirms.
 
+On macOS/Windows (or with `--docker`, or on Linux when `mksquashfs`/`unsquashfs` are
+absent locally while Docker/Podman is available), `build`, `pack`, and `push`'s
+`unsquashfs` verification automatically delegate to the `w1700k-sdr-build` Linux
+container while keeping SSH upload/stage/confirm in pure Python (`paramiko`).
+
 Usage:
     uv run tools/sandbox_deploy.py build [spectrum hub ...] [--profile NAME | --packages A,B]
     uv run tools/sandbox_deploy.py pack [--profile NAME | --packages A,B] [--prune-unselected]
@@ -29,6 +34,7 @@ Usage:
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -125,8 +131,16 @@ def default_key_path():
     return ROOT / '.ssh/id_ed25519'
 
 
-def find_squashfs_tool(scratch, name):
-    """Locate `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH."""
+def _load_build_mod():
+    """Load top-level build.py to share container engine, Darwin PATH, image tag, and mirror/export."""
+    spec = importlib.util.spec_from_file_location('w1700k_top_build', ROOT / 'build.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _find_local_squashfs_tool(scratch, name):
+    """Locate local `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH."""
     candidates = [
         Path(scratch) / 'sqtools' / name,
         ROOT / 'platform/build/buildroot/host/bin' / name,
@@ -137,10 +151,83 @@ def find_squashfs_tool(scratch, name):
     found = shutil.which(name)
     if found:
         return Path(found)
+    return None
+
+
+def find_squashfs_tool(scratch, name):
+    """Locate `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH."""
+    found = _find_local_squashfs_tool(scratch, name)
+    if found is not None:
+        return found
     raise SystemExit(
         f'Missing required SquashFS tool "{name}" '
-        f'(checked {Path(scratch) / "sqtools"}, Buildroot host/bin, and PATH)'
+        f'(checked {Path(scratch) / "sqtools"}, Buildroot host/bin, and PATH; '
+        'install squashfs-tools or Docker/Podman)'
     )
+
+
+def _should_use_container_for_build(docker=False, native=False):
+    if docker:
+        return True
+    if native:
+        return False
+    return sys.platform != 'linux'
+
+
+def _should_use_container_for_pack(scratch, docker=False, native=False):
+    if docker:
+        return True
+    if native:
+        return False
+    if sys.platform != 'linux':
+        return True
+    if _find_local_squashfs_tool(scratch, 'mksquashfs') and _find_local_squashfs_tool(scratch, 'unsquashfs'):
+        return False
+    return _load_build_mod()._find_engine() is not None
+
+
+def _should_use_container_for_unsquashfs(scratch, docker=False, native=False):
+    if docker:
+        return True
+    if native:
+        return False
+    if sys.platform != 'linux':
+        return True
+    if _find_local_squashfs_tool(scratch, 'unsquashfs'):
+        return False
+    return _load_build_mod()._find_engine() is not None
+
+
+CONTAINER_EXTRACT_PROVISION_SCRIPT = """\
+import hashlib, json, subprocess, sys, tempfile
+from pathlib import Path
+
+img = Path(sys.argv[1])
+members = sys.argv[2:]
+hashes = {}
+with tempfile.TemporaryDirectory(prefix='w1700k-verify-') as td:
+    extract_dir = Path(td) / 'root'
+    res = subprocess.run(
+        ['unsquashfs', '-no-xattrs', '-quiet', '-no-progress', '-d', str(extract_dir), str(img), *members],
+        capture_output=True, text=True, encoding='utf-8', errors='replace',
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or '').strip()
+        print(f'SAFETY ABORT: unsquashfs failed inspecting {img.name} (rc={res.returncode}): {detail}', file=sys.stderr)
+        sys.exit(1)
+    for rel in members:
+        cur = extract_dir
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                print(f'SAFETY ABORT: symlink component forbidden at {rel}', file=sys.stderr)
+                sys.exit(1)
+        if not cur.is_file():
+            print(f'SAFETY ABORT: required regular file missing: {rel}', file=sys.stderr)
+            sys.exit(1)
+        hashes[rel] = hashlib.sha256(cur.read_bytes()).hexdigest()
+print(json.dumps(hashes))
+"""
 
 
 def _normalize_sq_member(raw_path):
@@ -153,14 +240,8 @@ def _normalize_sq_member(raw_path):
     return path.lstrip('./')
 
 
-def verify_squashfs_ownership(unsq, img):
-    """Gate #1: verify 100% of SquashFS entries are owned by root/root and Dropbear SSH paths have safe modes."""
-    listing = subprocess.check_output(
-        [str(unsq), '-ll', str(img)],
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-    )
+def verify_squashfs_ownership_text(listing, img):
+    """Parse `unsquashfs -ll` output and verify 100% root/root ownership and safe Dropbear SSH modes."""
     entries = 0
     bad_own = []
     bad_ssh_modes = []
@@ -195,6 +276,40 @@ def verify_squashfs_ownership(unsq, img):
     return entries
 
 
+def verify_squashfs_ownership(unsq, img):
+    """Gate #1: verify 100% of SquashFS entries are owned by root/root and Dropbear SSH paths have safe modes."""
+    listing = subprocess.check_output(
+        [str(unsq), '-ll', str(img)],
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    return verify_squashfs_ownership_text(listing, img)
+
+
+def verify_squashfs_ownership_in_container(img):
+    """Gate #1 via `w1700k-sdr-build` container `unsquashfs -ll` (macOS/Windows/no-local-sqtools)."""
+    bmod = _load_build_mod()
+    try:
+        tool = bmod.engine()
+        tag = bmod.ensure_image(tool)
+    except bmod.Failed as exc:
+        raise SystemExit(f'SAFETY ABORT: {exc}') from exc
+    img_path = Path(img).resolve()
+    cmd = [
+        tool, 'run', '--rm',
+        '-v', f'{img_path.parent}:/work/img:ro',
+        *bmod.container_user_args(tool),
+        tag, 'unsquashfs', '-ll', f'/work/img/{img_path.name}',
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                         env=bmod.container_env(tool))
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or '').strip()
+        raise SystemExit(f'SAFETY ABORT: container unsquashfs -ll failed for {img} (rc={res.returncode}): {detail}')
+    return verify_squashfs_ownership_text(res.stdout, img)
+
+
 def _assert_no_symlink_components(base_dir, rel_path):
     """Reject any symlink along `base_dir / rel_path` (including parent dirs and final file)."""
     cur = Path(base_dir)
@@ -223,7 +338,40 @@ def extract_squashfs_provision_hashes(unsq, img):
     return hashes
 
 
-def verify_squashfs_provisioned(unsq, img, prov):
+def extract_squashfs_provision_hashes_in_container(img):
+    """Extract provisioned files from SquashFS `img` inside `w1700k-sdr-build` container (fail-closed)."""
+    bmod = _load_build_mod()
+    try:
+        tool = bmod.engine()
+        tag = bmod.ensure_image(tool)
+    except bmod.Failed as exc:
+        raise SystemExit(f'SAFETY ABORT: {exc}') from exc
+    img_path = Path(img).resolve()
+    members = [rel for rel, _, _ in PROVISIONED_FILES]
+    cmd = [
+        tool, 'run', '--rm',
+        '-v', f'{img_path.parent}:/work/img:ro',
+        *bmod.container_user_args(tool),
+        tag, 'python3', '-c', CONTAINER_EXTRACT_PROVISION_SCRIPT, f'/work/img/{img_path.name}', *members,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                         env=bmod.container_env(tool))
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or '').strip()
+        raise SystemExit(detail if detail.startswith('SAFETY ABORT:') else
+                         f'SAFETY ABORT: container unsquashfs failed inspecting {img} (rc={res.returncode}): {detail}')
+    try:
+        hashes = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f'SAFETY ABORT: invalid container verification JSON for {img}: {exc}') from exc
+    for rel in members:
+        digest = hashes.get(rel)
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise SystemExit(f'SAFETY ABORT: container verification missing digest for {rel}')
+    return hashes
+
+
+def verify_squashfs_provisioned(unsq, img, prov, *, use_container=False):
     """Gate #2: verify provisioned credentials inside SquashFS match backups byte-for-byte."""
     backup_hashes = {}
     for rel, prov_name, _ in PROVISIONED_FILES:
@@ -231,7 +379,11 @@ def verify_squashfs_provisioned(unsq, img, prov):
         if backup.is_symlink() or not backup.is_file():
             raise SystemExit(f'SAFETY ABORT: missing provisioned backup {backup}')
         backup_hashes[rel] = hashlib.sha256(backup.read_bytes()).hexdigest()
-    img_hashes = extract_squashfs_provision_hashes(unsq, img)
+    img_hashes = (
+        extract_squashfs_provision_hashes_in_container(img)
+        if use_container
+        else extract_squashfs_provision_hashes(unsq, img)
+    )
     for rel, prov_name, _ in PROVISIONED_FILES:
         if img_hashes.get(rel) != backup_hashes[rel]:
             raise SystemExit(f'SAFETY ABORT: {rel} inside SquashFS differs from provisioned backup {Path(prov) / prov_name}')
@@ -294,13 +446,17 @@ def verify_live_provision_match(ssh_client, ip, expected_hashes):
     return live_hashes
 
 
-def verify_squashfs_image(unsq, img, prov):
+def verify_squashfs_image(unsq, img, prov, *, use_container=False):
     """Enforce Gates #1 (ownership), #2 (provisioned backups), and #3 (size limit) on `img`."""
     data = Path(img).read_bytes()
     if len(data) > ROOTFS_LIMIT:
         raise SystemExit(f'SAFETY ABORT: rootfs {len(data):,} B exceeds {ROOTFS_LIMIT:,} B limit!')
-    verify_squashfs_ownership(unsq, img)
-    verify_squashfs_provisioned(unsq, img, prov)
+    if use_container:
+        verify_squashfs_ownership_in_container(img)
+        verify_squashfs_provisioned(None, img, prov, use_container=True)
+    else:
+        verify_squashfs_ownership(unsq, img)
+        verify_squashfs_provisioned(unsq, img, prov, use_container=False)
     return data, hashlib.sha256(data).hexdigest()
 
 
@@ -430,6 +586,96 @@ def _resolve_deploy_selection(
     return mf, selection, budget
 
 
+def _build_in_container(
+    names,
+    with_tx=False,
+    *,
+    packages=None,
+    exclude_packages=None,
+    profile=None,
+    explicit_with_tx=False,
+    explicit_without_tx=False,
+):
+    """Delegate cross-compilation of firmware/led/unit services into the `w1700k-sdr-build` Linux container."""
+    bmod = _load_build_mod()
+    try:
+        tool = bmod.engine()
+        tag = bmod.ensure_image(tool)
+    except bmod.Failed as exc:
+        raise SystemExit(f'sandbox_deploy build: {exc}') from exc
+
+    cmd = [
+        tool, 'run', '--rm', '--init',
+        '-v', f'{ROOT}:{bmod.INSIDE_SOURCE}',
+        '-v', f'{bmod.VOLUME}:{bmod.INSIDE_WORK}',
+        '-e', f'HOME={bmod.INSIDE_WORK}/home',
+    ]
+    if sys.stdout.isatty():
+        cmd.append('-t')
+    cmd += bmod.container_user_args(tool)
+    for var in ('JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
+                'W1700K_TX', 'W1700K_PACKAGES', 'W1700K_PROFILE'):
+        if var in os.environ:
+            cmd += ['-e', var]
+    cmd += [tag, 'python3', f'{bmod.INSIDE_SOURCE}/tools/sandbox_deploy.py', '--inside-build']
+    if with_tx or explicit_with_tx:
+        cmd.append('--with-tx')
+    elif explicit_without_tx:
+        cmd.append('--without-tx')
+    if profile:
+        cmd += ['--profile', profile]
+    for pkg in (packages or ()):
+        cmd += ['--packages', pkg]
+    for exc_pkg in (exclude_packages or ()):
+        cmd += ['--exclude-packages', exc_pkg]
+    cmd += ['build', *list(names or ())]
+    res = subprocess.run(cmd, env=bmod.container_env(tool))
+    if res.returncode:
+        raise SystemExit(res.returncode)
+
+
+def _inside_build(
+    names,
+    with_tx=False,
+    *,
+    packages=None,
+    exclude_packages=None,
+    profile=None,
+    explicit_with_tx=False,
+    explicit_without_tx=False,
+):
+    """Inside the container: mirror checkout into the Linux volume, build unit binaries, and export back."""
+    bmod = _load_build_mod()
+    tree = Path(bmod.INSIDE_WORK) / 'src'
+    home_dir = Path(bmod.INSIDE_WORK) / 'home'
+    home_dir.mkdir(parents=True, exist_ok=True)
+    copied, removed = bmod.mirror(bmod.INSIDE_SOURCE, tree)
+    print(f'sandbox_deploy: {copied} files into the build tree, {removed} removed', flush=True)
+    cmd = [sys.executable, str(tree / 'tools/sandbox_deploy.py'), '--native']
+    if with_tx or explicit_with_tx:
+        cmd.append('--with-tx')
+    elif explicit_without_tx:
+        cmd.append('--without-tx')
+    if profile:
+        cmd += ['--profile', profile]
+    for pkg in (packages or ()):
+        cmd += ['--packages', pkg]
+    for exc_pkg in (exclude_packages or ()):
+        cmd += ['--exclude-packages', exc_pkg]
+    cmd += ['build', *list(names or ())]
+    env = dict(
+        os.environ,
+        HOME=str(home_dir),
+        ZIG_GLOBAL_CACHE_DIR=str(home_dir / '.cache' / 'zig'),
+        ZIG_LOCAL_CACHE_DIR=str(Path(tempfile.gettempdir()) / 'w1700k-zig-local'),
+    )
+    status = subprocess.run(cmd, cwd=str(tree), env=env).returncode
+    files = bmod.export(tree, bmod.INSIDE_SOURCE)
+    print(f'sandbox_deploy: {len(files)} built files back into the checkout', flush=True)
+    if status:
+        raise SystemExit(status)
+
+
 def cmd_build(
     names,
     with_tx=False,
@@ -439,6 +685,8 @@ def cmd_build(
     profile=None,
     explicit_with_tx=False,
     explicit_without_tx=False,
+    docker=False,
+    native=False,
 ):
     active = SERVICES if with_tx else RX_SERVICES
     mf, selection, _ = _resolve_deploy_selection(
@@ -451,6 +699,17 @@ def cmd_build(
         require_implemented=True,
     )
     effective_tx = ('tx' in selection.resolved) if selection is not None else with_tx
+    if _should_use_container_for_build(docker=docker, native=native):
+        _build_in_container(
+            names,
+            with_tx=effective_tx,
+            packages=packages,
+            exclude_packages=exclude_packages,
+            profile=profile,
+            explicit_with_tx=explicit_with_tx,
+            explicit_without_tx=explicit_without_tx,
+        )
+        return
     if selection is not None:
         sel_targets = [t for t in pkg_manager.selected_build_targets(selection.resolved, mf) if t in SERVICES]
         if names:
@@ -534,7 +793,7 @@ def _drain_channel(ch):
     return rc, b''.join(out_chunks).decode(errors='replace'), b''.join(err_chunks).decode(errors='replace')
 
 
-def cmd_pack(
+def _pack_in_container(
     scratch,
     with_tx=False,
     *,
@@ -545,18 +804,71 @@ def cmd_pack(
     explicit_with_tx=False,
     explicit_without_tx=False,
 ):
-    if os.name != 'posix':
-        raise SystemExit(
-            'SAFETY ABORT: SquashFS packing requires POSIX (Windows NTFS cannot preserve Linux modes/symlinks); '
-            'run under WSL or a Linux container.'
-        )
+    """Delegate SquashFS packing and all 4 pre-flash safety gates into `w1700k-sdr-build`."""
     scratch = Path(scratch)
-    sq = find_squashfs_tool(scratch, 'mksquashfs')
-    unsq = find_squashfs_tool(scratch, 'unsquashfs')
     unit_dir = scratch / 'rootfs_new_unit'
     prov = scratch / 'provision'
     out = prov / 'rootfs-10.77.0.1.squashfs'
+    for req in (unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
+        if not req.exists():
+            raise SystemExit(f'Missing required sandbox asset: {req}')
 
+    bmod = _load_build_mod()
+    try:
+        tool = bmod.engine()
+        tag = bmod.ensure_image(tool)
+    except bmod.Failed as exc:
+        raise SystemExit(f'SAFETY ABORT: {exc}') from exc
+
+    scratch_abs = scratch.resolve()
+    cmd = [
+        tool, 'run', '--rm', '--init',
+        '-v', f'{ROOT}:/src:ro',
+        '-v', f'{scratch_abs}:/scratch',
+        *bmod.container_user_args(tool),
+        tag, 'python3', '/src/tools/sandbox_deploy.py',
+        '--native', '--inside-pack',
+        '--scratch', '/scratch',
+    ]
+    if with_tx or explicit_with_tx:
+        cmd.append('--with-tx')
+    elif explicit_without_tx:
+        cmd.append('--without-tx')
+    if profile:
+        cmd += ['--profile', profile]
+    for pkg in (packages or ()):
+        cmd += ['--packages', pkg]
+    for exc_pkg in (exclude_packages or ()):
+        cmd += ['--exclude-packages', exc_pkg]
+    if prune_unselected:
+        cmd.append('--prune-unselected')
+    cmd.append('pack')
+    res = subprocess.run(cmd, env=bmod.container_env(tool))
+    if res.returncode:
+        raise SystemExit(res.returncode)
+    if not out.is_file():
+        raise SystemExit(f'SAFETY ABORT: container pack succeeded but did not produce {out}')
+    data = out.read_bytes()
+    if len(data) > ROOTFS_LIMIT:
+        raise SystemExit(f'SAFETY ABORT: rootfs {len(data):,} B exceeds {ROOTFS_LIMIT:,} B limit!')
+    return out, hashlib.sha256(data).hexdigest()
+
+
+def cmd_pack(
+    scratch,
+    with_tx=False,
+    *,
+    packages=None,
+    exclude_packages=None,
+    profile=None,
+    prune_unselected=False,
+    explicit_with_tx=False,
+    explicit_without_tx=False,
+    docker=False,
+    native=False,
+    inside_pack=False,
+):
+    scratch = Path(scratch)
     mf, selection, budget = _resolve_deploy_selection(
         packages=packages,
         exclude_packages=exclude_packages,
@@ -574,128 +886,161 @@ def cmd_pack(
         )
         budget = pkg_manager.estimate_squashfs_budget(selection.resolved, built_dir=ROOT, manifest=mf)
 
-    for req in (unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
+    effective_tx = ('tx' in selection.resolved) if selection is not None else with_tx
+    if not inside_pack and _should_use_container_for_pack(scratch, docker=docker, native=native):
+        return _pack_in_container(
+            scratch,
+            with_tx=effective_tx,
+            packages=packages,
+            exclude_packages=exclude_packages,
+            profile=profile,
+            prune_unselected=prune_unselected,
+            explicit_with_tx=explicit_with_tx,
+            explicit_without_tx=explicit_without_tx,
+        )
+
+    if os.name != 'posix':
+        raise SystemExit(
+            'SAFETY ABORT: SquashFS packing requires POSIX (Windows NTFS cannot preserve Linux modes/symlinks); '
+            'run under WSL or a Linux container.'
+        )
+    sq = find_squashfs_tool(scratch, 'mksquashfs')
+    unsq = find_squashfs_tool(scratch, 'unsquashfs')
+    src_unit_dir = scratch / 'rootfs_new_unit'
+    prov = scratch / 'provision'
+    out = prov / 'rootfs-10.77.0.1.squashfs'
+
+    for req in (src_unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
         if not req.exists():
             raise SystemExit(f'Missing required sandbox asset: {req}')
-    if sys.platform == 'darwin' and not _is_case_sensitive(unit_dir):
+    if sys.platform == 'darwin' and not _is_case_sensitive(src_unit_dir):
         raise SystemExit(
             'SAFETY ABORT: cannot pack Linux rootfs on case-insensitive macOS APFS; '
             'use a case-sensitive volume or Linux container.'
         )
 
-    # Copy built radio firmware set (if firmware/build/firmware.json exists)
-    pack_firmware(unit_dir)
-    # Copy built stripped w1700k-led daemon (if kernel/w1700k_sdr/build/w1700k-led exists)
-    pack_led(unit_dir)
+    stage_tmp = tempfile.TemporaryDirectory(prefix='w1700k-pack-stage-') if inside_pack else None
+    try:
+        if stage_tmp is not None:
+            unit_dir = Path(stage_tmp.name) / 'rootfs_new_unit'
+            shutil.copytree(src_unit_dir, unit_dir, symlinks=True)
+        else:
+            unit_dir = src_unit_dir
 
-    effective_tx = ('tx' in selection.resolved) if selection is not None else with_tx
+        # Copy built radio firmware set (if firmware/build/firmware.json exists)
+        pack_firmware(unit_dir)
+        # Copy built stripped w1700k-led daemon (if kernel/w1700k_sdr/build/w1700k-led exists)
+        pack_led(unit_dir)
 
-    ov = ROOT / 'platform/rootfs/overlay'
-    if selection is None:
-        # Copy all built unit binaries that exist (respecting --with-tx / --without-tx)
-        active = SERVICES if effective_tx else RX_SERVICES
-        for _, (_, bins) in active.items():
-            for b in bins:
-                src = ROOT / b
+        ov = ROOT / 'platform/rootfs/overlay'
+        if selection is None:
+            # Copy all built unit binaries that exist (respecting --with-tx / --without-tx)
+            active = SERVICES if effective_tx else RX_SERVICES
+            for _, (_, bins) in active.items():
+                for b in bins:
+                    src = ROOT / b
+                    if src.is_file():
+                        dst = unit_dir / 'usr/sbin' / src.name
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
+                        dst.chmod(0o755)
+
+            # Copy overlay scripts, configs, and inittab (never overwriting unit's network.conf / sniffer.conf / SSH keys)
+            scripts = OVERLAY_SCRIPTS + (TX_OVERLAY_SCRIPTS if effective_tx else ())
+            confs = OVERLAY_CONFS + (TX_OVERLAY_CONFS if effective_tx else ())
+            for s in scripts:
+                src = ov / 'usr/sbin' / s
                 if src.is_file():
-                    dst = unit_dir / 'usr/sbin' / src.name
+                    dst = unit_dir / 'usr/sbin' / s
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
                     dst.chmod(0o755)
-
-        # Copy overlay scripts, configs, and inittab (never overwriting unit's network.conf / sniffer.conf / SSH keys)
-        scripts = OVERLAY_SCRIPTS + (TX_OVERLAY_SCRIPTS if effective_tx else ())
-        confs = OVERLAY_CONFS + (TX_OVERLAY_CONFS if effective_tx else ())
-        for s in scripts:
-            src = ov / 'usr/sbin' / s
-            if src.is_file():
-                dst = unit_dir / 'usr/sbin' / s
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                dst.chmod(0o755)
-        for c in confs:
-            src = ov / 'etc/w1700k' / c
-            if src.is_file():
-                dst = unit_dir / 'etc/w1700k' / c
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                dst.chmod(0o644)
-    else:
-        # Selective package mode: copy only binaries and overlay files for resolved packages
-        for pid in selection.resolved:
-            pkg = mf.packages[pid]
-            for art in pkg.built_artifacts:
-                src = ROOT / art
+            for c in confs:
+                src = ov / 'etc/w1700k' / c
                 if src.is_file():
-                    dst = unit_dir / 'usr/sbin' / src.name
+                    dst = unit_dir / 'etc/w1700k' / c
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
-                    dst.chmod(0o755)
-            for rel in pkg.overlay_files:
-                if rel in NEVER_OVERWRITE_OVERLAY or rel == 'etc/inittab':
+                    dst.chmod(0o644)
+        else:
+            # Selective package mode: copy only binaries and overlay files for resolved packages
+            for pid in selection.resolved:
+                pkg = mf.packages[pid]
+                for art in pkg.built_artifacts:
+                    src = ROOT / art
+                    if src.is_file():
+                        dst = unit_dir / 'usr/sbin' / src.name
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
+                        dst.chmod(0o755)
+                for rel in pkg.overlay_files:
+                    if rel in NEVER_OVERWRITE_OVERLAY or rel == 'etc/inittab':
+                        continue
+                    dst = unit_dir / rel
+                    if rel in PRESERVE_IF_PRESENT_OVERLAY and dst.exists():
+                        continue
+                    src = ov / rel
+                    if src.is_file():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
+                        dst.chmod(0o755 if rel.startswith(('usr/sbin/', 'etc/init.d/')) else 0o644)
+
+        inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
+        if not effective_tx:
+            inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]
+            for stale in ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
+                (unit_dir / stale).unlink(missing_ok=True)
+        if selection is not None and not prune_unselected:
+            selected_set = set(selection.resolved)
+            missing_inittab = set()
+            for pkg in mf.packages.values():
+                if pkg.required or pkg.id in selected_set:
                     continue
-                dst = unit_dir / rel
-                if rel in PRESERVE_IF_PRESENT_OVERLAY and dst.exists():
-                    continue
-                src = ov / rel
-                if src.is_file():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-                    dst.chmod(0o755 if rel.startswith(('usr/sbin/', 'etc/init.d/')) else 0o644)
+                scripts_in_pkg = [p for p in pkg.overlay_files if p.startswith('usr/sbin/')]
+                if scripts_in_pkg and not any((unit_dir / s).exists() for s in scripts_in_pkg):
+                    missing_inittab.update(e.strip() for e in pkg.inittab_entries)
+            if missing_inittab:
+                inittab_lines = [ln for ln in inittab_lines if ln.strip() not in missing_inittab]
+        (unit_dir / 'etc').mkdir(parents=True, exist_ok=True)
+        (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n', encoding='utf-8', newline='\n')
 
-    inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
-    if not effective_tx:
-        inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]
-        for stale in ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
-            (unit_dir / stale).unlink(missing_ok=True)
-    if selection is not None and not prune_unselected:
-        selected_set = set(selection.resolved)
-        missing_inittab = set()
-        for pkg in mf.packages.values():
-            if pkg.required or pkg.id in selected_set:
-                continue
-            scripts_in_pkg = [p for p in pkg.overlay_files if p.startswith('usr/sbin/')]
-            if scripts_in_pkg and not any((unit_dir / s).exists() for s in scripts_in_pkg):
-                missing_inittab.update(e.strip() for e in pkg.inittab_entries)
-        if missing_inittab:
-            inittab_lines = [ln for ln in inittab_lines if ln.strip() not in missing_inittab]
-    (unit_dir / 'etc').mkdir(parents=True, exist_ok=True)
-    (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n', encoding='utf-8', newline='\n')
+        if selection is not None:
+            apply_res = pkg_manager.apply_rootfs_selection(
+                unit_dir,
+                selection.resolved,
+                manifest=mf,
+                prune_unselected=prune_unselected,
+                profile=selection.profile,
+                budget=budget,
+            )
+            for warn in apply_res.warnings:
+                print(f'WARNING: {warn}', file=sys.stderr)
+            print(
+                f'PACKAGE SELECTION: {len(apply_res.installed_packages)} installed'
+                + (f', {len(apply_res.removed_files)} pruned file(s)' if prune_unselected else ' (prune disabled)')
+            )
 
-    if selection is not None:
-        apply_res = pkg_manager.apply_rootfs_selection(
-            unit_dir,
-            selection.resolved,
-            manifest=mf,
-            prune_unselected=prune_unselected,
-            profile=selection.profile,
-            budget=budget,
-        )
-        for warn in apply_res.warnings:
-            print(f'WARNING: {warn}', file=sys.stderr)
-        print(
-            f'PACKAGE SELECTION: {len(apply_res.installed_packages)} installed'
-            + (f', {len(apply_res.removed_files)} pruned file(s)' if prune_unselected else ' (prune disabled)')
-        )
+        # Ensure provisioned unit credentials are intact in staging tree (no symlink components)
+        for rel, prov_name, mode in PROVISIONED_FILES:
+            stg = _assert_no_symlink_components(unit_dir, rel)
+            if stg.read_bytes() != (prov / prov_name).read_bytes():
+                raise SystemExit(f'SAFETY ABORT: {rel} differs from provisioned backup {prov / prov_name}')
+            stg.chmod(mode)
+        (unit_dir / 'root/.ssh').chmod(0o700)
+        (unit_dir / 'root').chmod(0o700)
 
-    # Ensure provisioned unit credentials are intact in staging tree (no symlink components)
-    for rel, prov_name, mode in PROVISIONED_FILES:
-        stg = _assert_no_symlink_components(unit_dir, rel)
-        if stg.read_bytes() != (prov / prov_name).read_bytes():
-            raise SystemExit(f'SAFETY ABORT: {rel} differs from provisioned backup {prov / prov_name}')
-        stg.chmod(mode)
-    (unit_dir / 'root/.ssh').chmod(0o700)
-    (unit_dir / 'root').chmod(0o700)
-
-    # Pack with mandatory -all-root into a temporary image; only publish after all gates pass
-    with tempfile.TemporaryDirectory(prefix='.pack-', dir=out.parent) as td:
-        tmp_out = Path(td) / out.name
-        subprocess.check_call([
-            str(sq), str(unit_dir), str(tmp_out),
-            '-comp', 'zstd', '-b', '131072', '-all-root', '-no-xattrs', '-noappend', '-quiet',
-        ])
-        data, sha = verify_squashfs_image(unsq, tmp_out, prov)
-        tmp_out.replace(out)
+        # Pack with mandatory -all-root into a temporary image; only publish after all gates pass
+        with tempfile.TemporaryDirectory(prefix='.pack-', dir=out.parent) as td:
+            tmp_out = Path(td) / out.name
+            subprocess.check_call([
+                str(sq), str(unit_dir), str(tmp_out),
+                '-comp', 'zstd', '-b', '131072', '-all-root', '-no-xattrs', '-noappend', '-quiet',
+            ])
+            data, sha = verify_squashfs_image(unsq, tmp_out, prov)
+            tmp_out.replace(out)
+    finally:
+        if stage_tmp is not None:
+            stage_tmp.cleanup()
 
     print(f'PACK OK: {out}')
     print(f'  size:   {len(data):,} / {ROOTFS_LIMIT:,} B ({100.0 * len(data) / ROOTFS_LIMIT:.1f}%, free {ROOTFS_LIMIT - len(data):,} B)')
@@ -733,16 +1078,19 @@ def ssh_run(c, cmd):
         ch.close()
 
 
-def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=False):
+def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=False,
+             *, docker=False, native=False):
     scratch = Path(scratch)
     prov = scratch / 'provision'
     img = prov / 'rootfs-10.77.0.1.squashfs'
-    unsq = find_squashfs_tool(scratch, 'unsquashfs')
     if not img.is_file():
         raise SystemExit(f'Missing {img}; run `pack` first')
 
+    use_container = _should_use_container_for_unsquashfs(scratch, docker=docker, native=native)
+    unsq = None if use_container else find_squashfs_tool(scratch, 'unsquashfs')
+
     # Re-verify Gates #1, #2, and #3 even if `push` is invoked standalone
-    data, sha = verify_squashfs_image(unsq, img, prov)
+    data, sha = verify_squashfs_image(unsq, img, prov, use_container=use_container)
     # Gate #2 already verified byte-for-byte equality between the SquashFS contents and `prov/` backups
     img_prov_hashes = {
         rel: hashlib.sha256((prov / backup).read_bytes()).hexdigest()
@@ -901,6 +1249,9 @@ def main(argv=None):
     common_tx = common.add_mutually_exclusive_group()
     common_tx.add_argument('--with-tx', action='store_true', default=argparse.SUPPRESS)
     common_tx.add_argument('--without-tx', action='store_true', default=argparse.SUPPRESS)
+    common_where = common.add_mutually_exclusive_group()
+    common_where.add_argument('--docker', action='store_true', default=argparse.SUPPRESS)
+    common_where.add_argument('--native', action='store_true', default=argparse.SUPPRESS)
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--scratch', type=Path, default=DEFAULT_SCRATCH)
@@ -923,6 +1274,13 @@ def main(argv=None):
                          help='Include opt-in TX service (w1700k-txd / w1700k-tx); omitted by default')
     tx_mode.add_argument('--without-tx', action='store_true', default=False,
                          help='Build/pack receive-only image without TX (overrides W1700K_TX=1)')
+    where = p.add_mutually_exclusive_group()
+    where.add_argument('--docker', action='store_true', default=False,
+                       help='Run build/pack/unsquashfs verification inside the w1700k-sdr-build container')
+    where.add_argument('--native', action='store_true', default=False,
+                       help='Run build/pack/unsquashfs directly on this host without a container')
+    p.add_argument('--inside-build', action='store_true', default=False, help=argparse.SUPPRESS)
+    p.add_argument('--inside-pack', action='store_true', default=False, help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest='cmd', required=False)
 
     pb = sub.add_parser('build', parents=[common], help='Cross-compile unit services')
@@ -952,6 +1310,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.with_tx and args.without_tx:
         p.error('--with-tx and --without-tx cannot be used together')
+    if args.docker and args.native:
+        p.error('--docker and --native cannot be used together')
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
     if args.tui:
         tui_script = str(ROOT / 'tools/w1700k_tui.py')
@@ -990,23 +1350,36 @@ def main(argv=None):
     if args.cmd == 'packages':
         cmd_packages(args, explicit_with_tx=args.with_tx, explicit_without_tx=args.without_tx)
     elif args.cmd == 'build':
-        cmd_build(args.services, with_tx=with_tx, **pkg_kwargs)
+        if args.inside_build:
+            _inside_build(args.services, with_tx=with_tx, **pkg_kwargs)
+        else:
+            cmd_build(args.services, with_tx=with_tx, docker=args.docker, native=args.native, **pkg_kwargs)
     elif args.cmd == 'pack':
-        cmd_pack(args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected, **pkg_kwargs)
+        cmd_pack(
+            args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected,
+            docker=args.docker, native=args.native, inside_pack=args.inside_pack, **pkg_kwargs,
+        )
     elif args.cmd == 'push':
         _resolve_deploy_selection(with_tx=with_tx, require_implemented=True, **pkg_kwargs)
         cmd_push(
             args.scratch, args.ip, args.key,
             no_reboot=args.no_reboot,
             allow_provision_change=args.allow_provision_change,
+            docker=args.docker,
+            native=args.native,
         )
     elif args.cmd == 'all':
-        cmd_build(args.services, with_tx=with_tx, **pkg_kwargs)
-        cmd_pack(args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected, **pkg_kwargs)
+        cmd_build(args.services, with_tx=with_tx, docker=args.docker, native=args.native, **pkg_kwargs)
+        cmd_pack(
+            args.scratch, with_tx=with_tx, prune_unselected=args.prune_unselected,
+            docker=args.docker, native=args.native, **pkg_kwargs,
+        )
         cmd_push(
             args.scratch, args.ip, args.key,
             no_reboot=args.no_reboot,
             allow_provision_change=args.allow_provision_change,
+            docker=args.docker,
+            native=args.native,
         )
 
 

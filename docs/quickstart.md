@@ -17,7 +17,7 @@ For full technical details, see [services.md](services.md), [host-tools.md](host
   - [`uv`](https://docs.astral.sh/uv/) (Python 3.10+) — runs both `build.py` and the cross-platform installer `init/install.py` on **Linux, macOS, and Windows** (PEP 723 handles `pyserial` automatically)
   - OpenSSH key pair (`~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, or `id_rsa.pub`)
   - On native Linux: `gcc`, `g++`, `clang` (≥ 17), `lld`, `make`, `git`, `patch`, `perl`, `rsync`, `bc`, `cpio`, `unzip`, `xxd`, `libfftw3-dev`, `zlib1g-dev`, `libssl-dev`, GNU coreutils `install`, and optionally `libsoapysdr-dev` for SoapySDR / GNU Radio
-  - On macOS/Windows (or to avoid installing native Buildroot deps): Docker or Podman (`build.py` and `init/install.py` automatically use `platform/docker/Dockerfile` when local Linux/SquashFS tools aren't present; on macOS you can also `brew install squashfs` for native rootfs provisioning)
+  - On macOS/Windows (or to avoid installing native Buildroot deps): Docker Desktop, OrbStack, or Podman (`build.py`, `tools/dsp/build.py`, `tools/sandbox_deploy.py build/pack/push`, `tools/fleet_ota.py`, and `init/install.py` automatically delegate all non-Python compilation and SquashFS operations to `platform/docker/Dockerfile`)
 
 ---
 
@@ -63,7 +63,7 @@ uv run tools/w1700k_tui.py --profile counter-uas --tab ota
 - **Keyboard shortcuts:** `1`–`4` switch tabs, `j`/`k` (or `↑`/`↓`) navigate packages, `Space`/`Enter` toggle package or option checkboxes (clicking any checkbox or label also toggles it), `/` quick-filters packages (`Esc` clears), `r` refreshes safety gates and USB UARTs, `?` opens the help reference, and `q` quits. Fits cleanly down to `80x24` terminals and 16-color ANSI SSH sessions.
 - **Cross-platform log copy & paste:** The Build, OTA Deploy, and Serial Flash output logs support drag or `Shift+Arrow` text selection with `Ctrl+C` (copies selection, or the full log if nothing is selected), `y` or the **Copy Log** button (copies the full log), `Ctrl+A` (select all), and **Clear**. Copying writes to both terminal OSC 52 (works over SSH/tmux/Windows Terminal) and native OS clipboards (`pbcopy`, `wl-copy`, `xclip`/`xsel`, `clip.exe`), while `Ctrl+V` inside any input field pastes from the native OS clipboard (`pbpaste`, `wl-paste`, `xclip`/`xsel`, PowerShell `Get-Clipboard`) or the in-session clipboard.
 - All existing non-interactive CLI switches in `build.py`, `tools/sandbox_deploy.py`, `init/flash.py`, `init/install.py`, and `init/provision` remain 100% unchanged.
-- OTA operations in the TUI delegate strictly to either **Standard SSH OTA** (`uv run init/flash.py`) or **Dev Sandbox Repack** (`uv run tools/sandbox_deploy.py`, enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf` including live target verification, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
+- OTA operations in the TUI delegate strictly to either **Standard SSH OTA** (`uv run init/flash.py`) or **Dev Sandbox Repack** (`uv run tools/sandbox_deploy.py`, which automatically delegates `build`/`pack`/`unsquashfs` to Docker on macOS & Windows while keeping SSH `push` pure Python `paramiko`, enforcing `-all-root`, 100% `root/root`, byte-for-byte `authorized_keys`/`network.conf` including live target verification, `<= 7,618,560 B`, and remote SHA-256) and require explicit confirmation before pushing to a unit or flashing over serial.
 
 ### Hardware-Free Local Multi-Service Dev Sandbox (`tools/dev_sandbox.py`)
 

@@ -24,6 +24,7 @@
   linux       the Linux Image and device tree
   sdr         the w1700k_sdr module and the unit's programs
   firmware    our MT7996 ROM patch, WM/WA firmware and stream programs
+  dsp         the MEM_DMA helper and idle DSP test image (tools/dsp/build.py)
   rootfs      the read-only root filesystem, with the module and clients installed
   loader      our U-Boot, which stock U-Boot loads from NAND; also mkimage
   images      the system and recovery FITs, the root and the durable images
@@ -43,13 +44,12 @@ under host/. The first build downloads about 500 MB of sources and compiles a cr
 about ten minutes on a 20-core machine plus downloads; later builds are incremental.
 --jobs N (or JOBS=N) limits parallel compile jobs (default: all CPUs).
 
-Where it runs. Buildroot, the kernel, U-Boot and the host programs build on Linux. On Linux
-(WSL included) every target runs here. Anywhere else, the targets that need Linux run in a
-container (Docker or Podman, platform/docker/Dockerfile): the checkout is copied into a volume,
-built there, and what was built is copied back to where a Linux build leaves it. `firmware` runs
-here when a local RISC-V clang/zig toolchain is installed (and falls back to the container
-otherwise); `check` runs in the container on non-Linux when Docker/Podman is available (because
-most service tests build Linux daemons), or locally with `--native`.
+Where it runs. Buildroot, the kernel, U-Boot, the RISC-V firmware/DSP images, the host programs,
+and the test suite build and run on Linux. On Linux (WSL included) every target runs here.
+Anywhere else (macOS, Windows), all compiled targets (`firmware`, `dsp`, `host`, services,
+platform images) and `check` run in a container (Docker or Podman, platform/docker/Dockerfile):
+the checkout is copied into a volume, built there, and what was built is copied back to where a
+Linux build leaves it. `bench` requires a Linux host (live NIC `/proc`/`/sys`/`ethtool`).
 --docker runs every target in the container, also on Linux; --native never uses one.
 """
 import argparse
@@ -72,6 +72,7 @@ TARGETS = {
     'linux': (('toolchain',), [['platform/linux/build.py']]),
     'sdr': (('linux',), [['platform/linux/sdr.py']]),
     'firmware': ((), [['firmware/build.py', '--out', 'firmware/build']]),
+    'dsp': ((), [['tools/dsp/build.py']]),
     'rootfs': (('sdr', 'firmware'), [['platform/rootfs/build.py', 'image']]),
     'loader': (('toolchain',), [['platform/loader/build.py']]),
     'images': (('rootfs', 'loader'), [['platform/images.py']]),
@@ -105,9 +106,9 @@ TARGETS = {
     'distclean': ((), []),
 }
 TX_AWARE_TARGETS = {'firmware', 'sdr', 'rootfs'}
-# Targets that build only on Linux: elsewhere they are a container's work.
-LINUX_ONLY = {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host',
-              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'hub', 'netd', 'mesh', 'tx'}
+# Targets that build/run in the Linux container on non-Linux hosts unless --native is passed.
+LINUX_ONLY = {'toolchain', 'linux', 'sdr', 'firmware', 'dsp', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host',
+              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'hub', 'netd', 'mesh', 'tx', 'check'}
 CLEAN = ('platform/build/buildroot', 'platform/build/linux', 'platform/build/loader', 'platform/build/dumper',
          'platform/build/restorer', 'platform/build/mkimage', 'platform/build/bootstrap', 'platform/build/images',
          'platform/build/rootfs-overlay', 'platform/build/logs', 'firmware/build', 'firmware/npu/build', 'kernel/w1700k_sdr/build',
@@ -127,7 +128,7 @@ INSIDE_SOURCE, INSIDE_WORK = '/src', '/work'
 # What is not source: never copied into the container's tree, never deleted from it.
 OUTPUT_DIRS = {'build', '__pycache__', '.git', '.gemini', 'out', 'node_modules', '.angular'}
 # What a build leaves that is wanted back in the checkout: (directory, the names in it, or all).
-ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/build', ('report.html', 'report.json')),
+ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tools/dsp/build', None), ('tests/build', ('report.html', 'report.json')),
              ('host/stream/build', ('w1700k-stream',)), ('host/spectrum/build', ('w1700k-spectrum',)),
              ('host/recv/build', ('sdr-recv',)), ('host/soapy/build', ('libw1700kSupport.so',)),
              ('services/sniffer/build/host', ('w1700k-sniffd',)), ('services/sniffer/build/unit', ('w1700k-sniffd',)),
@@ -377,24 +378,53 @@ def export(built, checkout, artifacts=ARTIFACTS):
 
 # ---- outside: start the container ------------------------------------------------------------
 
+def _docker_config_bin_dir(env=None):
+    """Standard Docker user bin dir (`$DOCKER_CONFIG/bin` or `~/.docker/bin`), if present."""
+    cfg = (env or os.environ).get('DOCKER_CONFIG')
+    base = Path(cfg).expanduser() if cfg else (Path.home() / '.docker')
+    bin_dir = base / 'bin'
+    return str(bin_dir) if bin_dir.is_dir() else None
+
+
+def container_env(tool=None, env=None):
+    """Environment for invoking `tool` (docker/podman): prepends the resolved engine binary's
+    sibling bin directory (`Path(resolved).resolve().parent`) and `$DOCKER_CONFIG/bin`
+    (`~/.docker/bin`, when present) to `PATH` so credential helpers (`docker-credential-*`)
+    are always found even when a Homebrew CLI shadows Docker Desktop or in minimal shells."""
+    base = dict(os.environ if env is None else env)
+    prepend = []
+    if tool:
+        found = tool if os.path.isabs(tool) else shutil.which(tool, path=base.get('PATH'))
+        if found:
+            try:
+                real_dir = str(Path(found).resolve().parent)
+            except OSError:
+                real_dir = None
+            if real_dir and os.path.isdir(real_dir):
+                prepend.append(real_dir)
+    docker_bin = _docker_config_bin_dir(base)
+    if docker_bin and docker_bin not in prepend:
+        prepend.append(docker_bin)
+    if prepend:
+        existing = [p for p in base.get('PATH', '').split(os.pathsep) if p]
+        missing = [d for d in prepend if d not in existing]
+        if missing:
+            base['PATH'] = os.pathsep.join([*missing, *existing])
+    return base
+
+
 def _find_engine():
     for name in filter(None, (os.environ.get('W1700K_CONTAINER_ENGINE'), 'docker', 'podman')):
-        if shutil.which(name):
-            return name
+        found = shutil.which(name)
+        if found:
+            return found
+    docker_bin = _docker_config_bin_dir()
+    if docker_bin:
+        for name in filter(None, (os.environ.get('W1700K_CONTAINER_ENGINE'), 'docker', 'podman')):
+            found = shutil.which(name, path=docker_bin)
+            if found:
+                return found
     return None
-
-
-def _has_local_firmware_toolchain():
-    """True when local clang+ld.lld+llvm-objcopy or zig/ziglang can compile the RISC-V firmware."""
-    fw_dir = str(ROOT / 'firmware')
-    if fw_dir not in sys.path:
-        sys.path.insert(0, fw_dir)
-    try:
-        import toolchain as fw_toolchain
-        fw_toolchain.find_tools(('clang', 'ld.lld', 'llvm-objcopy'))
-        return True
-    except (SystemExit, Exception):
-        return False
 
 
 def engine():
@@ -402,17 +432,64 @@ def engine():
     found = _find_engine()
     if found:
         return found
-    raise Failed('these targets build on Linux only, and neither docker nor podman is here to give them one: '
-                 'install Docker Desktop (or Podman), or run this under WSL')
+    raise Failed('these targets run in the Linux build container on non-Linux hosts, and neither docker nor podman is here: '
+                 'install Docker Desktop, OrbStack, or Podman (or pass --native for host-only execution)')
 
 
 def _is_podman(tool):
     return 'podman' in Path(tool).name.lower()
 
 
+def container_user_args(tool=None):
+    """Host UID/GID mapping flags for Linux containers (rootless Podman uses --userns=keep-id)."""
+    if hasattr(os, 'getuid') and platform.system() == 'Linux':
+        args = ['--user', f'{os.getuid()}:{os.getgid()}']
+        if tool and _is_podman(tool) and os.getuid() != 0:
+            return ['--userns=keep-id', *args]
+        return args
+    return []
+
+
 def image_tag():
     """The image's name: its recipe's hash, so a changed Dockerfile is a new image."""
     return f'{IMAGE}:{hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:12]}'
+
+
+def _daemon_unavailable(stderr_text):
+    low = (stderr_text or '').lower()
+    if any(needle in low for needle in (
+        'cannot connect to the docker daemon',
+        'is the docker daemon running',
+        'failed to connect to the docker api',
+        'cannot connect to podman',
+        'connection refused',
+    )):
+        return True
+    return 'no such file or directory' in low and ('docker.sock' in low or 'podman.sock' in low)
+
+
+def ensure_image(tool, *, stream=None):
+    """Ensure the `w1700k-sdr-build` image exists locally, building it once per Dockerfile."""
+    cenv = container_env(tool)
+    tag = image_tag()
+    probe = subprocess.run([tool, 'image', 'inspect', tag], capture_output=True, text=True,
+                           encoding='utf-8', errors='replace', env=cenv)
+    if probe.returncode:
+        err = (probe.stderr or probe.stdout or '').strip()
+        if _daemon_unavailable(err):
+            raise Failed(
+                f'container engine ({tool}) is installed but its daemon is not running: {err}\n'
+                'Start Docker Desktop, OrbStack, or Podman (or pass --native for host-only execution).'
+            )
+        out_stream = sys.stdout if stream is None else stream
+        print(f'build.py: making the build image {tag} (once per Dockerfile)', file=out_stream, flush=True)
+        run_kwargs = {'env': cenv}
+        if stream is not None:
+            run_kwargs['stdout'] = stream
+        if subprocess.run([tool, 'build', '-t', tag, '-f', str(DOCKERFILE), str(DOCKERFILE.parent)],
+                          **run_kwargs).returncode:
+            raise Failed('the build image could not be made')
+    return tag
 
 
 def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False, userns=None,
@@ -454,17 +531,13 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
 
 
 def volume_exists(tool):
-    return subprocess.run([tool, 'volume', 'inspect', VOLUME], capture_output=True).returncode == 0
+    return subprocess.run([tool, 'volume', 'inspect', VOLUME], capture_output=True, env=container_env(tool)).returncode == 0
 
 
 def in_container(targets, jobs, with_tx=False, packages=None, exclude_packages=None, profile=None,
                  without_tx=False):
     tool = engine()
-    tag = image_tag()
-    if subprocess.run([tool, 'image', 'inspect', tag], capture_output=True).returncode:
-        print(f'build.py: making the build image {tag} (once per Dockerfile)', flush=True)
-        if subprocess.run([tool, 'build', '-t', tag, '-f', str(DOCKERFILE), str(DOCKERFILE.parent)]).returncode:
-            raise Failed('the build image could not be made')
+    ensure_image(tool)
     user = None
     userns = None
     if hasattr(os, 'getuid') and platform.system() == 'Linux':
@@ -474,7 +547,7 @@ def in_container(targets, jobs, with_tx=False, packages=None, exclude_packages=N
     command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx, userns=userns,
                                 packages=packages, exclude_packages=exclude_packages, profile=profile,
                                 without_tx=without_tx)
-    if subprocess.run(command).returncode:
+    if subprocess.run(command, env=container_env(tool)).returncode:
         raise Failed('the build in the container failed')
 
 
@@ -591,16 +664,18 @@ def main(argv=None):
             inside(targets, args.jobs, with_tx=effective_with_tx,
                    packages=args.packages, exclude_packages=args.exclude_packages, profile=args.profile)
             return 0
+        if 'bench' in targets and platform.system() != 'Linux':
+            raise Failed(
+                'target "bench" requires a Linux host (uses /proc, /sys, ethtool, and native w1700k-stream); '
+                'run on Linux or WSL'
+            )
         # Where each target given runs: in the container when asked to, or when this is not
-        # Linux and the target or something it needs builds on Linux only (or `firmware` when
-        # no local RISC-V clang/zig toolchain is installed, or `check` when a container engine
-        # is present so Linux-only service tests run cleanly instead of failing on macOS/Windows).
+        # Linux and the target or something it needs is in LINUX_ONLY (all compiled targets,
+        # firmware, dsp, and check). Pass --native to force local execution without a container.
         elsewhere = not args.native and (args.docker or platform.system() != 'Linux')
         contained = [t for t in targets if elsewhere and (
             args.docker
             or set(order([t], with_tx=effective_with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
-            or (t == 'firmware' and _find_engine() is not None and not _has_local_firmware_toolchain())
-            or (t == 'check' and _find_engine() is not None)
         )]
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:
@@ -610,7 +685,7 @@ def main(argv=None):
             if tool and volume_exists(tool):
                 if 'distclean' in cleaning:
                     rm = subprocess.run([tool, 'volume', 'rm', '-f', VOLUME], capture_output=True, text=True,
-                                        encoding='utf-8', errors='replace')
+                                        encoding='utf-8', errors='replace', env=container_env(tool))
                     if rm.returncode:
                         raise Failed(f'could not remove container volume {VOLUME}: {(rm.stderr or rm.stdout).strip()}')
                 else:

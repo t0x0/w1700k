@@ -4,22 +4,73 @@
 # requires-python = ">=3.10"
 # dependencies = []
 # ///
-"""Build the DMA helper and idle DSP test image with LLVM; no hardware access."""
+"""Build the DMA helper and idle DSP test image with LLVM; no hardware access.
+
+On non-Linux hosts (macOS/Windows) or with `--docker`, automatically delegates to the
+`w1700k-sdr-build` Linux container unless `--native` is explicitly passed.
+"""
 import argparse
+import importlib.util
 import json
-import shutil
+import platform
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
 
-def main():
+
+def _load_build_mod():
+    spec = importlib.util.spec_from_file_location('w1700k_top_build', ROOT / 'build.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _build_in_container(out_dir):
+    bmod = _load_build_mod()
+    try:
+        tool = bmod.engine()
+        tag = bmod.ensure_image(tool, stream=sys.stderr)
+    except bmod.Failed as exc:
+        raise SystemExit(f'tools/dsp/build.py: {exc}') from exc
+    out_dir = Path(out_dir)
+    out_abs = out_dir.resolve()
+    out_abs.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        tool, 'run', '--rm', '--init',
+        '-v', f'{ROOT}:/src:ro',
+        '-v', f'{out_abs}:/out',
+        *bmod.container_user_args(tool),
+        tag, 'python3', '/src/tools/dsp/build.py', '--native', '--out', '/out',
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                         env=bmod.container_env(tool))
+    if res.returncode:
+        detail = (res.stderr or res.stdout or '').strip()
+        raise SystemExit(f'tools/dsp/build.py: container build failed ({res.returncode}): {detail}')
+    if res.stderr:
+        print(res.stderr, end='', file=sys.stderr)
+    payload = json.loads(res.stdout)
+    for key in ('image', 'container'):
+        if key in payload:
+            payload[key] = str(out_dir / Path(payload[key]).name)
+    print(json.dumps(payload))
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=HERE / 'build')
-    args = parser.parse_args()
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument('--docker', action='store_true', help='build inside the Linux container')
+    where.add_argument('--native', action='store_true', help='build directly on this host without a container')
+    args = parser.parse_args(argv)
+    if args.docker or (not args.native and platform.system() != 'Linux'):
+        _build_in_container(args.out)
+        return
     args.out.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(0, str(HERE.parents[1] / 'firmware'))
+    sys.path.insert(0, str(ROOT / 'firmware'))
     import container
     import toolchain
     tools = toolchain.find_tools(

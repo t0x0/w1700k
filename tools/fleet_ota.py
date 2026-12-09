@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -340,8 +341,17 @@ def resolve_node_sandbox_scratch(
     return resolve_sandbox_scratch(expanded_img, None)
 
 
-def find_unsquashfs(scratch: Path | None = None) -> Path:
-    """Locate `unsquashfs`: <scratch>/sqtools -> Buildroot host/bin -> PATH."""
+def _load_build_mod():
+    """Load top-level build.py to share container engine, Darwin PATH, and image tag."""
+    spec = importlib.util.spec_from_file_location('w1700k_top_build', ROOT / 'build.py')
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _find_local_unsquashfs(scratch: Path | None = None) -> Path | None:
+    """Locate local `unsquashfs`: <scratch>/sqtools -> Buildroot host/bin -> PATH."""
     candidates: list[Path] = []
     if scratch is not None:
         candidates.append(Path(scratch) / 'sqtools' / 'unsquashfs')
@@ -352,14 +362,126 @@ def find_unsquashfs(scratch: Path | None = None) -> Path:
     found = shutil.which('unsquashfs')
     if found:
         return Path(found)
+    return None
+
+
+def find_unsquashfs(scratch: Path | None = None) -> Path:
+    """Locate `unsquashfs`: <scratch>/sqtools -> Buildroot host/bin -> PATH."""
+    found = _find_local_unsquashfs(scratch)
+    if found is not None:
+        return found
     raise RuntimeError(
-        'SAFETY ABORT: missing required `unsquashfs` to verify SquashFS provisioned credentials'
+        'SAFETY ABORT: missing required `unsquashfs` to verify SquashFS provisioned credentials '
+        '(install squashfs-tools or Docker/Podman)'
     )
 
 
-def extract_image_provision_hashes(img_path: Path, scratch: Path | None = None) -> dict[str, str]:
+def _should_use_container_for_unsquashfs(
+    scratch: Path | None = None,
+    *,
+    docker: bool = False,
+    native: bool = False,
+) -> bool:
+    if docker:
+        return True
+    if native:
+        return False
+    if sys.platform != 'linux':
+        return True
+    if _find_local_unsquashfs(scratch) is not None:
+        return False
+    return _load_build_mod()._find_engine() is not None
+
+
+CONTAINER_EXTRACT_PROVISION_SCRIPT = """\
+import hashlib, json, subprocess, sys, tempfile
+from pathlib import Path
+
+img = Path(sys.argv[1])
+pairs = [arg.split('=', 1) for arg in sys.argv[2:]]
+members = [rel for rel, _ in pairs]
+hashes = {}
+with tempfile.TemporaryDirectory(prefix='w1700k-fleet-verify-') as td:
+    extract_dir = Path(td) / 'root'
+    res = subprocess.run(
+        ['unsquashfs', '-no-xattrs', '-quiet', '-no-progress', '-d', str(extract_dir), str(img), *members],
+        capture_output=True, text=True, encoding='utf-8', errors='replace',
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or '').strip()
+        print(f'SAFETY ABORT: unsquashfs failed inspecting {img.name} (rc={res.returncode}): {detail}', file=sys.stderr)
+        sys.exit(1)
+    for rel, abs_path in pairs:
+        cur = extract_dir
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                print(f'SAFETY ABORT: symlink component forbidden for {abs_path} inside SquashFS image {img.name}', file=sys.stderr)
+                sys.exit(1)
+        if not cur.is_file():
+            print(f'SAFETY ABORT: {abs_path} missing inside SquashFS image {img.name}', file=sys.stderr)
+            sys.exit(1)
+        hashes[abs_path] = hashlib.sha256(cur.read_bytes()).hexdigest()
+print(json.dumps(hashes))
+"""
+
+
+def extract_image_provision_hashes_in_container(img_path: Path) -> dict[str, str]:
+    """Extract `/root/.ssh/authorized_keys` and `/etc/w1700k/network.conf` via `unsquashfs`
+    inside the `w1700k-sdr-build` container and return `{abs_path: sha256_hex}` (fail-closed)."""
+    bmod = _load_build_mod()
+    try:
+        tool = bmod.engine()
+        tag = bmod.ensure_image(tool, stream=sys.stderr)
+    except bmod.Failed as exc:
+        raise RuntimeError(f'SAFETY ABORT: {exc}') from exc
+    resolved = Path(img_path).resolve()
+    pairs = [f'{rel}={abs_path}' for rel, abs_path in PROVISIONED_FILES]
+    cmd = [
+        tool, 'run', '--rm',
+        '-v', f'{resolved.parent}:/work/img:ro',
+        *bmod.container_user_args(tool),
+        tag, 'python3', '-c', CONTAINER_EXTRACT_PROVISION_SCRIPT, f'/work/img/{resolved.name}', *pairs,
+    ]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=60,
+        env=bmod.container_env(tool),
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or '').strip()
+        if detail.startswith('SAFETY ABORT:'):
+            raise RuntimeError(detail)
+        raise RuntimeError(
+            f'SAFETY ABORT: container unsquashfs failed inspecting {img_path} (rc={res.returncode}): {detail}'
+        )
+    try:
+        hashes = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f'SAFETY ABORT: invalid container verification JSON for {img_path}: {exc}') from exc
+    for _, abs_path in PROVISIONED_FILES:
+        digest = hashes.get(abs_path)
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise RuntimeError(f'SAFETY ABORT: container verification missing digest for {abs_path}')
+    return hashes
+
+
+def extract_image_provision_hashes(
+    img_path: Path,
+    scratch: Path | None = None,
+    *,
+    docker: bool = False,
+    native: bool = False,
+) -> dict[str, str]:
     """Extract `/root/.ssh/authorized_keys` and `/etc/w1700k/network.conf` from `img_path` via
-    `unsquashfs` and return `{abs_path: sha256_hex}` (fail-closed)."""
+    `unsquashfs` (native on Linux when present, or `w1700k-sdr-build` Docker container on
+    macOS/Windows or when local `unsquashfs` is absent) and return `{abs_path: sha256_hex}` (fail-closed)."""
+    if _should_use_container_for_unsquashfs(scratch, docker=docker, native=native):
+        return extract_image_provision_hashes_in_container(img_path)
     unsq = find_unsquashfs(scratch)
     members = [rel for rel, _ in PROVISIONED_FILES]
     hashes: dict[str, str] = {}

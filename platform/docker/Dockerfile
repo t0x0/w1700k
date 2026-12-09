@@ -21,11 +21,12 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         bash bc binutils build-essential bzip2 ca-certificates cpio curl diffutils file findutils \
         g++ gcc git gzip make patch perl rsync sed tar unzip wget xxd xz-utils zstd \
         libelf-dev libgnutls28-dev libncurses-dev libssl-dev uuid-dev kmod swig \
-        python3 python3-dev python3-setuptools \
+        python3 python3-dev python3-pip python3-setuptools \
         clang-19 lld-19 llvm-19 \
         pkg-config libfftw3-dev libsoapysdr-dev zlib1g-dev \
         python3-numpy python3-scipy python3-serial \
         busybox-static iproute2 nodejs openssh-client squashfs-tools \
+    && pip3 install --no-cache-dir --break-system-packages 'ziglang>=0.13' \
     && rm -rf /var/lib/apt/lists/*
 
 # Buildroot does not build as root without being told to; nothing here needs root. On Linux

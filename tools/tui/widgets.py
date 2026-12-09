@@ -961,7 +961,7 @@ class HelpModal(ModalScreen[None]):
             '\n'
             'Pre-Flash OTA Safety Gates\n'
             '  • Standard SSH OTA (init/flash.py): built image check, <= 7.27 MiB cap, atomic rollback\n'
-            '  • Dev Sandbox Repack (Linux): -all-root ownership, provisioned backups, cap & SHA-256'
+            '  • Dev Sandbox Repack (Linux / Docker): -all-root ownership, provisioned backups, cap & SHA-256'
         )
         with Vertical(id='help-dialog'):
             yield Static(Text('W1700K TUI — Keyboard & Workflow Help'), id='help-title')

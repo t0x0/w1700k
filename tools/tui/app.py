@@ -1253,14 +1253,14 @@ class W1700KTuiApp(App[None]):
         self.query_one('#btn-ota-push', Button).display = is_sandbox
         self.query_one('#btn-ota-all', Button).display = is_sandbox
 
-        # Non-fatal Windows platform hint when explicitly switching to Dev Sandbox Repack
+        # Non-fatal Docker/SquashFS hint on macOS/Windows when switching to Dev Sandbox Repack
         plat_hint = self.query_one('#ota-platform-hint', Static)
-        if is_sandbox and sys.platform == 'win32':
+        if is_sandbox and sys.platform in ('win32', 'darwin'):
             plat_hint.update(
                 Text(
-                    '⚠ Dev Sandbox Repack (sandbox_deploy.py pack) requires Linux mksquashfs (WSL/Linux). '
-                    'On Windows, use Standard SSH OTA (init/flash.py) instead.',
-                    style='bold yellow',
+                    'ℹ Dev Sandbox Repack (sandbox_deploy.py build/pack) delegates cross-compilation '
+                    'and mksquashfs/unsquashfs to Docker/Podman on macOS & Windows (or use Standard SSH OTA: init/flash.py).',
+                    style='bold cyan',
                 )
             )
             plat_hint.display = True
