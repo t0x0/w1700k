@@ -1008,7 +1008,8 @@ struct elrs_pipe *elrs_pipe_new(const struct elrs_pipe_cfg *cfg, const struct el
 {
 	struct elrs_pipe *p = calloc(1, sizeof(*p));
 	struct elrs_detect_cfg dcfg = {
-		.fs = cfg->fs, .lo_hz = cfg->lo_hz, .open_db = cfg->open_db, .strong_db = cfg->strong_db
+		.fs = cfg->fs, .lo_hz = cfg->lo_hz, .open_db = cfg->open_db, .strong_db = cfg->strong_db,
+		.filter_mhz = cfg->filter_mhz
 	};
 
 	if (!p)
@@ -1280,6 +1281,12 @@ uint64_t elrs_pipe_time_ns(struct elrs_pipe *p, int64_t sample)
 void elrs_pipe_set_mode(struct elrs_pipe *p, int mode)
 {
 	atomic_store(&p->mode, mode ? ELRS_MODE_TLM : ELRS_MODE_ALL);
+}
+
+void elrs_pipe_set_filter(struct elrs_pipe *p, int filter_mhz)
+{
+	if (p && p->det)
+		elrs_detect_set_filter(p->det, filter_mhz);
 }
 
 void elrs_pipe_set_proto_mode(struct elrs_pipe *p, int proto_mode)

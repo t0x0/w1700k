@@ -275,7 +275,7 @@ void elrs_flrc_free(struct elrs_flrc_rx *rx)
 }
 
 static int decode_at_sync(struct elrs_flrc_rx *rx, const float *soft_f, int n_bits, int sync_pos,
-			  uint32_t sync_word, uint8_t out_bytes[8], int *crc_ok)
+			  uint32_t sync_word, int blind, uint8_t out_bytes[8], int *crc_ok)
 {
 	int payload_pos = sync_pos + FLRC_SYNC_BITS;
 	int8_t coded_soft[FLRC_CODED_BITS];
@@ -322,10 +322,17 @@ static int decode_at_sync(struct elrs_flrc_rx *rx, const float *soft_f, int n_bi
 
 	/* Pack 64 payload bits + 16 hardware CRC bits (MSB-first per byte). */
 	uint8_t buf[10] = { 0 };
+	uint8_t or_all = 0;
 	for (int i = 0; i < 80; i++) {
 		if (decoded_bits[i])
 			buf[i / 8] |= (uint8_t)(1u << (7 - (i & 7)));
 	}
+	for (int i = 0; i < 10; i++)
+		or_all |= buf[i];
+	/* Reject degenerate all-zero Viterbi + CRC16(0, seed=0)==0 fixed point. */
+	if (or_all == 0)
+		return 0;
+
 	uint16_t rx_crc16 = (uint16_t)((uint16_t)buf[8] << 8 | buf[9]);
 	uint16_t uid45_xor_ver = (uint16_t)(sync_word & 0xFFFFu);
 
@@ -342,10 +349,15 @@ static int decode_at_sync(struct elrs_flrc_rx *rx, const float *soft_f, int n_bi
 	int ota3_ok = (init14 == (uid45_xor_ver & 0x3FFFu));
 	int ota4_ok = ((init14 ^ ((uid45_xor_ver ^ 0x0404u) & 0x3FFFu)) < 256u);
 
-	/* Require hardware 16-bit FLRC CRC match (c3/c4 directly, or c0 backed by inner OTA CRC14).
-	 * Note: Viterbi traceback starts from end_state=0 which trivially forces zero tail bits, so
-	 * tail_ok alone with 6-bit ota4_ok would produce ~18.5% blind false positives. */
-	int hw_ok = (rx_crc16 == c3 || rx_crc16 == c4 || (rx_crc16 == c0 && (ota3_ok || ota4_ok)));
+	/* Blind initial link discovery requires inner OTA CRC14 alongside hardware CRC16
+	 * to prevent random sync-word + CRC16 collisions on non-ELRS 2.4 GHz clutter. */
+	int hw_ok;
+	if (blind) {
+		hw_ok = ((rx_crc16 == c3 && ota3_ok) || (rx_crc16 == c4 && ota4_ok) ||
+			 (rx_crc16 == c0 && (ota3_ok || ota4_ok)));
+	} else {
+		hw_ok = (rx_crc16 == c3 || rx_crc16 == c4 || (rx_crc16 == c0 && (ota3_ok || ota4_ok)));
+	}
 
 	memcpy(out_bytes, buf, 8);
 	*crc_ok = hw_ok ? 1 : 0;
@@ -370,13 +382,16 @@ static float flrc_window_power(const cf *samples, int max_s, int start_s, int en
 /* Estimate per-packet CFO and SNR from the alternating preamble and coded payload around `pos`,
  * then apply a local CFO-corrected soft-bit slice to `decode_at_sync`. */
 static int flrc_decode_window(struct elrs_flrc_rx *rx, const float *raw_bits, int n_bits, int pos, uint32_t sw,
-			      uint8_t out_bytes[8], int *crc_ok, float *out_cfo_hz, float *out_snr_db)
+			      int blind, uint8_t out_bytes[8], int *crc_ok, float *out_cfo_hz, float *out_snr_db,
+			      int *out_plausible)
 {
 	float adj[FLRC_SYNC_BITS + FLRC_CODED_BITS];
 	double cfo_sum = 0.0;
 	int cfo_cnt = 0;
 	int pre_lo = pos - 24;
 
+	if (out_plausible)
+		*out_plausible = 0;
 	if (pre_lo < 0)
 		pre_lo = 0;
 	/* Alternating preamble bits have balanced +1/-1 deviations -> mean equals pure CFO bias. */
@@ -385,8 +400,9 @@ static int flrc_decode_window(struct elrs_flrc_rx *rx, const float *raw_bits, in
 		cfo_cnt++;
 	}
 	float cfo_rad_bit = cfo_cnt >= 8 ? (float)(cfo_sum / (double)cfo_cnt) : 0.0f;
+	/* Reject off-frequency carriers (e.g. -400 kHz BLE advertising) instead of zeroing CFO. */
 	if (fabsf(cfo_rad_bit) > 0.8f)
-		cfo_rad_bit = 0.0f;
+		return 0;
 
 	int total_bits = FLRC_SYNC_BITS + FLRC_CODED_BITS;
 	if (pos < 0 || pos + total_bits > n_bits)
@@ -401,13 +417,32 @@ static int flrc_decode_window(struct elrs_flrc_rx *rx, const float *raw_bits, in
 		sig_m += a;
 		sig_m2 += a * a;
 	}
+	/* Require conservative coded-bit balance and transitions over the 172 payload bits
+	 * before running Viterbi (rejects DC-pegged carriers while keeping huge margin for K=7). */
+	int ones = 0, transitions = 0;
+	int prev_bit = adj[FLRC_SYNC_BITS] > 0.0f ? 1 : 0;
+
+	ones += prev_bit;
+	for (int i = 1; i < FLRC_CODED_BITS; i++) {
+		int cur = adj[FLRC_SYNC_BITS + i] > 0.0f ? 1 : 0;
+
+		ones += cur;
+		if (cur != prev_bit)
+			transitions++;
+		prev_bit = cur;
+	}
+	if (ones < 20 || ones > 152 || transitions < 24)
+		return 0;
+	if (out_plausible)
+		*out_plausible = 1;
+
 	sig_m /= (double)total_bits;
 	double var = sig_m2 / (double)total_bits - sig_m * sig_m;
 	if (out_cfo_hz)
 		*out_cfo_hz = (float)((double)cfo_rad_bit / (2.0 * 3.14159265358979323846) * ELRS_FLRC_BR_HZ);
 	if (out_snr_db)
 		*out_snr_db = (float)(10.0 * log10((sig_m * sig_m) / (var > 1e-6 ? var : 1e-6)));
-	return decode_at_sync(rx, adj, total_bits, 0, sw, out_bytes, crc_ok);
+	return decode_at_sync(rx, adj, total_bits, 0, sw, blind, out_bytes, crc_ok);
 }
 
 int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, const uint32_t *known_syncs,
@@ -580,12 +615,12 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 				break;
 
 			uint8_t dec_bytes[8];
-			int crc_ok = 0;
+			int crc_ok = 0, plausible = 0;
 			float cfo_hz = 0.0f, snr_db = 0.0f;
-			int dec_ok = flrc_decode_window(rx, bits, n_bits, earliest_pos, earliest_sw,
-							dec_bytes, &crc_ok, &cfo_hz, &snr_db);
+			int dec_ok = flrc_decode_window(rx, bits, n_bits, earliest_pos, earliest_sw, 0,
+							dec_bytes, &crc_ok, &cfo_hz, &snr_db, &plausible);
 
-			if (dec_ok || earliest_m >= 30) {
+			if (dec_ok || (plausible && earliest_m >= 30)) {
 				struct elrs_flrc_pkt *pkt = &out[total++];
 				int s0 = best_phase + (earliest_pos > FLRC_PREAMBLE_BITS ? earliest_pos - FLRC_PREAMBLE_BITS : 0) * FLRC_SPS;
 				int s1 = best_phase + (earliest_pos + FLRC_SYNC_BITS + FLRC_CODED_BITS) * FLRC_SPS;
@@ -646,11 +681,15 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 		int decoded_here = 0;
 		for (int pos = lo; pos <= hi && total < max_out; pos++) {
 			uint32_t sw = hard_win[pos];
+			int sw_pop = __builtin_popcount(sw);
 			uint8_t bytes[8];
 			int crc_ok = 0;
 			float cfo_hz = 0.0f, snr_db = 0.0f;
 
-			if (flrc_decode_window(rx, bits, n_bits, pos, sw, bytes, &crc_ok, &cfo_hz, &snr_db)) {
+			/* Loose sync-word sanity guard: only reject near-constant words (<=3 or >=29 bits). */
+			if (sw_pop <= 3 || sw_pop >= 29)
+				continue;
+			if (flrc_decode_window(rx, bits, n_bits, pos, sw, 1, bytes, &crc_ok, &cfo_hz, &snr_db, NULL)) {
 				struct elrs_flrc_pkt *pkt = &out[total++];
 				int s0 = best_phase + (pos > FLRC_PREAMBLE_BITS ? pos - FLRC_PREAMBLE_BITS : 0) * FLRC_SPS;
 				int s1 = best_phase + (pos + FLRC_SYNC_BITS + FLRC_CODED_BITS) * FLRC_SPS;
@@ -674,23 +713,40 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 			continue;
 
 		/* Fallback: if FEC/interleaver did not decode (e.g. empirical interleaver not loaded),
-		 * still report FLRC detection + candidate 32-bit sync word if preamble was strong. */
+		 * still report FLRC detection + candidate 32-bit sync word only if preamble CFO and sync
+		 * word are plausible (proto.c will not create/lock links from undecoded detections). */
 		if (best_run >= 36 && run_end + FLRC_SYNC_BITS <= n_bits && total < max_out) {
-			struct elrs_flrc_pkt *pkt = &out[total++];
-			int s0 = best_phase + (run_end > FLRC_PREAMBLE_BITS ? run_end - FLRC_PREAMBLE_BITS : 0) * FLRC_SPS;
-			int s1 = best_phase + (run_end + FLRC_SYNC_BITS + FLRC_CODED_BITS) * FLRC_SPS;
+			uint32_t sw = hard_win[run_end];
+			int sw_pop = __builtin_popcount(sw);
+			double cfo_sum = 0.0;
+			int cfo_cnt = 0;
+			int pre_lo = run_end - 24;
 
-			memset(pkt, 0, sizeof(*pkt));
-			pkt->sync_word = hard_win[run_end];
-			pkt->decoded = 0;
-			pkt->crc_ok = 0;
-			pkt->sample_offset = (int64_t)s0;
-			pkt->end_offset = (int64_t)s1;
-			pkt->power = flrc_window_power(samples, max_s, s0, s1);
-			pkt->snr_db = 0.0f;
-			pkt->cfo_hz = 0.0f;
-			search_from = run_end + FLRC_SYNC_BITS;
-			continue;
+			if (pre_lo < 0)
+				pre_lo = 0;
+			for (int b = pre_lo; b < run_end; b++) {
+				cfo_sum += (double)bits[b];
+				cfo_cnt++;
+			}
+			float cfo_rad = cfo_cnt >= 8 ? (float)(cfo_sum / (double)cfo_cnt) : 0.0f;
+
+			if (sw_pop > 3 && sw_pop < 29 && fabsf(cfo_rad) <= 0.8f) {
+				struct elrs_flrc_pkt *pkt = &out[total++];
+				int s0 = best_phase + (run_end > FLRC_PREAMBLE_BITS ? run_end - FLRC_PREAMBLE_BITS : 0) * FLRC_SPS;
+				int s1 = best_phase + (run_end + FLRC_SYNC_BITS + FLRC_CODED_BITS) * FLRC_SPS;
+
+				memset(pkt, 0, sizeof(*pkt));
+				pkt->sync_word = sw;
+				pkt->decoded = 0;
+				pkt->crc_ok = 0;
+				pkt->sample_offset = (int64_t)s0;
+				pkt->end_offset = (int64_t)s1;
+				pkt->power = flrc_window_power(samples, max_s, s0, s1);
+				pkt->snr_db = 0.0f;
+				pkt->cfo_hz = 0.0f;
+				search_from = run_end + FLRC_SYNC_BITS;
+				continue;
+			}
 		}
 		search_from = run_end + 4;
 	}

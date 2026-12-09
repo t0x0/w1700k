@@ -182,6 +182,7 @@ struct elrs_burst {
 struct elrs_detect_cfg {
 	double fs, lo_hz;
 	float open_db, strong_db;
+	int filter_mhz;			/* analog passband filter width in MHz (0 = unclamped / fs) */
 };
 
 struct elrs_detect;
@@ -198,6 +199,8 @@ void elrs_detect_reset(struct elrs_detect *d);
 float elrs_detect_floor(const struct elrs_detect *d, int ch);
 uint64_t elrs_detect_images(const struct elrs_detect *d);
 void elrs_detect_set_burst_limits(struct elrs_detect *d, int max_looks, int quiet_looks);
+void elrs_detect_set_filter(struct elrs_detect *d, int filter_mhz);
+int elrs_detect_channel_usable(const struct elrs_detect *d, int ch);
 
 /* ---- on-demand DDC (ddc.c) -------------------------------------------------------------------- */
 
@@ -346,6 +349,7 @@ void elrs_proto_counts(struct elrs_proto *p, uint64_t *packets, uint64_t *locked
 
 struct elrs_pipe_cfg {
 	double fs, lo_hz;
+	int filter_mhz;			/* analog passband filter width in MHz (0 = unclamped / fs) */
 	int workers;
 	int mode;			/* ELRS_MODE_ALL or ELRS_MODE_TLM */
 	int proto_mode;			/* ELRS_PROTO_ELRS / MESHTASTIC / BOTH */
@@ -387,6 +391,7 @@ int64_t elrs_pipe_newest(struct elrs_pipe *p);
 void elrs_pipe_gain(struct elrs_pipe *p, int64_t at, float less_db);
 uint64_t elrs_pipe_time_ns(struct elrs_pipe *p, int64_t sample);
 void elrs_pipe_set_mode(struct elrs_pipe *p, int mode);
+void elrs_pipe_set_filter(struct elrs_pipe *p, int filter_mhz);
 void elrs_pipe_set_proto_mode(struct elrs_pipe *p, int proto_mode);
 void elrs_pipe_set_mesh_preset(struct elrs_pipe *p, int preset);
 int elrs_pipe_set_mesh_psk(struct elrs_pipe *p, const char *b64, int *key_bits_out);

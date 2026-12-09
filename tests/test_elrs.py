@@ -804,6 +804,263 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('OK', run.stdout)
 
+    def test_flrc_clutter_rejection_post_lock_demotion_and_filter_clamp(self):
+        """ASAN+UBSAN C unit tests for FLRC false-positive filters (#18):
+        1. Off-frequency -400 kHz BLE-like carrier & all-zero 0x52500000 payload rejected.
+        2. Blind FLRC requires inner OTA CRC14 alongside hardware CRC16.
+        3. Undecoded FLRC_DETECT never creates links, populates known_flrc_syncs, or locks.
+        4. FLRC lock requires >= 4 distinct channels matching fhss_seq (3 hops do not lock).
+        5. Post-lock FHSS verification preserves lock across fades and demotes sustained misses.
+        6. detect.c filter_mhz clamps out-of-passband skirt channels (ch 65..74 @ lo=2421, filter=80)."""
+        harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "elrs.h"
+
+static int g_locks = 0;
+static void on_ev(void *ctx, const char *json, size_t len)
+{
+	(void)ctx;
+	(void)len;
+	if (strstr(json, "\"event\":\"lock\""))
+		g_locks++;
+}
+
+static void encode_flrc_iq(const uint8_t payload[8], uint32_t sw, uint16_t crc_seed,
+			   float cfo_hz, cf *out, int *out_n)
+{
+	uint16_t crc = elrs_flrc_crc16(payload, 8, crc_seed);
+	uint8_t frame[10];
+	memcpy(frame, payload, 8);
+	frame[8] = (uint8_t)(crc >> 8);
+	frame[9] = (uint8_t)(crc & 0xFFu);
+
+	uint8_t dbits[86] = {0};
+	for (int i = 0; i < 80; i++)
+		dbits[i] = (frame[i / 8] >> (7 - (i & 7))) & 1u;
+
+	/* K=7 rate-1/2 (0133, 0171) matching viterbi.c */
+	uint8_t coded[172];
+	unsigned int state = 0;
+	for (int i = 0; i < 86; i++) {
+		unsigned int reg = (state << 1) | dbits[i];
+		/* rev7(0133)=0155=0x6D, rev7(0171)=0117=0x4F */
+		coded[2 * i]     = (uint8_t)__builtin_parity(reg & 0x6Du);
+		coded[2 * i + 1] = (uint8_t)__builtin_parity(reg & 0x4Fu);
+		state = reg & 63u;
+	}
+
+	uint8_t bits[53 + 32 + 172];
+	for (int i = 0; i < 53; i++)
+		bits[i] = (uint8_t)((i % 2) == 0 ? 1 : 0);
+	for (int i = 0; i < 32; i++)
+		bits[53 + i] = (uint8_t)((sw >> (31 - i)) & 1u);
+	memcpy(bits + 53 + 32, coded, 172);
+
+	const int sps = 4;
+	int nb = 53 + 32 + 172;
+	double ph = 0.0;
+	double cfo_inc = 2.0 * 3.14159265358979323846 * (double)cfo_hz / ELRS_FLRC_FS_HZ;
+	for (int b = 0; b < nb; b++) {
+		double sgn = bits[b] ? 1.0 : -1.0;
+		for (int k = 0; k < sps; k++) {
+			ph += sgn * (3.14159265358979323846 / (2.0 * sps)) + cfo_inc;
+			out[b * sps + k] = (float)cos(ph) + (float)sin(ph) * I;
+		}
+	}
+	*out_n = nb * sps;
+}
+
+int main(void)
+{
+	struct elrs_flrc_rx *rx = elrs_flrc_new(NULL);
+	assert(rx != NULL);
+	cf iq[1200];
+	struct elrs_flrc_pkt pkts[4];
+	int n_iq = 0;
+
+	/* 1a. Pure -400 kHz BLE-like off-frequency carrier must produce 0 decoded FLRC packets. */
+	{
+		double ph = 0.0;
+		double inc = 2.0 * 3.14159265358979323846 * (-400000.0) / ELRS_FLRC_FS_HZ;
+		for (int i = 0; i < 1100; i++) {
+			ph += inc;
+			iq[i] = (float)cos(ph) + (float)sin(ph) * I;
+		}
+		int n = elrs_flrc_demod(rx, iq, 1100, NULL, 0, pkts, 4);
+		for (int i = 0; i < n; i++)
+			assert(!pkts[i].decoded);
+		uint32_t bad_sw = 0x52500000u;
+		n = elrs_flrc_demod(rx, iq, 1100, &bad_sw, 1, pkts, 4);
+		assert(n == 0);
+	}
+
+	/* 1b. Degenerate all-zero payload with 0x52500000 (CRC16(0,0)==0) must be rejected. */
+	{
+		uint8_t zeros[8] = {0};
+		encode_flrc_iq(zeros, 0x52500000u, 0x0000u, 0.0f, iq, &n_iq);
+		int n = elrs_flrc_demod(rx, iq, n_iq, NULL, 0, pkts, 4);
+		for (int i = 0; i < n; i++)
+			assert(!pkts[i].decoded);
+	}
+
+	/* 2. Blind FLRC with valid hardware CRC16 but INVALID inner OTA CRC14 must be rejected. */
+	{
+		uint32_t sw = 0x04010811u; /* popcount=5 (valid MD5-like low popcount) */
+		uint8_t bad_ota[8] = {0x00, 0x55, 0xAA, 0x12, 0x34, 0x56, 0x78, 0x99};
+		/* Deliberately corrupt inner CRC14 so ota3_ok == 0 and ota4_ok == 0. */
+		uint16_t init14 = elrs_crc14_recover_init(bad_ota, 8);
+		if (init14 == (sw & 0x3FFFu) || ((init14 ^ ((sw ^ 0x0404u) & 0x3FFFu)) < 256u))
+			bad_ota[7] ^= 0xFFu;
+		encode_flrc_iq(bad_ota, sw, (uint16_t)(sw & 0xFFFFu), 0.0f, iq, &n_iq);
+		int n = elrs_flrc_demod(rx, iq, n_iq, NULL, 0, pkts, 4);
+		for (int i = 0; i < n; i++)
+			assert(!pkts[i].decoded);
+
+		/* Now set valid inner OTA3 CRC14 on the SAME low-popcount (popcount=5) sync word: MUST decode! */
+		uint8_t good_ota[8] = {0x00, 0x55, 0xAA, 0x12, 0x34, 0x56, 0x78, 0x00};
+		uint16_t c14 = elrs_crc14_calc(good_ota, 7, (uint16_t)(sw & 0x3FFFu));
+		good_ota[0] = (uint8_t)((good_ota[0] & 0x03u) | ((c14 >> 8) << 2));
+		good_ota[7] = (uint8_t)(c14 & 0xFFu);
+		encode_flrc_iq(good_ota, sw, (uint16_t)(sw & 0xFFFFu), 0.0f, iq, &n_iq);
+		n = elrs_flrc_demod(rx, iq, n_iq, NULL, 0, pkts, 4);
+		assert(n == 1 && pkts[0].decoded == 1 && pkts[0].crc_ok == 1);
+		assert(memcmp(pkts[0].bytes, good_ota, 8) == 0);
+
+		/* Same valid packet with -200 kHz CFO (|cfo_rad_bit| > 0.8) must be rejected. */
+		encode_flrc_iq(good_ota, sw, (uint16_t)(sw & 0xFFFFu), -200000.0f, iq, &n_iq);
+		n = elrs_flrc_demod(rx, iq, n_iq, NULL, 0, pkts, 4);
+		for (int i = 0; i < n; i++)
+			assert(!pkts[i].decoded);
+	}
+	elrs_flrc_free(rx);
+
+	/* 3, 4, 5. Protocol tests: FLRC_DETECT ignored, >=4 distinct hops required, post-lock demotion. */
+	{
+		const double fs = 160000000.0;
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		uint32_t seed = 0x04010811u;
+		uint8_t seq[ELRS_FHSS_LEN];
+		elrs_fhss_generate_ver(seed, 3, seq);
+
+		/* 3. Undecoded FLRC_DETECT must NOT create a link or populate known_flrc_syncs. */
+		struct elrs_flrc_pkt det = {0};
+		det.sync_word = 0x52500000u;
+		det.decoded = 0;
+		det.crc_ok = 0;
+		struct elrs_rx_meta m = {0};
+		m.channel = 26;
+		m.sample = 100000;
+		elrs_proto_feed_flrc(p, &det, &m, NULL);
+		uint32_t known[8];
+		assert(elrs_proto_known_flrc_syncs(p, known, 8) == 0);
+		int active = 0;
+		elrs_proto_counts(p, NULL, NULL, NULL, NULL, NULL, &active);
+		assert(active == 0);
+
+		/* 4. Valid decoded FLRC packets: 3 hops must NOT lock; 4th distinct hop MUST lock! */
+		struct elrs_flrc_pkt gp = {0};
+		gp.sync_word = seed;
+		gp.decoded = 1;
+		gp.crc_ok = 1;
+		gp.bytes[0] = 0x00;
+		gp.bytes[1] = 0x42;
+		uint16_t c14 = elrs_crc14_calc(gp.bytes, 7, (uint16_t)(seed & 0x3FFFu));
+		gp.bytes[0] = (uint8_t)((gp.bytes[0] & 0x03u) | ((c14 >> 8) << 2));
+		gp.bytes[7] = (uint8_t)(c14 & 0xFFu);
+
+		int phase = 10;
+		int64_t hop_s = (int64_t)(0.002 * fs); /* F1000: 2 ms per hop */
+		g_locks = 0;
+		for (int h = 0; h < 3; h++) {
+			m.channel = seq[(phase + h) % ELRS_FHSS_LEN];
+			m.sample = 1000000 + (int64_t)h * hop_s;
+			elrs_proto_feed_flrc(p, &gp, &m, NULL);
+		}
+		assert(g_locks == 0);
+		/* 4th distinct hop locks! */
+		m.channel = seq[(phase + 3) % ELRS_FHSS_LEN];
+		m.sample = 1000000 + 3 * hop_s;
+		elrs_proto_feed_flrc(p, &gp, &m, NULL);
+		assert(g_locks == 1);
+
+		/* 5a. Long RF fade (skip 50 hops = 100 ms) then valid FHSS packet: MUST stay locked! */
+		m.channel = seq[(phase + 53) % ELRS_FHSS_LEN];
+		m.sample = 1000000 + 53 * hop_s;
+		elrs_proto_feed_flrc(p, &gp, &m, NULL);
+		int any_locked = 0;
+		elrs_proto_match_locked(p, m.channel, m.sample, NULL, NULL, NULL, &any_locked);
+		assert(any_locked == 1);
+
+		/* 5b. Sustained contradictory channels (8 consecutive wrong hops): MUST demote from LINK_LOCKED! */
+		for (int k = 0; k < 8; k++) {
+			int h = 54 + k;
+			int exp_ch = seq[(phase + h) % ELRS_FHSS_LEN];
+			int wrong_ch = (exp_ch + 17) % ELRS_CHANNELS;
+			if (wrong_ch == seq[(phase + h - 1) % ELRS_FHSS_LEN] ||
+			    wrong_ch == seq[(phase + h + 1) % ELRS_FHSS_LEN])
+				wrong_ch = (wrong_ch + 5) % ELRS_CHANNELS;
+			m.channel = wrong_ch;
+			m.sample = 1000000 + (int64_t)h * hop_s;
+			elrs_proto_feed_flrc(p, &gp, &m, NULL);
+		}
+		any_locked = 0;
+		elrs_proto_match_locked(p, 0, m.sample, NULL, NULL, NULL, &any_locked);
+		assert(any_locked == 0);
+		elrs_proto_free(p);
+	}
+
+	/* 6. detect.c filter_mhz clamping: lo=2421 MHz, filter=80 MHz -> ch 0..64 usable, ch 65..79 excluded! */
+	{
+		struct elrs_detect_cfg dcfg = {
+			.fs = 160000000.0,
+			.lo_hz = 2421000000.0,
+			.open_db = 9.0f,
+			.strong_db = 14.0f,
+			.filter_mhz = 80,
+		};
+		struct elrs_detect *d = elrs_detect_new(&dcfg, NULL, NULL);
+		assert(d != NULL);
+		assert(elrs_detect_channel_usable(d, 2) == 1);
+		assert(elrs_detect_channel_usable(d, 26) == 1);
+		assert(elrs_detect_channel_usable(d, 64) == 1);
+		for (int ch = 65; ch < ELRS_CHANNELS; ch++)
+			assert(elrs_detect_channel_usable(d, ch) == 0);
+		/* Widening to 160 MHz restores upper channels once next slice applies filter update. */
+		elrs_detect_set_filter(d, 160);
+		elrs_detect_slice(d, 0, NULL);
+		assert(elrs_detect_channel_usable(d, 70) == 1);
+		elrs_detect_free(d);
+	}
+
+	puts("OK");
+	return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'flrc_filter_check.c'
+            exe = Path(tmp) / 'flrc_filter_check'
+            src.write_text(harness)
+            cmd = [
+                *CC, '-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ELRS / "src"}', f'-I{ROOT / "services/common/src"}',
+                str(src),
+                str(ELRS / 'src/flrc.c'), str(ELRS / 'src/proto.c'),
+                str(ELRS / 'src/detect.c'), str(ROOT / 'services/common/src/viterbi.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0')
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('OK', run.stdout)
+
 
 # ---- End-to-end wideband --replay tests -------------------------------------------------------
 
@@ -984,8 +1241,8 @@ class ReplayEndToEndTest(unittest.TestCase):
         crc_seed = ((uid[4] << 8) | uid[5]) ^ 3
         scene = WidebandScene(0.030, seed=303)
 
-        # Send 6 FLRC packets across 3 hops (hop every 2 pkts, 1 ms interval)
-        for i in range(6):
+        # Send 8 FLRC packets across 4 hops (hop every 2 pkts, 1 ms interval)
+        for i in range(8):
             hop = i // 2
             ch = seq[(phase + hop) % 240]
             pkt = make_rc_pkt(uid, 3, i, ch=(700, 300, 500, 900), armed=True)
@@ -1013,7 +1270,7 @@ class ReplayEndToEndTest(unittest.TestCase):
         crc_seed = ((uid[4] << 8) | uid[5]) ^ 3
         scene = WidebandScene(0.035, seed=304)
 
-        for i in range(6):
+        for i in range(8):
             hop = i // 2
             ch = seq[(phase + hop) % 240]
             pkt = make_rc_pkt(uid, 3, i, ch=(600, 400, 500, 800), armed=True)
@@ -1076,12 +1333,12 @@ class ReplayEndToEndTest(unittest.TestCase):
             scene.add(lora_modulate(pkt, 'L500', perm=lora_perm, whiten=lora_whiten),
                       LORA_FS, ch, 0.004 + i * 0.002, snr_db=22.0)
 
-        # 6 FLRC packets (3 hops) encoded with custom (171, 133) + scrambled 172-bit permutation
+        # 8 FLRC packets (4 hops) encoded with custom (171, 133) + scrambled 172-bit permutation
         uid_f = [0x99, 0x88, 0x11, 0x22, 0x33, 0x44]
         seed_f = elrs_uid_seed(uid_f, 3)
         seq_f = elrs_fhss_generate(seed_f)
         flrc_crc = ((uid_f[4] << 8) | uid_f[5]) ^ 3
-        for i in range(6):
+        for i in range(8):
             ch = seq_f[(2 + i // 2) % 240]
             pkt = make_rc_pkt(uid_f, 3, i)
             scene.add(flrc_modulate(pkt, seed_f, flrc_crc, perm=flrc_perm, g0=0o171, g1=0o133),
@@ -1431,7 +1688,7 @@ class ReplayEndToEndTest(unittest.TestCase):
         seq = elrs_fhss_generate(seed)
         crc_seed = ((uid[4] << 8) | uid[5]) ^ 3
         scene = WidebandScene(0.025, seed=1313)
-        for i in range(6):
+        for i in range(8):
             scene.add(flrc_modulate(make_rc_pkt(uid, 3, i), seed, crc_seed),
                       FLRC_FS, seq[(5 + i // 2) % 240], 0.004 + i * 0.001, snr_db=22.0)
         iq = scene.write(self.tmp / 'unit_flrc.iq')
@@ -1442,6 +1699,56 @@ class ReplayEndToEndTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         events = [json.loads(line) for line in out_jsonl.read_text().splitlines() if line.strip()]
         self.assertTrue(any(e.get('event') == 'lock' and e.get('seed') == f'{seed:08x}' for e in events))
+
+    def test_flrc_ble_clutter_rejected_low_popcount_valid_locks_and_filter_clamps(self):
+        """End-to-end regression (#18): -400 kHz BLE-like bursts on ch 2/26 + all-zero 0x52500000
+        + out-of-passband skirt bursts (ch 68/74 @ lo=2421, filter=80) produce 0 false locks/packets,
+        while a valid low-popcount (popcount=5) ELRS FLRC link still decodes and locks cleanly."""
+        # Part A: BLE clutter (-400 kHz offset on ch 2 & 26) + all-zero 0x52500000 + skirt ch 68/74
+        clutter_scene = WidebandScene(0.030, lo_hz=2421e6, seed=1414)
+        n_ble = int(round(0.0004 * FLRC_FS))
+        t_ble = np.arange(n_ble, dtype=np.float64) / FLRC_FS
+        ble_neg400 = np.exp(1j * 2.0 * np.pi * (-400e3) * t_ble).astype(np.complex64)
+        all_zero_flrc = flrc_modulate(bytes(8), 0x52500000, 0x0000)
+        for i in range(6):
+            clutter_scene.add(ble_neg400, FLRC_FS, 2 if i % 2 == 0 else 26, 0.004 + i * 0.002, snr_db=20.0)
+            clutter_scene.add(all_zero_flrc, FLRC_FS, 26 if i % 2 == 0 else 2, 0.005 + i * 0.002, snr_db=20.0)
+        # Skirt channels outside 2421 +/- 44 MHz (filter=80 -> ch 65..79 clamped out)
+        for idx, sk_ch in enumerate((68, 71, 74)):
+            clutter_scene.add(ble_neg400, FLRC_FS, sk_ch, 0.018 + idx * 0.002, snr_db=22.0)
+
+        iq_c = clutter_scene.write(self.tmp / 'ble_clutter.iq')
+        stats_c, events_c = self.run_replay(iq_c, '--lo', '2421000000', '--filter', '80', '--mode', 'all')
+        self.assertEqual(stats_c['flrc_pkts'], 0, f'BLE/zero clutter produced FLRC packets: {stats_c}')
+        self.assertEqual(stats_c['links_locked'], 0, f'BLE/zero clutter locked: {events_c}')
+        self.assertEqual([e for e in events_c if e.get('event') == 'lock'], [])
+
+        # Verify pure skirt-channel scene at lo=2421, filter=80 produces 0 detector bursts
+        skirt_scene = WidebandScene(0.020, lo_hz=2421e6, seed=1415)
+        for idx, sk_ch in enumerate((66, 70, 74)):
+            skirt_scene.add(ble_neg400, FLRC_FS, sk_ch, 0.005 + idx * 0.003, snr_db=25.0)
+        iq_sk = skirt_scene.write(self.tmp / 'skirt.iq')
+        stats_sk, _ = self.run_replay(iq_sk, '--lo', '2421000000', '--filter', '80')
+        self.assertEqual(stats_sk['bursts'], 0, f'out-of-passband skirt channels not clamped: {stats_sk}')
+
+        # Part B: Valid ELRS FLRC with low-popcount sync word (seed=0x04010811, popcount=5) MUST lock!
+        uid = [0x00, 0x00, 0x04, 0x01, 0x08, 0x12]
+        seed = elrs_uid_seed(uid, 3)
+        self.assertEqual(bin(seed).count('1'), 5)
+        seq = elrs_fhss_generate(seed)
+        phase = 9
+        crc_seed = ((uid[4] << 8) | uid[5]) ^ 3
+        valid_scene = WidebandScene(0.030, seed=1416)
+        for i in range(8):
+            ch = seq[(phase + i // 2) % 240]
+            pkt = make_rc_pkt(uid, 3, i, ch=(650, 350, 500, 850), armed=True)
+            valid_scene.add(flrc_modulate(pkt, seed, crc_seed), FLRC_FS, ch, 0.004 + i * 0.001, snr_db=22.0)
+        iq_v = valid_scene.write(self.tmp / 'valid_low_pop.iq')
+        stats_v, events_v = self.run_replay(iq_v, '--mode', 'all')
+        locks_v = [e for e in events_v if e['event'] == 'lock']
+        self.assertEqual(len(locks_v), 1, f'valid low-popcount FLRC link failed to lock: {stats_v}, {events_v}')
+        self.assertEqual(locks_v[0]['seed'], f'{seed:08x}')
+        self.assertEqual(locks_v[0]['phase'], phase)
 
 
 # ---- Source & CLI hardening tests (mirroring tests/test_sniffer_parts.py) ---------------------

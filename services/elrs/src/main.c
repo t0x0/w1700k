@@ -485,6 +485,7 @@ static int parse(int argc, char **argv, struct options *o)
 	}
 	if (!o->filter_mhz)
 		o->filter_mhz = (int)(o->pipe.fs / 1e6);
+	o->pipe.filter_mhz = o->filter_mhz;
 	return 0;
 }
 
@@ -2039,6 +2040,10 @@ static int session(struct app_ctx *app)
 					pthread_mutex_unlock(&app->lock);
 				} else {
 					active_filter_mhz = rf_mhz;
+					pthread_mutex_lock(&app->lock);
+					app->o->pipe.filter_mhz = rf_mhz;
+					pthread_mutex_unlock(&app->lock);
+					elrs_pipe_set_filter(p, rf_mhz);
 				}
 			}
 			if (do_gain) {

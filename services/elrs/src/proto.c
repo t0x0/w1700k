@@ -445,6 +445,11 @@ struct elrs_link {
 	int has_sync_phase;
 	int sync_phase_at_hop0;		/* exact FHSS index of hops[0] when SYNC was seen */
 
+	/* Post-lock FHSS verification (decoded packets only; missing/faded packets never penalize) */
+	uint32_t lock_fhss_win;		/* sliding bitmask of last 16 decoded packets: 1 = mismatch */
+	int lock_fhss_cnt;		/* count of post-lock decoded packets observed (saturates at 16) */
+	int lock_fhss_consec_miss;	/* consecutive contradictory decoded packets */
+
 	/* Latest metrics */
 	int last_channel;
 	float last_rssi_dbm, last_snr_db;
@@ -1488,16 +1493,56 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 	double gemini_win = gemini_us * 1e-6 * p->fs;	/* simultaneous Gemini partner window (< 0.35 * interval) */
 
 	if (l->state == LINK_LOCKED) {
-		/* Gently track TX crystal drift on hop transitions so predicted slots stay aligned indefinitely. */
-		int same_ch = (channel == l->last_tx_channel) ||
-			      (l->gemini_mode && abs(channel - l->last_tx_channel) == ELRS_SYNC_CH);
+		/* Verify decoded packet's observed channel against predicted FHSS slot (±1 hop for
+		 * boundary jitter). Missing packets from RF fade or out-of-slice hops never call this. */
+		int fhss_ok = 0;
+		{
+			double h_f = (double)(sample - l->base_sample) / hop_samples;
+			int h0 = (int)floor(h_f + 0.15);
 
-		if (!same_ch && l->last_tx_sample > 0) {
-			double h = (double)(sample - l->base_sample) / hop_samples;
-			double err = (h - round(h)) * hop_samples;
+			for (int dh = -1; dh <= 1 && !fhss_ok; dh++) {
+				int idx = (l->fhss_phase + h0 + dh) % ELRS_FHSS_LEN;
 
-			if (fabs(err) < 0.25 * hop_samples)
-				l->base_sample += (int64_t)llround(0.2 * err);
+				if (idx < 0)
+					idx += ELRS_FHSS_LEN;
+				int exp_ch = l->fhss_seq[idx];
+
+				if (channel == exp_ch ||
+				    (l->gemini_mode && channel == elrs_gemini_ch(exp_ch)))
+					fhss_ok = 1;
+			}
+		}
+		l->lock_fhss_win = ((l->lock_fhss_win << 1) | (fhss_ok ? 0u : 1u)) & 0xFFFFu;
+		if (l->lock_fhss_cnt < 16)
+			l->lock_fhss_cnt++;
+		if (fhss_ok) {
+			l->lock_fhss_consec_miss = 0;
+			/* Gently track TX crystal drift on hop transitions so predicted slots stay aligned. */
+			int same_ch = (channel == l->last_tx_channel) ||
+				      (l->gemini_mode && abs(channel - l->last_tx_channel) == ELRS_SYNC_CH);
+
+			if (!same_ch && l->last_tx_sample > 0) {
+				double h = (double)(sample - l->base_sample) / hop_samples;
+				double err = (h - round(h)) * hop_samples;
+
+				if (fabs(err) < 0.25 * hop_samples)
+					l->base_sample += (int64_t)llround(0.2 * err);
+			}
+		} else {
+			l->lock_fhss_consec_miss++;
+			int misses = __builtin_popcount(l->lock_fhss_win);
+
+			/* Demote locked link on sustained contradictory decoded channels. */
+			if (l->lock_fhss_consec_miss >= 8 || (l->lock_fhss_cnt >= 16 && misses >= 13)) {
+				l->state = LINK_DISCOVERING;
+				l->n_hops = 0;
+				l->has_hop_anchor = 0;
+				l->has_sync_phase = 0;
+				l->search_tried_hops = 0;
+				l->lock_fhss_win = 0;
+				l->lock_fhss_cnt = 0;
+				l->lock_fhss_consec_miss = 0;
+			}
 		}
 		return 1;
 	}
@@ -1640,11 +1685,30 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 		l->n_hops++;
 	}
 
-	/* If we already have the exact seed (from FLRC sync word), just lock phase! */
+	/* If we already have the exact seed (from FLRC sync word), require >= 4 distinct channels
+	 * matching fhss_seq before locking phase (prevents random 2-hop false locks on clutter). */
 	if (l->has_seed) {
+		int distinct = 0;
+		int gem = l->gemini_mode;
+
+		for (int i = 0; i < l->n_hops; i++) {
+			int seen = 0;
+
+			for (int j = 0; j < i; j++) {
+				if (l->hops[j].channel == l->hops[i].channel ||
+				    (gem && (l->hops[j].channel % ELRS_SYNC_CH) == (l->hops[i].channel % ELRS_SYNC_CH))) {
+					seen = 1;
+					break;
+				}
+			}
+			if (!seen)
+				distinct++;
+		}
+		if (l->n_hops < 4 || distinct < 4)
+			return 1;
+
 		elrs_fhss_generate_ver(l->seed, l->version, l->fhss_seq);
 		int matches = 0, best_p = 0;
-		int gem = l->gemini_mode;
 
 		for (int blk = 0; blk < 3; blk++) {
 			int base = blk * ELRS_BLOCK_LEN;
@@ -1684,8 +1748,18 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 		if (matches == 1) {
 			l->fhss_phase = best_p;
 			l->state = LINK_LOCKED;
+			l->lock_fhss_win = 0;
+			l->lock_fhss_cnt = 0;
+			l->lock_fhss_consec_miss = 0;
 			p->n_locked++;
 			emit_lock_event(p, l, m);
+		} else if (matches == 0 && l->n_hops >= 6) {
+			/* Initial hop anchor may have been misaligned; reset and retry on fresh hops. */
+			l->n_hops = 0;
+			l->has_hop_anchor = 0;
+			l->has_sync_phase = 0;
+			l->search_tried_hops = 0;
+			l->state = LINK_DISCOVERING;
 		}
 		return 1;
 	}
@@ -1748,6 +1822,9 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 			elrs_fhss_generate_ver(seed, l->version, l->fhss_seq);
 			l->fhss_phase = phase;
 			l->state = LINK_LOCKED;
+			l->lock_fhss_win = 0;
+			l->lock_fhss_cnt = 0;
+			l->lock_fhss_consec_miss = 0;
 			p->n_locked++;
 			emit_lock_event(p, l, m);
 		} else if (found == 0 && l->n_hops >= need + 2) {
@@ -2485,6 +2562,11 @@ void elrs_proto_feed_flrc(struct elrs_proto *p, const struct elrs_flrc_pkt *pkt,
 		}
 	}
 	if (!l) {
+		/* Never create new links (or populate known_flrc_syncs) from undecoded FLRC_DETECT. */
+		if (!pkt->decoded || !pkt->crc_ok) {
+			pthread_mutex_unlock(&p->lock);
+			return;
+		}
 		l = alloc_link(p, m->sample);
 		l->state = LINK_DISCOVERING;
 		l->modem = ELRS_MODEM_FLRC;
@@ -2546,19 +2628,9 @@ void elrs_proto_feed_flrc(struct elrs_proto *p, const struct elrs_flrc_pkt *pkt,
 		}
 	}
 
-	if (!pkt->decoded) {
-		/* Detection-only FLRC event: sync word recovered -> full seed known even without FEC. */
-		if (m->sample >= l->last_sample) {
-			l->last_sample = m->sample;
-			l->last_channel = m->channel;
-		}
-		if (m->sample >= l->last_tx_sample || !l->last_tx_sample) {
-			l->last_tx_sample = m->sample;
-			l->last_tx_channel = m->channel;
-		}
-		l->pkt_count++;
-		p->n_packets++;
-		if (record_hop_and_lock(p, l, m->channel, m->sample, m)) {
+	if (!pkt->decoded || !pkt->crc_ok) {
+		/* Never let undecoded FLRC_DETECT drive hop tracking, lock state, or link expiry. */
+		if (l->state == LINK_LOCKED) {
 			char extra[128];
 
 			snprintf(extra, sizeof(extra), "\"flrc_sync\":\"%08x\",\"decoded\":false", pkt->sync_word);
@@ -2772,7 +2844,8 @@ int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst
 
 	pthread_mutex_lock(&p->lock);
 	for (int i = 0; i < MAX_LINKS && n < max_dst; i++) {
-		if (p->links[i].state != LINK_FREE && p->links[i].modem == ELRS_MODEM_FLRC && p->links[i].has_seed)
+		if (p->links[i].state != LINK_FREE && p->links[i].modem == ELRS_MODEM_FLRC &&
+		    p->links[i].has_seed && p->links[i].version_confirmed)
 			dst[n++] = p->links[i].flrc_sync_word ? p->links[i].flrc_sync_word : p->links[i].seed;
 	}
 	pthread_mutex_unlock(&p->lock);

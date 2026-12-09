@@ -56,9 +56,11 @@ struct elrs_detect {
 	uint16_t bitrev[N_MAX];
 	float tw_re[N_MAX], tw_im[N_MAX];
 	int centre[ELRS_CHANNELS];
-	int usable[ELRS_CHANNELS];
+	_Atomic int usable[ELRS_CHANNELS];
 	int usable_ch[ELRS_CHANNELS];
 	int n_usable;
+	_Atomic int req_filter_mhz;
+	int applied_filter_mhz;
 	int open_ch[ELRS_CHANNELS];
 	int open_pos[ELRS_CHANNELS];
 	int n_open;
@@ -277,6 +279,37 @@ static void publish_floors(struct elrs_detect *d)
 	}
 }
 
+static void apply_filter_clamp(struct elrs_detect *d, int filter_mhz)
+{
+	double max_off = 0.45 * d->cfg.fs;
+
+	if (filter_mhz > 0) {
+		double filt_half = 0.55 * (double)filter_mhz * 1e6;
+
+		if (filt_half < max_off)
+			max_off = filt_half;
+	}
+	d->n_usable = 0;
+	for (int ch = 0; ch < ELRS_CHANNELS; ch++) {
+		double off = elrs_channel_hz(ch) - d->cfg.lo_hz;
+		int u = fabs(off) + 0.5e6 <= max_off &&
+			d->centre[ch] - HALF_BINS - 1 >= 0 &&
+			d->centre[ch] + HALF_BINS + 1 < d->n;
+
+		atomic_store_explicit(&d->usable[ch], u, memory_order_relaxed);
+		if (u) {
+			d->usable_ch[d->n_usable++] = ch;
+		} else {
+			if (d->open_pos[ch] >= 0) {
+				d->at[ch].open = 0;
+				open_remove(d, ch);
+			}
+			atomic_store_explicit(&d->ch_floor[ch], 0.0f, memory_order_relaxed);
+		}
+	}
+	d->applied_filter_mhz = filter_mhz;
+}
+
 struct elrs_detect *elrs_detect_new(const struct elrs_detect_cfg *cfg, elrs_burst_fn fn, void *ctx)
 {
 	struct elrs_detect *d = calloc(1, sizeof(*d));
@@ -345,12 +378,9 @@ struct elrs_detect *elrs_detect_new(const struct elrs_detect_cfg *cfg, elrs_burs
 
 		d->open_pos[ch] = -1;
 		d->centre[ch] = d->n / 2 + (int)lrint(off / bin_hz);
-		d->usable[ch] = fabs(off) + 0.5e6 <= 0.45 * cfg->fs &&
-				d->centre[ch] - HALF_BINS - 1 >= 0 &&
-				d->centre[ch] + HALF_BINS + 1 < d->n;
-		if (d->usable[ch])
-			d->usable_ch[d->n_usable++] = ch;
 	}
+	apply_filter_clamp(d, cfg->filter_mhz);
+	atomic_store_explicit(&d->req_filter_mhz, cfg->filter_mhz, memory_order_relaxed);
 	return d;
 }
 
@@ -424,9 +454,23 @@ void elrs_detect_set_burst_limits(struct elrs_detect *d, int max_looks, int quie
 	atomic_store_explicit(&d->quiet_looks, quiet_looks, memory_order_relaxed);
 }
 
+void elrs_detect_set_filter(struct elrs_detect *d, int filter_mhz)
+{
+	if (!d)
+		return;
+	atomic_store_explicit(&d->req_filter_mhz, filter_mhz > 0 ? filter_mhz : 0, memory_order_relaxed);
+}
+
+int elrs_detect_channel_usable(const struct elrs_detect *d, int ch)
+{
+	if (!d || ch < 0 || ch >= ELRS_CHANNELS)
+		return 0;
+	return atomic_load_explicit(&d->usable[ch], memory_order_relaxed);
+}
+
 float elrs_detect_floor(const struct elrs_detect *d, int ch)
 {
-	if (ch < 0 || ch >= ELRS_CHANNELS || !d->usable[ch])
+	if (ch < 0 || ch >= ELRS_CHANNELS || !atomic_load_explicit(&d->usable[ch], memory_order_relaxed))
 		return 0.0f;
 	return atomic_load_explicit(&d->ch_floor[ch], memory_order_relaxed);
 }
@@ -936,6 +980,15 @@ static void look(struct elrs_detect *d, uint64_t idx, const uint32_t *words)
 
 void elrs_detect_slice(struct elrs_detect *d, uint64_t seq, const uint32_t *words)
 {
+	int rf = atomic_load_explicit(&d->req_filter_mhz, memory_order_relaxed);
+
+	if (rf != d->applied_filter_mhz) {
+		apply_filter_clamp(d, rf);
+		if (d->primed >= PRIME_LOOKS) {
+			refresh_ch_qsum(d);
+			publish_floors(d);
+		}
+	}
 	if (!words) {
 		close_all_open(d);
 		d->has_last_look = 0;
