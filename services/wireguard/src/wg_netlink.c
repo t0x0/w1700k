@@ -189,7 +189,7 @@ static int nl_talk_ack(int fd, struct nl_buf *req, int *err_out)
 			*err_out = errno;
 		return -1;
 	}
-	uint8_t rbuf[4096];
+	uint8_t rbuf[4096] __attribute__((aligned(4)));
 
 	for (;;) {
 		ssize_t n = recv(fd, rbuf, sizeof(rbuf), 0);
@@ -205,6 +205,11 @@ static int nl_talk_ack(int fd, struct nl_buf *req, int *err_out)
 		     NLMSG_OK(h, (unsigned int)n);
 		     h = NLMSG_NEXT(h, n)) {
 			if (h->nlmsg_type == NLMSG_ERROR) {
+				if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+					if (err_out)
+						*err_out = EPROTO;
+					return -1;
+				}
 				struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(h);
 
 				if (e->error == 0)
@@ -252,7 +257,7 @@ static int wg_genl_family_id(void)
 	int fam_id = -1;
 
 	if (sendto(fd, req->data, nh->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof(dst)) > 0) {
-		uint8_t rbuf[4096];
+		uint8_t rbuf[4096] __attribute__((aligned(4)));
 		ssize_t n = recv(fd, rbuf, sizeof(rbuf), 0);
 
 		if (n > 0) {
@@ -560,6 +565,9 @@ int wg_iface_up(const struct wg_config *cfg, char *err, size_t err_cap)
 			snprintf(err, err_cap, "netlink socket error: %s", strerror(errno));
 		goto cleanup;
 	}
+	/* Recreate link cleanly when re-applying so stale IPs, routes, and listen_port are flushed */
+	if (if_nametoindex(cfg->ifname) != 0)
+		(void)wg_iface_down(cfg->ifname, NULL, 0);
 	if (rt_create_wg_link(rfd, cfg->ifname, &nl_err) != 0) {
 		if (err && err_cap)
 			snprintf(err, err_cap, "failed to create %s: %s", cfg->ifname, strerror(nl_err));
@@ -592,8 +600,7 @@ int wg_iface_up(const struct wg_config *cfg, char *err, size_t err_cap)
 	(void)nl_put_str(greq, W17_WGDEVICE_A_IFNAME, cfg->ifname);
 	(void)nl_put_attr(greq, W17_WGDEVICE_A_PRIVATE_KEY, priv, WG_KEY_LEN);
 	(void)nl_put_u32(greq, W17_WGDEVICE_A_FLAGS, W17_WGDEVICE_F_REPLACE_PEERS);
-	if (cfg->listen_port > 0)
-		(void)nl_put_u16(greq, W17_WGDEVICE_A_LISTEN_PORT, (uint16_t)cfg->listen_port);
+	(void)nl_put_u16(greq, W17_WGDEVICE_A_LISTEN_PORT, (uint16_t)cfg->listen_port);
 
 	struct nlattr *peers_nest = nl_nest_start(greq, W17_WGDEVICE_A_PEERS);
 	struct nlattr *peer0 = nl_nest_start(greq, 0);
@@ -826,7 +833,7 @@ void wg_iface_status(const struct wg_config *cfg, struct wg_live_status *out)
 	memset(&dst, 0, sizeof(dst));
 	dst.nl_family = AF_NETLINK;
 	if (sendto(gfd, req->data, nh->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof(dst)) > 0) {
-		uint8_t rbuf[8192];
+		uint8_t rbuf[8192] __attribute__((aligned(4)));
 
 		for (;;) {
 			ssize_t n = recv(gfd, rbuf, sizeof(rbuf), 0);
@@ -885,6 +892,7 @@ void wg_iface_status(const struct wg_config *cfg, struct wg_live_status *out)
 			if (done)
 				break;
 		}
+		wg_secure_zero(rbuf, sizeof(rbuf));
 	}
 	free(req);
 	close(gfd);

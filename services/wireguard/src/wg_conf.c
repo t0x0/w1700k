@@ -54,7 +54,7 @@ int wg_parse_cidr(const char *s, struct wg_cidr *out)
 	memset(out, 0, sizeof(*out));
 	const char *slash = strchr(s, '/');
 
-	if (!slash || slash == s || !slash[1])
+	if (!slash || slash == s || !isdigit((unsigned char)slash[1]))
 		return -1;
 	char ipbuf[64];
 	size_t iplen = (size_t)(slash - s);
@@ -161,6 +161,8 @@ int wg_parse_endpoint(const char *ep, char *host_out, size_t host_cap, uint16_t 
 		if (!isalnum(c) && c != '.' && c != '-' && c != ':')
 			return -1;
 	}
+	if (!isdigit((unsigned char)colon[1]))
+		return -1;
 	char *end = NULL;
 	long port = strtol(colon + 1, &end, 10);
 
@@ -351,6 +353,7 @@ int wg_config_load(const char *path, struct wg_config *cfg, char *err, size_t er
 			cfg->persistent_keepalive = atoi(v);
 	}
 	fclose(fp);
+	wg_secure_zero(line, sizeof(line));
 	return 0;
 }
 
@@ -473,9 +476,6 @@ static const char *parse_json_str(const char *p, char *out, size_t cap)
 			case '"': ch = '"'; break;
 			case '\\': ch = '\\'; break;
 			case '/': ch = '/'; break;
-			case 't': ch = '\t'; break;
-			case 'n': ch = '\n'; break;
-			case 'r': ch = '\r'; break;
 			default: return NULL;
 			}
 		}

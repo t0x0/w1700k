@@ -68,8 +68,9 @@ cmd_run() {
 	en=$(read_enabled)
 	if [ "${en:-0}" = 1 ]; then
 		if [ ! -e "$RUN/boot-tried" ]; then
-			: > "$RUN/boot-tried"
-			"$WGD" up --config "$CONF" >/dev/null 2>&1 || true
+			if "$WGD" up --config "$CONF" >/dev/null 2>&1; then
+				: > "$RUN/boot-tried"
+			fi
 		fi
 	fi
 	exec sleep 15
@@ -94,10 +95,15 @@ cmd_status() {
 
 cmd_save() {
 	mkdir -p "$RUN"
-	out=$("$WGD" apply-json --config "$CONF")
+	pflag="$RUN/want-persist.$$"
+	rm -f "$pflag"
+	out=$("$WGD" apply-json --config "$CONF" --persist-out "$pflag")
 	rc=$?
+	want_p=1
+	[ -r "$pflag" ] && want_p=$(cat "$pflag" 2>/dev/null || echo 1)
+	rm -f "$pflag"
 	if [ "$rc" -eq 0 ]; then
-		persist_durable
+		[ "$want_p" = 1 ] && persist_durable
 		printf '%s\n' "$out"
 		return 0
 	fi

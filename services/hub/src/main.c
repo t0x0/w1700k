@@ -965,29 +965,22 @@ static int parse_reboot_body(const char *body, size_t body_len,
 			     char *err, size_t err_cap)
 {
 	err[0] = '\0';
-	if (!body || body_len == 0)
-		return 0;
-	if (memchr(body, '\0', body_len) != NULL) {
-		snprintf(err, err_cap, "invalid JSON payload");
+	if (!body || body_len == 0 || memchr(body, '\0', body_len) != NULL) {
+		snprintf(err, err_cap, "confirm must be true");
 		return -1;
 	}
 	const char *p = skip_ws(body);
 
-	if (*p == '\0')
-		return 0;
 	if (*p != '{') {
 		snprintf(err, err_cap, "expected JSON object");
 		return -1;
 	}
 	p = skip_ws(p + 1);
 	if (*p == '}') {
-		p = skip_ws(p + 1);
-		if (*p != '\0') {
-			snprintf(err, err_cap, "trailing data after JSON object");
-			return -1;
-		}
-		return 0;
+		snprintf(err, err_cap, "confirm must be true");
+		return -1;
 	}
+	int confirmed = 0;
 
 	for (;;) {
 		if (*p != '"') {
@@ -1013,6 +1006,7 @@ static int parse_reboot_body(const char *body, size_t body_len,
 		if (klen == 7 && memcmp(ks, "confirm", 7) == 0) {
 			if (!strncmp(p, "true", 4) &&
 			    (p[4] == '\0' || p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+				confirmed = 1;
 				p += 4;
 			} else if (!strncmp(p, "false", 5) &&
 				   (p[5] == '\0' || p[5] == ',' || p[5] == '}' || isspace((unsigned char)p[5]))) {
@@ -1035,6 +1029,10 @@ static int parse_reboot_body(const char *body, size_t body_len,
 			p = skip_ws(p + 1);
 			if (*p != '\0') {
 				snprintf(err, err_cap, "trailing data after JSON object");
+				return -1;
+			}
+			if (!confirmed) {
+				snprintf(err, err_cap, "confirm must be true");
 				return -1;
 			}
 			return 0;
@@ -4140,6 +4138,8 @@ static int run_wg_helper(const char *script, const char *verb,
 		return -1;
 	}
 	if (pid == 0) {
+		(void)setpgid(0, 0);
+		signal(SIGPIPE, SIG_DFL);
 		if (in_pipe[0] >= 0) {
 			(void)dup2(in_pipe[0], STDIN_FILENO);
 			close(in_pipe[0]);
@@ -4195,20 +4195,22 @@ static int run_wg_helper(const char *script, const char *verb,
 		(void)fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
 
 	size_t used = 0;
-	uint64_t deadline = now_ms() + 5000u;
+	uint64_t deadline = now_ms() + 10000u;
+	int st = 0;
+	int reaped = 0;
 
 	for (;;) {
 		uint64_t t = now_ms();
 
 		if (t >= deadline) {
-			kill(pid, SIGKILL);
+			(void)kill(-pid, SIGTERM);
 			break;
 		}
 		struct pollfd pfd = { .fd = out_pipe[0], .events = POLLIN };
 		int wait_ms = (int)(deadline - t);
 
-		if (wait_ms > 200)
-			wait_ms = 200;
+		if (wait_ms > 100)
+			wait_ms = 100;
 		int prc = poll(&pfd, 1, wait_ms);
 
 		if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -4221,31 +4223,40 @@ static int run_wg_helper(const char *script, const char *verb,
 			} else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 				break;
 			}
-		} else if (prc == 0) {
-			int st = 0;
+		}
+		if (waitpid(pid, &st, WNOHANG) == pid) {
+			reaped = 1;
+			for (;;) {
+				ssize_t r = read(out_pipe[0], out + used, out_cap - 1 - used);
 
-			if (waitpid(pid, &st, WNOHANG) == pid) {
-				/* Drain any remaining bytes */
-				for (;;) {
-					ssize_t r = read(out_pipe[0], out + used, out_cap - 1 - used);
-
-					if (r > 0)
-						used += (size_t)r;
-					else
-						break;
-				}
-				out[used] = '\0';
-				close(out_pipe[0]);
-				return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+				if (r > 0)
+					used += (size_t)r;
+				else
+					break;
 			}
+			break;
 		}
 	}
 	out[used] = '\0';
 	close(out_pipe[0]);
-	int st = 0;
+	if (!reaped) {
+		uint64_t grace_end = now_ms() + 250u;
 
-	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
-		;
+		while (now_ms() < grace_end) {
+			if (waitpid(pid, &st, WNOHANG) == pid) {
+				reaped = 1;
+				break;
+			}
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+
+			(void)nanosleep(&ts, NULL);
+		}
+	}
+	if (!reaped) {
+		(void)kill(-pid, SIGKILL);
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
+	}
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 

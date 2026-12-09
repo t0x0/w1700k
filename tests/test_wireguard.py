@@ -157,13 +157,18 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
             self.assertEqual(st2['public_key'], kp['public_key'])
             self.assertFalse(st2['has_preshared_key'])
 
-            # Invalid inputs rejected strictly
+            # Invalid inputs rejected strictly (including newline/whitespace injection in CIDR/endpoint)
             for bad in (
                 {'interface': 'wg0;rm -rf /'},
                 {'address': 'not-a-cidr'},
+                {'address': '10.99.0.2/\n24'},
+                {'address': '10.99.0.2/ 24'},
                 {'private_key': 'too-short'},
                 {'endpoint': 'bad-endpoint-no-port'},
+                {'endpoint': '198.51.100.10:\n51820'},
+                {'endpoint': '198.51.100.10: 51820'},
                 {'allowed_ips': '999.0.0.1/24'},
+                {'allowed_ips': '10.99.0.0/\n24'},
                 {'mtu': 500},
                 {'unknown_key': 1},
             ):
@@ -171,6 +176,29 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
                                     capture_output=True, text=True, env=env)
                 self.assertNotEqual(rb.returncode, 0, f'expected failure for {bad!r}')
                 self.assertFalse(json.loads(rb.stdout)['ok'])
+
+            # persist: false MUST skip durable-run while persist: true invokes it
+            dur_log = td / 'durable.log'
+            dur_spy = td / 'durable-spy.sh'
+            dur_spy.write_text(f'#!/bin/sh\necho "$@" >> "{dur_log}"\n', encoding='utf-8')
+            dur_spy.chmod(0o755)
+            env_spy = dict(env, W1700K_WG_DURABLE_RUN=str(dur_spy))
+
+            r_np = subprocess.run(
+                ['sh', str(WG_SCRIPT), 'save'],
+                input=json.dumps({'enabled': False, 'persist': False, 'apply': False}),
+                capture_output=True, text=True, env=env_spy,
+            )
+            self.assertEqual(r_np.returncode, 0, r_np.stderr + r_np.stdout)
+            self.assertFalse(dur_log.exists(), 'persist:false must not invoke durable-run')
+
+            r_p = subprocess.run(
+                ['sh', str(WG_SCRIPT), 'save'],
+                input=json.dumps({'enabled': False, 'persist': True, 'apply': False}),
+                capture_output=True, text=True, env=env_spy,
+            )
+            self.assertEqual(r_p.returncode, 0, r_p.stderr + r_p.stdout)
+            self.assertTrue(dur_log.is_file(), 'persist:true must invoke durable-run')
 
     def test_hub_wireguard_api_endpoints_and_ui_hygiene(self):
         with tempfile.TemporaryDirectory(prefix='w1700k-hub-wg-') as td:
@@ -230,6 +258,11 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
 
                 # Invalid action rejected with 400
                 st, _, _ = _http_req(port, 'POST', '/api/wireguard/action', payload={'action': 'rm -rf'})
+                self.assertEqual(st, 400)
+                # Newline injection in CIDR / endpoint rejected via Hub API with 400
+                st, _, _ = _http_req(port, 'POST', '/api/wireguard', payload={'address': '10.99.0.2/\n24', 'apply': False})
+                self.assertEqual(st, 400)
+                st, _, _ = _http_req(port, 'POST', '/api/wireguard', payload={'endpoint': '198.51.100.10:\n51820', 'apply': False})
                 self.assertEqual(st, 400)
                 # Wrong method rejected with 405
                 st, _, _ = _http_req(port, 'GET', '/api/wireguard/genkey')

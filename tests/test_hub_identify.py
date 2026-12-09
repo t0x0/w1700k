@@ -489,9 +489,13 @@ class HubIdentifyAndMeshE2ETest(unittest.TestCase):
 
         _wait_until(peer_ready, timeout=6.0, msg='mesh peer rbeta2 online')
 
-        # Method & payload validation
+        # Method & payload validation (strict explicit {"confirm": true} required)
         st, _, _ = _http_req(hub_a['port'], 'GET', '/api/reboot')
         self.assertEqual(st, 405)
+        st, _, _ = _http_req(hub_a['port'], 'POST', '/api/reboot', raw_body='')
+        self.assertEqual(st, 400)
+        st, _, _ = _http_req(hub_a['port'], 'POST', '/api/reboot', payload={})
+        self.assertEqual(st, 400)
         st, _, _ = _http_req(hub_a['port'], 'POST', '/api/reboot', payload={'confirm': False})
         self.assertEqual(st, 400)
         st, _, _ = _http_req(hub_a['port'], 'POST', '/api/reboot', raw_body='not-json')

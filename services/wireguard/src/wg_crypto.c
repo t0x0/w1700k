@@ -31,7 +31,7 @@ static void car25519(gf o)
 		int64_t c = o[i] >> 16;
 
 		o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
-		o[i] -= c << 16;
+		o[i] -= (int64_t)((uint64_t)c << 16);
 	}
 }
 

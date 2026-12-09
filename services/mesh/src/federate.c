@@ -174,20 +174,40 @@ static void esb_hash_link(struct mesh_federate *f, int idx, uint16_t b)
 	f->esb_hash_head[b] = (int16_t)idx;
 }
 
+#define MESH_RF_TS_MAX_SAFE ((uint64_t)INT64_MAX / 2ull)
+
 static uint64_t apply_rf_offset(uint64_t raw_us, int64_t off_us)
 {
 	if (raw_us == 0)
 		return 0;
-	if (off_us >= 0)
-		return raw_us + (uint64_t)off_us;
+	if (off_us >= 0) {
+		uint64_t add = (uint64_t)off_us;
+
+		return (raw_us > UINT64_MAX - add) ? UINT64_MAX : (raw_us + add);
+	}
 	uint64_t neg = (uint64_t)(-(off_us + 1ll)) + 1ull;
 
 	return (raw_us > neg) ? (raw_us - neg) : 1ull;
 }
 
-static int64_t signed_diff_u64(uint64_t a, uint64_t b)
+static int signed_diff_u64_checked(uint64_t a, uint64_t b, int64_t *out)
 {
-	return (a >= b) ? (int64_t)(a - b) : -(int64_t)(b - a);
+	if (!out)
+		return -1;
+	if (a >= b) {
+		uint64_t d = a - b;
+
+		if (d > (uint64_t)INT64_MAX)
+			return -1;
+		*out = (int64_t)d;
+		return 0;
+	}
+	uint64_t d = b - a;
+
+	if (d > (uint64_t)INT64_MAX)
+		return -1;
+	*out = -(int64_t)d;
+	return 0;
 }
 
 void mesh_fed_init(struct mesh_federate *f)
@@ -319,38 +339,48 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 	uint64_t eff_rf_us = raw_rf_us;
 
 	if (is_local) {
-		if (raw_rf_us > 0) {
+		if (raw_rf_us > 0 && raw_rf_us <= MESH_RF_TS_MAX_SAFE) {
 			f->esb_local_rf_ref_us = raw_rf_us;
 			f->esb_local_mono_ref_ms = pkt->ts_ms;
 		}
-	} else if (raw_rf_us > 0 && f->esb_local_rf_ref_us > 0 && node_idx >= 0) {
+	} else if (raw_rf_us > 0 && raw_rf_us <= MESH_RF_TS_MAX_SAFE &&
+		   f->esb_local_rf_ref_us > 0 && f->esb_local_rf_ref_us <= MESH_RF_TS_MAX_SAFE &&
+		   node_idx >= 0) {
 		struct mesh_esb_node_counter *nc = &f->esb_node_counters[node_idx];
-		int64_t dt_ms = signed_diff_u64(pkt->ts_ms, f->esb_local_mono_ref_ms);
-		int64_t leader_est_us = (int64_t)f->esb_local_rf_ref_us + dt_ms * 1000ll;
-		int64_t raw_diff_us = leader_est_us - (int64_t)raw_rf_us;
+		int64_t dt_ms = 0;
 
-		if (!nc->rf_off_valid) {
-			if (raw_diff_us > 5000000ll || raw_diff_us < -5000000ll) {
-				nc->rf_off_valid = 1;
-				nc->rf_off_locked = 0;
-				nc->rf_off_us = raw_diff_us;
-			}
-		} else {
-			int64_t adj_err = ((int64_t)raw_rf_us + nc->rf_off_us) - leader_est_us;
+		if (signed_diff_u64_checked(pkt->ts_ms, f->esb_local_mono_ref_ms, &dt_ms) == 0 &&
+		    dt_ms > -86400000ll && dt_ms < 86400000ll) {
+			int64_t leader_est_us = (int64_t)f->esb_local_rf_ref_us + dt_ms * 1000ll;
+			int64_t raw_diff_us = 0;
 
-			if (adj_err > 5000000ll || adj_err < -5000000ll) {
-				if (raw_diff_us > 5000000ll || raw_diff_us < -5000000ll) {
-					nc->rf_off_us = raw_diff_us;
-					nc->rf_off_locked = 0;
+			if (!__builtin_sub_overflow(leader_est_us, (int64_t)raw_rf_us, &raw_diff_us)) {
+				if (!nc->rf_off_valid) {
+					if (raw_diff_us > 5000000ll || raw_diff_us < -5000000ll) {
+						nc->rf_off_valid = 1;
+						nc->rf_off_locked = 0;
+						nc->rf_off_us = raw_diff_us;
+					}
 				} else {
-					nc->rf_off_valid = 0;
-					nc->rf_off_locked = 0;
-					nc->rf_off_us = 0;
+					uint64_t est_adj = apply_rf_offset(raw_rf_us, nc->rf_off_us);
+					int64_t adj_err = 0;
+
+					if (signed_diff_u64_checked(est_adj, (uint64_t)leader_est_us, &adj_err) != 0 ||
+					    adj_err > 5000000ll || adj_err < -5000000ll) {
+						if (raw_diff_us > 5000000ll || raw_diff_us < -5000000ll) {
+							nc->rf_off_us = raw_diff_us;
+							nc->rf_off_locked = 0;
+						} else {
+							nc->rf_off_valid = 0;
+							nc->rf_off_locked = 0;
+							nc->rf_off_us = 0;
+						}
+					}
 				}
+				if (nc->rf_off_valid)
+					eff_rf_us = apply_rf_offset(raw_rf_us, nc->rf_off_us);
 			}
 		}
-		if (nc->rf_off_valid)
-			eff_rf_us = apply_rf_offset(raw_rf_us, nc->rf_off_us);
 	}
 
 	struct mesh_esb_track *tr = find_or_alloc_esb_track(f, norm_addr, pkt->ts_ms);
@@ -398,28 +428,30 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 			/* Exact sub-ms RF clock calibration when local + peer capture the same packet */
 			uint64_t e_raw_rf = f->esb_ring_raw_rf_us[idx];
 
-			if (raw_rf_us > 0 && e_raw_rf > 0 &&
+			if (raw_rf_us > 0 && raw_rf_us <= MESH_RF_TS_MAX_SAFE &&
+			    e_raw_rf > 0 && e_raw_rf <= MESH_RF_TS_MAX_SAFE &&
 			    (is_local ? 1 : 0) != (f->esb_ring_is_local[idx] ? 1 : 0)) {
 				int peer_idx = is_local ? (int)f->esb_ring_node_idx[idx] : node_idx;
 				uint64_t loc_rf = is_local ? raw_rf_us : e_raw_rf;
 				uint64_t peer_rf = is_local ? e_raw_rf : raw_rf_us;
+				int64_t exact_off = 0;
 
-				if (peer_idx >= 0 && peer_idx < f->esb_node_counter_n) {
-					int64_t exact_off = signed_diff_u64(loc_rf, peer_rf);
+				if (peer_idx >= 0 && peer_idx < f->esb_node_counter_n &&
+				    signed_diff_u64_checked(loc_rf, peer_rf, &exact_off) == 0 &&
+				    (exact_off > 5000000ll || exact_off < -5000000ll)) {
+					struct mesh_esb_node_counter *pnc = &f->esb_node_counters[peer_idx];
+					int64_t delta_off = 0;
 
-					if (exact_off > 5000000ll || exact_off < -5000000ll) {
-						struct mesh_esb_node_counter *pnc = &f->esb_node_counters[peer_idx];
-
-						if (!pnc->rf_off_locked) {
-							pnc->rf_off_us = exact_off;
-							pnc->rf_off_valid = 1;
-							pnc->rf_off_locked = 1;
-						} else {
-							pnc->rf_off_us += (exact_off - pnc->rf_off_us) / 8;
-						}
-						if (!is_local)
-							eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
+					if (!pnc->rf_off_locked ||
+					    __builtin_sub_overflow(exact_off, pnc->rf_off_us, &delta_off)) {
+						pnc->rf_off_us = exact_off;
+						pnc->rf_off_valid = 1;
+						pnc->rf_off_locked = 1;
+					} else {
+						pnc->rf_off_us += delta_off / 8;
 					}
+					if (!is_local)
+						eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
 				}
 			}
 

@@ -409,6 +409,34 @@ static void test_esb_dedup_and_pcap_relay(void)
 		assert(mesh_fed_ingest_esb_ex(hf, &w, 1, NULL) == 1);
 	}
 	assert(hf->esb_ring_count == MESH_ESB_RING_MAX);
+
+	/* Adversarial extreme rf_ts_us near UINT64_MAX must NOT trigger signed-overflow UB */
+	struct mesh_esb_pkt adv_loc, adv_rem;
+
+	memset(&adv_loc, 0, sizeof(adv_loc));
+	snprintf(adv_loc.node_id, sizeof(adv_loc.node_id), "esb-a");
+	snprintf(adv_loc.addr_hex, sizeof(adv_loc.addr_hex), "DEADBEEF01");
+	adv_loc.channel = 50;
+	adv_loc.pid = 1;
+	adv_loc.crc = 0xabcd;
+	adv_loc.rssi_dbm = -65;
+	adv_loc.payload_len = 2;
+	adv_loc.payload[0] = 0x11;
+	adv_loc.payload[1] = 0x22;
+	adv_loc.ts_ms = 90000ull;
+	adv_loc.rf_ts_us = 1000ull;
+	assert(mesh_fed_ingest_esb_ex(hf, &adv_loc, 1, &best) == 1);
+
+	adv_rem = adv_loc;
+	snprintf(adv_rem.node_id, sizeof(adv_rem.node_id), "esb-c");
+	adv_rem.ts_ms = 90010ull;
+	adv_rem.rf_ts_us = UINT64_MAX - 10ull;
+	assert(mesh_fed_ingest_esb_ex(hf, &adv_rem, 0, &best) == 0);
+
+	adv_rem.crc = 0xabce;
+	adv_rem.ts_ms = 90020ull;
+	assert(mesh_fed_ingest_esb_ex(hf, &adv_rem, 0, &best) == 1);
+
 	free(hf);
 }
 

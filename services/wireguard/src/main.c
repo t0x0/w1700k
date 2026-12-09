@@ -68,10 +68,13 @@ int main(int argc, char **argv)
 		return usage();
 	const char *cmd = argv[1];
 	const char *conf_path = DEFAULT_WG_CONF;
+	const char *persist_flag_path = NULL;
 
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--config") && i + 1 < argc) {
 			conf_path = argv[++i];
+		} else if (!strcmp(argv[i], "--persist-out") && i + 1 < argc) {
+			persist_flag_path = argv[++i];
 		} else {
 			return usage();
 		}
@@ -184,7 +187,6 @@ int main(int argc, char **argv)
 
 		wg_secure_zero(jbuf, jlen);
 		free(jbuf);
-		(void)want_persist;
 		if (rc != 0) {
 			print_json_err(err);
 			wg_secure_zero(&cfg, sizeof(cfg));
@@ -194,6 +196,14 @@ int main(int argc, char **argv)
 			print_json_err(err);
 			wg_secure_zero(&cfg, sizeof(cfg));
 			return 1;
+		}
+		if (persist_flag_path && persist_flag_path[0]) {
+			FILE *pf = fopen(persist_flag_path, "w");
+
+			if (pf) {
+				fprintf(pf, "%d\n", want_persist ? 1 : 0);
+				fclose(pf);
+			}
 		}
 		if (strcmp(old_ifname, cfg.ifname) != 0)
 			(void)wg_iface_down(old_ifname, NULL, 0);

@@ -3248,10 +3248,21 @@ if ($('btn-wg-genpsk')) {
 }
 if ($('btn-wg-copy-pub')) {
   $('btn-wg-copy-pub').addEventListener('click', () => {
-    const val = ($('wg-pubkey') && $('wg-pubkey').value) || '';
+    const inp = $('wg-pubkey');
+    const val = (inp && inp.value) || '';
     if (!val) return;
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(val).then(() => showToast('Copied public key', true)).catch(() => {});
+      navigator.clipboard.writeText(val)
+        .then(() => showToast('Copied public key', true))
+        .catch(() => {
+          inp.focus(); inp.select();
+          try { document.execCommand('copy'); showToast('Copied public key', true); } catch (_) {}
+        });
+    } else {
+      inp.focus(); inp.select();
+      try { document.execCommand('copy'); showToast('Copied public key', true); } catch (_) {
+        showToast('Select and copy public key manually', false);
+      }
     }
   });
 }
