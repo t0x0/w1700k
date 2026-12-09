@@ -474,6 +474,17 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
             self.assertIn('--profile', cmd)
             self.assertEqual(cmd[-3:], ['build', 'spectrum', 'hub'])
 
+        # Regression: ambient W1700K_TX=1 + --profile minimal with docker=True must NOT forward
+        # W1700K_TX and must pass explicit --without-tx (never --with-tx) into container!
+        with mock.patch.dict(os.environ, {'W1700K_TX': '1'}, clear=False), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(sd.subprocess, 'run', return_value=ok) as m_run:
+            sd.cmd_build([], with_tx=True, profile='minimal', docker=True)
+        tx_cmd = m_run.call_args[0][0]
+        self.assertNotIn('W1700K_TX', tx_cmd)
+        self.assertIn('--without-tx', tx_cmd)
+        self.assertNotIn('--with-tx', tx_cmd)
+
         # Fail closed when Docker is unavailable on macOS
         bmod_missing = self._fake_build_mod()
         bmod_missing.engine.side_effect = RuntimeError('neither docker nor podman is here')
@@ -532,21 +543,42 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
     def test_inside_pack_stages_in_temp_dir_and_still_enforces_symlink_and_all_gates(self):
         good_listing = 'drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n'
         mk_args = self._make_fake_sqtools(good_listing, image_bytes=b'hsqsINSIDE')
-        # Valid inside_pack runs all gates, passes -all-root, and does not mutate host rootfs_new_unit
-        with mock.patch.object(sd.sys, 'platform', 'linux'):
-            out, sha = sd.cmd_pack(self.scratch, with_tx=False, native=True, inside_pack=True)
-            self.assertEqual(sha, hashlib.sha256(b'hsqsINSIDE').hexdigest())
-            self.assertIn('-all-root', mk_args.read_text(encoding='utf-8').splitlines())
-            self.assertFalse((self.unit_dir / 'etc/inittab').exists(), 'inside_pack must stage in temp copy')
+        # Valid inside_pack runs all gates, passes -all-root, handles 0555/0444 read-only rootfs
+        # dirs cleanly on non-root teardown, and does not mutate host rootfs_new_unit
+        ro_dir = self.unit_dir / 'var/empty_ro'
+        ro_dir.mkdir(parents=True)
+        ro_file = ro_dir / 'locked'
+        ro_file.write_bytes(b'ro')
+        ro_file.chmod(0o444)
+        ro_dir.chmod(0o555)
+        self.addCleanup(lambda: (ro_dir.chmod(0o755), ro_file.chmod(0o644)))
 
-            # Symlink attack in host rootfs_new_unit is STILL preserved and rejected in inside_pack
-            outside = self.tmp / 'outside_auth_inside'
-            outside.write_bytes(self.auth_bytes)
-            auth_p = self.unit_dir / 'root/.ssh/authorized_keys'
-            auth_p.unlink()
-            auth_p.symlink_to(outside)
-            with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
-                sd.cmd_pack(self.scratch, with_tx=False, native=True, inside_pack=True)
+        with mock.patch.object(sd.sys, 'platform', 'linux'):
+            # Inside container (inside_pack=True), container PATH wins over stale host scratch/sqtools
+            container_bin = self.tmp / 'container_bin'
+            container_bin.mkdir()
+            (container_bin / 'mksquashfs').write_text('#!/bin/sh\n', encoding='utf-8')
+            (container_bin / 'mksquashfs').chmod(0o755)
+            with mock.patch.object(sd.shutil, 'which', side_effect=lambda n: str(container_bin / n)):
+                self.assertEqual(
+                    sd.find_squashfs_tool(self.scratch, 'mksquashfs', prefer_path=True),
+                    container_bin / 'mksquashfs',
+                )
+
+            with mock.patch.object(sd.shutil, 'which', side_effect=lambda n: str(self.sqtools / n)):
+                out, sha = sd.cmd_pack(self.scratch, with_tx=False, native=True, inside_pack=True)
+                self.assertEqual(sha, hashlib.sha256(b'hsqsINSIDE').hexdigest())
+                self.assertIn('-all-root', mk_args.read_text(encoding='utf-8').splitlines())
+                self.assertFalse((self.unit_dir / 'etc/inittab').exists(), 'inside_pack must stage in temp copy')
+
+                # Symlink attack in host rootfs_new_unit is STILL preserved and rejected in inside_pack
+                outside = self.tmp / 'outside_auth_inside'
+                outside.write_bytes(self.auth_bytes)
+                auth_p = self.unit_dir / 'root/.ssh/authorized_keys'
+                auth_p.unlink()
+                auth_p.symlink_to(outside)
+                with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
+                    sd.cmd_pack(self.scratch, with_tx=False, native=True, inside_pack=True)
 
     def test_push_uses_docker_unsquashfs_gates_on_non_linux_and_keeps_paramiko_native(self):
         bmod = self._fake_build_mod()

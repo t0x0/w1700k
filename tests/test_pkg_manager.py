@@ -606,7 +606,7 @@ class CLIIntegrationTest(unittest.TestCase):
 
             with mock.patch.object(sd_mod, 'ROOT', fake_root), \
                     mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_call):
-                sd_mod.cmd_build([], with_tx=True, profile='minimal')
+                sd_mod.cmd_build([], with_tx=True, profile='minimal', native=True)
         self.assertIn('--without-tx', fw_calls[0])
         self.assertNotIn('--with-tx', fw_calls[0])
 
@@ -717,7 +717,7 @@ class CLIIntegrationTest(unittest.TestCase):
 
             with mock.patch.object(sd_mod, 'ROOT', fake_root), \
                     mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_check_call):
-                sd_mod.cmd_build([], with_tx=False, profile='minimal')
+                sd_mod.cmd_build([], with_tx=False, profile='minimal', native=True)
             scripts = [Path(c[1]).relative_to(fake_root).as_posix() for c in called]
             self.assertEqual(scripts, ['firmware/build.py', 'services/hub/build.py', 'services/netd/build.py'])
 
@@ -815,12 +815,13 @@ class CLIIntegrationTest(unittest.TestCase):
             self.assertNotIn('w1700k-tx', inittab)
 
             # Prune-then-restore: re-packing with --profile default restores missing etc/w1700k/sniffer.conf
-            sd_mod.cmd_pack(scratch, with_tx=False, profile='default', prune_unselected=False)
-            self.assertTrue((unit_dir / 'etc/w1700k/sniffer.conf').is_file())
-            # And preserves custom sniffer.conf when already present
-            (unit_dir / 'etc/w1700k/sniffer.conf').write_bytes(b'SNIFFER_FRAMES=all\n')
-            sd_mod.cmd_pack(scratch, with_tx=False, profile='default', prune_unselected=False)
-            self.assertEqual((unit_dir / 'etc/w1700k/sniffer.conf').read_bytes(), b'SNIFFER_FRAMES=all\n')
+            with mock.patch.object(sd_mod.sys, 'platform', 'linux'):
+                sd_mod.cmd_pack(scratch, with_tx=False, profile='default', prune_unselected=False, native=True)
+                self.assertTrue((unit_dir / 'etc/w1700k/sniffer.conf').is_file())
+                # And preserves custom sniffer.conf when already present
+                (unit_dir / 'etc/w1700k/sniffer.conf').write_bytes(b'SNIFFER_FRAMES=all\n')
+                sd_mod.cmd_pack(scratch, with_tx=False, profile='default', prune_unselected=False, native=True)
+                self.assertEqual((unit_dir / 'etc/w1700k/sniffer.conf').read_bytes(), b'SNIFFER_FRAMES=all\n')
 
 
 if __name__ == '__main__':

@@ -380,7 +380,8 @@ def export(built, checkout, artifacts=ARTIFACTS):
 
 def _docker_config_bin_dir(env=None):
     """Standard Docker user bin dir (`$DOCKER_CONFIG/bin` or `~/.docker/bin`), if present."""
-    cfg = (env or os.environ).get('DOCKER_CONFIG')
+    src_env = os.environ if env is None else env
+    cfg = src_env.get('DOCKER_CONFIG')
     base = Path(cfg).expanduser() if cfg else (Path.home() / '.docker')
     bin_dir = base / 'bin'
     return str(bin_dir) if bin_dir.is_dir() else None

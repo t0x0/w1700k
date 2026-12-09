@@ -4,7 +4,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "paramiko>=3.4",
-#     "ziglang>=0.13",
+#     "ziglang>=0.13; sys_platform == 'linux'",
 # ]
 # ///
 """Reproducible sandbox build, SquashFS repack, and SSH OTA deploy tool for 10.77.0.1.
@@ -139,8 +139,14 @@ def _load_build_mod():
     return mod
 
 
-def _find_local_squashfs_tool(scratch, name):
-    """Locate local `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH."""
+def _find_local_squashfs_tool(scratch, name, *, prefer_path=False):
+    """Locate local `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH
+    (or PATH first when `prefer_path=True`, e.g. inside the Linux container so stale host-arch
+    binaries in `/scratch/sqtools` can never shadow container `squashfs-tools`)."""
+    if prefer_path:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
     candidates = [
         Path(scratch) / 'sqtools' / name,
         ROOT / 'platform/build/buildroot/host/bin' / name,
@@ -148,15 +154,17 @@ def _find_local_squashfs_tool(scratch, name):
     for path in candidates:
         if path.is_file():
             return path
-    found = shutil.which(name)
-    if found:
-        return Path(found)
+    if not prefer_path:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
     return None
 
 
-def find_squashfs_tool(scratch, name):
-    """Locate `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH."""
-    found = _find_local_squashfs_tool(scratch, name)
+def find_squashfs_tool(scratch, name, *, prefer_path=False):
+    """Locate `mksquashfs` or `unsquashfs`: scratch/sqtools -> Buildroot host/bin -> PATH
+    (or PATH first when `prefer_path=True`)."""
+    found = _find_local_squashfs_tool(scratch, name, prefer_path=prefer_path)
     if found is not None:
         return found
     raise SystemExit(
@@ -614,14 +622,11 @@ def _build_in_container(
         cmd.append('-t')
     cmd += bmod.container_user_args(tool)
     for var in ('JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
-                'W1700K_TX', 'W1700K_PACKAGES', 'W1700K_PROFILE'):
+                'W1700K_PACKAGES', 'W1700K_PROFILE'):
         if var in os.environ:
             cmd += ['-e', var]
     cmd += [tag, 'python3', f'{bmod.INSIDE_SOURCE}/tools/sandbox_deploy.py', '--inside-build']
-    if with_tx or explicit_with_tx:
-        cmd.append('--with-tx')
-    elif explicit_without_tx:
-        cmd.append('--without-tx')
+    cmd.append('--with-tx' if with_tx else '--without-tx')
     if profile:
         cmd += ['--profile', profile]
     for pkg in (packages or ()):
@@ -652,10 +657,7 @@ def _inside_build(
     copied, removed = bmod.mirror(bmod.INSIDE_SOURCE, tree)
     print(f'sandbox_deploy: {copied} files into the build tree, {removed} removed', flush=True)
     cmd = [sys.executable, str(tree / 'tools/sandbox_deploy.py'), '--native']
-    if with_tx or explicit_with_tx:
-        cmd.append('--with-tx')
-    elif explicit_without_tx:
-        cmd.append('--without-tx')
+    cmd.append('--with-tx' if with_tx else '--without-tx')
     if profile:
         cmd += ['--profile', profile]
     for pkg in (packages or ()):
@@ -666,6 +668,7 @@ def _inside_build(
     env = dict(
         os.environ,
         HOME=str(home_dir),
+        W1700K_TX='1' if with_tx else '0',
         ZIG_GLOBAL_CACHE_DIR=str(home_dir / '.cache' / 'zig'),
         ZIG_LOCAL_CACHE_DIR=str(Path(tempfile.gettempdir()) / 'w1700k-zig-local'),
     )
@@ -829,11 +832,8 @@ def _pack_in_container(
         tag, 'python3', '/src/tools/sandbox_deploy.py',
         '--native', '--inside-pack',
         '--scratch', '/scratch',
+        '--with-tx' if with_tx else '--without-tx',
     ]
-    if with_tx or explicit_with_tx:
-        cmd.append('--with-tx')
-    elif explicit_without_tx:
-        cmd.append('--without-tx')
     if profile:
         cmd += ['--profile', profile]
     for pkg in (packages or ()):
@@ -904,8 +904,8 @@ def cmd_pack(
             'SAFETY ABORT: SquashFS packing requires POSIX (Windows NTFS cannot preserve Linux modes/symlinks); '
             'run under WSL or a Linux container.'
         )
-    sq = find_squashfs_tool(scratch, 'mksquashfs')
-    unsq = find_squashfs_tool(scratch, 'unsquashfs')
+    sq = find_squashfs_tool(scratch, 'mksquashfs', prefer_path=inside_pack)
+    unsq = find_squashfs_tool(scratch, 'unsquashfs', prefer_path=inside_pack)
     src_unit_dir = scratch / 'rootfs_new_unit'
     prov = scratch / 'provision'
     out = prov / 'rootfs-10.77.0.1.squashfs'
@@ -919,10 +919,10 @@ def cmd_pack(
             'use a case-sensitive volume or Linux container.'
         )
 
-    stage_tmp = tempfile.TemporaryDirectory(prefix='w1700k-pack-stage-') if inside_pack else None
+    stage_dir = Path(tempfile.mkdtemp(prefix='w1700k-pack-stage-')) if inside_pack else None
     try:
-        if stage_tmp is not None:
-            unit_dir = Path(stage_tmp.name) / 'rootfs_new_unit'
+        if stage_dir is not None:
+            unit_dir = stage_dir / 'rootfs_new_unit'
             shutil.copytree(src_unit_dir, unit_dir, symlinks=True)
         else:
             unit_dir = src_unit_dir
@@ -1039,8 +1039,8 @@ def cmd_pack(
             data, sha = verify_squashfs_image(unsq, tmp_out, prov)
             tmp_out.replace(out)
     finally:
-        if stage_tmp is not None:
-            stage_tmp.cleanup()
+        if stage_dir is not None:
+            cbuild.rmtree(stage_dir)
 
     print(f'PACK OK: {out}')
     print(f'  size:   {len(data):,} / {ROOTFS_LIMIT:,} B ({100.0 * len(data) / ROOTFS_LIMIT:.1f}%, free {ROOTFS_LIMIT - len(data):,} B)')

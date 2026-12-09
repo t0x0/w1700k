@@ -1203,9 +1203,7 @@ class W1700KTuiApp(App[None]):
 
         unit_note = (
             'Dev sandbox fast AArch64 cross-build via sandbox_deploy.py '
-            '(requires Linux/zig — use Standard Build on Windows).'
-            if sys.platform == 'win32'
-            else 'Dev sandbox fast AArch64 cross-build via sandbox_deploy.py (Linux/zig).'
+            '(auto Docker/Podman on macOS/Windows, native Linux/zig on Linux).'
         )
         notes = {
             'full': 'Standard cross-platform build via build.py (auto Docker/Podman on Windows/macOS, native on Linux).',

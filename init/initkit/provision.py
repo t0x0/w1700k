@@ -135,7 +135,8 @@ def fingerprint(public_line):
 
 
 def _docker_config_bin_dir(env=None):
-    cfg = (env or os.environ).get('DOCKER_CONFIG')
+    src_env = os.environ if env is None else env
+    cfg = src_env.get('DOCKER_CONFIG')
     base = Path(cfg).expanduser() if cfg else (Path.home() / '.docker')
     bin_dir = base / 'bin'
     return str(bin_dir) if bin_dir.is_dir() else None
