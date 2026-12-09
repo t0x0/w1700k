@@ -140,7 +140,8 @@ class Line(unittest.TestCase):
 LINK_SOURCE = ROOT / 'kernel/w1700k_sdr/port_link.c'
 
 
-@unittest.skipUnless(shutil.which(CC) and hasattr(os, 'openpty'), 'no C compiler or no pseudo-terminals')
+@unittest.skipUnless(sys.platform == 'linux' and shutil.which(CC) and hasattr(os, 'openpty'),
+                     'Linux serial.h / PTY APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class LinkTool(unittest.TestCase):
     """w1700k-port-link, which hands a serial port of the unit to a host (the radio's here; the
     GPS receiver's the same way, tests/test_gps.py), with a pseudo-terminal for the port."""

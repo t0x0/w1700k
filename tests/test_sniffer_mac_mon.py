@@ -50,6 +50,7 @@ class MacMonTest(unittest.TestCase):
             out = subprocess.run([str(SCRIPT), 'args'], check=True, capture_output=True, text=True, env=env).stdout
             self.assertNotIn('--triband', out.splitlines())
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux socket/server.c APIs (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_server_unix_hijack_and_stop_under_flood(self):
         harness = r'''
 #define _GNU_SOURCE

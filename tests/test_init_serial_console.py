@@ -244,6 +244,7 @@ class CatcherTests(unittest.TestCase):
         self.assertEqual(self.catcher.state, 'manual')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux PTY/FIFO semantics (use `uv run build.py check` with Docker on macOS/Windows)')
 @unittest.skipIf(serial is None, 'needs pyserial')
 class SessionFixture(unittest.TestCase):
     """A ConsoleSession on one end of a pseudo-terminal; the test is the unit."""

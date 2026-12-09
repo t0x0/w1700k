@@ -784,7 +784,8 @@ class CLIIntegrationTest(unittest.TestCase):
 
             # Pack with with_tx=True (e.g. ambient W1700K_TX=1) + --profile minimal --prune-unselected:
             # must still strip TX files & TX inittab line because minimal excludes tx!
-            out, sha = sd_mod.cmd_pack(scratch, with_tx=True, profile='minimal', prune_unselected=True)
+            with mock.patch.object(sd_mod.sys, 'platform', 'linux'):
+                out, sha = sd_mod.cmd_pack(scratch, with_tx=True, profile='minimal', prune_unselected=True, native=True)
             self.assertTrue(out.is_file())
             self.assertEqual(sha, hashlib.sha256(b'hsqsPKGOK').hexdigest())
             self.assertIn('-all-root', mk_args.read_text(encoding='utf-8').splitlines())

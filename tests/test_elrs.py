@@ -2022,6 +2022,7 @@ class UnitCoexistenceTest(unittest.TestCase):
         res = subprocess.run(['busybox', 'sh', '-n', str(ELRS_SCRIPT)], capture_output=True, text=True)
         self.assertEqual((res.returncode, res.stderr), (0, ''))
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_default_mesh_preset_auto_and_manual_override(self):
         """w1700k-elrsd defaults to mesh_preset=AUTO and accepts AUTO or manual preset via CLI & HTTP."""
         res = subprocess.run([sys.executable, str(ELRS / 'build.py'), 'host'], capture_output=True, text=True)

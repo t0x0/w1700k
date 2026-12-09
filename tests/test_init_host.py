@@ -358,6 +358,7 @@ class Scripts(unittest.TestCase):
             with self.subTest(name):
                 subprocess.run(['sh', '-n', str(HOST / name)], check=True)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host network scripts (ip, ethtool, /sys/class/net)')
     @unittest.skipIf(os.geteuid() == 0, 'runs as root')
     def test_changes_need_root(self):
         for argv in (['tftp-forward', 'enable', 'lo'], ['link', 'up', 'lo']):

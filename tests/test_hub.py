@@ -888,6 +888,7 @@ class HubUnitAndSourceTest(unittest.TestCase):
         ):
             self.assertEqual(run_sdrd_cli(*bad, '--dry-run').returncode, 2, bad)
 
+    @unittest.skipUnless(HUB_BIN.is_file(), 'w1700k-hubd host binary not built (uv run build.py hub)')
     def test_hub_all_interfaces_enum_and_sdr_override_validation(self):
         """HUB-NIC-01 & BUG-PACK-01: hubd --net-dir lists every NIC (no MACs) and validates link_mbps/iface."""
         net_dir = self.tmp / 'fake-sys-net'

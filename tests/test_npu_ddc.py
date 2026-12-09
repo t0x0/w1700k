@@ -29,7 +29,23 @@ CHECK_C = ROOT / 'tests/npu_ddc_check.c'
 BRIDGE_C = ROOT / 'services/common/src/npu_ddc.c'
 
 
+def _has_rv32imac_toolchain() -> bool:
+    fw_dir = str(ROOT / 'firmware')
+    if fw_dir not in sys.path:
+        sys.path.insert(0, fw_dir)
+    try:
+        import toolchain as fw_toolchain
+        fw_toolchain.find_tools(
+            ('clang', 'ld.lld', 'llvm-objcopy'),
+            architectures=(('rv32imac_zicsr', 'ilp32'),),
+        )
+        return True
+    except (SystemExit, Exception):
+        return False
+
+
 class NpuDdcFirmwareTest(unittest.TestCase):
+    @unittest.skipUnless(_has_rv32imac_toolchain(), 'needs RV32IMAC clang/lld/llvm-objcopy or zig (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_rv32imac_firmware_builds_compact_and_zero_fp(self):
         with tempfile.TemporaryDirectory(prefix='w1700k-npu-fw-') as tmp:
             out_dir = Path(tmp)

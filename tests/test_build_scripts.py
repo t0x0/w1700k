@@ -221,8 +221,8 @@ class ContainerTest(unittest.TestCase):
         text = build.DOCKERFILE.read_text(encoding='utf-8')
         self.assertRegex(text, r'(?m)^FROM debian:\S+$')
         for package in ('build-essential', 'clang', 'lld', 'libfftw3-dev', 'libssl-dev', 'python3', 'rsync', 'cpio', 'unzip',
-                        'bc', 'file', 'wget', 'git'):
-            self.assertRegex(text, rf'(?m)^\s+.*\b{re.escape(package)}\b', package)
+                        'bc', 'file', 'wget', 'git', 'squashfs-tools', 'ziglang'):
+            self.assertRegex(text, rf'(?m)^.*(?:\b|[\'"]){re.escape(package)}\b', package)
         self.assertRegex(text, r'(?m)^USER build$', 'Buildroot is not built as root')
         # The firmware needs clang 17 or newer (firmware/build.py), which the `clang` of Debian 12
         # is not: one of its later ones by number, with the linker and the tools of the same,
@@ -277,14 +277,15 @@ class ContainerTest(unittest.TestCase):
         self.assertIn('the build in the container failed', result.stderr)
 
     def test_which_targets_a_host_that_is_not_linux_hands_over(self):
-        # as main() decides it: a target goes to the container when it, or anything it needs,
-        # builds on Linux only
+        # as main() decides it: every compiled target (including firmware and dsp) and check
+        # go to the container on non-Linux unless --native is explicitly passed.
         handed = {t for t in build.TARGETS if set(build.order([t])) & build.LINUX_ONLY}
-        self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'hub', 'netd', 'mesh', 'tx', 'all'})
-        self.assertEqual(set(build.TARGETS) - handed, {'firmware', 'check', 'sweep', 'bench', 'clean', 'distclean'})
+        self.assertEqual(handed, {'toolchain', 'linux', 'sdr', 'firmware', 'dsp', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'hub', 'netd', 'mesh', 'tx', 'all', 'check'})
+        self.assertEqual(set(build.TARGETS) - handed, {'sweep', 'bench', 'clean', 'distclean'})
 
     def test_no_container_program_is_said_plainly(self):
-        env = dict(os.environ, PATH=str(self.tmp), W1700K_CONTAINER_ENGINE='')
+        env = dict(os.environ, PATH=str(self.tmp), W1700K_CONTAINER_ENGINE='',
+                   DOCKER_CONFIG=str(self.tmp / 'no-docker'))
         result = subprocess.run([sys.executable, str(ROOT / 'build.py'), '--docker', 'host'], capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode, 1)
         self.assertIn('neither docker nor podman is here', result.stderr)
@@ -401,6 +402,9 @@ class FirmwareCompilerTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('clang'), 'needs clang')
     def test_the_clang_that_is_here_is_asked_what_the_builds_will_ask_of_it(self):
+        targets_probe = subprocess.run(['clang', '--print-targets'], capture_output=True, text=True)
+        if 'riscv32' not in (targets_probe.stdout + targets_probe.stderr).lower():
+            self.skipTest('host clang lacks riscv32 target (use `uv run build.py check` with Docker on macOS/Windows)')
         firmware_build = load('firmware_build_script', ROOT / 'firmware/build.py')
         self.assertEqual({march for march, _ in firmware_build.ARCHITECTURES},
                          {flag.split('=')[1] for flags in (firmware_build.own.blob.CFLAGS, firmware_build.own.DSP_CFLAGS)
@@ -763,73 +767,137 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
             packages=None, exclude_packages=None, profile='full',
         )
 
-    def test_non_linux_firmware_runs_locally_with_toolchain_and_falls_back_to_docker_without(self):
+    def test_non_linux_firmware_dsp_and_check_delegate_to_docker_and_fail_closed(self):
         from unittest import mock
 
-        # Local clang/zig present on Windows -> runs firmware locally (using firmware/aes.py fallback)
-        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
-             mock.patch.object(build, '_has_local_firmware_toolchain', return_value=True), \
-             mock.patch.object(build, '_find_engine', return_value='docker'), \
-             mock.patch.object(build, 'in_container') as m_cont, \
-             mock.patch.object(build, 'build') as m_local:
-            rc = build.main(['firmware'])
-        self.assertEqual(rc, 0)
-        m_cont.assert_not_called()
-        m_local.assert_called_once()
+        # On macOS/Windows, firmware, dsp, and check unconditionally route into Docker
+        # (never bypassing via host clang/zig or silently falling back when Docker is absent).
+        for host_os in ('Darwin', 'Windows'):
+            for target in ('firmware', 'dsp', 'check'):
+                with mock.patch.object(build.platform, 'system', return_value=host_os), \
+                     mock.patch.object(build, 'in_container') as m_cont, \
+                     mock.patch.object(build, 'build') as m_local:
+                    rc = build.main([target])
+                self.assertEqual(rc, 0, f'{host_os} {target}')
+                m_local.assert_not_called()
+                m_cont.assert_called_once_with(
+                    [target], None, with_tx=False,
+                    packages=None, exclude_packages=None, profile=None,
+                    without_tx=False,
+                )
 
-        # No local clang/zig on Windows, Docker available -> auto-routes firmware into Docker container
-        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
-             mock.patch.object(build, '_has_local_firmware_toolchain', return_value=False), \
-             mock.patch.object(build, '_find_engine', return_value='docker'), \
-             mock.patch.object(build, 'in_container') as m_cont, \
-             mock.patch.object(build, 'build') as m_local:
-            rc = build.main(['--with-tx', 'firmware'])
-        self.assertEqual(rc, 0)
-        m_local.assert_not_called()
-        m_cont.assert_called_once_with(
-            ['firmware'], None, with_tx=True,
-            packages=None, exclude_packages=None, profile=None,
-            without_tx=False,
-        )
-
-        # --native forces local execution even without toolchain
-        with mock.patch.object(build.platform, 'system', return_value='Windows'), \
-             mock.patch.object(build, '_has_local_firmware_toolchain', return_value=False), \
-             mock.patch.object(build, '_find_engine', return_value='docker'), \
-             mock.patch.object(build, 'in_container') as m_cont, \
-             mock.patch.object(build, 'build') as m_local:
-            rc = build.main(['--native', 'firmware'])
-        self.assertEqual(rc, 0)
-        m_cont.assert_not_called()
-        m_local.assert_called_once()
-
-    def test_non_linux_check_routes_to_docker_when_available_and_native_stays_local(self):
-        from unittest import mock
-
-        # On macOS/Windows with Docker available, `build.py check` runs in the Linux container
-        with mock.patch.object(build.platform, 'system', return_value='Darwin'), \
-             mock.patch.object(build, '_find_engine', return_value='docker'), \
-             mock.patch.object(build, 'in_container') as m_cont, \
-             mock.patch.object(build, 'build') as m_local:
-            rc = build.main(['check'])
-        self.assertEqual(rc, 0)
-        m_local.assert_not_called()
-        m_cont.assert_called_once_with(
-            ['check'], None, with_tx=False,
-            packages=None, exclude_packages=None, profile=None,
-            without_tx=False,
-        )
-
-        # Without a container engine or with --native, `build.py check` runs locally
-        for argv, eng in ((['check'], None), (['--native', 'check'], 'docker')):
+        # Without a container engine on non-Linux, check/firmware/dsp fail closed via engine()
+        for target in ('check', 'firmware', 'dsp'):
             with mock.patch.object(build.platform, 'system', return_value='Darwin'), \
-                 mock.patch.object(build, '_find_engine', return_value=eng), \
+                 mock.patch.object(build, '_find_engine', return_value=None), \
+                 mock.patch.object(build, 'build') as m_local:
+                rc = build.main([target])
+            self.assertEqual(rc, 1, f'expected fail-closed rc=1 for {target}')
+            m_local.assert_not_called()
+
+        # Stopped Docker daemon fails closed with clear message before trying `docker build`
+        stopped = subprocess.CompletedProcess(
+            ['docker', 'image', 'inspect'], 1, stdout='',
+            stderr='Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?',
+        )
+        with mock.patch.object(build.subprocess, 'run', return_value=stopped) as m_run:
+            with self.assertRaisesRegex(build.Failed, 'daemon is not running'):
+                build.ensure_image('docker')
+        self.assertEqual(m_run.call_count, 1)
+
+        # --native is explicit opt-in to run locally without Docker
+        for target in ('firmware', 'dsp', 'check'):
+            with mock.patch.object(build.platform, 'system', return_value='Darwin'), \
                  mock.patch.object(build, 'in_container') as m_cont, \
                  mock.patch.object(build, 'build') as m_local:
-                rc = build.main(argv)
+                rc = build.main(['--native', target])
             self.assertEqual(rc, 0)
             m_cont.assert_not_called()
             m_local.assert_called_once()
+
+    @unittest.skipUnless(os.name == 'posix', 'symlink test requires POSIX')
+    def test_container_env_resolves_symlink_sibling_dir_without_hardcoded_app_paths(self):
+        # No hardcoded Docker Desktop / OrbStack paths in build.py
+        build_src = (ROOT / 'build.py').read_text(encoding='utf-8')
+        self.assertNotIn('/Applications/Docker.app', build_src)
+        self.assertNotIn('.orbstack', build_src)
+
+        real_dir = self.tmp / 'docker-app-bin'
+        link_dir = self.tmp / 'usr-local-bin'
+        real_dir.mkdir()
+        link_dir.mkdir()
+        real_docker = real_dir / 'docker'
+        real_docker.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        real_docker.chmod(0o755)
+        (real_dir / 'docker-credential-desktop').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (real_dir / 'docker-credential-desktop').chmod(0o755)
+        link_docker = link_dir / 'docker'
+        link_docker.symlink_to(real_docker)
+
+        cenv = build.container_env(str(link_docker), env={'PATH': str(link_dir), 'DOCKER_CONFIG': str(self.tmp / 'no-cfg')})
+        path_parts = cenv['PATH'].split(os.pathsep)
+        self.assertEqual(path_parts[0], str(real_dir.resolve()))
+        self.assertIn(str(link_dir), path_parts)
+        self.assertIsNotNone(shutil.which('docker-credential-desktop', path=cenv['PATH']))
+
+        # Also prepends $DOCKER_CONFIG/bin (~/.docker/bin) when Homebrew docker CLI shadows Docker Desktop
+        cfg_dir = self.tmp / 'docker-cfg'
+        cfg_bin = cfg_dir / 'bin'
+        cfg_bin.mkdir(parents=True)
+        (cfg_bin / 'docker-credential-desktop').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (cfg_bin / 'docker-credential-desktop').chmod(0o755)
+        brew_dir = self.tmp / 'homebrew-bin'
+        brew_dir.mkdir()
+        brew_docker = brew_dir / 'docker'
+        brew_docker.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        brew_docker.chmod(0o755)
+        cenv2 = build.container_env(str(brew_docker), env={'PATH': str(brew_dir), 'DOCKER_CONFIG': str(cfg_dir)})
+        self.assertIn(str(cfg_bin), cenv2['PATH'].split(os.pathsep))
+        self.assertIsNotNone(shutil.which('docker-credential-desktop', path=cenv2['PATH']))
+
+    def test_bench_fails_cleanly_on_non_linux_and_dsp_build_delegates_to_docker(self):
+        from unittest import mock
+
+        for host_os in ('Darwin', 'Windows'):
+            with mock.patch.object(build.platform, 'system', return_value=host_os), \
+                 mock.patch.object(build, 'in_container') as m_cont, \
+                 mock.patch.object(build, 'build') as m_local:
+                rc = build.main(['bench'])
+            self.assertEqual(rc, 1)
+            m_cont.assert_not_called()
+            m_local.assert_not_called()
+
+        host_bench = load('host_bench_script', ROOT / 'tools/host_bench.py')
+        with mock.patch.object(host_bench.sys, 'platform', 'darwin'):
+            self.assertEqual(host_bench.main([]), 1)
+
+        dsp_build = load('dsp_build_script', ROOT / 'tools/dsp/build.py')
+        out_dir = self.tmp / 'dsp-out'
+        fake_bmod = mock.MagicMock()
+        fake_bmod.engine.return_value = '/fake/docker'
+        fake_bmod.ensure_image.return_value = 'w1700k-sdr-build:deadbeef1234'
+        fake_bmod.container_user_args.return_value = []
+        fake_bmod.container_env.return_value = {'PATH': '/fake'}
+        fake_bmod.Failed = build.Failed
+        fake_res = subprocess.CompletedProcess(
+            ['/fake/docker'], 0,
+            stdout='{"image": "/out/dsp.bin", "bytes": 128, "container": "/out/w1700k_dma_test.bin", "hardware_validated": false}\n',
+            stderr='',
+        )
+        printed = []
+        with mock.patch.object(dsp_build.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(dsp_build, '_load_build_mod', return_value=fake_bmod), \
+             mock.patch.object(dsp_build.subprocess, 'run', return_value=fake_res) as m_run, \
+             mock.patch('builtins.print', side_effect=lambda *a, **k: printed.append(' '.join(map(str, a)))):
+            dsp_build.main(['--out', str(out_dir)])
+        cmd = m_run.call_args[0][0]
+        self.assertEqual(cmd[0], '/fake/docker')
+        self.assertIn(f'{out_dir.resolve()}:/out', cmd)
+        self.assertEqual(cmd[-4:], ['/src/tools/dsp/build.py', '--native', '--out', '/out'])
+        import json as _json
+        doc = _json.loads(printed[-1])
+        self.assertEqual(doc['image'], str(out_dir / 'dsp.bin'))
+        self.assertEqual(doc['container'], str(out_dir / 'w1700k_dma_test.bin'))
 
     def test_docker_clean_runs_before_contained_build_and_covers_npu_build(self):
         from unittest import mock

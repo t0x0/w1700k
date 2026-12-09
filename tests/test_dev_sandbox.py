@@ -140,7 +140,13 @@ class DevSandboxCliAndHygieneTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             try:
-                mod.REQUIRED_DAEMONS['hub'] = (fake_bin, ROOT / 'services/hub/build.py')
+                for name, (_path, script) in orig.items():
+                    if name == 'hub':
+                        mod.REQUIRED_DAEMONS[name] = (fake_bin, script)
+                    else:
+                        existing = Path(td) / f'existing-{name}'
+                        existing.write_bytes(b'stub')
+                        mod.REQUIRED_DAEMONS[name] = (existing, script)
                 mod.subprocess.run = fake_run
                 resolved = mod.ensure_host_binaries(auto_build=True, include_gps=False)
                 self.assertEqual(resolved['hub'], fake_bin)

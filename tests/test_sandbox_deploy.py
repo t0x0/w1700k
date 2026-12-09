@@ -155,26 +155,27 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         good_listing = 'drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n'
 
         # Oversized image must abort and leave previous valid image intact
-        self._make_fake_sqtools(good_listing, image_bytes=b'x' * (sd.ROOTFS_LIMIT + 1))
-        with self.assertRaisesRegex(SystemExit, 'exceeds'):
-            sd.cmd_pack(self.scratch, with_tx=False)
-        self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
+        with mock.patch.object(sd.sys, 'platform', 'linux'):
+            self._make_fake_sqtools(good_listing, image_bytes=b'x' * (sd.ROOTFS_LIMIT + 1))
+            with self.assertRaisesRegex(SystemExit, 'exceeds'):
+                sd.cmd_pack(self.scratch, with_tx=False, native=True)
+            self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
 
-        # Non-root image must abort and leave previous valid image intact
-        self._make_fake_sqtools('drwxr-xr-x 1000/1000 1 2026-01-01 00:00 squashfs-root\n', image_bytes=b'hsqsOK')
-        with self.assertRaisesRegex(SystemExit, 'non-root'):
-            sd.cmd_pack(self.scratch, with_tx=False)
-        self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
+            # Non-root image must abort and leave previous valid image intact
+            self._make_fake_sqtools('drwxr-xr-x 1000/1000 1 2026-01-01 00:00 squashfs-root\n', image_bytes=b'hsqsOK')
+            with self.assertRaisesRegex(SystemExit, 'non-root'):
+                sd.cmd_pack(self.scratch, with_tx=False, native=True)
+            self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
 
-        # Provisioned mismatch inside SquashFS must abort and leave previous valid image intact
-        self._make_fake_sqtools(good_listing, image_bytes=b'hsqsOK', extract_auth=b'tampered\n')
-        with self.assertRaisesRegex(SystemExit, 'inside SquashFS differs'):
-            sd.cmd_pack(self.scratch, with_tx=False)
-        self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
+            # Provisioned mismatch inside SquashFS must abort and leave previous valid image intact
+            self._make_fake_sqtools(good_listing, image_bytes=b'hsqsOK', extract_auth=b'tampered\n')
+            with self.assertRaisesRegex(SystemExit, 'inside SquashFS differs'):
+                sd.cmd_pack(self.scratch, with_tx=False, native=True)
+            self.assertEqual(prev_out.read_bytes(), b'PREVIOUS_GOOD_IMAGE')
 
-        # Valid pack replaces output, passes -all-root, and writes LF-only inittab
-        mk_args = self._make_fake_sqtools(good_listing, image_bytes=b'hsqsNEW')
-        out, sha = sd.cmd_pack(self.scratch, with_tx=False)
+            # Valid pack replaces output, passes -all-root, and writes LF-only inittab
+            mk_args = self._make_fake_sqtools(good_listing, image_bytes=b'hsqsNEW')
+            out, sha = sd.cmd_pack(self.scratch, with_tx=False, native=True)
         self.assertEqual(out, prev_out)
         self.assertEqual(prev_out.read_bytes(), b'hsqsNEW')
         self.assertEqual(sha, hashlib.sha256(b'hsqsNEW').hexdigest())
@@ -204,9 +205,9 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
 
     def test_build_firmware_propagates_tx_flag(self):
         with mock.patch.object(sd.subprocess, 'check_call') as call:
-            sd.cmd_build(['firmware'], with_tx=False)
+            sd.cmd_build(['firmware'], with_tx=False, native=True)
             self.assertIn('--without-tx', call.call_args[0][0])
-            sd.cmd_build(['firmware'], with_tx=True)
+            sd.cmd_build(['firmware'], with_tx=True, native=True)
             self.assertIn('--with-tx', call.call_args[0][0])
 
     @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
@@ -216,7 +217,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         with mock.patch.object(sd.sys, 'platform', 'darwin'), \
                 mock.patch.object(sd, '_is_case_sensitive', return_value=False):
             with self.assertRaisesRegex(SystemExit, 'case-insensitive macOS APFS'):
-                sd.cmd_pack(self.scratch, with_tx=False)
+                sd.cmd_pack(self.scratch, with_tx=False, native=True)
 
     @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
     def test_cmd_push_rechecks_provisioned_and_drains_split_sha_and_stderr(self):
@@ -229,7 +230,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         # Standalone push must abort if provisioned file inside SquashFS differs from backup
         self._make_fake_sqtools(good_listing, image_bytes=img_bytes, extract_net=b'WRONG=1\n')
         with self.assertRaisesRegex(SystemExit, 'inside SquashFS differs'):
-            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True, native=True)
 
         # Valid standalone push must drain split stdout AND stderr chunks until EOF
         self._make_fake_sqtools(good_listing, image_bytes=img_bytes)
@@ -288,7 +289,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
                     (0, 'running=old\nstaged=\n', ''),
                     (0, 'staged ok\n', ''),
                 ]):
-            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True, native=True)
         self.assertTrue(fake_ch.closed)
         self.assertEqual(fake_ch._out, [])
         self.assertEqual(fake_ch._err, [])
@@ -302,14 +303,14 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
                     (0, 'running=old\nstaged=\n', ''),
                 ]):
             with self.assertRaisesRegex(SystemExit, 'No space left on device'):
-                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True, native=True)
 
         # Gate #2b: live target mismatch must abort before upload unless --allow-provision-change
         wrong_live = f'{auth_sha}  /root/.ssh/authorized_keys\n{"0" * 64}  /etc/w1700k/network.conf\n'
         with mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
                 mock.patch.object(sd, 'ssh_run', return_value=(0, wrong_live, '')):
             with self.assertRaisesRegex(SystemExit, 'refusing to stage mismatched provisioned'):
-                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True, native=True)
 
         # Gate #2b: active paperclip keyslot (/.lower/root/.ssh/authorized_keys) matches cleanly
         paperclip_live = f'{auth_sha}  /.lower/root/.ssh/authorized_keys\n{net_sha}  /etc/w1700k/network.conf\n'
@@ -321,7 +322,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
                     (0, 'running=old\nstaged=unbooted_prior_sha\n', ''),
                     (0, 'staged ok\n', ''),
                 ]) as run_mock:
-            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True, native=True)
         # Prior unbooted staged != running must NOT trigger `system-update confirm`
         self.assertFalse(any('system-update confirm' in str(c) for c in run_mock.call_args_list))
 
@@ -335,7 +336,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
                 ]):
             sd.cmd_push(
                 self.scratch, '10.77.0.1', self.tmp / 'id',
-                no_reboot=True, allow_provision_change=True,
+                no_reboot=True, allow_provision_change=True, native=True,
             )
 
     def test_verify_ownership_enforces_dropbear_ssh_permissions(self):
@@ -366,8 +367,9 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         auth_p.unlink()
         auth_p.symlink_to(outside)
         self._make_fake_sqtools('drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n', image_bytes=b'hsqsOK')
-        with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
-            sd.cmd_pack(self.scratch, with_tx=False)
+        with mock.patch.object(sd.sys, 'platform', 'linux'):
+            with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
+                sd.cmd_pack(self.scratch, with_tx=False, native=True)
 
     def test_pack_firmware_rejects_traversal_and_purges_stale_bins(self):
         fake_root = self.tmp / 'repo_fw'
@@ -441,7 +443,170 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         with mock.patch.object(sd, 'ssh_connect', side_effect=[c1, c2, c2]), \
                 mock.patch.object(sd, 'ssh_run', side_effect=run_seq), \
                 mock.patch.object(sd.time, 'sleep', return_value=None):
-            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=False)
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=False, native=True)
+
+    def _fake_build_mod(self):
+        bmod = mock.MagicMock()
+        bmod.INSIDE_SOURCE = '/src'
+        bmod.INSIDE_WORK = '/work'
+        bmod.VOLUME = 'w1700k-sdr-build'
+        bmod.engine.return_value = '/fake/docker'
+        bmod._find_engine.return_value = '/fake/docker'
+        bmod.ensure_image.return_value = 'w1700k-sdr-build:abc123def456'
+        bmod.container_user_args.return_value = []
+        bmod.container_env.return_value = {'PATH': '/fake'}
+        bmod.Failed = RuntimeError
+        return bmod
+
+    def test_build_delegates_to_docker_on_non_linux_and_docker_flag(self):
+        bmod = self._fake_build_mod()
+        ok = mock.MagicMock(returncode=0)
+        for plat, kwargs in (('darwin', {}), ('win32', {}), ('linux', {'docker': True})):
+            with mock.patch.object(sd.sys, 'platform', plat), \
+                    mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                    mock.patch.object(sd.subprocess, 'run', return_value=ok) as m_run:
+                sd.cmd_build(['spectrum', 'hub'], with_tx=False, profile='counter-uas', **kwargs)
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[0], '/fake/docker')
+            self.assertIn(f'{sd.ROOT}:/src', cmd)
+            self.assertIn('w1700k-sdr-build:/work', cmd)
+            self.assertIn('--inside-build', cmd)
+            self.assertIn('--profile', cmd)
+            self.assertEqual(cmd[-3:], ['build', 'spectrum', 'hub'])
+
+        # Fail closed when Docker is unavailable on macOS
+        bmod_missing = self._fake_build_mod()
+        bmod_missing.engine.side_effect = RuntimeError('neither docker nor podman is here')
+        with mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod_missing):
+            with self.assertRaisesRegex(SystemExit, 'neither docker nor podman'):
+                sd.cmd_build(['spectrum'], with_tx=False)
+
+    def test_pack_delegates_to_docker_on_non_linux_and_missing_sqtools(self):
+        bmod = self._fake_build_mod()
+        out = self.prov / 'rootfs-10.77.0.1.squashfs'
+
+        def fake_pack_run(cmd, **kwargs):
+            out.write_bytes(b'hsqsDOCKERPACKED')
+            return mock.MagicMock(returncode=0)
+
+        # On macOS/Windows, pack delegates to Docker mounting ROOT:ro and scratch:/scratch
+        for plat in ('darwin', 'win32'):
+            out.unlink(missing_ok=True)
+            with mock.patch.object(sd.sys, 'platform', plat), \
+                    mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                    mock.patch.object(sd.subprocess, 'run', side_effect=fake_pack_run) as m_run:
+                got_out, got_sha = sd.cmd_pack(self.scratch, with_tx=False, prune_unselected=True)
+            self.assertEqual(got_out, out)
+            self.assertEqual(got_sha, hashlib.sha256(b'hsqsDOCKERPACKED').hexdigest())
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[0], '/fake/docker')
+            self.assertIn(f'{sd.ROOT}:/src:ro', cmd)
+            self.assertIn(f'{self.scratch.resolve()}:/scratch', cmd)
+            self.assertIn('--inside-pack', cmd)
+            self.assertIn('--prune-unselected', cmd)
+            self.assertEqual(cmd[-1], 'pack')
+
+        # On Linux with missing local mksquashfs/unsquashfs and available Docker, delegates automatically
+        out.unlink(missing_ok=True)
+        with mock.patch.object(sd.sys, 'platform', 'linux'), \
+                mock.patch.object(sd, '_find_local_squashfs_tool', return_value=None), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(sd.subprocess, 'run', side_effect=fake_pack_run) as m_run:
+            got_out, _ = sd.cmd_pack(self.scratch, with_tx=False)
+        self.assertEqual(got_out, out)
+        self.assertEqual(m_run.call_args[0][0][0], '/fake/docker')
+
+        # Host-side size-cap check rejects oversized output even after container returns 0
+        def fake_oversized_run(cmd, **kwargs):
+            out.write_bytes(b'x' * (sd.ROOTFS_LIMIT + 1))
+            return mock.MagicMock(returncode=0)
+
+        with mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(sd.subprocess, 'run', side_effect=fake_oversized_run):
+            with self.assertRaisesRegex(SystemExit, 'exceeds'):
+                sd.cmd_pack(self.scratch, with_tx=False)
+
+    @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
+    def test_inside_pack_stages_in_temp_dir_and_still_enforces_symlink_and_all_gates(self):
+        good_listing = 'drwxr-xr-x root/root 1 2026-01-01 00:00 squashfs-root\n'
+        mk_args = self._make_fake_sqtools(good_listing, image_bytes=b'hsqsINSIDE')
+        # Valid inside_pack runs all gates, passes -all-root, and does not mutate host rootfs_new_unit
+        with mock.patch.object(sd.sys, 'platform', 'linux'):
+            out, sha = sd.cmd_pack(self.scratch, with_tx=False, native=True, inside_pack=True)
+            self.assertEqual(sha, hashlib.sha256(b'hsqsINSIDE').hexdigest())
+            self.assertIn('-all-root', mk_args.read_text(encoding='utf-8').splitlines())
+            self.assertFalse((self.unit_dir / 'etc/inittab').exists(), 'inside_pack must stage in temp copy')
+
+            # Symlink attack in host rootfs_new_unit is STILL preserved and rejected in inside_pack
+            outside = self.tmp / 'outside_auth_inside'
+            outside.write_bytes(self.auth_bytes)
+            auth_p = self.unit_dir / 'root/.ssh/authorized_keys'
+            auth_p.unlink()
+            auth_p.symlink_to(outside)
+            with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
+                sd.cmd_pack(self.scratch, with_tx=False, native=True, inside_pack=True)
+
+    def test_push_uses_docker_unsquashfs_gates_on_non_linux_and_keeps_paramiko_native(self):
+        bmod = self._fake_build_mod()
+        img_bytes = b'hsqsDOCKERPUSH'
+        sha = hashlib.sha256(img_bytes).hexdigest()
+        img = self.prov / 'rootfs-10.77.0.1.squashfs'
+        img.write_bytes(img_bytes)
+        auth_sha = hashlib.sha256(self.auth_bytes).hexdigest()
+        net_sha = hashlib.sha256(self.net_bytes).hexdigest()
+        good_listing = (
+            'drwxr-xr-x root/root   128 2026-01-01 00:00 squashfs-root\n'
+            'drwx------ root/root    64 2026-01-01 00:00 squashfs-root/root\n'
+            'drwx------ root/root    64 2026-01-01 00:00 squashfs-root/root/.ssh\n'
+            '-rw------- root/root   104 2026-01-01 00:00 squashfs-root/root/.ssh/authorized_keys\n'
+        )
+        good_hashes = json.dumps({
+            'root/.ssh/authorized_keys': auth_sha,
+            'etc/w1700k/network.conf': net_sha,
+        })
+
+        docker_calls = []
+
+        def fake_docker_run(cmd, **kwargs):
+            docker_calls.append(cmd)
+            if 'unsquashfs' in cmd and '-ll' in cmd:
+                return mock.MagicMock(returncode=0, stdout=good_listing, stderr='')
+            return mock.MagicMock(returncode=0, stdout=good_hashes, stderr='')
+
+        fake_client = mock.MagicMock()
+        live_probe_out = f'{auth_sha}  /root/.ssh/authorized_keys\n{net_sha}  /etc/w1700k/network.conf\n'
+        with mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(sd.subprocess, 'run', side_effect=fake_docker_run), \
+                mock.patch.object(sd, 'ssh_connect', return_value=fake_client), \
+                mock.patch.object(sd, 'ssh_run', side_effect=[
+                    (0, live_probe_out, ''),
+                    (0, f'running={sha}\nstaged=\n', ''),
+                ]):
+            sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+        self.assertEqual(len(docker_calls), 2)
+        self.assertTrue(all(f'{img.resolve().parent}:/work/img:ro' in c for c in docker_calls))
+
+        # Container Gate #1 rejects non-root owner on macOS
+        bad_own = mock.MagicMock(returncode=0, stdout='-rw-r--r-- 1000/1000 10 2026-01-01 00:00 squashfs-root/a\n', stderr='')
+        with mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(sd.subprocess, 'run', return_value=bad_own):
+            with self.assertRaisesRegex(SystemExit, 'non-root files'):
+                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
+
+        # Container Gate #2 rejects symlink component inside SquashFS on macOS
+        sym_err = mock.MagicMock(returncode=1, stdout='', stderr='SAFETY ABORT: symlink component forbidden at root/.ssh/authorized_keys\n')
+        with mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(sd.subprocess, 'run', side_effect=[
+                    mock.MagicMock(returncode=0, stdout=good_listing, stderr=''),
+                    sym_err,
+                ]):
+            with self.assertRaisesRegex(SystemExit, 'symlink component forbidden'):
+                sd.cmd_push(self.scratch, '10.77.0.1', self.tmp / 'id', no_reboot=True)
 
     def test_ssh_connect_uses_o_binary_and_fdopen(self):
         key_file = self.tmp / 'test_key'

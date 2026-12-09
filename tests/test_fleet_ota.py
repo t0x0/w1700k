@@ -172,7 +172,8 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
         def fake_ssh(ip, key, remote_cmd, timeout=30):
             return subprocess.CompletedProcess([], 0, stdout=live_by_ip[ip], stderr='')
 
-        with mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh):
+        with mock.patch.object(fo.sys, 'platform', 'linux'), \
+                mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh):
             res = fo.run_rolling_ota(
                 plan=plan,
                 leader_spec='10.77.0.1:80',
@@ -213,7 +214,8 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
         def fake_ssh(ip, key, remote_cmd, timeout=30):
             return subprocess.CompletedProcess([], 0, stdout=live_by_ip[ip], stderr='')
 
-        with mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh):
+        with mock.patch.object(fo.sys, 'platform', 'linux'), \
+                mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh):
             res = fo.run_rolling_ota(
                 plan=plan,
                 leader_spec='10.77.0.1:80',
@@ -235,7 +237,8 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
         auth = b'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestFleetKey test@example\n'
         net = b'EXPORT_ADDRESS=10.77.0.1/24\n'
         sc, img = self._make_node_scratch('sym_sc', auth, net, symlink_net=True)
-        ok, msg = fo.verify_node_provision_match({'node_id': 'ldr1', 'ip': '10.77.0.1'}, img, sc, None)
+        with mock.patch.object(fo.sys, 'platform', 'linux'):
+            ok, msg = fo.verify_node_provision_match({'node_id': 'ldr1', 'ip': '10.77.0.1'}, img, sc, None)
         self.assertFalse(ok)
         self.assertIn('symlink component forbidden', msg)
 
@@ -364,7 +367,8 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
                 )
             return subprocess.CompletedProcess(cmd, 0, stdout='Staged (skipping reboot due to --no-reboot).\n', stderr='')
 
-        with mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh), \
+        with mock.patch.object(fo.sys, 'platform', 'linux'), \
+                mock.patch.object(fo, '_ssh_cmd', side_effect=fake_ssh), \
                 mock.patch.object(fo.subprocess, 'run', side_effect=fake_subproc_run), \
                 mock.patch.object(fo.time, 'sleep', return_value=None):
             res = fo.run_rolling_ota(
@@ -468,6 +472,72 @@ class FleetOtaSafetyAndOrderTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'W1700K_SSH_KEY': ''}), \
                 mock.patch.object(fo, 'ROOT', fake_root):
             self.assertEqual(fo.resolve_default_ssh_key(None), str(parent_key))
+
+    def test_tc20_unsquashfs_delegates_to_docker_on_non_linux_and_missing_local_tool(self):
+        import json as _json
+
+        img = self.tmp / 'rootfs-10.77.0.1.squashfs'
+        img.write_bytes(b'hsqsFLEET')
+        auth_sha = hashlib.sha256(b'ssh-ed25519 AAAA test\n').hexdigest()
+        net_sha = hashlib.sha256(b'EXPORT_ADDRESS=10.77.0.1/24\n').hexdigest()
+
+        bmod = mock.MagicMock()
+        bmod.engine.return_value = '/fake/docker'
+        bmod._find_engine.return_value = '/fake/docker'
+        bmod.ensure_image.return_value = 'w1700k-sdr-build:abc123def456'
+        bmod.container_user_args.return_value = []
+        bmod.container_env.return_value = {'PATH': '/fake'}
+        bmod.Failed = RuntimeError
+
+        ok_res = subprocess.CompletedProcess(
+            ['/fake/docker'], 0,
+            stdout=_json.dumps({
+                '/root/.ssh/authorized_keys': auth_sha,
+                '/etc/w1700k/network.conf': net_sha,
+            }),
+            stderr='',
+        )
+
+        # 1. On macOS/Windows, automatically delegates unsquashfs to Docker (read-only mount)
+        for plat in ('darwin', 'win32'):
+            with mock.patch.object(fo.sys, 'platform', plat), \
+                    mock.patch.object(fo, '_load_build_mod', return_value=bmod), \
+                    mock.patch.object(fo.subprocess, 'run', return_value=ok_res) as m_run:
+                hashes = fo.extract_image_provision_hashes(img)
+            self.assertEqual(hashes['/root/.ssh/authorized_keys'], auth_sha)
+            self.assertEqual(hashes['/etc/w1700k/network.conf'], net_sha)
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[0], '/fake/docker')
+            self.assertIn(f'{img.resolve().parent}:/work/img:ro', cmd)
+
+        # 2. On Linux when local unsquashfs is missing and Docker is available, delegates to Docker
+        with mock.patch.object(fo.sys, 'platform', 'linux'), \
+                mock.patch.object(fo, '_find_local_unsquashfs', return_value=None), \
+                mock.patch.object(fo, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(fo.subprocess, 'run', return_value=ok_res) as m_run:
+            hashes = fo.extract_image_provision_hashes(img)
+        self.assertEqual(hashes['/etc/w1700k/network.conf'], net_sha)
+        self.assertEqual(m_run.call_args[0][0][0], '/fake/docker')
+
+        # 3. Symlink rejection inside container propagates as fail-closed SAFETY ABORT
+        sym_res = subprocess.CompletedProcess(
+            ['/fake/docker'], 1, stdout='',
+            stderr='SAFETY ABORT: symlink component forbidden for /etc/w1700k/network.conf inside SquashFS image\n',
+        )
+        with mock.patch.object(fo.sys, 'platform', 'darwin'), \
+                mock.patch.object(fo, '_load_build_mod', return_value=bmod), \
+                mock.patch.object(fo.subprocess, 'run', return_value=sym_res):
+            with self.assertRaisesRegex(RuntimeError, 'symlink component forbidden'):
+                fo.extract_image_provision_hashes(img)
+
+        # 4. Missing Docker on macOS fails closed
+        bmod_missing = mock.MagicMock()
+        bmod_missing.Failed = RuntimeError
+        bmod_missing.engine.side_effect = RuntimeError('neither docker nor podman is here')
+        with mock.patch.object(fo.sys, 'platform', 'darwin'), \
+                mock.patch.object(fo, '_load_build_mod', return_value=bmod_missing):
+            with self.assertRaisesRegex(RuntimeError, 'SAFETY ABORT:.*neither docker nor podman'):
+                fo.extract_image_provision_hashes(img)
 
 
 if __name__ == '__main__':

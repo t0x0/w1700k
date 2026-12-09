@@ -414,7 +414,9 @@ class MeshtasticTests(unittest.TestCase):
         )
 
         # Synthesize SHORT_FAST (SF7 / 812.5 kHz, OSR=2 -> 1.625 Msps) on off-grid 2406.90625 MHz!
-        scene = WidebandMeshScene(0.115, seed=2090)
+        # Leave generous trailing silence after the last burst so fast ARM64 replay never exits
+        # before the /api/meshtastic poller observes both text messages.
+        scene = WidebandMeshScene(0.16, seed=2090)
         freq_offgrid = 2406.90625e6
         t = 0.004
         for frame in (f_nodeinfo, f_pos, f_tlm, f_text, f_priv):
@@ -463,36 +465,40 @@ class MeshtasticTests(unittest.TestCase):
                 self.assertTrue(psk_resp['psk_custom'])
                 self.assertEqual(psk_resp['key_bits'], 256)
 
-                # 3. Connect SSE client (triggers replay!) and collect events
+                # 3. Start rapid /api/meshtastic poller BEFORE connecting SSE so fast ARM64 replay never races past it
+                snap_box = {}
+                poller_stop = threading.Event()
+
+                def grab_snap():
+                    while not poller_stop.is_set():
+                        try:
+                            c, b = self._http(port, 'GET', '/api/meshtastic')
+                            if c == 200:
+                                j = json.loads(b)
+                                if len(j.get('messages', [])) >= 2:
+                                    snap_box['raw'] = b
+                                    snap_box['json'] = j
+                                    return
+                        except OSError:
+                            if proc.poll() is not None:
+                                return
+                        time.sleep(0.002)
+
+                th = threading.Thread(target=grab_snap, daemon=True)
+                th.start()
+
+                # Connect SSE client (triggers replay!) and collect events
                 sse_chunks = []
                 with socket.create_connection(('127.0.0.1', port), timeout=15) as s:
                     s.sendall(b'GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
                     s.settimeout(10)
-                    # Poll /api/meshtastic once replay finishes in parallel
-                    snap_box = {}
-
-                    def grab_snap():
-                        for _ in range(80):
-                            try:
-                                c, b = self._http(port, 'GET', '/api/meshtastic')
-                                if c == 200:
-                                    j = json.loads(b)
-                                    if len(j.get('messages', [])) >= 2:
-                                        snap_box['raw'] = b
-                                        snap_box['json'] = j
-                                        return
-                            except OSError:
-                                return
-                            time.sleep(0.05)
-
-                    th = threading.Thread(target=grab_snap, daemon=True)
-                    th.start()
                     while True:
                         chunk = s.recv(4096)
                         if not chunk:
                             break
                         sse_chunks.append(chunk)
-                    th.join(timeout=2)
+                poller_stop.set()
+                th.join(timeout=3)
 
                 stdout, stderr = proc.communicate(timeout=15)
                 self.assertEqual(proc.returncode, 0, stderr)
@@ -626,31 +632,34 @@ class MeshtasticTests(unittest.TestCase):
 
                 sse_chunks = []
                 snap_box = {}
+                poller_stop = threading.Event()
+
+                def grab_snap():
+                    while not poller_stop.is_set():
+                        try:
+                            c, b = self._http(port, 'GET', '/api/meshtastic')
+                            if c == 200:
+                                j = json.loads(b)
+                                if len(j.get('messages', [])) >= 5:
+                                    snap_box['json'] = j
+                                    return
+                        except OSError:
+                            if proc.poll() is not None:
+                                return
+                        time.sleep(0.002)
+
+                th = threading.Thread(target=grab_snap, daemon=True)
+                th.start()
                 with socket.create_connection(('127.0.0.1', port), timeout=30) as s:
                     s.sendall(b'GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
                     s.settimeout(25)
-
-                    def grab_snap():
-                        for _ in range(400):
-                            try:
-                                c, b = self._http(port, 'GET', '/api/meshtastic')
-                                if c == 200:
-                                    j = json.loads(b)
-                                    if len(j.get('messages', [])) >= 5:
-                                        snap_box['json'] = j
-                                        return
-                            except OSError:
-                                return
-                            time.sleep(0.005)
-
-                    th = threading.Thread(target=grab_snap, daemon=True)
-                    th.start()
                     while True:
                         chunk = s.recv(4096)
                         if not chunk:
                             break
                         sse_chunks.append(chunk)
-                    th.join(timeout=2)
+                poller_stop.set()
+                th.join(timeout=3)
 
                 stdout, stderr = proc.communicate(timeout=30)
                 self.assertEqual(proc.returncode, 0, stderr)

@@ -127,7 +127,7 @@ class OnAUnit(unittest.TestCase):
             efr32.open_link(unit, 921600)
         self.assertEqual(len(unit.ran), 1)
 
-    @unittest.skipUnless(hasattr(os, 'openpty'), 'no pseudo-terminals')
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'openpty'), 'Linux PTY semantics (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_the_pty_is_the_port_byte_for_byte_until_the_link_ends(self):
         unit = StandInUnit(program=ECHO)
         named, failed = [], []
@@ -199,7 +199,7 @@ esac
         self.assertIn('w1700k-efr32 link --baud 115200', ran)
         self.assertNotIn('mt7996', ran, 'the receiver is not involved: no controller is started for this')
 
-    @unittest.skipUnless(hasattr(os, 'openpty'), 'no pseudo-terminals')
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'openpty'), 'Linux PTY semantics (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_the_pty_names_its_device_and_ends_when_told_to(self):
         """Told to end as a service is (SIGTERM), or interrupted where the interrupt was being
         ignored (a background job): it ends cleanly either way."""

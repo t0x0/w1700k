@@ -170,7 +170,7 @@ class OnAUnit(unittest.TestCase):
             gps.open_link(unit, 9600)
         self.assertEqual(len(unit.ran), 2)
 
-    @unittest.skipUnless(hasattr(os, 'openpty'), 'no pseudo-terminals')
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'openpty'), 'Linux PTY semantics (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_the_pty_is_the_port_under_a_name_that_stays_and_goes_when_it_ends(self):
         directory = Path(tempfile.mkdtemp())
         self.addCleanup(__import__('shutil').rmtree, directory)
@@ -201,7 +201,7 @@ class OnAUnit(unittest.TestCase):
         finally:
             os.close(fd)
 
-    @unittest.skipUnless(hasattr(os, 'openpty'), 'no pseudo-terminals')
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'openpty'), 'Linux PTY semantics (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_a_name_that_is_somebody_elses_file_is_not_replaced(self):
         directory = Path(tempfile.mkdtemp())
         self.addCleanup(__import__('shutil').rmtree, directory)
@@ -259,7 +259,7 @@ esac
         self.assertIn('w1700k-gps link --baud 921600', ran)
         self.assertNotIn('mt7996', ran, 'the receiver of ours is not involved: no controller is started for this')
 
-    @unittest.skipUnless(hasattr(os, 'openpty'), 'no pseudo-terminals')
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'openpty'), 'Linux PTY semantics (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_the_pty_names_its_device_and_ends_when_told_to(self):
         import signal
         name = self.dir / 'gps0'

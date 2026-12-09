@@ -63,6 +63,7 @@ def _parse_pcapng_blocks(data: bytes):
     return blocks
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux C11/POSIX headers (use `uv run build.py check` with Docker on macOS/Windows)')
 class IsmCheckCTest(unittest.TestCase):
     def test_c_harness_asan_ubsan(self):
         out = ROOT / 'tests/build/ism_check'
@@ -391,6 +392,7 @@ class IsmDaemonDemoE2ETest(unittest.TestCase):
         self.assertEqual(blocks[0][0], 0x0A0D0D0A)
 
 
+@unittest.skipUnless(ISM_BIN.is_file(), 'w1700k-ismd host binary not built (uv run build.py ism)')
 class IsmNoRadioSafetyTest(unittest.TestCase):
     def test_no_radio_stays_idle_without_fake_alerts(self):
         http_port = _free_port()

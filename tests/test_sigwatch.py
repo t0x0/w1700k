@@ -586,7 +586,7 @@ class SigWatchTest(unittest.TestCase):
         while time.monotonic() < deadline:
             _, raw = self._http(http_port, 'GET', '/api/status')
             st = json.loads(raw)
-            if st['dfs_radar_events'] >= 1:
+            if st['dfs_radar_events'] >= 1 and st['dfs_pulses'] >= 9:
                 break
             time.sleep(0.05)
 

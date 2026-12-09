@@ -114,6 +114,7 @@ def parse_jpeg_sof0(jpg):
     return None
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux socket/syscall APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class EsbVideoCUnitTest(unittest.TestCase):
     def test_c_unit_suite_strict_os_werror(self):
         with tempfile.TemporaryDirectory(prefix='w1700k-esbv-c-') as td:

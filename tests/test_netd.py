@@ -239,23 +239,24 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             self.assertIn('ip address replace 10.77.0.1/24 brd + dev eth1', log.read_text(encoding='utf-8').splitlines())
 
             # In NET_MODE=auto with netd present, w1700k-network leaves off & tap_passive secondary ports to netd
-            log.unlink()
-            fake_netd = td / 'fake-netd'
-            fake_netd.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
-            fake_netd.chmod(0o755)
-            net_conf.write_text(
-                'NET_MODE=auto\nMGMT_IF=lo\nEXPORT_IF=lo\n'
-                'EXPORT2_IF=lo\nEXPORT2_ROLE=off\n'
-                'AUX_IF=lo\nLAN4_ROLE=tap_passive\n',
-                encoding='utf-8',
-            )
-            env3 = dict(env, W1700K_NETD=str(fake_netd))
-            res3 = subprocess.run(['sh', str(OVERLAY / 'usr/sbin/w1700k-network')],
-                                  capture_output=True, text=True, env=env3)
-            self.assertEqual(res3.returncode, 0, res3.stderr)
-            calls3 = log.read_text(encoding='utf-8').splitlines()
-            # Only MGMT_IF + EXPORT_IF brought up (2x `ip link set lo up`), NOT EXPORT2_IF (off) or AUX_IF (tap_passive)
-            self.assertEqual(calls3.count('ip link set lo up'), 2, calls3)
+            if Path('/sys/class/net/lo').is_dir():
+                log.unlink()
+                fake_netd = td / 'fake-netd'
+                fake_netd.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+                fake_netd.chmod(0o755)
+                net_conf.write_text(
+                    'NET_MODE=auto\nMGMT_IF=lo\nEXPORT_IF=lo\n'
+                    'EXPORT2_IF=lo\nEXPORT2_ROLE=off\n'
+                    'AUX_IF=lo\nLAN4_ROLE=tap_passive\n',
+                    encoding='utf-8',
+                )
+                env3 = dict(env, W1700K_NETD=str(fake_netd))
+                res3 = subprocess.run(['sh', str(OVERLAY / 'usr/sbin/w1700k-network')],
+                                      capture_output=True, text=True, env=env3)
+                self.assertEqual(res3.returncode, 0, res3.stderr)
+                calls3 = log.read_text(encoding='utf-8').splitlines()
+                # Only MGMT_IF + EXPORT_IF brought up (2x `ip link set lo up`), NOT EXPORT2_IF (off) or AUX_IF (tap_passive)
+                self.assertEqual(calls3.count('ip link set lo up'), 2, calls3)
 
     def test_service_wrappers_default_to_wildcard_0_0_0_0_and_respect_overrides(self):
         with tempfile.TemporaryDirectory(prefix='w1700k-binds-') as td:
@@ -437,6 +438,7 @@ class WiringAndProvisioningSafetyTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    @unittest.skipUnless(NETD_BIN.is_file(), 'w1700k-netd host binary not built (uv run build.py netd)')
     def test_dry_run_escapes_json_paths(self):
         """Batch 5 regression: --dry-run JSON-escapes quotes and backslashes in paths."""
         res = subprocess.run(
