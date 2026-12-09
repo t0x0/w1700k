@@ -392,6 +392,7 @@ class FirmwareCompilerTest(unittest.TestCase):
         old = self.clang('case "$*" in *--version*) echo "Debian clang version 14.0.6"; exit 0;; esac\n'
                          'echo "clang: error: invalid arch name \'rv32ima_zicsr\', unsupported standard user-level '
                          'extension \'zicsr\'" >&2\nexit 1\n')
+        old['W1700K_NO_ZIG'] = '1'
         result = self.run_build(old)
         self.assertEqual(result.returncode, 1)
         self.assertIn('the firmware needs clang 17 or newer, with its RISC-V target', result.stderr)

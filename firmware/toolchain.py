@@ -27,6 +27,8 @@ _PROBE_CACHE = {}
 
 
 def _zig_prefix():
+    if os.environ.get('W1700K_NO_ZIG') == '1':
+        return None
     zig = shutil.which('zig')
     if zig:
         return [zig]
