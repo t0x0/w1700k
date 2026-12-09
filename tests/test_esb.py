@@ -725,6 +725,99 @@ int main(void)
     }
     assert(dh.ch_cnt[40] >= 1);
 
+    /* 2d. Target-lock -2.5 dB sensitivity boost & +-1 MHz neighbor bypass. */
+    double f42 = (2442e6 - dcfg.lo_hz) / dcfg.fs;
+    double f43 = (2443e6 - dcfg.lo_hz) / dcfg.fs;
+    /* Weak tone (~8.5 dB SNR, below normal 10 dB open_db): missed when unlocked, caught when target-locked. */
+    for (int lock = 0; lock < 2; lock++) {
+        memset(&dh, 0, sizeof(dh));
+        esb_detect_set_focus(det, (1ull << 42), 0);
+        esb_detect_set_target_lock(det, lock);
+        for (int s = 0; s < 24; s++, seq++) {
+            for (int i = 0; i < 1024; i += 2) {
+                for (int k = 0; k < 2; k++) {
+                    double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                    float r0 = rand_gauss() * 20.0f, i0 = rand_gauss() * 20.0f;
+                    float r1 = rand_gauss() * 20.0f, i1 = rand_gauss() * 20.0f;
+                    if (s >= 2 && s < 14) {
+                        float sr = 11.8f * (float)cos(6.283185307179586 * f42 * t);
+                        float si = 11.8f * (float)sin(6.283185307179586 * f42 * t);
+                        r0 += sr; i0 += si;
+                        r1 += sr; i1 += si;
+                    }
+                    slice[2 * i + k]     = pack14(r0, i0);
+                    slice[2 * i + 2 + k] = pack14(r1, i1);
+                }
+            }
+            esb_detect_slice(det, seq, slice);
+        }
+        if (!lock)
+            assert(dh.ch_cnt[42] == 0);
+        else
+            assert(dh.ch_cnt[42] >= 1);
+    }
+    /* Strong +-1 MHz neighbor on ch 43 (+28 dB) + weaker locked target on ch 42 (+16 dB):
+     * suppressed without target_lock (pkr >= pk), preserved with target_lock=1! */
+    for (int lock = 0; lock < 2; lock++) {
+        memset(&dh, 0, sizeof(dh));
+        esb_detect_set_focus(det, (1ull << 42) | (1ull << 43), 0);
+        esb_detect_set_target_lock(det, lock);
+        for (int s = 0; s < 24; s++, seq++) {
+            for (int i = 0; i < 1024; i += 2) {
+                for (int k = 0; k < 2; k++) {
+                    double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                    float re = rand_gauss() * 20.0f, im = rand_gauss() * 20.0f;
+                    if (s >= 2 && s < 14) {
+                        re += 160.0f * (float)cos(6.283185307179586 * f42 * t)
+                            + 900.0f * (float)cos(6.283185307179586 * f43 * t);
+                        im += 160.0f * (float)sin(6.283185307179586 * f42 * t)
+                            + 900.0f * (float)sin(6.283185307179586 * f43 * t);
+                    }
+                    slice[2 * i + k]     = pack14(re, im);
+                    slice[2 * i + 2 + k] = pack14(re, im);
+                }
+            }
+            esb_detect_slice(det, seq, slice);
+        }
+        if (!lock)
+            assert(dh.ch_cnt[42] == 0);
+        else
+            assert(dh.ch_cnt[42] >= 1);
+    }
+    esb_detect_set_target_lock(det, 0);
+
+    /* 2e. Tracker 4-byte prefix multi-pipe focus mask union vs exact 5-byte match. */
+    struct esb_tracker *ftrk = esb_track_new(&tcfg);
+    assert(ftrk != NULL);
+    struct esb_packet fp;
+    struct esb_rx_meta fm;
+    memset(&fp, 0, sizeof(fp));
+    memset(&fm, 0, sizeof(fm));
+    fp.addr_len = 5; fp.crc_len = 2; fp.kind = ESB_EXT9; fp.payload_len = 32;
+    fm.rate_bps = 2000000;
+    const uint8_t p1[5] = { 0xa1, 0xb2, 0xc3, 0xd4, 0x01 };
+    const uint8_t p2[5] = { 0xa1, 0xb2, 0xc3, 0xd4, 0x04 };
+    const uint8_t p3[5] = { 0x11, 0x22, 0x33, 0x44, 0x55 };
+    memcpy(fp.addr, p1, 5);
+    fm.t_ns = 1000000ull; fm.channel = 21; esb_track_add(ftrk, &fp, &fm);
+    fm.t_ns = 2000000ull; fm.channel = 36; esb_track_add(ftrk, &fp, &fm);
+    memcpy(fp.addr, p2, 5);
+    fm.t_ns = 3000000ull; fm.channel = 53; esb_track_add(ftrk, &fp, &fm);
+    fm.t_ns = 4000000ull; fm.channel = 53; esb_track_add(ftrk, &fp, &fm);
+    memcpy(fp.addr, p3, 5);
+    fm.t_ns = 5000000ull; fm.channel = 70; esb_track_add(ftrk, &fp, &fm);
+    fm.t_ns = 6000000ull; fm.channel = 70; esb_track_add(ftrk, &fp, &fm);
+    uint64_t flo = 0, fhi = 0;
+    assert(esb_track_focus_mask(ftrk, p1, 4, &flo, &fhi) == 2);
+    assert(flo == ((1ull << 21) | (1ull << 36) | (1ull << 53)));
+    assert(fhi == 0);
+    assert(esb_track_focus_mask(ftrk, p1, 5, &flo, &fhi) == 1);
+    assert(flo == ((1ull << 21) | (1ull << 36)));
+    assert(fhi == 0);
+    assert(esb_track_focus_mask(ftrk, p3, 4, &flo, &fhi) == 1);
+    assert(flo == 0 && fhi == (1ull << (70 - 64)));
+    esb_track_free(ftrk);
+
     esb_detect_free(det);
     puts("OK");
     return 0;
@@ -1565,6 +1658,138 @@ class LiveServerTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_target_focus_control_api_400_validation_and_filter_narrowing(self):
+        """Verify /api/control focus_addr + focus_channels lock/unlock, HTTP 400 validation,
+        /api/status focus object, dynamic RF filter narrowing (20/40/80/160 MHz), clean restore on
+        unlock, and Web UI Focus/Unlock elements."""
+        fs, lo = 80e6, 2435e6
+        rng = np.random.default_rng(303)
+        scene = ((rng.standard_normal(int(fs * 0.008)) + 1j * rng.standard_normal(int(fs * 0.008))) * 0.004).astype(np.complex64)
+        iq_path = self.tmp / 'focus.iq'
+        iq_path.write_bytes(pack_raw14(scene))
+
+        pcap_port = free_port()
+        http_port = free_port()
+        proc = subprocess.Popen(
+            [str(ESB_BIN), '--replay', str(iq_path), '--rate', '80', '--lo', '2435e6', '--filter', '160',
+             '--listen', '127.0.0.1', '--port', str(pcap_port), '--http-port', str(http_port),
+             '--serve-clients', '1'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                try:
+                    c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=1)
+                    c.request('GET', '/api/status')
+                    r = c.getresponse()
+                    st = json.loads(r.read())
+                    c.close()
+                    if r.status == 200 and st.get('http_listening'):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                self.fail('HTTP server did not come up')
+
+            # Initial focus inactive & filter = 160 MHz
+            self.assertFalse(st['focus']['active'])
+            self.assertEqual(st['focus']['addr'], '')
+            self.assertEqual(st['focus']['channels'], [])
+            self.assertEqual(st['focus']['filter_mhz'], 160)
+
+            # UI contains Focus / Unlock elements
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('GET', '/')
+            r = c.getresponse()
+            html = r.read().decode('utf-8', errors='replace')
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertIn('id="st-focus"', html)
+            self.assertIn('id="b-unfocus"', html)
+            self.assertIn('focus_addr', html)
+
+            def post_ctrl(body):
+                cc = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                cc.request('POST', '/api/control', body=body, headers={'Content-Type': 'application/json'})
+                rr = cc.getresponse()
+                txt = rr.read().decode('utf-8', errors='replace')
+                cc.close()
+                return rr.status, json.loads(txt)
+
+            # Strict HTTP 400 validation on bad focus_addr / focus_channels
+            for bad in (
+                '{"focus_addr":"xyz"}',
+                '{"focus_addr":"a1b2c3d"}',
+                '{"focus_addr":"010203040506"}',
+                '{"focus_addr":1234}',
+                '{"focus_channels":"130"}',
+                '{"focus_channels":"50-20"}',
+                '{"focus_channels":"15,"}',
+                '{"focus_channels":"all"}',
+                '{"focus_channels":42}',
+            ):
+                code, j = post_ctrl(bad)
+                self.assertEqual(code, 400, f'expected 400 for {bad}, got {code}: {j}')
+
+            # Lock 4B prefix + tight channels around LO=2435 -> narrows 160 -> 20 MHz
+            code, j = post_ctrl('{"focus_addr":"A1B2C3D4","focus_channels":"34-36"}')
+            self.assertEqual(code, 200, j)
+            self.assertTrue(j['focus']['active'])
+            self.assertEqual(j['focus']['addr'], 'a1b2c3d4')
+            self.assertEqual(j['focus']['channels'], [34, 35, 36])
+            self.assertEqual(j['focus']['filter_mhz'], 20)
+            self.assertEqual(j['filter_mhz'], 20)
+
+            # Expand channels: max_off = 18 MHz (ch 53 vs 35) -> 40 MHz
+            code, j = post_ctrl('{"focus_channels":"21,36,53"}')
+            self.assertEqual(code, 200, j)
+            self.assertEqual(j['focus']['channels'], [21, 36, 53])
+            self.assertEqual(j['focus']['filter_mhz'], 40)
+
+            # Expand channels: max_off = 25 MHz (ch 10, 60 vs 35) -> 80 MHz
+            code, j = post_ctrl('{"focus_channels":"10,60"}')
+            self.assertEqual(code, 200, j)
+            self.assertEqual(j['focus']['filter_mhz'], 80)
+
+            # Expand channels: max_off = 40 MHz (ch 0, 75 vs 35) -> 160 MHz (capped at saved 160)
+            code, j = post_ctrl('{"focus_channels":"0,75"}')
+            self.assertEqual(code, 200, j)
+            self.assertEqual(j['focus']['filter_mhz'], 160)
+
+            # Verify GET /api/status reflects active focus
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('GET', '/api/status')
+            r = c.getresponse()
+            st2 = json.loads(r.read())
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertTrue(st2['focus']['active'])
+            self.assertEqual(st2['focus']['addr'], 'a1b2c3d4')
+
+            # Narrow back to 20 MHz, then unlock with focus_addr="" -> restores saved 160 MHz!
+            code, j = post_ctrl('{"focus_channels":"35"}')
+            self.assertEqual(code, 200, j)
+            self.assertEqual(j['filter_mhz'], 20)
+
+            code, j = post_ctrl('{"focus_addr":""}')
+            self.assertEqual(code, 200, j)
+            self.assertFalse(j['focus']['active'])
+            self.assertEqual(j['focus']['addr'], '')
+            self.assertEqual(j['focus']['channels'], [])
+            self.assertEqual(j['filter_mhz'], 160)
+
+            # Satisfy --serve-clients 1 so process exits cleanly
+            with socket.create_connection(('127.0.0.1', pcap_port), timeout=5) as s:
+                while s.recv(4096):
+                    pass
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
 
 # ---- 4. Source Hygiene, CLI Validation & Error Handling -------------------------------------
 
@@ -1696,7 +1921,8 @@ class SourceAndCliTest(unittest.TestCase):
         self.assertRegex(pipe_c, r'chase_cool\s*=\s*\(int64_t\)llround\(2\.0\s*\*\s*p->cfg\.fs\)')
         self.assertIn('wb >= 32 && wp * 40u < wb', pipe_c)
         self.assertIn('wp >= 12 && (wb < 20 || wp * 10u >= wb)', pipe_c)
-        self.assertIn('atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= 2', pipe_c)
+        self.assertIn('int ortho_q_lim = is_target_locked_ch(p, j->b.channel) ? 4 : 2;', pipe_c)
+        self.assertIn('atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= ortho_q_lim', pipe_c)
         self.assertRegex(det_c, r'#define\s+NARROW1_PENALTY\s+2\.2f\b')
         self.assertRegex(det_c, r'#define\s+WIDE_SPIKE_RATIO\s+25\.0f\b')
         self.assertRegex(det_c, r'#define\s+WIDE_SPIKE_RATIO_FOCUSED\s+12\.0f\b')

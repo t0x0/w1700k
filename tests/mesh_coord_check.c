@@ -108,6 +108,55 @@ static void test_esb_partitioning(void)
 		if (i < 3)
 			assert(plan.items[i].freq_end_mhz - plan.items[i + 1].freq_start_mhz >= 6);
 	}
+
+	/* ESB Macro-Diversity validation & multi-node identical-target assignment */
+	struct mesh_esb_diversity_cfg div = {
+		.enabled = 1,
+		.lo_mhz = 2438,
+		.filter_mhz = 80,
+		.chan_start = 13,
+		.chan_end = 62,
+		.target_addr = "aabbccdd",
+	};
+	assert(mesh_esb_diversity_valid(&div) == 0);
+
+	/* Reject invalid diversity configs */
+	struct mesh_esb_diversity_cfg bad = div;
+
+	bad.lo_mhz = 2399;
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+	bad = div; bad.lo_mhz = 2526;
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+	bad = div; bad.filter_mhz = 60;
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+	bad = div; bad.chan_start = 70; bad.chan_end = 60;
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+	bad = div; bad.chan_end = 126;
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+	bad = div; snprintf(bad.target_addr, sizeof(bad.target_addr), "aabbccddee0");
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+	bad = div; snprintf(bad.target_addr, sizeof(bad.target_addr), "aa:bb:cc");
+	assert(mesh_esb_diversity_valid(&bad) != 0);
+
+	/* 4-node ESB cluster in diversity mode -> ALL 4 nodes get identical target slice */
+	assert(mesh_partition_compute_full(&cl, 1, "esb", NULL, &div, &plan) == 4);
+	for (int i = 0; i < 4; i++) {
+		assert(strcmp(plan.items[i].band_mode, "diversity") == 0);
+		assert(plan.items[i].lo_mhz == 2438);
+		assert(plan.items[i].filter_mhz == 80);
+		assert(plan.items[i].chan_start == 13 && plan.items[i].chan_end == 62);
+		assert(plan.items[i].freq_start_mhz == 2413 && plan.items[i].freq_end_mhz == 2462);
+		assert(plan.items[i].overlap_mhz == 50);
+		assert(strcmp(plan.items[i].label, "diversity 2438 MHz ch 13-62") == 0);
+	}
+
+	/* Disabling diversity cleanly restores standard 2-node ism/oob split */
+	div.enabled = 0;
+	cl.peers[1].in_use = 0;
+	cl.peers[2].in_use = 0;
+	assert(mesh_partition_compute_full(&cl, 1, "esb", NULL, &div, &plan) == 2);
+	assert(strcmp(plan.items[0].band_mode, "ism") == 0 && plan.items[0].lo_mhz == 2435);
+	assert(strcmp(plan.items[1].band_mode, "oob") == 0 && plan.items[1].lo_mhz == 2494);
 }
 
 static void test_spectrum_sniffer_droneid_partitioning(void)

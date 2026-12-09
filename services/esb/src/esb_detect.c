@@ -81,6 +81,8 @@ struct esb_detect {
 	_Atomic uint64_t focus_lo, focus_hi;	/* 126-bit dynamic track mask (0,0 = all usable) */
 	uint64_t cur_focus_lo, cur_focus_hi;
 	int focused;
+	_Atomic int target_lock;		/* 1 = target-lock mode (-2.5 dB open_thr, no +-1 MHz suppr) */
+	int cur_target_lock;
 	int scan_ch[ESB_NCHAN];		/* currently scanned channel subset (usable_ch or focused) */
 	int n_scan;
 	float window[N_MAX], scale, keep, quarter_fac;
@@ -542,7 +544,14 @@ static void refresh_ch_qsum(struct esb_detect *d)
 {
 	const float qf = d->quarter_fac;
 	const float inv_q = 1.0f / qf;
-	const float open_thr = d->cfg.open_db * inv_q;
+	float eff_open = d->cfg.open_db;
+
+	if (d->cur_target_lock && d->focused) {
+		eff_open *= 0.56f;		/* -2.5 dB target-lock sensitivity boost */
+		if (eff_open < 3.9810717f)	/* clamp >= 6.0 dB equivalent */
+			eff_open = 3.9810717f;
+	}
+	const float open_thr = eff_open * inv_q;
 	const float keep_thr = d->keep * inv_q;
 	const float open1_thr = open_thr * NARROW1_PENALTY;
 	const float keep1_thr = keep_thr * NARROW1_PENALTY;
@@ -821,6 +830,13 @@ void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi)
 	atomic_store_explicit(&d->focus_hi, hi, memory_order_release);
 }
 
+void esb_detect_set_target_lock(struct esb_detect *d, int enable)
+{
+	if (!d)
+		return;
+	atomic_store_explicit(&d->target_lock, enable ? 1 : 0, memory_order_release);
+}
+
 static inline int focus_bit(uint64_t lo, uint64_t hi, int ch)
 {
 	return ch < 64 ? (int)((lo >> ch) & 1ull) : (int)((hi >> (ch - 64)) & 1ull);
@@ -830,41 +846,50 @@ static void sync_focus(struct esb_detect *d)
 {
 	uint64_t hi = atomic_load_explicit(&d->focus_hi, memory_order_acquire);
 	uint64_t lo = atomic_load_explicit(&d->focus_lo, memory_order_relaxed);
+	int tl = atomic_load_explicit(&d->target_lock, memory_order_acquire);
+	int prev_eff_tl = (d->cur_target_lock && d->focused);
 
-	if (lo == d->cur_focus_lo && hi == d->cur_focus_hi)
+	if (lo == d->cur_focus_lo && hi == d->cur_focus_hi && tl == d->cur_target_lock)
 		return;
-	d->cur_focus_lo = lo;
-	d->cur_focus_hi = hi;
-	if (lo == 0 && hi == 0) {
-		memcpy(d->scan_ch, d->usable_ch, (size_t)d->n_usable * sizeof(d->scan_ch[0]));
-		d->n_scan = d->n_usable;
-		d->focused = 0;
-		return;
-	}
-	int ns = 0;
+	d->cur_target_lock = tl;
+	if (lo != d->cur_focus_lo || hi != d->cur_focus_hi) {
+		d->cur_focus_lo = lo;
+		d->cur_focus_hi = hi;
+		if (lo == 0 && hi == 0) {
+			memcpy(d->scan_ch, d->usable_ch, (size_t)d->n_usable * sizeof(d->scan_ch[0]));
+			d->n_scan = d->n_usable;
+			d->focused = 0;
+		} else {
+			int ns = 0;
 
-	for (int ui = 0; ui < d->n_usable; ui++) {
-		int ch = d->usable_ch[ui];
+			for (int ui = 0; ui < d->n_usable; ui++) {
+				int ch = d->usable_ch[ui];
 
-		if (focus_bit(lo, hi, ch))
-			d->scan_ch[ns++] = ch;
-	}
-	if (ns == 0) {
-		memcpy(d->scan_ch, d->usable_ch, (size_t)d->n_usable * sizeof(d->scan_ch[0]));
-		d->n_scan = d->n_usable;
-		d->focused = 0;
-		return;
-	}
-	d->n_scan = ns;
-	d->focused = 1;
-	for (int oi = d->n_open - 1; oi >= 0; oi--) {
-		int ch = d->open_ch[oi];
+				if (focus_bit(lo, hi, ch))
+					d->scan_ch[ns++] = ch;
+			}
+			if (ns == 0) {
+				memcpy(d->scan_ch, d->usable_ch, (size_t)d->n_usable * sizeof(d->scan_ch[0]));
+				d->n_scan = d->n_usable;
+				d->focused = 0;
+			} else {
+				d->n_scan = ns;
+				d->focused = 1;
+				for (int oi = d->n_open - 1; oi >= 0; oi--) {
+					int ch = d->open_ch[oi];
 
-		if (!focus_bit(lo, hi, ch)) {
-			d->at[ch].open = 0;
-			open_remove(d, ch);
+					if (!focus_bit(lo, hi, ch)) {
+						d->at[ch].open = 0;
+						open_remove(d, ch);
+					}
+				}
+			}
 		}
 	}
+	int new_eff_tl = (d->cur_target_lock && d->focused);
+
+	if (new_eff_tl != prev_eff_tl && d->primed >= PRIME_LOOKS)
+		refresh_ch_qsum(d);
 }
 
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q)
@@ -1467,19 +1492,22 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 
 			/* Use 6x (+7.8 dB) +-1 MHz open-channel hysteresis so a 2 Mbps transmitter with
 			 * +-170 kHz CFO (e.g. ch 94) stays locked on its true channel instead of chattering
-			 * and opening duplicate ghost bursts on +-1 MHz (ch 95). */
-			if (d->at[ch].open) {
-				if (pkl > 6.0f * pk || pkr > 6.0f * pk) {
-					suppressed[ch] = 1;
-					continue;
-				}
-			} else {
-				int adj_open = (ch > 0 && d->at[ch - 1].open && pk <= 6.0f * pkl) ||
-					       (ch + 1 < ESB_NCHAN && d->at[ch + 1].open && pk <= 6.0f * pkr);
+			 * and opening duplicate ghost bursts on +-1 MHz (ch 95). Disabled in target-lock
+			 * mode so locked weak channels adjacent to stronger neighbors still open cleanly. */
+			if (!(d->cur_target_lock && d->focused)) {
+				if (d->at[ch].open) {
+					if (pkl > 6.0f * pk || pkr > 6.0f * pk) {
+						suppressed[ch] = 1;
+						continue;
+					}
+				} else {
+					int adj_open = (ch > 0 && d->at[ch - 1].open && pk <= 6.0f * pkl) ||
+						       (ch + 1 < ESB_NCHAN && d->at[ch + 1].open && pk <= 6.0f * pkr);
 
-				if (adj_open || pkl > pk || pkr >= pk) {
-					suppressed[ch] = 1;
-					continue;
+					if (adj_open || pkl > pk || pkr >= pk) {
+						suppressed[ch] = 1;
+						continue;
+					}
 				}
 			}
 			for (int off = 2; off <= 4; off++) {

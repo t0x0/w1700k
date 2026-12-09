@@ -193,7 +193,78 @@ struct esb_pipe {
 	int follow_in_chase;
 	uint64_t follow_lo, follow_hi;
 	int64_t follow_chased_pkt[ESB_NCHAN];
+
+	/* On-demand weak-signal target focus / lock mode. */
+	int target_focus_active;
+	char target_focus_addr[12];
+	uint8_t target_focus_prefix[ESB_ADDR_MAX];
+	int target_focus_prefix_len;
+	uint64_t target_extra_lo, target_extra_hi;
+	atomic_int target_lock_on;
+	_Atomic uint64_t target_ch_lo, target_ch_hi;
+	_Atomic uint64_t target_pfx_val;
+	atomic_int target_pfx_len;
+	_Atomic int64_t target_last_pkt;
+	_Atomic int64_t target_scan_until;
+	_Atomic int64_t target_last_scan;
 };
+
+static inline int is_target_locked_ch(const struct esb_pipe *p, int ch)
+{
+	if (ch < 0 || ch >= ESB_NCHAN)
+		return 0;
+	if (!atomic_load_explicit(&p->target_lock_on, memory_order_relaxed))
+		return 0;
+	uint64_t mask = ch < 64
+				? atomic_load_explicit(&p->target_ch_lo, memory_order_relaxed)
+				: atomic_load_explicit(&p->target_ch_hi, memory_order_relaxed);
+	return (int)((mask >> (ch < 64 ? ch : ch - 64)) & 1ull);
+}
+
+static inline uint64_t pack_addr_prefix(const uint8_t *addr, int len)
+{
+	uint64_t v = 0;
+
+	for (int i = 0; i < len && i < ESB_ADDR_MAX; i++)
+		v = (v << 8) | (uint64_t)addr[i];
+	return v;
+}
+
+static void intersect_cfg_chan_mask(const struct esb_pipe *p, uint64_t *lo, uint64_t *hi)
+{
+	int any = 0;
+
+	for (int i = 0; i < 16; i++)
+		if (p->cfg.chan_mask[i]) {
+			any = 1;
+			break;
+		}
+	if (!any)
+		return;
+	uint64_t mlo = 0, mhi = 0;
+
+	for (int c = 0; c < ESB_NCHAN; c++) {
+		if ((p->cfg.chan_mask[c >> 3] >> (c & 7)) & 1u) {
+			if (c < 64)
+				mlo |= 1ull << c;
+			else
+				mhi |= 1ull << (c - 64);
+		}
+	}
+	*lo &= mlo;
+	*hi &= mhi;
+}
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
 
 static double pwr_to_dbfs(double pwr)
 {
@@ -574,6 +645,19 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 				atomic_store_explicit(&p->ch_last_2m[c], pkt_sample, memory_order_relaxed);
 			else
 				atomic_store_explicit(&p->ch_last_slow[c], pkt_sample, memory_order_relaxed);
+			if (atomic_load_explicit(&p->target_lock_on, memory_order_relaxed)) {
+				int plen = atomic_load_explicit(&p->target_pfx_len, memory_order_relaxed);
+
+				if (plen > 0) {
+					if (pkt->addr_len >= plen &&
+					    pack_addr_prefix(pkt->addr, plen) ==
+						    atomic_load_explicit(&p->target_pfx_val, memory_order_relaxed))
+						atomic_store_explicit(&p->target_last_pkt, pkt_sample,
+								      memory_order_relaxed);
+				} else if (is_target_locked_ch(p, c)) {
+					atomic_store_explicit(&p->target_last_pkt, pkt_sample, memory_order_relaxed);
+				}
+			}
 		}
 	}
 
@@ -1132,6 +1216,9 @@ static inline int burst_rx_mode(const struct esb_pipe *p, const struct esb_burst
 {
 	if (!p->view.dual_rx)
 		return ESB_DDC_PATH0;
+	/* Never downgrade target-locked channels to single-path (keep full 2-RX for MRC + w_perp). */
+	if (is_target_locked_ch(p, b->channel))
+		return ESB_DDC_MRC;
 	if (b->floor > 0.0f) {
 		const float avg_thr = 63.1f * b->floor;
 		const float min_thr = 20.0f * b->floor;
@@ -1173,9 +1260,11 @@ static void try_ortho_fallback(struct worker *w, const struct job *j, int64_t fi
 		return;
 	if (j->b.p0 <= 0.0f || j->b.p1 <= 0.0f)
 		return;
-	/* Gate speculative Pass-2 spatial nulling strictly on idle/low queue headroom (q_depth < 2)
-	 * even on productive channels so clutter bursts never amplify worker CPU under load. */
-	if (p->cfg.drop_s < 1e8 && atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= 2)
+	/* Gate speculative Pass-2 spatial nulling strictly on idle/low queue headroom (q_depth < 2,
+	 * or < 4 on target-locked channels) so clutter bursts never amplify worker CPU under load. */
+	int ortho_q_lim = is_target_locked_ch(p, j->b.channel) ? 4 : 2;
+
+	if (p->cfg.drop_s < 1e8 && atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= ortho_q_lim)
 		return;
 	int64_t out_start = 0;
 
@@ -1415,11 +1504,20 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
 
 		cb = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
-		productive = (p->cfg.drop_s < 1e8) && (lp > 0) && (b->last - lp <= win) && (wb < 32 || wp * 40u >= wb);
-		high_yield = (wb < 8 || wp >= wb * 2);
-		med_yield = (wb < 8 || wp * 2 >= wb);
-		dead_ch = (!productive && wb >= 16 && wp * 20u < wb);
-		ch_hot = (lp > 0 && b->last - lp <= hot_win);
+		if (is_target_locked_ch(p, c)) {
+			/* Target-locked channels are always top-priority productive and never dead_ch. */
+			productive = 1;
+			high_yield = 1;
+			med_yield = 1;
+			dead_ch = 0;
+			ch_hot = 1;
+		} else {
+			productive = (p->cfg.drop_s < 1e8) && (lp > 0) && (b->last - lp <= win) && (wb < 32 || wp * 40u >= wb);
+			high_yield = (wb < 8 || wp >= wb * 2);
+			med_yield = (wb < 8 || wp * 2 >= wb);
+			dead_ch = (!productive && wb >= 16 && wp * 20u < wb);
+			ch_hot = (lp > 0 && b->last - lp <= hot_win);
+		}
 	}
 
 	pthread_mutex_lock(&p->q_lock);
@@ -1551,6 +1649,46 @@ static void on_burst(void *ctx, const struct esb_burst *b)
  *   (>= 12 window pkts) goes silent for > 180 ms. */
 static void follow_tick(struct esb_pipe *p, int64_t newest)
 {
+	/* On-demand target focus / lock mode takes precedence over normal adaptive follow (and works
+	 * even when --no-follow is set): locks exclusively to target channels with zero periodic clutter
+	 * scans, auto-opening a 300 ms discovery scan ONLY if target goes silent > 1.5 s. */
+	if (atomic_load_explicit(&p->target_lock_on, memory_order_relaxed)) {
+		struct esb_focus_info fi;
+
+		esb_pipe_get_target_focus(p, &fi);
+		atomic_store_explicit(&p->target_ch_lo, fi.ch_lo, memory_order_relaxed);
+		atomic_store_explicit(&p->target_ch_hi, fi.ch_hi, memory_order_relaxed);
+		atomic_store_explicit(&p->tracked_channels, fi.n_channels, memory_order_relaxed);
+		if (fi.n_channels == 0) {
+			esb_detect_set_target_lock(p->det, 0);
+			esb_detect_set_focus(p->det, 0, 0);
+			atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
+			return;
+		}
+		const int64_t silent_samp = (int64_t)llround(1.5 * p->cfg.fs);
+		const int64_t disc_dur = (int64_t)llround(0.30 * p->cfg.fs);
+		const int64_t disc_cool = (int64_t)llround(1.5 * p->cfg.fs);
+		int64_t tlp = atomic_load_explicit(&p->target_last_pkt, memory_order_relaxed);
+		int64_t scan_until = atomic_load_explicit(&p->target_scan_until, memory_order_relaxed);
+		int64_t last_scan = atomic_load_explicit(&p->target_last_scan, memory_order_relaxed);
+
+		if (p->cfg.drop_s < 1e8 && newest - tlp > silent_samp &&
+		    newest >= scan_until && newest - last_scan >= disc_cool) {
+			scan_until = newest + disc_dur;
+			atomic_store_explicit(&p->target_scan_until, scan_until, memory_order_relaxed);
+			atomic_store_explicit(&p->target_last_scan, newest, memory_order_relaxed);
+		}
+		if (p->cfg.drop_s < 1e8 && newest < scan_until) {
+			esb_detect_set_target_lock(p->det, 0);
+			esb_detect_set_focus(p->det, 0, 0);
+			atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
+			return;
+		}
+		esb_detect_set_target_lock(p->det, 1);
+		esb_detect_set_focus(p->det, fi.ch_lo, fi.ch_hi);
+		atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+		return;
+	}
 	if (!p->cfg.follow || p->cfg.drop_s >= 1e8)
 		return;
 	const int64_t keep_samp = (int64_t)llround(300.0 * p->cfg.fs);
@@ -2242,6 +2380,131 @@ void esb_pipe_set_rc_dsss(struct esb_pipe *p, int enable)
 {
 	if (p)
 		atomic_store(&p->try_rc_dsss, enable ? 1 : 0);
+}
+
+void esb_pipe_set_target_focus(struct esb_pipe *p, const char *addr_hex,
+			       uint64_t extra_lo, uint64_t extra_hi)
+{
+	if (!p)
+		return;
+	uint8_t pfx[ESB_ADDR_MAX] = { 0 };
+	int plen = 0;
+	char norm[12] = "";
+
+	if (addr_hex && *addr_hex) {
+		size_t slen = strlen(addr_hex);
+
+		if (slen >= 2 && slen <= ESB_ADDR_MAX * 2 && (slen & 1u) == 0) {
+			int ok = 1;
+
+			for (size_t i = 0; i < slen; i += 2) {
+				int hi = hex_nibble(addr_hex[i]);
+				int lo = hex_nibble(addr_hex[i + 1]);
+
+				if (hi < 0 || lo < 0) {
+					ok = 0;
+					break;
+				}
+				pfx[plen++] = (uint8_t)((hi << 4) | lo);
+				norm[i] = "0123456789abcdef"[hi];
+				norm[i + 1] = "0123456789abcdef"[lo];
+			}
+			if (ok)
+				norm[slen] = '\0';
+			else
+				plen = 0;
+		}
+	}
+
+	int active = (plen > 0 || (extra_lo | extra_hi) != 0);
+
+	pthread_mutex_lock(&p->meta_lock);
+	p->target_focus_active = active;
+	snprintf(p->target_focus_addr, sizeof(p->target_focus_addr), "%s", plen > 0 ? norm : "");
+	memcpy(p->target_focus_prefix, pfx, ESB_ADDR_MAX);
+	p->target_focus_prefix_len = plen;
+	p->target_extra_lo = extra_lo;
+	p->target_extra_hi = extra_hi;
+	pthread_mutex_unlock(&p->meta_lock);
+
+	atomic_store_explicit(&p->target_pfx_val, pack_addr_prefix(pfx, plen), memory_order_relaxed);
+	atomic_store_explicit(&p->target_pfx_len, plen, memory_order_relaxed);
+	atomic_store_explicit(&p->target_lock_on, active, memory_order_release);
+
+	if (active) {
+		struct esb_focus_info fi;
+
+		esb_pipe_get_target_focus(p, &fi);
+		atomic_store_explicit(&p->target_ch_lo, fi.ch_lo, memory_order_relaxed);
+		atomic_store_explicit(&p->target_ch_hi, fi.ch_hi, memory_order_relaxed);
+		atomic_store_explicit(&p->target_last_pkt, esb_pipe_newest(p), memory_order_relaxed);
+		atomic_store_explicit(&p->target_scan_until, 0, memory_order_relaxed);
+		atomic_store_explicit(&p->target_last_scan, 0, memory_order_relaxed);
+		atomic_store_explicit(&p->tracked_channels, fi.n_channels, memory_order_relaxed);
+		if (p->det) {
+			if (fi.n_channels > 0) {
+				esb_detect_set_target_lock(p->det, 1);
+				esb_detect_set_focus(p->det, fi.ch_lo, fi.ch_hi);
+				atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+			} else {
+				esb_detect_set_target_lock(p->det, 0);
+				esb_detect_set_focus(p->det, 0, 0);
+				atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
+			}
+		}
+	} else {
+		atomic_store_explicit(&p->target_ch_lo, 0, memory_order_relaxed);
+		atomic_store_explicit(&p->target_ch_hi, 0, memory_order_relaxed);
+		if (p->det) {
+			esb_detect_set_target_lock(p->det, 0);
+			if (!p->cfg.follow) {
+				esb_detect_set_focus(p->det, 0, 0);
+				atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
+				atomic_store_explicit(&p->tracked_channels, 0, memory_order_relaxed);
+			}
+		}
+	}
+}
+
+void esb_pipe_get_target_focus(struct esb_pipe *p, struct esb_focus_info *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	if (!p)
+		return;
+
+	uint8_t pfx[ESB_ADDR_MAX];
+	int plen = 0;
+	uint64_t elo = 0, ehi = 0;
+
+	pthread_mutex_lock(&p->meta_lock);
+	out->active = p->target_focus_active;
+	snprintf(out->addr, sizeof(out->addr), "%s", p->target_focus_addr);
+	memcpy(pfx, p->target_focus_prefix, ESB_ADDR_MAX);
+	plen = p->target_focus_prefix_len;
+	elo = p->target_extra_lo;
+	ehi = p->target_extra_hi;
+	pthread_mutex_unlock(&p->meta_lock);
+
+	if (!out->active)
+		return;
+
+	uint64_t tlo = elo, thi = ehi;
+
+	if (plen > 0 && p->trk) {
+		uint64_t mlo = 0, mhi = 0;
+
+		esb_track_focus_mask(p->trk, pfx, plen, &mlo, &mhi);
+		tlo |= mlo;
+		thi |= mhi;
+	}
+	intersect_cfg_chan_mask(p, &tlo, &thi);
+	/* Keep only valid channel bits 0..125 (bits 0..61 in hi). */
+	thi &= (1ull << (ESB_NCHAN - 64)) - 1ull;
+	out->ch_lo = tlo;
+	out->ch_hi = thi;
+	out->n_channels = __builtin_popcountll(tlo) + __builtin_popcountll(thi);
 }
 
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable)

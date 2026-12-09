@@ -614,6 +614,45 @@ int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int add
 	return has_leg && !has_ext9;
 }
 
+int esb_track_focus_mask(struct esb_tracker *t, const uint8_t *prefix, int prefix_len,
+			 uint64_t *lo_out, uint64_t *hi_out)
+{
+	uint64_t lo = 0, hi = 0;
+	int matches = 0;
+
+	if (lo_out)
+		*lo_out = 0;
+	if (hi_out)
+		*hi_out = 0;
+	if (!t || !prefix || prefix_len < 1 || prefix_len > ESB_ADDR_MAX)
+		return 0;
+
+	pthread_mutex_lock(&t->lock);
+	for (int ci = 0; ci < t->n_conf; ci++) {
+		const struct esb_device *e = &t->devs[t->conf_list[ci]];
+
+		if (!e->used || !e->confirmed || e->addr_len < prefix_len)
+			continue;
+		if (memcmp(e->addr, prefix, (size_t)prefix_len) != 0)
+			continue;
+		matches++;
+		for (int c = 0; c < ESB_NCHAN; c++) {
+			if ((e->chan_mask[c >> 3] >> (c & 7)) & 1u) {
+				if (c < 64)
+					lo |= 1ull << c;
+				else
+					hi |= 1ull << (c - 64);
+			}
+		}
+	}
+	pthread_mutex_unlock(&t->lock);
+	if (lo_out)
+		*lo_out = lo;
+	if (hi_out)
+		*hi_out = hi;
+	return matches;
+}
+
 int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps, struct esb_known_addr *out, int max_out)
 {
 	if (!t || !out || max_out <= 0)

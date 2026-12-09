@@ -4,6 +4,7 @@
  */
 #include "partition.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -101,7 +102,35 @@ static int compare_part_node(const struct part_node *a, const struct part_node *
 	return memcmp(a->mac, b->mac, 6);
 }
 
-static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count)
+int mesh_esb_diversity_valid(const struct mesh_esb_diversity_cfg *cfg)
+{
+	if (!cfg)
+		return -1;
+	if (!cfg->enabled)
+		return 0;
+	if (cfg->lo_mhz < 2400 || cfg->lo_mhz > 2525)
+		return -1;
+	if (cfg->filter_mhz != 20 && cfg->filter_mhz != 40 &&
+	    cfg->filter_mhz != 80 && cfg->filter_mhz != 160 &&
+	    cfg->filter_mhz != 320)
+		return -1;
+	if (cfg->chan_start < 0 || cfg->chan_start > 125 ||
+	    cfg->chan_end < 0 || cfg->chan_end > 125 ||
+	    cfg->chan_start > cfg->chan_end)
+		return -1;
+	size_t alen = strnlen(cfg->target_addr, sizeof(cfg->target_addr));
+
+	if (alen > 10u)
+		return -1;
+	for (size_t i = 0; i < alen; i++) {
+		if (!isxdigit((unsigned char)cfg->target_addr[i]))
+			return -1;
+	}
+	return 0;
+}
+
+static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
+			  const struct mesh_esb_diversity_cfg *div)
 {
 	p->band_mask = MESH_BAND_2G4;
 	p->band_id = 0;
@@ -117,6 +146,20 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count)
 		p->overlap_mhz = 0;
 		snprintf(p->band_mode, sizeof(p->band_mode), "wide");
 		snprintf(p->label, sizeof(p->label), "wide 2400-2525 MHz");
+		return;
+	}
+
+	if (div && div->enabled && mesh_esb_diversity_valid(div) == 0) {
+		p->freq_start_mhz = 2400 + div->chan_start;
+		p->freq_end_mhz = 2400 + div->chan_end;
+		p->lo_mhz = div->lo_mhz;
+		p->filter_mhz = div->filter_mhz;
+		p->chan_start = div->chan_start;
+		p->chan_end = div->chan_end;
+		p->overlap_mhz = div->chan_end - div->chan_start + 1;
+		snprintf(p->band_mode, sizeof(p->band_mode), "diversity");
+		snprintf(p->label, sizeof(p->label), "diversity %d MHz ch %d-%d",
+			 div->lo_mhz, div->chan_start, div->chan_end);
 		return;
 	}
 
@@ -649,10 +692,11 @@ static void fill_radar_slot(struct mesh_band_partition *p, int slot, int count,
 	snprintf(p->label, sizeof(p->label), "%s ch %d (dual-band)", bstr, ch);
 }
 
-int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
-			      const char *role_filter,
-			      const struct mesh_radar_part_cfg *radar_cfg,
-			      struct mesh_partition_plan *out)
+int mesh_partition_compute_full(const struct mesh_cluster *c, int enabled,
+				const char *role_filter,
+				const struct mesh_radar_part_cfg *radar_cfg,
+				const struct mesh_esb_diversity_cfg *esb_div_cfg,
+				struct mesh_partition_plan *out)
 {
 	if (!c || !out)
 		return -1;
@@ -743,7 +787,7 @@ int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
 			bp->slot_count = (uint8_t)eff_count;
 
 			if (strcmp(grp, "esb") == 0)
-				fill_esb_slot(bp, eff_slot, eff_count);
+				fill_esb_slot(bp, eff_slot, eff_count, esb_div_cfg);
 			else if (strcmp(grp, "spectrum") == 0)
 				fill_triband_slot(bp, eff_slot, eff_count, 1);
 			else if (strcmp(grp, "sniffer") == 0 || strcmp(grp, "sigwatch") == 0)
@@ -767,11 +811,19 @@ int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
 	return out->count;
 }
 
+int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
+			      const char *role_filter,
+			      const struct mesh_radar_part_cfg *radar_cfg,
+			      struct mesh_partition_plan *out)
+{
+	return mesh_partition_compute_full(c, enabled, role_filter, radar_cfg, NULL, out);
+}
+
 int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
 			   const char *role_filter,
 			   struct mesh_partition_plan *out)
 {
-	return mesh_partition_compute_ex(c, enabled, role_filter, NULL, out);
+	return mesh_partition_compute_full(c, enabled, role_filter, NULL, NULL, out);
 }
 
 const struct mesh_band_partition *mesh_partition_find_node(const struct mesh_partition_plan *plan,

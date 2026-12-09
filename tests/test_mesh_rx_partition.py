@@ -987,6 +987,178 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         r_idle = subprocess.run(['sh', str(mesh_sh), 'apply-role', 'esb', '--rebalance'], capture_output=True, text=True, env=env)
         self.assertEqual(r_idle.returncode, 0)
 
+    def test_two_node_esb_macro_diversity_sync_dedup_and_restore(self):
+        """Phase 3 E2E: ESB macro-diversity HTTP validation, authenticated W17D leader->follower
+        propagation, spoofed W17D rejection, 4-antenna cross-node dedup merge, and clean restore."""
+        in1_path = self.tmp / 'div-esb1.sock'
+        in2_path = self.tmp / 'div-esb2.sock'
+        out_mesh_sock = self.tmp / 'div-esb-mesh.sock'
+
+        srv1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv1.bind(str(in1_path))
+        srv1.listen(2)
+        srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv2.bind(str(in2_path))
+        srv2.listen(2)
+        self.servers.extend([srv1, srv2])
+
+        conn1, conn2 = [], []
+        ev1, ev2 = threading.Event(), threading.Event()
+
+        def accept_one(srv, out_list, ev):
+            srv.settimeout(6.0)
+            c, _ = srv.accept()
+            c.sendall(_pcap_global_hdr())
+            out_list.append(c)
+            ev.set()
+
+        threading.Thread(target=accept_one, args=(srv1, conn1, ev1), daemon=True).start()
+        threading.Thread(target=accept_one, args=(srv2, conn2, ev2), daemon=True).start()
+
+        p1, p2 = _free_udp_port(), _free_udp_port()
+        n1 = self._spawn_mesh('aa01', '02:00:00:00:03:01', p1, [p2], in1_path, esb_mesh_sock=out_mesh_sock)
+        n2 = self._spawn_mesh('aa02', '02:00:00:00:03:02', p2, [p1], in2_path)
+
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        self.assertTrue(ev1.wait(timeout=4.0))
+        self.assertTrue(ev2.wait(timeout=4.0))
+
+        # 1. Default state: diversity disabled, standard ism/oob split
+        st, _, raw = _http_req(n1['http_port'], 'GET', '/api/mesh/esb/diversity')
+        self.assertEqual(st, 200)
+        d0 = json.loads(raw)
+        self.assertFalse(d0['enabled'])
+        self.assertEqual({x['node_id']: x['band_mode'] for x in d0['partitions']}, {'aa01': 'ism', 'aa02': 'oob'})
+
+        # 2. Strict HTTP 400 validation
+        bad_payloads = [
+            {},
+            {'enabled': 'yes'},
+            {'enabled': True, 'lo_mhz': 2399, 'filter_mhz': 80, 'chan_start': 10, 'chan_end': 50},
+            {'enabled': True, 'lo_mhz': 2526, 'filter_mhz': 80, 'chan_start': 10, 'chan_end': 50},
+            {'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 60, 'chan_start': 10, 'chan_end': 50},
+            {'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': -1, 'chan_end': 50},
+            {'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 10, 'chan_end': 126},
+            {'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 50, 'chan_end': 20},
+            {'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 10, 'chan_end': 50, 'target_addr': 'aabbccddee00'},
+            {'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 10, 'chan_end': 50, 'target_addr': 'aa:bb:cc:dd'},
+        ]
+        for bp in bad_payloads:
+            st_b, _, _ = _http_req(n1['http_port'], 'POST', '/api/mesh/esb/diversity', bp)
+            self.assertEqual(st_b, 400, f'expected 400 for {bp!r}, got {st_b}')
+
+        # 3. Enable macro-diversity on leader -> propagates via authenticated W17D UDP to follower
+        st, _, raw = _http_req(n1['http_port'], 'POST', '/api/mesh/esb/diversity', {
+            'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80,
+            'chan_start': 13, 'chan_end': 62, 'target_addr': 'AABBCCDD',
+        })
+        self.assertEqual(st, 200)
+        d_on = json.loads(raw)
+        self.assertTrue(d_on['enabled'])
+        self.assertEqual(d_on['target_addr'], 'aabbccdd')
+        for pt in d_on['partitions']:
+            self.assertEqual(pt['band_mode'], 'diversity')
+            self.assertEqual(pt['lo_mhz'], 2438)
+            self.assertEqual(pt['filter_mhz'], 80)
+            self.assertEqual(pt['chan_start'], 13)
+            self.assertEqual(pt['chan_end'], 62)
+            self.assertEqual(pt['overlap_mhz'], 50)
+            self.assertEqual(pt['label'], 'diversity 2438 MHz ch 13-62')
+
+        # Wait until follower aa02 converges via W17D UDP
+        def follower_div_synced():
+            s = json.loads(_http_req(n2['http_port'], 'GET', '/api/status')[2])
+            dv = s.get('esb_diversity', {})
+            pts = {x['node_id']: x for x in s.get('partitions', [])}
+            if dv.get('enabled') and pts.get('aa02', {}).get('band_mode') == 'diversity':
+                return s
+            return None
+
+        f_state = _wait_until(follower_div_synced, timeout=4.0)
+        self.assertEqual(f_state['esb_diversity']['lo_mhz'], 2438)
+        self.assertEqual(f_state['esb_diversity']['target_addr'], 'aabbccdd')
+        self.assertEqual(f_state['esb_diversity']['chan_start'], 13)
+        self.assertEqual(f_state['esb_diversity']['chan_end'], 62)
+
+        # 4. Spoofed W17D UDP packet to follower MUST be strictly rejected
+        spoof_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(spoof_sock.close)
+        spoof = bytearray(80)
+        spoof[0:4] = b'W17D'
+        spoof[4] = 1
+        spoof[5] = 0x04  # MESH_FLAG_OPEN_TRUST
+        spoof[6] = 0     # try to disable
+        spoof[8:13] = b'evil9'
+        spoof_sock.sendto(bytes(spoof), ('127.0.0.1', p2))
+        time.sleep(0.15)
+        f_after_spoof = json.loads(_http_req(n2['http_port'], 'GET', '/api/status')[2])
+        self.assertTrue(f_after_spoof['esb_diversity']['enabled'])
+
+        # 5. Macro-diversity packet merge: both nodes hear ch 24 (strongest RSSI kept, deduped),
+        #    and follower-only ch 36 packet is seamlessly relayed with exact RF timestamp!
+        relay_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        relay_cli.settimeout(3.0)
+        relay_cli.connect(str(out_mesh_sock))
+        self.addCleanup(relay_cli.close)
+        self.assertEqual(len(relay_cli.recv(24)), 24)
+
+        ts_base = 1712349999
+        conn1[0].sendall(_pcap_esb_record(24, b'\xaa\xbb\xcc\xdd\xee', 1, 0x4444, -84,
+                                          b'\x11\x22\x33\x44', flags=0x33, ts_sec=ts_base, ts_usec=400100))
+        time.sleep(0.02)
+        conn2[0].sendall(_pcap_esb_record(24, b'\xaa\xbb\xcc\xdd\xee', 1, 0x4444, -71,
+                                          b'\x11\x22\x33\x44', flags=0x33, ts_sec=ts_base, ts_usec=400105))
+        conn2[0].sendall(_pcap_esb_record(36, b'\xaa\xbb\xcc\xdd\xef', 2, 0x5555, -73,
+                                          b'\x55\x66\x77\x88', flags=0x33, ts_sec=ts_base, ts_usec=400500))
+
+        esb_d = _wait_until(
+            lambda: (lambda d: d if d.get('total_rx', 0) >= 3 else None)(
+                json.loads(_http_req(n1['http_port'], 'GET', '/api/esb')[2])
+            ),
+            timeout=4.0,
+        )
+        self.assertEqual(esb_d['unique_packets'], 2)
+        self.assertEqual(esb_d['dedup_dropped'], 1)
+        tr_cc = [t for t in esb_d['tracks'] if t['addr'] == 'AABBCCDDEE'][0]
+        self.assertEqual(tr_cc['best_rssi_dbm'], -71)
+        self.assertEqual(tr_cc['best_node_id'], 'aa02')
+
+        recs = []
+        buf = b''
+        deadline = time.monotonic() + 2.0
+        while len(recs) < 2 and time.monotonic() < deadline:
+            chunk = relay_cli.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 16:
+                ts_s, ts_u, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                if len(buf) < 16 + incl:
+                    break
+                recs.append((buf[16 + 1], ts_s, ts_u))
+                buf = buf[16 + incl:]
+        self.assertEqual(recs, [(24, ts_base, 400100), (36, ts_base, 400500)])
+
+        # 6. Disable diversity -> BOTH leader & follower cleanly restore ism/oob split
+        st, _, raw = _http_req(n1['http_port'], 'POST', '/api/esb/diversity', {'enabled': False})
+        self.assertEqual(st, 200)
+        d_off = json.loads(raw)
+        self.assertFalse(d_off['enabled'])
+        self.assertEqual({x['node_id']: x['band_mode'] for x in d_off['partitions']}, {'aa01': 'ism', 'aa02': 'oob'})
+
+        def follower_restored():
+            s = json.loads(_http_req(n2['http_port'], 'GET', '/api/status')[2])
+            pts = {x['node_id']: x['band_mode'] for x in s.get('partitions', [])}
+            if not s.get('esb_diversity', {}).get('enabled', True) and pts == {'aa01': 'ism', 'aa02': 'oob'}:
+                return s
+            return None
+
+        _wait_until(follower_restored, timeout=4.0)
+
+        for c in conn1 + conn2:
+            c.close()
+
 
 if __name__ == '__main__':
     unittest.main()

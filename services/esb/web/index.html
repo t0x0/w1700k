@@ -68,6 +68,8 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
   <script>document.getElementById('hub-link').href=/^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname)?location.pathname.replace(/\/svc\/.*$/,'/'):(/^\/svc\//.test(location.pathname)?'/':location.protocol+'//'+location.hostname+'/');</script>
   <h1>w1700k-esbd</h1>
   <span id="st-state" class="pill">connecting</span>
+  <span id="st-focus" class="pill warn" style="display:none"></span>
+  <button id="b-unfocus" style="display:none;padding:2px 7px;font-size:11px">Unlock</button>
   <span id="st-rf" class="dim">160 Msps · 2462.5 MHz</span>
   <span id="st-pcap" class="dim">PCAP: —</span>
   <span id="st-cnt" class="dim">devices: 0 · pkts: 0</span>
@@ -180,9 +182,9 @@ canvas#rc-gimbals{width:100%;max-width:330px;height:auto;background:#090d13;bord
       <div style="overflow-x:auto">
         <table>
           <thead>
-            <tr><th>Address</th><th>Kind</th><th>Rate</th><th>CRC</th><th>Hits</th><th>Channels</th><th>RSSI</th><th>CFO</th><th>AoA</th><th>Last Len</th><th>Last Payload</th></tr>
+            <tr><th>Address</th><th>Kind</th><th>Rate</th><th>CRC</th><th>Hits</th><th>Channels</th><th>RSSI</th><th>CFO</th><th>AoA</th><th>Last Len</th><th>Last Payload</th><th>Focus</th></tr>
           </thead>
-          <tbody id="dev-body"><tr><td colspan="11" class="dim">No confirmed devices yet.</td></tr></tbody>
+          <tbody id="dev-body"><tr><td colspan="12" class="dim">No confirmed devices yet.</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -198,6 +200,7 @@ let polling = false;
 let selectedAddr = '';
 let selectedRcAddr = '';
 let lastAoa = null;
+let lastFocus = {active: false, addr: '', channels: [], filter_mhz: 320};
 let lastDevs = [];
 let rcMap = new Map();
 
@@ -341,6 +344,21 @@ function renderStatus(s){
   }
   if([20,40,80,160,320].includes(s.filter_mhz)) $('c-filter').value = String(s.filter_mhz);
   syncing = false;
+  lastFocus = (s.focus && typeof s.focus === 'object') ? s.focus : {active: false, addr: '', channels: [], filter_mhz: s.filter_mhz || 320};
+  const fp = $('st-focus');
+  const ub = $('b-unfocus');
+  if(fp && ub){
+    if(lastFocus.active){
+      const chCnt = Array.isArray(lastFocus.channels) ? lastFocus.channels.length : 0;
+      const lbl = lastFocus.addr ? lastFocus.addr : 'ch-lock';
+      fp.textContent = `FOCUS ${lbl} · ${lastFocus.filter_mhz || s.filter_mhz || 320} MHz (${chCnt} ch)`;
+      fp.style.display = 'inline-block';
+      ub.style.display = 'inline-block';
+    } else {
+      fp.style.display = 'none';
+      ub.style.display = 'none';
+    }
+  }
   renderAoa(s.aoa);
   renderDevices(s.devices || []);
   syncRcList(s.rc || []);
@@ -657,7 +675,7 @@ function renderDevices(devs){
     tb.textContent = '';
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 11;
+    td.colSpan = 12;
     td.className = 'dim';
     td.textContent = 'No confirmed devices yet.';
     tr.appendChild(td);
@@ -665,6 +683,8 @@ function renderDevices(devs){
     return;
   }
   tb.textContent = '';
+  const fAct = !!(lastFocus && lastFocus.active);
+  const fAddr = fAct && lastFocus.addr ? String(lastFocus.addr).toLowerCase() : '';
   devs.slice().sort((a,b) => (b.hits||0) - (a.hits||0)).forEach(d => {
     const tr = document.createElement('tr');
     tr.className = 'pick' + (d.addr === selectedAddr ? ' sel' : '');
@@ -683,6 +703,19 @@ function renderDevices(devs){
       aoaStr, d.last_payload_len, d.last_payload || '—'
     ];
     cells.forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
+    const ftd = document.createElement('td');
+    const isFocused = !!(fAddr && d.addr && String(d.addr).toLowerCase().startsWith(fAddr));
+    const fbtn = document.createElement('button');
+    fbtn.textContent = isFocused ? 'Unlock' : 'Focus';
+    fbtn.style.padding = '1px 7px';
+    fbtn.style.fontSize = '11px';
+    if(isFocused) fbtn.style.borderColor = 'var(--warn)';
+    fbtn.onclick = ev => {
+      ev.stopPropagation();
+      postControl({focus_addr: isFocused ? '' : d.addr});
+    };
+    ftd.appendChild(fbtn);
+    tr.appendChild(ftd);
     tb.appendChild(tr);
   });
 }
@@ -719,6 +752,7 @@ if($('c-rcd')) $('c-rcd').onchange = e => postControl({rc_dsss: e.target.checked
 $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-filter').onchange = e => postControl({filter_mhz: Number(e.target.value)});
 $('b-clear').onclick = () => postControl({clear_devices: true});
+if($('b-unfocus')) $('b-unfocus').onclick = () => postControl({focus_addr: ''});
 $('b-aoa-dmm').onclick = () => postAoa({d_mm: Number($('aoa-dmm').value)});
 $('b-aoa-cal').onclick = () => {
   const payload = {calibrate: true, d_mm: Number($('aoa-dmm').value)};

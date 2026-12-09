@@ -60,6 +60,7 @@
 #define MESH_ESB_UDP_SIZE 108u
 #define MESH_RADAR_UDP_SIZE 104u
 #define MESH_RADAR_MODE_UDP_SIZE 64u
+#define MESH_ESB_DIV_UDP_SIZE 80u
 #define ESB_ACTIVE_WINDOW_MS 10000u
 
 struct mesh_lan_iface {
@@ -163,6 +164,7 @@ struct mesh_daemon {
 	struct mesh_coord coord;
 	struct mesh_geoloc_mgr geoloc;
 	struct mesh_partition_plan part_plan;
+	struct mesh_esb_diversity_cfg esb_div;
 	char part_role_filter[MESH_ROLE_MAX];
 
 	/* Optional ESB merged PCAP Unix relay (/tmp/esb-mesh.sock) + local /tmp/esb.sock client */
@@ -181,6 +183,7 @@ struct mesh_daemon {
 	uint64_t esb_udp_seq;
 	uint64_t radar_udp_seq;
 	uint64_t rmode_udp_seq;
+	uint64_t esb_div_udp_seq;
 
 	uint64_t last_radar_tx_ms;
 
@@ -1912,6 +1915,9 @@ static void handle_radar_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_
 static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
 				     uint32_t src_ip, uint64_t now);
 static void broadcast_radar_mode_udp(struct mesh_daemon *d);
+static void handle_esb_div_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
+				  uint32_t src_ip, uint64_t now);
+static void broadcast_esb_div_udp(struct mesh_daemon *d);
 
 static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 {
@@ -1941,6 +1947,11 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 		if ((size_t)n == MESH_RADAR_MODE_UDP_SIZE &&
 		    buf[0] == 'W' && buf[1] == '1' && buf[2] == '7' && buf[3] == 'M') {
 			handle_radar_mode_udp_rx(d, buf, (size_t)n, src_ip, now);
+			continue;
+		}
+		if ((size_t)n == MESH_ESB_DIV_UDP_SIZE &&
+		    buf[0] == 'W' && buf[1] == '1' && buf[2] == '7' && buf[3] == 'D') {
+			handle_esb_div_udp_rx(d, buf, (size_t)n, src_ip, now);
 			continue;
 		}
 		if ((size_t)n != MESH_PACKET_SIZE && (size_t)n != MESH_PACKET_V1_SIZE)
@@ -2347,8 +2358,8 @@ static int compute_partition_plan(struct mesh_daemon *d, const char *role_filter
 		.channel = d->geoloc.radar_target_channel,
 	};
 
-	return mesh_partition_compute_ex(&d->cl, d->coord.policy.auto_partition,
-					 role_filter, &rcfg, out);
+	return mesh_partition_compute_full(&d->cl, d->coord.policy.auto_partition,
+					   role_filter, &rcfg, &d->esb_div, out);
 }
 
 static int esb_partition_is_multi(const struct mesh_daemon *d)
@@ -3099,6 +3110,167 @@ static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, 
 	}
 }
 
+static void broadcast_esb_div_udp(struct mesh_daemon *d)
+{
+	if (!d || !d->cl.is_leader)
+		return;
+	uint8_t frame[MESH_ESB_DIV_UDP_SIZE];
+
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 'W';
+	frame[1] = '1';
+	frame[2] = '7';
+	frame[3] = 'D';
+	frame[4] = 1u;
+	uint8_t fl = (d->cl.trust_mode == MESH_TRUST_OPEN) ? MESH_FLAG_OPEN_TRUST : 0u;
+
+	if (d->cl.has_key)
+		fl |= MESH_FLAG_AUTH;
+	frame[5] = fl;
+	frame[6] = d->esb_div.enabled ? 1u : 0u;
+	frame[7] = (uint8_t)(d->esb_div.chan_start & 0xff);
+	size_t nlen = strnlen(d->cl.node_id, 8);
+
+	memcpy(frame + 8, d->cl.node_id, nlen);
+	frame[16] = (uint8_t)(d->esb_div.chan_end & 0xff);
+	uint16_t lo_u = (uint16_t)(d->esb_div.lo_mhz & 0xffff);
+	uint16_t flt_u = (uint16_t)(d->esb_div.filter_mhz & 0xffff);
+
+	frame[18] = (uint8_t)(lo_u >> 8);
+	frame[19] = (uint8_t)(lo_u & 0xffu);
+	frame[20] = (uint8_t)(flt_u >> 8);
+	frame[21] = (uint8_t)(flt_u & 0xffu);
+	size_t alen = strnlen(d->esb_div.target_addr, 10);
+
+	if (alen > 0)
+		memcpy(frame + 22, d->esb_div.target_addr, alen);
+	mesh_put_be32_u(frame + 36, (uint32_t)(d->cl.epoch & 0xffffffffu));
+	uint64_t seq = ++d->esb_div_udp_seq;
+
+	mesh_put_be32_u(frame + 40, (uint32_t)(seq >> 32));
+	mesh_put_be32_u(frame + 44, (uint32_t)(seq & 0xffffffffu));
+	if (d->cl.has_key)
+		mesh_hmac_sha256(d->cl.key, MESH_KEY_LEN, frame, 48u, frame + 48u);
+
+	for (int i = 0; i < MESH_MAX_PEERS; i++) {
+		const struct mesh_peer *p = &d->cl.peers[i];
+
+		if (!p->in_use || !p->paired || !p->online || p->ip == 0)
+			continue;
+		send_udp_raw(d, p->ip, p->mesh_port ? p->mesh_port : d->udp_port,
+			     frame, sizeof(frame));
+	}
+}
+
+static void handle_esb_div_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t len,
+				  uint32_t src_ip, uint64_t now)
+{
+	if (!d || !buf || len != MESH_ESB_DIV_UDP_SIZE || buf[4] != 1u)
+		return;
+	if (d->cl.is_leader)
+		return;
+	char nid[MESH_NODE_ID_MAX];
+	size_t n = 0;
+
+	while (n < 8u && buf[8 + n] != '\0') {
+		nid[n] = (char)buf[8 + n];
+		n++;
+	}
+	nid[n] = '\0';
+
+	struct mesh_peer *peer = verify_peer_udp_auth(d, nid, src_ip, buf[5],
+						      buf, 48u, buf + 48u);
+
+	if (!peer || !d->cl.leader_id[0] || strcmp(peer->node_id, d->cl.leader_id) != 0)
+		return;
+	uint32_t pkt_epoch = mesh_get_be32_u(buf + 36);
+
+	if (pkt_epoch != (uint32_t)(d->cl.epoch & 0xffffffffu))
+		return;
+	uint64_t seq = ((uint64_t)mesh_get_be32_u(buf + 40) << 32) |
+		       (uint64_t)mesh_get_be32_u(buf + 44);
+
+	if (mesh_replay_check(&peer->esb_div_replay, seq) != 0)
+		return;
+	if (buf[6] > 1u)
+		return;
+
+	struct mesh_esb_diversity_cfg cfg;
+
+	memset(&cfg, 0, sizeof(cfg));
+	if (buf[6] == 1u) {
+		cfg.enabled = 1;
+		cfg.chan_start = (int)buf[7];
+		cfg.chan_end = (int)buf[16];
+		cfg.lo_mhz = (int)(((uint16_t)buf[18] << 8) | (uint16_t)buf[19]);
+		cfg.filter_mhz = (int)(((uint16_t)buf[20] << 8) | (uint16_t)buf[21]);
+		size_t a = 0;
+
+		while (a < 10u && buf[22 + a] != '\0') {
+			cfg.target_addr[a] = (char)tolower((unsigned char)buf[22 + a]);
+			a++;
+		}
+		cfg.target_addr[a] = '\0';
+		if (mesh_esb_diversity_valid(&cfg) != 0)
+			return;
+	}
+
+	if (d->esb_div.enabled == cfg.enabled &&
+	    d->esb_div.lo_mhz == cfg.lo_mhz &&
+	    d->esb_div.filter_mhz == cfg.filter_mhz &&
+	    d->esb_div.chan_start == cfg.chan_start &&
+	    d->esb_div.chan_end == cfg.chan_end &&
+	    strcmp(d->esb_div.target_addr, cfg.target_addr) == 0)
+		return;
+
+	d->esb_div = cfg;
+	(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
+	d->cl.state_json_dirty = 1;
+	flush_runtime_files(d, now);
+}
+
+static int format_esb_diversity_json(struct mesh_daemon *d, int include_plan,
+				     char *buf, size_t cap)
+{
+	if (!d || !buf || cap < 128)
+		return -1;
+	int n;
+
+	if (!include_plan) {
+		n = snprintf(buf, cap,
+			     "{\"enabled\":%s,\"lo_mhz\":%d,\"filter_mhz\":%d,"
+			     "\"chan_start\":%d,\"chan_end\":%d,\"target_addr\":\"%s\"}",
+			     d->esb_div.enabled ? "true" : "false",
+			     d->esb_div.lo_mhz, d->esb_div.filter_mhz,
+			     d->esb_div.chan_start, d->esb_div.chan_end,
+			     d->esb_div.target_addr);
+		return (n > 0 && (size_t)n < cap) ? n : -1;
+	}
+
+	struct mesh_partition_plan plan;
+
+	(void)compute_partition_plan(d, "esb", &plan);
+	n = snprintf(buf, cap,
+		     "{\"ok\":true,\"enabled\":%s,\"lo_mhz\":%d,\"filter_mhz\":%d,"
+		     "\"chan_start\":%d,\"chan_end\":%d,\"target_addr\":\"%s\",\"partitions\":",
+		     d->esb_div.enabled ? "true" : "false",
+		     d->esb_div.lo_mhz, d->esb_div.filter_mhz,
+		     d->esb_div.chan_start, d->esb_div.chan_end,
+		     d->esb_div.target_addr);
+	if (n <= 0 || (size_t)n >= cap)
+		return -1;
+	size_t pos = (size_t)n;
+	int alen = mesh_partition_format_array_json(&plan, buf + pos, cap - pos);
+
+	if (alen < 0 || pos + (size_t)alen + 3 > cap)
+		return -1;
+	pos += (size_t)alen;
+	buf[pos++] = '}';
+	buf[pos++] = '\n';
+	buf[pos] = '\0';
+	return (int)pos;
+}
+
 static void refresh_local_radar_status(struct mesh_daemon *d, uint64_t now)
 {
 	if (!d || !d->radar_status_file[0] || strcmp(d->cl.active_svc, "radar") != 0)
@@ -3711,6 +3883,17 @@ static int format_full_state_json(struct mesh_daemon *d, uint64_t now, char *buf
 		rlen--;
 	pos += (size_t)rlen;
 
+	n = snprintf(buf + pos, cap - pos, ",\"esb_diversity\":");
+	if (n < 0 || pos + (size_t)n >= cap)
+		return -1;
+	pos += (size_t)n;
+
+	int dlen = format_esb_diversity_json(d, 0, buf + pos, cap - pos);
+
+	if (dlen < 0 || pos + (size_t)dlen >= cap)
+		return -1;
+	pos += (size_t)dlen;
+
 	if (pos + 3 > cap)
 		return -1;
 	buf[pos++] = '}';
@@ -3853,6 +4036,128 @@ static void handle_http_req(struct mesh_daemon *d, struct http_cli *c,
 			return;
 		}
 		start_sse_client(c);
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 &&
+	    (strcmp(path, "/api/esb/diversity") == 0 ||
+	     strcmp(path, "/api/mesh/esb/diversity") == 0)) {
+		(void)refresh_radio_state(d, now);
+		int len = format_esb_diversity_json(d, 1, d->api_buf, sizeof(d->api_buf));
+
+		if (len > 0)
+			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
+		else
+			send_http_json_str(c, 500, "Internal Server Error",
+					   "{\"ok\":false,\"error\":\"esb diversity overflow\"}\n");
+		return;
+	}
+
+	if (strcmp(method, "POST") == 0 &&
+	    (strcmp(path, "/api/esb/diversity") == 0 ||
+	     strcmp(path, "/api/mesh/esb/diversity") == 0)) {
+		int enabled = 0;
+
+		if (!json_get_bool(body, "enabled", &enabled)) {
+			send_http_json_str(c, 400, "Bad Request",
+					   "{\"ok\":false,\"error\":\"enabled must be boolean\"}\n");
+			return;
+		}
+		struct mesh_esb_diversity_cfg cfg;
+
+		memset(&cfg, 0, sizeof(cfg));
+		if (enabled) {
+			int64_t lo_v = -1, flt_v = 80, cs_v = 0, ce_v = 70;
+			int has_lo = (json_find_val(body, "lo_mhz") != NULL);
+			int has_flt = (json_find_val(body, "filter_mhz") != NULL);
+			int has_cs = (json_find_val(body, "chan_start") != NULL);
+			int has_ce = (json_find_val(body, "chan_end") != NULL);
+			int has_addr = (json_find_val(body, "target_addr") != NULL);
+
+			if (has_cs && (!json_get_i64(body, "chan_start", &cs_v) ||
+				       cs_v < 0 || cs_v > 125)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"chan_start must be 0..125\"}\n");
+				return;
+			}
+			if (has_ce && (!json_get_i64(body, "chan_end", &ce_v) ||
+				       ce_v < 0 || ce_v > 125)) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"chan_end must be 0..125\"}\n");
+				return;
+			}
+			if (cs_v > ce_v) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"chan_start must be <= chan_end\"}\n");
+				return;
+			}
+			if (has_lo) {
+				if (!json_get_i64(body, "lo_mhz", &lo_v) ||
+				    lo_v < 2400 || lo_v > 2525) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"lo_mhz must be 2400..2525\"}\n");
+					return;
+				}
+			} else {
+				lo_v = 2400 + (cs_v + ce_v + 1) / 2;
+			}
+			if (has_flt && (!json_get_i64(body, "filter_mhz", &flt_v) ||
+					(flt_v != 20 && flt_v != 40 && flt_v != 80 &&
+					 flt_v != 160 && flt_v != 320))) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160, or 320\"}\n");
+				return;
+			}
+			if (has_addr) {
+				char addr_tmp[64] = "";
+
+				if (!json_get_str(body, "target_addr", addr_tmp, sizeof(addr_tmp))) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"invalid target_addr\"}\n");
+					return;
+				}
+				size_t alen = strlen(addr_tmp);
+
+				if (alen > 10u) {
+					send_http_json_str(c, 400, "Bad Request",
+							   "{\"ok\":false,\"error\":\"target_addr max 10 hex chars\"}\n");
+					return;
+				}
+				for (size_t i = 0; i < alen; i++) {
+					if (!isxdigit((unsigned char)addr_tmp[i])) {
+						send_http_json_str(c, 400, "Bad Request",
+								   "{\"ok\":false,\"error\":\"target_addr must be hex\"}\n");
+						return;
+					}
+					cfg.target_addr[i] = (char)tolower((unsigned char)addr_tmp[i]);
+				}
+				cfg.target_addr[alen] = '\0';
+			}
+			cfg.enabled = 1;
+			cfg.lo_mhz = (int)lo_v;
+			cfg.filter_mhz = (int)flt_v;
+			cfg.chan_start = (int)cs_v;
+			cfg.chan_end = (int)ce_v;
+			if (mesh_esb_diversity_valid(&cfg) != 0) {
+				send_http_json_str(c, 400, "Bad Request",
+						   "{\"ok\":false,\"error\":\"invalid esb diversity config\"}\n");
+				return;
+			}
+		}
+
+		d->esb_div = cfg;
+		(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
+		d->cl.state_json_dirty = 1;
+		flush_runtime_files(d, now);
+		broadcast_esb_div_udp(d);
+		int len = format_esb_diversity_json(d, 1, d->api_buf, sizeof(d->api_buf));
+
+		if (len > 0) {
+			sse_broadcast(d, "esb_diversity", d->api_buf);
+			send_http_json(c, 200, "OK", d->api_buf, (size_t)len);
+		} else {
+			send_http_json_str(c, 200, "OK", "{\"ok\":true}\n");
+		}
 		return;
 	}
 
@@ -5920,8 +6225,10 @@ int main(int argc, char **argv)
 			(void)compute_partition_plan(d, d->part_role_filter, &d->part_plan);
 			esb_relay_sync(d);
 			refresh_local_radar_status(d, now);
-			if (d->cl.is_leader)
+			if (d->cl.is_leader) {
 				broadcast_radar_mode_udp(d);
+				broadcast_esb_div_udp(d);
+			}
 			if (new_net || telem_changed)
 				send_beacon(d, now);
 		}

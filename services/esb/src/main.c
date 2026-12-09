@@ -147,6 +147,10 @@ struct app_ctx {
 	int req_gain_mode, req_lna, req_lpf;
 	int pending_filter;
 	int req_filter_mhz;
+	int focus_active;
+	char focus_addr[12];
+	uint64_t focus_extra_lo, focus_extra_hi;
+	int focus_saved_filter_mhz;
 	struct aoa_cal aoa_cal;
 };
 
@@ -336,6 +340,130 @@ static int parse_gain_pair(const char *v, int *lna, int *lpf)
 static int valid_filter_mhz(long f)
 {
 	return f == 20 || f == 40 || f == 80 || f == 160 || f == 320;
+}
+
+static int parse_focus_addr(const char *s, char norm[12])
+{
+	if (!s || !*s) {
+		norm[0] = '\0';
+		return 0;
+	}
+	size_t len = strlen(s);
+
+	if (len < 2 || len > ESB_ADDR_MAX * 2 || (len & 1u) != 0)
+		return -1;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+
+		if (!isxdigit(c))
+			return -1;
+		norm[i] = (char)tolower(c);
+	}
+	norm[len] = '\0';
+	return 0;
+}
+
+static int parse_focus_channels(const char *spec, uint64_t *lo_out, uint64_t *hi_out)
+{
+	uint64_t lo = 0, hi = 0;
+
+	if (!spec || !*spec) {
+		*lo_out = 0;
+		*hi_out = 0;
+		return 0;
+	}
+	const char *p = spec;
+
+	while (*p) {
+		if (!isdigit((unsigned char)*p))
+			return -1;
+		char *end = NULL;
+		long a = strtol(p, &end, 10), b = a;
+
+		if (end == p || a < 0 || a >= ESB_NCHAN)
+			return -1;
+		p = end;
+		if (*p == '-') {
+			p++;
+			if (!isdigit((unsigned char)*p))
+				return -1;
+			b = strtol(p, &end, 10);
+			if (end == p || b < a || b >= ESB_NCHAN)
+				return -1;
+			p = end;
+		}
+		for (long c = a; c <= b; c++) {
+			if (c < 64)
+				lo |= 1ull << (unsigned int)c;
+			else
+				hi |= 1ull << (unsigned int)(c - 64);
+		}
+		if (*p == ',') {
+			if (!p[1])
+				return -1;
+			p++;
+		} else if (*p) {
+			return -1;
+		}
+	}
+	*lo_out = lo;
+	*hi_out = hi;
+	return 0;
+}
+
+/* Pick narrowest supported analog RF filter (20/40/80/160/320 MHz) covering all locked target
+ * channels around `lo_hz`, never widening beyond `base_filter_mhz`. */
+static int focus_narrow_filter_mhz(double lo_hz, uint64_t ch_lo, uint64_t ch_hi, int base_filter_mhz)
+{
+	if ((ch_lo | ch_hi) == 0)
+		return base_filter_mhz;
+	double lo_mhz = lo_hz * 1e-6;
+	double max_off = 0.0;
+
+	for (int c = 0; c < ESB_NCHAN; c++) {
+		int set = (c < 64) ? (int)((ch_lo >> c) & 1ull) : (int)((ch_hi >> (c - 64)) & 1ull);
+
+		if (!set)
+			continue;
+		double off = fabs((2400.0 + (double)c) - lo_mhz);
+
+		if (off > max_off)
+			max_off = off;
+	}
+	int need = 320;
+
+	if (max_off <= 8.0)
+		need = 20;
+	else if (max_off <= 18.0)
+		need = 40;
+	else if (max_off <= 36.0)
+		need = 80;
+	else if (max_off <= 60.0)
+		need = 160;
+	return need < base_filter_mhz ? need : base_filter_mhz;
+}
+
+static void append_focus_json(struct esb_sb *sb, const struct esb_focus_info *fi, int filter_mhz)
+{
+	esb_sb_printf(sb, "{\"active\":%s,\"addr\":", fi->active ? "true" : "false");
+	esb_sb_put_json_str(sb, fi->addr);
+	esb_sb_puts(sb, ",\"channels\":[");
+	int first = 1;
+
+	if (fi->active) {
+		for (int c = 0; c < ESB_NCHAN; c++) {
+			int set = (c < 64) ? (int)((fi->ch_lo >> c) & 1ull)
+					   : (int)((fi->ch_hi >> (c - 64)) & 1ull);
+
+			if (!set)
+				continue;
+			if (!first)
+				esb_sb_puts(sb, ",");
+			esb_sb_printf(sb, "%d", c);
+			first = 0;
+		}
+	}
+	esb_sb_printf(sb, "],\"filter_mhz\":%d}", filter_mhz);
 }
 
 static int parse_channels(const char *spec, uint8_t mask[16])
@@ -839,11 +967,14 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	int inc_pay, try_xn, try_leg, crc8, try_rc, try_dsss;
 	struct aoa_cal aoa_cal;
 	struct aoa_estimate aoa_est;
+	struct esb_focus_info focus_info;
+	int focus_flt = 0;
 	int have_aoa_est = 0;
 	char state[32], error[256], pcap_listen[64], http_listen[64];
 	struct esb_sb sb;
 
 	memset(&aoa_est, 0, sizeof(aoa_est));
+	memset(&focus_info, 0, sizeof(focus_info));
 	if (!devs || !rc_arr) {
 		free(devs);
 		free(rc_arr);
@@ -858,6 +989,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	lna = app->o->lna;
 	lpf = app->o->lpf;
 	filter_mhz = app->o->filter_mhz;
+	int focus_base_flt = app->focus_saved_filter_mhz > 0 ? app->focus_saved_filter_mhz : filter_mhz;
 	inc_pay = app->o->pipe.include_payload;
 	try_xn = app->o->pipe.scan.try_xn297;
 	try_leg = app->o->pipe.scan.try_legacy;
@@ -865,15 +997,24 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	try_rc = app->o->pipe.try_rc_gfsk;
 	try_dsss = app->o->pipe.try_rc_dsss;
 	aoa_cal = app->aoa_cal;
+	focus_info.active = app->focus_active;
+	snprintf(focus_info.addr, sizeof(focus_info.addr), "%s", app->focus_addr);
+	focus_info.ch_lo = app->focus_extra_lo;
+	focus_info.ch_hi = app->focus_extra_hi;
 	snprintf(state, sizeof(state), "%s", app->state);
 	snprintf(error, sizeof(error), "%s", app->error);
 	if (p) {
 		esb_pipe_devices_json(p, devs, 65536);
 		esb_pipe_rc_json(p, rc_arr, 32768);
 		esb_pipe_stats(p, &st);
+		esb_pipe_get_target_focus(p, &focus_info);
 		if (esb_pipe_get_aoa_last(p, &aoa_est) == 0 && aoa_est.valid)
 			have_aoa_est = 1;
 	}
+	focus_flt = focus_info.active
+			    ? focus_narrow_filter_mhz(app->o->pipe.lo_hz, focus_info.ch_lo, focus_info.ch_hi,
+						      focus_base_flt)
+			    : filter_mhz;
 	pthread_mutex_unlock(&app->lock);
 
 	{
@@ -986,8 +1127,10 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 				      (unsigned long long)st.ch_packets[best]);
 		}
 	}
+	esb_sb_puts(&sb, "],\"focus\":");
+	append_focus_json(&sb, &focus_info, focus_flt);
 	esb_sb_printf(&sb,
-		      "],\"hid_audit\":{\"hid_devices\":%d,\"unencrypted_devices\":%d,\"mousejack_exposed\":%d},"
+		      ",\"hid_audit\":{\"hid_devices\":%d,\"unencrypted_devices\":%d,\"mousejack_exposed\":%d},"
 		      "\"rc_devices\":%d,\"rc\":%s,"
 		      "\"aoa\":%s,\"gps\":%s,\"devices\":%s}\n",
 		      st.hid_devices, st.hid_unencrypted, st.mousejack_exposed,
@@ -1365,30 +1508,53 @@ static int on_http_aoa(void *ctx, const char *method, const char *body, char *re
 static int on_http_control(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
 {
 	struct app_ctx *app = ctx;
+	struct esb_sb sb;
 
+	esb_sb_init(&sb, resp, resp_cap);
 	if (!strcmp(method, "GET")) {
+		struct esb_focus_info fi;
+
+		memset(&fi, 0, sizeof(fi));
 		pthread_mutex_lock(&app->lock);
 		int gm = app->o->gain_mode;
 		int f = app->o->filter_mhz;
+		int base_flt = app->focus_saved_filter_mhz > 0 ? app->focus_saved_filter_mhz : f;
 		int inc_pay = app->o->pipe.include_payload;
 		int xn = app->o->pipe.scan.try_xn297;
 		int leg = app->o->pipe.scan.try_legacy;
 		int crc8 = app->o->pipe.scan.crc8;
 		int rc_g = app->o->pipe.try_rc_gfsk;
 		int rc_d = app->o->pipe.try_rc_dsss;
+		fi.active = app->focus_active;
+		snprintf(fi.addr, sizeof(fi.addr), "%s", app->focus_addr);
+		fi.ch_lo = app->focus_extra_lo;
+		fi.ch_hi = app->focus_extra_hi;
+		if (app->pipe)
+			esb_pipe_get_target_focus(app->pipe, &fi);
+		int focus_flt = fi.active
+					? focus_narrow_filter_mhz(app->o->pipe.lo_hz, fi.ch_lo, fi.ch_hi, base_flt)
+					: f;
 		pthread_mutex_unlock(&app->lock);
-		snprintf(resp, resp_cap,
-			 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s}\n",
-			 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
-			 inc_pay ? "true" : "false", xn ? "true" : "false",
-			 leg ? "true" : "false", crc8 ? "true" : "false",
-			 rc_g ? "true" : "false", rc_d ? "true" : "false");
+		esb_sb_printf(&sb,
+			      "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,"
+			      "\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s,\"focus_addr\":",
+			      gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
+			      inc_pay ? "true" : "false", xn ? "true" : "false",
+			      leg ? "true" : "false", crc8 ? "true" : "false",
+			      rc_g ? "true" : "false", rc_d ? "true" : "false");
+		esb_sb_put_json_str(&sb, fi.addr);
+		esb_sb_puts(&sb, ",\"focus\":");
+		append_focus_json(&sb, &fi, focus_flt);
+		esb_sb_puts(&sb, "}\n");
 		return 200;
 	}
 
 	int f_pay = -1, f_xn = -1, f_leg = -1, f_crc8 = -1, f_rc = -1, f_dsss = -1;
 	int have_gain = 0, new_gm = GAIN_AUTO, new_lna = 0, new_lpf = 0;
 	int have_filter = 0, new_filter = 0;
+	int have_focus_addr = 0, have_focus_ch = 0;
+	char new_focus_addr[12] = "";
+	uint64_t new_focus_lo = 0, new_focus_hi = 0;
 	int clear_devices = 0;
 
 	const char *p = json_skip_ws(body ? body : "");
@@ -1477,6 +1643,25 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 				}
 				have_filter = 1;
 				new_filter = (int)num;
+			} else if (!strcmp(key, "focus_addr")) {
+				char val[32];
+
+				if (!json_parse_string(&p, val, sizeof(val)) || parse_focus_addr(val, new_focus_addr) != 0) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"focus_addr must be empty or 2..10 even hex chars\"}\n");
+					return 400;
+				}
+				have_focus_addr = 1;
+			} else if (!strcmp(key, "focus_channels")) {
+				char val[256];
+
+				if (!json_parse_string(&p, val, sizeof(val)) ||
+				    parse_focus_channels(val, &new_focus_lo, &new_focus_hi) != 0) {
+					snprintf(resp, resp_cap,
+						 "{\"ok\":false,\"error\":\"focus_channels must be empty or comma/range list in 0..125\"}\n");
+					return 400;
+				}
+				have_focus_ch = 1;
 			} else if (!strcmp(key, "clear_devices")) {
 				if (!json_parse_bool(&p, &clear_devices)) {
 					snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"clear_devices must be boolean\"}\n");
@@ -1504,6 +1689,9 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		return 400;
 	}
 
+	struct esb_focus_info fi;
+
+	memset(&fi, 0, sizeof(fi));
 	pthread_mutex_lock(&app->lock);
 	if (f_pay >= 0)
 		app->o->pipe.include_payload = f_pay;
@@ -1539,9 +1727,58 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		app->o->filter_mhz = new_filter;
 		app->req_filter_mhz = new_filter;
 		app->pending_filter = 1;
+		if (app->focus_active)
+			app->focus_saved_filter_mhz = new_filter;
+	}
+	if (have_focus_addr || have_focus_ch) {
+		int was_active = app->focus_active;
+
+		if (have_focus_addr) {
+			snprintf(app->focus_addr, sizeof(app->focus_addr), "%s", new_focus_addr);
+			if (new_focus_addr[0] == '\0' && !have_focus_ch) {
+				app->focus_extra_lo = 0;
+				app->focus_extra_hi = 0;
+			}
+		}
+		if (have_focus_ch) {
+			app->focus_extra_lo = new_focus_lo;
+			app->focus_extra_hi = new_focus_hi;
+		}
+		int now_active = (app->focus_addr[0] != '\0' ||
+				  (app->focus_extra_lo | app->focus_extra_hi) != 0);
+
+		if (!was_active && now_active)
+			app->focus_saved_filter_mhz = app->o->filter_mhz;
+		app->focus_active = now_active;
+		if (app->pipe)
+			esb_pipe_set_target_focus(app->pipe, app->focus_addr,
+						  app->focus_extra_lo, app->focus_extra_hi);
+		if (was_active && !now_active) {
+			if (app->focus_saved_filter_mhz > 0 && !have_filter) {
+				app->o->filter_mhz = app->focus_saved_filter_mhz;
+				app->req_filter_mhz = app->focus_saved_filter_mhz;
+				app->pending_filter = 1;
+			}
+			app->focus_saved_filter_mhz = 0;
+		}
 	}
 	if (clear_devices && app->pipe)
 		esb_pipe_clear_devices(app->pipe);
+	fi.active = app->focus_active;
+	snprintf(fi.addr, sizeof(fi.addr), "%s", app->focus_addr);
+	fi.ch_lo = app->focus_extra_lo;
+	fi.ch_hi = app->focus_extra_hi;
+	if (app->pipe)
+		esb_pipe_get_target_focus(app->pipe, &fi);
+	int base_flt = app->focus_saved_filter_mhz > 0 ? app->focus_saved_filter_mhz : app->o->filter_mhz;
+	int focus_flt = fi.active
+				? focus_narrow_filter_mhz(app->o->pipe.lo_hz, fi.ch_lo, fi.ch_hi, base_flt)
+				: app->o->filter_mhz;
+	if (fi.active && (have_focus_addr || have_focus_ch) && !have_filter && focus_flt != app->o->filter_mhz) {
+		app->o->filter_mhz = focus_flt;
+		app->req_filter_mhz = focus_flt;
+		app->pending_filter = 1;
+	}
 	int gm = app->o->gain_mode;
 	int f = app->o->filter_mhz;
 	int inc_pay = app->o->pipe.include_payload;
@@ -1552,12 +1789,17 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	int rc_d = app->o->pipe.try_rc_dsss;
 	pthread_mutex_unlock(&app->lock);
 
-	snprintf(resp, resp_cap,
-		 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s}\n",
-		 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
-		 inc_pay ? "true" : "false", xn ? "true" : "false",
-		 leg ? "true" : "false", crc8 ? "true" : "false",
-		 rc_g ? "true" : "false", rc_d ? "true" : "false");
+	esb_sb_printf(&sb,
+		      "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,"
+		      "\"legacy\":%s,\"crc8\":%s,\"rc_gfsk\":%s,\"rc_dsss\":%s,\"focus_addr\":",
+		      gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
+		      inc_pay ? "true" : "false", xn ? "true" : "false",
+		      leg ? "true" : "false", crc8 ? "true" : "false",
+		      rc_g ? "true" : "false", rc_d ? "true" : "false");
+	esb_sb_put_json_str(&sb, fi.addr);
+	esb_sb_puts(&sb, ",\"focus\":");
+	append_focus_json(&sb, &fi, focus_flt);
+	esb_sb_puts(&sb, "}\n");
 	return 200;
 }
 
@@ -2353,6 +2595,8 @@ static int session(struct app_ctx *app)
 		esb_pipe_gain(p, 0, fixed_gain_less_db(init_lna, init_lpf));
 	pthread_mutex_lock(&app->lock);
 	esb_pipe_set_aoa_cal(p, &app->aoa_cal);
+	if (app->focus_active)
+		esb_pipe_set_target_focus(p, app->focus_addr, app->focus_extra_lo, app->focus_extra_hi);
 	app->pipe = p;
 	pthread_mutex_unlock(&app->lock);
 
@@ -2400,9 +2644,30 @@ static int session(struct app_ctx *app)
 			int cur_gm = app->o->gain_mode;
 			int gm = app->req_gain_mode, rlna = app->req_lna, rlpf = app->req_lpf;
 			int do_filter = app->pending_filter, rf_mhz = app->req_filter_mhz;
+			int focus_on = app->focus_active;
+			int focus_base_flt = app->focus_saved_filter_mhz > 0 ? app->focus_saved_filter_mhz : active_filter_mhz;
 			app->pending_gain_change = 0;
 			app->pending_filter = 0;
 			pthread_mutex_unlock(&app->lock);
+
+			/* Dynamic RF analog filter narrowing while target focus is active: automatically
+			 * tracks the locked channel span (narrowing to 20/40/80/160 MHz, never wider than
+			 * the saved pre-focus filter, and widening back if a new hop channel is discovered). */
+			if (focus_on && !do_filter) {
+				struct esb_focus_info fi;
+
+				esb_pipe_get_target_focus(p, &fi);
+				int want_flt = focus_narrow_filter_mhz(cfg.lo_hz, fi.ch_lo, fi.ch_hi, focus_base_flt);
+
+				if (want_flt != active_filter_mhz) {
+					do_filter = 1;
+					rf_mhz = want_flt;
+					pthread_mutex_lock(&app->lock);
+					if (!app->pending_filter)
+						app->o->filter_mhz = want_flt;
+					pthread_mutex_unlock(&app->lock);
+				}
+			}
 
 			if (do_filter) {
 				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0) {

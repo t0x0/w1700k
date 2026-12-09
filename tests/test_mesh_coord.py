@@ -228,6 +228,8 @@ class MeshCoordE2ETest(unittest.TestCase):
             return d if d.get('is_leader') and d.get('cluster_size') == 3 else None
 
         state = _wait_until(cluster_ready, msg='3-node cluster convergence')
+        self.assertIn('esb_diversity', state)
+        self.assertFalse(state['esb_diversity']['enabled'])
         parts = {pt['node_id']: pt for pt in state['partitions']}
         self.assertEqual(parts['aa01']['band_mode'], 'ism')
         self.assertEqual(parts['aa01']['freq_start_mhz'], 2400)
@@ -259,6 +261,19 @@ class MeshCoordE2ETest(unittest.TestCase):
         st, _, raw = _http_req(hub_port, 'GET', '/api/mesh/plan?role=esb')
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)['count'], 2)
+
+        # GET/POST /api/mesh/esb/diversity via Hub port 80 proxy
+        st, _, raw = _http_req(hub_port, 'GET', '/api/mesh/esb/diversity')
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(raw)['enabled'])
+        st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/esb/diversity', {
+            'enabled': True, 'lo_mhz': 2438, 'filter_mhz': 80, 'chan_start': 13, 'chan_end': 62,
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)['enabled'])
+        st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/esb/diversity', {'enabled': False})
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(raw)['enabled'])
 
         # Connect a mock esb-video client to esb-mesh.sock and verify PCAP relay + dedup
         relay_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -343,7 +343,7 @@ int hub_proxy_mesh_subpath_valid(const char *sub)
 		"trust",
 		"pair/token", "pair/join", "pair/clear",
 		"role", "partition", "plan", "stepdown", "config",
-		"esb", "tracks", "spectrum", "events",
+		"esb", "esb/diversity", "tracks", "spectrum", "events",
 		"cue", "policy", "telemetry",
 		"geoloc", "aoa", "tdoa", "rtk", "ota",
 		"radar", "radar/mode",

@@ -31,6 +31,15 @@ struct mesh_radar_part_cfg {
 	int channel;		/* Wi-Fi channel in target band (default 36 on 5G, 6 on 2.4G, 37 on 6G) */
 };
 
+struct mesh_esb_diversity_cfg {
+	int enabled;
+	int lo_mhz;		/* 2400..2525 */
+	int filter_mhz;		/* 20, 40, 80, 160, or 320 */
+	int chan_start;		/* 0..125 */
+	int chan_end;		/* chan_start..125 */
+	char target_addr[12];	/* optional hex address/prefix (up to 10 hex chars) */
+};
+
 struct mesh_band_partition {
 	char node_id[MESH_NODE_ID_MAX];
 	char role[MESH_ROLE_MAX];
@@ -67,11 +76,21 @@ int mesh_partition_compute(const struct mesh_cluster *c, int enabled,
 			   const char *role_filter,
 			   struct mesh_partition_plan *out);
 
+/* Validate an ESB macro-diversity configuration (returns 0 if valid, -1 if invalid). */
+int mesh_esb_diversity_valid(const struct mesh_esb_diversity_cfg *cfg);
+
 /* Extended partition computation supporting radar dual_band / multistatic mode config. */
 int mesh_partition_compute_ex(const struct mesh_cluster *c, int enabled,
 			      const char *role_filter,
 			      const struct mesh_radar_part_cfg *radar_cfg,
 			      struct mesh_partition_plan *out);
+
+/* Full partition computation supporting both radar mode and ESB macro-diversity config. */
+int mesh_partition_compute_full(const struct mesh_cluster *c, int enabled,
+				const char *role_filter,
+				const struct mesh_radar_part_cfg *radar_cfg,
+				const struct mesh_esb_diversity_cfg *esb_div_cfg,
+				struct mesh_partition_plan *out);
 
 /* Look up a specific node's partition entry inside a computed plan (or NULL). */
 const struct mesh_band_partition *mesh_partition_find_node(const struct mesh_partition_plan *plan,

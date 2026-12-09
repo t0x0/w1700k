@@ -203,6 +203,8 @@ void esb_detect_slice(struct esb_detect *d, uint64_t seq, const uint32_t *words)
 void esb_detect_reset(struct esb_detect *d);
 /* Restrict burst detection to a subset of channels (126-bit mask); lo==0 && hi==0 scans all usable. */
 void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi);
+/* Target-lock sensitivity boost on focused channels (-2.5 dB open_thr >= 6 dB, skip +-1 MHz suppression). */
+void esb_detect_set_target_lock(struct esb_detect *d, int enable);
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q);
 void esb_detect_dc2(const struct esb_detect *d, float *i0, float *q0, float *i1, float *q1);
 int esb_detect_take_peak(struct esb_detect *d);
@@ -337,6 +339,9 @@ int esb_track_add_rc(struct esb_tracker *t, const struct esb_packet *p, const st
 		     const struct esb_rc_frame *rcf, struct esb_rc_frame *rc_out);
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps);
 int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps, struct esb_known_addr *out, int max_out);
+/* Union observed channel masks of all confirmed devices matching `prefix[0..prefix_len-1]`. */
+int esb_track_focus_mask(struct esb_tracker *t, const uint8_t *prefix, int prefix_len,
+			 uint64_t *lo_out, uint64_t *hi_out);
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
 void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs, int *mousejack_devs);
@@ -435,6 +440,16 @@ void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
 void esb_pipe_set_rc_gfsk(struct esb_pipe *p, int enable);
 void esb_pipe_set_rc_dsss(struct esb_pipe *p, int enable);
+struct esb_focus_info {
+	int active;
+	char addr[12];
+	uint64_t ch_lo, ch_hi;
+	int n_channels;
+};
+
+void esb_pipe_set_target_focus(struct esb_pipe *p, const char *addr_hex,
+			       uint64_t extra_lo, uint64_t extra_hi);
+void esb_pipe_get_target_focus(struct esb_pipe *p, struct esb_focus_info *out);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
 void esb_pipe_set_aoa_cal(struct esb_pipe *p, const struct aoa_cal *cal);
 int esb_pipe_get_aoa_target_phase(struct esb_pipe *p, const char *addr_hex,
