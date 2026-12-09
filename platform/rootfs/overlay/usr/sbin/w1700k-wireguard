@@ -1,0 +1,118 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# W1700K WireGuard VPN lifecycle & config wrapper.
+#
+#   w1700k-wireguard run           inittab supervisor (starts tunnel on boot when WIREGUARD_ENABLE=1)
+#   w1700k-wireguard start         bring up WireGuard tunnel live
+#   w1700k-wireguard stop          tear down WireGuard tunnel live
+#   w1700k-wireguard status        print live + config status JSON (secrets redacted)
+#   w1700k-wireguard genkey        generate X25519 keypair JSON
+#   w1700k-wireguard genpsk        generate random preshared key JSON
+#   w1700k-wireguard save          read JSON config from stdin, validate, save 0600 (+ durable if available)
+#   w1700k-wireguard load-durable  restore persisted config from /durable/w1700k/wireguard.conf
+set -u
+CONF=${W1700K_WG_CONF:-/etc/w1700k/wireguard.conf}
+RUN=${W1700K_WG_RUN:-/run/w1700k-wireguard}
+WGD=${W1700K_WGD:-/usr/sbin/w1700k-wgd}
+DURABLE_RUN=${W1700K_WG_DURABLE_RUN:-/usr/sbin/durable-run}
+DURABLE_CONF=${W1700K_WG_DURABLE_CONF:-/durable/w1700k/wireguard.conf}
+HOLD=$RUN/hold
+
+say() { echo "w1700k-wireguard: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+read_enabled() {
+	[ -r "$CONF" ] || { echo 0; return; }
+	awk -F= '/^[[:space:]]*WIREGUARD_ENABLE=/{v=$2; gsub(/[^0-9]/,"",v); print v; exit}' "$CONF"
+}
+
+persist_durable() {
+	[ -x "$DURABLE_RUN" ] || return 0
+	[ -r "$CONF" ] || return 0
+	"$DURABLE_RUN" sh -c '
+		set -e
+		mkdir -p "$(dirname "$1")"
+		umask 077
+		cp -f "$2" "$1.tmp"
+		chmod 600 "$1.tmp"
+		mv -f "$1.tmp" "$1"
+	' sh "$DURABLE_CONF" "$CONF" >/dev/null 2>&1 || true
+}
+
+load_durable() {
+	[ -x "$DURABLE_RUN" ] || {
+		printf '{"ok":false,"error":"durable-run not available"}\n'
+		return 1
+	}
+	if "$DURABLE_RUN" sh -c '
+		set -e
+		[ -r "$1" ] || exit 1
+		mkdir -p "$(dirname "$2")"
+		umask 077
+		cp -f "$1" "$2.tmp"
+		chmod 600 "$2.tmp"
+		mv -f "$2.tmp" "$2"
+	' sh "$DURABLE_CONF" "$CONF" >/dev/null 2>&1; then
+		"$WGD" status --config "$CONF"
+		return 0
+	fi
+	printf '{"ok":false,"error":"no saved wireguard config in durable storage"}\n'
+	return 1
+}
+
+cmd_run() {
+	mkdir -p "$RUN"
+	if [ -e "$HOLD" ]; then
+		exec sleep 5
+	fi
+	en=$(read_enabled)
+	if [ "${en:-0}" = 1 ]; then
+		if [ ! -e "$RUN/boot-tried" ]; then
+			: > "$RUN/boot-tried"
+			"$WGD" up --config "$CONF" >/dev/null 2>&1 || true
+		fi
+	fi
+	exec sleep 15
+}
+
+cmd_start() {
+	mkdir -p "$RUN"
+	rm -f "$HOLD"
+	: > "$RUN/boot-tried"
+	"$WGD" up --config "$CONF"
+}
+
+cmd_stop() {
+	mkdir -p "$RUN"
+	: > "$HOLD"
+	"$WGD" down --config "$CONF"
+}
+
+cmd_status() {
+	"$WGD" status --config "$CONF"
+}
+
+cmd_save() {
+	mkdir -p "$RUN"
+	out=$("$WGD" apply-json --config "$CONF")
+	rc=$?
+	if [ "$rc" -eq 0 ]; then
+		persist_durable
+		printf '%s\n' "$out"
+		return 0
+	fi
+	printf '%s\n' "$out"
+	return "$rc"
+}
+
+case ${1:-} in
+	run)          cmd_run ;;
+	start)        cmd_start ;;
+	stop)         cmd_stop ;;
+	status)       cmd_status ;;
+	genkey)       "$WGD" genkey ;;
+	genpsk)       "$WGD" genpsk ;;
+	save)         cmd_save ;;
+	load-durable) load_durable ;;
+	*)            die "usage: w1700k-wireguard run|start|stop|status|genkey|genpsk|save|load-durable" ;;
+esac

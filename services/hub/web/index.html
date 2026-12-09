@@ -148,6 +148,15 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .id-bar{display:none;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#141926;border:1px solid #388bfd;border-radius:8px;padding:8px 14px;font-size:12px}
 .id-bar.show{display:flex}
 .id-bar-info{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px}
+.wg-field{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--dim)}
+.wg-field.wide{grid-column:1 / -1}
+.wg-field input[type=text],.wg-field input[type=password],.wg-field input[type=number]{background:#0b0f14;border:1px solid var(--bd);color:var(--fg);border-radius:6px;padding:6px 8px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+.wg-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.wg-row input{flex:1 1 180px;min-width:0}
+.wg-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px solid #21262d}
+.wg-err{margin-top:8px;font-size:12px;color:var(--bad);display:none}
+.wg-err.show{display:block}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -203,6 +212,89 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       <span id="nic-host" class="dim"></span>
     </div>
     <div id="nic-list" class="nic-list"></div>
+  </section>
+  <section id="wg-panel" class="nic-strip" aria-label="WireGuard VPN" style="display:none">
+    <div class="nic-strip-head">
+      <div class="wg-row">
+        <strong>WireGuard VPN</strong>
+        <span id="wg-state-pill" class="pill dim">down</span>
+        <span id="wg-summary" class="dim" style="font-size:11.5px"></span>
+      </div>
+      <div class="wg-row">
+        <button id="btn-wg-start" type="button" class="primary">Connect</button>
+        <button id="btn-wg-stop" type="button" class="danger" style="display:none">Disconnect</button>
+        <button id="btn-wg-toggle" type="button" aria-expanded="false">Configure ▾</button>
+      </div>
+    </div>
+    <div id="wg-err" class="wg-err" role="alert"></div>
+    <div id="wg-body" style="display:none">
+      <div class="wg-grid">
+        <label class="wg-field">
+          <span>Interface Name</span>
+          <input id="wg-iface" type="text" maxlength="15" placeholder="wg0">
+        </label>
+        <label class="wg-field">
+          <span>Tunnel Address (CIDR)</span>
+          <input id="wg-address" type="text" placeholder="10.99.0.2/24">
+        </label>
+        <label class="wg-field">
+          <span>Listen Port (0 = auto)</span>
+          <input id="wg-port" type="number" min="0" max="65535" placeholder="0">
+        </label>
+        <label class="wg-field">
+          <span>MTU</span>
+          <input id="wg-mtu" type="number" min="0" max="9000" placeholder="1420">
+        </label>
+        <div class="wg-field wide">
+          <span>Unit Private Key</span>
+          <div class="wg-row">
+            <input id="wg-privkey" type="password" autocomplete="off" placeholder="Base64 private key">
+            <button id="btn-wg-genkey" type="button">Generate Keypair</button>
+          </div>
+        </div>
+        <div class="wg-field wide">
+          <span>Unit Public Key (share with peer)</span>
+          <div class="wg-row">
+            <input id="wg-pubkey" type="text" readonly placeholder="(derived from private key)">
+            <button id="btn-wg-copy-pub" type="button">Copy</button>
+          </div>
+        </div>
+        <label class="wg-field wide">
+          <span>Peer Public Key</span>
+          <input id="wg-peer-pub" type="text" autocomplete="off" placeholder="Peer base64 public key">
+        </label>
+        <div class="wg-field wide">
+          <span>Preshared Key (optional)</span>
+          <div class="wg-row">
+            <input id="wg-psk" type="password" autocomplete="off" placeholder="Optional base64 preshared key">
+            <button id="btn-wg-genpsk" type="button">Generate PSK</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--dim)">
+              <input id="wg-clear-psk" type="checkbox"> Clear PSK
+            </label>
+          </div>
+        </div>
+        <label class="wg-field">
+          <span>Endpoint Address (host:port)</span>
+          <input id="wg-endpoint" type="text" placeholder="vpn.example.com:51820">
+        </label>
+        <label class="wg-field">
+          <span>Allowed IPs (comma-separated CIDRs)</span>
+          <input id="wg-allowed" type="text" placeholder="10.99.0.0/24, 192.168.10.0/24">
+        </label>
+        <label class="wg-field">
+          <span>Persistent Keepalive (seconds)</span>
+          <input id="wg-keepalive" type="number" min="0" max="65535" placeholder="25">
+        </label>
+      </div>
+      <div class="wg-actions">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg)">
+          <input id="wg-enabled" type="checkbox"> Start on boot
+        </label>
+        <button id="btn-wg-save" type="button">Save Config</button>
+        <button id="btn-wg-save-apply" type="button" class="primary">Save &amp; Connect</button>
+        <button id="btn-wg-load-durable" type="button" title="Restore saved WireGuard config from durable NAND storage">Load Durable</button>
+      </div>
+    </div>
   </section>
   <section id="fleet-panel" class="fleet-panel" style="display:none">
     <div class="fleet-head">
@@ -2943,10 +3035,237 @@ async function poll() {
   }
 }
 
-$('btn-refresh').addEventListener('click', poll);
+$('btn-refresh').addEventListener('click', () => { poll(); pollWireguard(true); });
 $('btn-stop-all').addEventListener('click', () => doAction('all', 'stop'));
+
+/* ---- WireGuard VPN panel ------------------------------------------------------------------- */
+let wgFormDirty = false;
+let wgExpanded = false;
+let wgLastData = null;
+
+function wgFmtBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / 1048576).toFixed(2) + ' MiB';
+}
+
+function wgSetErr(msg) {
+  const el = $('wg-err');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.className = msg ? 'wg-err show' : 'wg-err';
+}
+
+function wgPopulateForm(d, force) {
+  if (!d || (!force && wgFormDirty)) return;
+  if ($('wg-iface')) $('wg-iface').value = d.interface || 'wg0';
+  if ($('wg-address')) $('wg-address').value = d.address || '';
+  if ($('wg-port')) $('wg-port').value = String(d.listen_port || 0);
+  if ($('wg-mtu')) $('wg-mtu').value = String(d.mtu || 1420);
+  if ($('wg-privkey')) {
+    $('wg-privkey').value = '';
+    $('wg-privkey').placeholder = d.has_private_key ? '(saved — leave blank to keep)' : 'Base64 private key';
+  }
+  if ($('wg-pubkey')) $('wg-pubkey').value = d.public_key || '';
+  if ($('wg-peer-pub')) $('wg-peer-pub').value = d.peer_public_key || '';
+  if ($('wg-psk')) {
+    $('wg-psk').value = '';
+    $('wg-psk').placeholder = d.has_preshared_key ? '(saved — leave blank to keep)' : 'Optional base64 preshared key';
+  }
+  if ($('wg-clear-psk')) $('wg-clear-psk').checked = false;
+  if ($('wg-endpoint')) $('wg-endpoint').value = d.endpoint || '';
+  if ($('wg-allowed')) $('wg-allowed').value = d.allowed_ips || '';
+  if ($('wg-keepalive')) $('wg-keepalive').value = String(d.persistent_keepalive != null ? d.persistent_keepalive : 25);
+  if ($('wg-enabled')) $('wg-enabled').checked = !!d.enabled;
+  wgFormDirty = false;
+}
+
+function renderWireguard(d, forceForm) {
+  const panel = $('wg-panel');
+  if (!panel) return;
+  if (!d || d.installed === false) {
+    panel.style.display = 'none';
+    return;
+  }
+  wgLastData = d;
+  panel.style.display = '';
+  const pill = $('wg-state-pill');
+  const sum = $('wg-summary');
+  const btnStart = $('btn-wg-start');
+  const btnStop = $('btn-wg-stop');
+  if (d.active) {
+    pill.textContent = 'UP';
+    pill.className = 'pill ok';
+  } else if (d.kernel_supported === false) {
+    pill.textContent = 'KERNEL WG MISSING';
+    pill.className = 'pill warn';
+  } else {
+    pill.textContent = 'DOWN';
+    pill.className = 'pill dim';
+  }
+  const parts = [];
+  if (d.interface) parts.push(d.interface);
+  if (d.address) parts.push(d.address);
+  if (d.endpoint) parts.push(d.endpoint);
+  if (d.enabled) parts.push('boot:on');
+  const lv = d.live || {};
+  if (d.active) {
+    parts.push('rx ' + wgFmtBytes(lv.rx_bytes) + ' / tx ' + wgFmtBytes(lv.tx_bytes));
+    if (lv.last_handshake_sec > 0) {
+      const ago = Math.max(0, Math.floor(Date.now() / 1000) - Number(lv.last_handshake_sec));
+      parts.push('handshake ' + ago + 's ago');
+    }
+  }
+  sum.textContent = parts.join(' · ') || 'Not configured';
+  if (btnStart) btnStart.style.display = d.active ? 'none' : '';
+  if (btnStop) btnStop.style.display = d.active ? '' : 'none';
+  wgPopulateForm(d, !!forceForm);
+}
+
+async function pollWireguard(forceForm) {
+  try {
+    const r = await fetch('./api/wireguard', {cache: 'no-store'});
+    if (!r.ok) return;
+    const d = await r.json();
+    renderWireguard(d, !!forceForm);
+  } catch (_) {}
+}
+
+function wgBuildPayload(apply) {
+  const payload = {
+    enabled: !!($('wg-enabled') && $('wg-enabled').checked),
+    interface: ($('wg-iface') && $('wg-iface').value.trim()) || 'wg0',
+    address: ($('wg-address') && $('wg-address').value.trim()) || '',
+    listen_port: Number(($('wg-port') && $('wg-port').value) || 0) || 0,
+    mtu: Number(($('wg-mtu') && $('wg-mtu').value) || 0) || 0,
+    peer_public_key: ($('wg-peer-pub') && $('wg-peer-pub').value.trim()) || '',
+    endpoint: ($('wg-endpoint') && $('wg-endpoint').value.trim()) || '',
+    allowed_ips: ($('wg-allowed') && $('wg-allowed').value.trim()) || '',
+    persistent_keepalive: Number(($('wg-keepalive') && $('wg-keepalive').value) || 0) || 0,
+    apply: !!apply,
+  };
+  const pk = ($('wg-privkey') && $('wg-privkey').value.trim()) || '';
+  if (pk) payload.private_key = pk;
+  const psk = ($('wg-psk') && $('wg-psk').value.trim()) || '';
+  if (psk) payload.preshared_key = psk;
+  if ($('wg-clear-psk') && $('wg-clear-psk').checked) payload.clear_preshared_key = true;
+  return payload;
+}
+
+async function wgSave(apply) {
+  wgSetErr('');
+  try {
+    const r = await fetch('./api/wireguard', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(wgBuildPayload(apply)),
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d || d.ok === false) {
+      const msg = (d && d.error) || ('HTTP ' + r.status);
+      wgSetErr(msg);
+      showToast('WireGuard save failed: ' + msg, false);
+      return;
+    }
+    wgFormDirty = false;
+    renderWireguard(d, true);
+    showToast(apply ? 'WireGuard saved & connected' : 'WireGuard configuration saved', true);
+  } catch (e) {
+    wgSetErr(e.message);
+    showToast('WireGuard save error: ' + e.message, false);
+  }
+}
+
+async function wgAction(action) {
+  wgSetErr('');
+  try {
+    const r = await fetch('./api/wireguard/action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action}),
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d || d.ok === false) {
+      const msg = (d && d.error) || ('HTTP ' + r.status);
+      wgSetErr(msg);
+      showToast('WireGuard ' + action + ' failed: ' + msg, false);
+      return;
+    }
+    renderWireguard(d, action === 'load');
+    showToast('WireGuard ' + action + ' succeeded', true);
+  } catch (e) {
+    wgSetErr(e.message);
+    showToast('WireGuard ' + action + ' error: ' + e.message, false);
+  }
+}
+
+if ($('btn-wg-toggle')) {
+  $('btn-wg-toggle').addEventListener('click', () => {
+    wgExpanded = !wgExpanded;
+    const body = $('wg-body');
+    if (body) body.style.display = wgExpanded ? '' : 'none';
+    $('btn-wg-toggle').setAttribute('aria-expanded', wgExpanded ? 'true' : 'false');
+    $('btn-wg-toggle').textContent = wgExpanded ? 'Configure ▴' : 'Configure ▾';
+  });
+}
+if ($('btn-wg-start')) $('btn-wg-start').addEventListener('click', () => wgAction('start'));
+if ($('btn-wg-stop')) $('btn-wg-stop').addEventListener('click', () => wgAction('stop'));
+if ($('btn-wg-save')) $('btn-wg-save').addEventListener('click', () => wgSave(false));
+if ($('btn-wg-save-apply')) $('btn-wg-save-apply').addEventListener('click', () => wgSave(true));
+if ($('btn-wg-load-durable')) $('btn-wg-load-durable').addEventListener('click', () => wgAction('load'));
+if ($('btn-wg-genkey')) {
+  $('btn-wg-genkey').addEventListener('click', async () => {
+    wgSetErr('');
+    try {
+      const r = await fetch('./api/wireguard/genkey', {method: 'POST'});
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+      if ($('wg-privkey')) $('wg-privkey').value = d.private_key;
+      if ($('wg-pubkey')) $('wg-pubkey').value = d.public_key;
+      wgFormDirty = true;
+      showToast('Generated new WireGuard X25519 keypair (click Save Config to persist)', true);
+    } catch (e) {
+      wgSetErr(e.message);
+    }
+  });
+}
+if ($('btn-wg-genpsk')) {
+  $('btn-wg-genpsk').addEventListener('click', async () => {
+    wgSetErr('');
+    try {
+      const r = await fetch('./api/wireguard/genpsk', {method: 'POST'});
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+      if ($('wg-psk')) $('wg-psk').value = d.preshared_key;
+      if ($('wg-clear-psk')) $('wg-clear-psk').checked = false;
+      wgFormDirty = true;
+      showToast('Generated preshared key (click Save Config to persist)', true);
+    } catch (e) {
+      wgSetErr(e.message);
+    }
+  });
+}
+if ($('btn-wg-copy-pub')) {
+  $('btn-wg-copy-pub').addEventListener('click', () => {
+    const val = ($('wg-pubkey') && $('wg-pubkey').value) || '';
+    if (!val) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(() => showToast('Copied public key', true)).catch(() => {});
+    }
+  });
+}
+for (const id of ['wg-iface', 'wg-address', 'wg-port', 'wg-mtu', 'wg-privkey', 'wg-peer-pub',
+                  'wg-psk', 'wg-clear-psk', 'wg-endpoint', 'wg-allowed', 'wg-keepalive', 'wg-enabled']) {
+  const el = $(id);
+  if (el) el.addEventListener('input', () => { wgFormDirty = true; });
+  if (el) el.addEventListener('change', () => { wgFormDirty = true; });
+}
+
 poll();
+pollWireguard(true);
 setInterval(poll, 1500);
+setInterval(() => pollWireguard(false), 5000);
 </script>
 </body>
 </html>

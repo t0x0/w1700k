@@ -22,6 +22,7 @@ console::respawn:/bin/sh
 ::respawn:/usr/sbin/w1700k-wfb run
 ::respawn:/usr/sbin/w1700k-auracast run
 ::respawn:/usr/sbin/w1700k-tap run
+::respawn:/usr/sbin/w1700k-wireguard run
 ::respawn:/usr/sbin/w1700k-ism run
 ::respawn:/usr/sbin/w1700k-tx run
 ::ctrlaltdel:/sbin/reboot

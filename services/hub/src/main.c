@@ -112,6 +112,7 @@ struct hub_cfg {
 	const char *reboot_cmd;
 	const char *gps_script;
 	const char *efr32_script;
+	const char *wireguard_script;
 	const char *captures_dir;
 	uint64_t captures_limit_bytes;
 	const char *missions_file;
@@ -4108,6 +4109,337 @@ static int try_handle_reboot(struct hub_server *h, struct http_client *c,
 	return 1;
 }
 
+static int run_wg_helper(const char *script, const char *verb,
+			 const char *stdin_data, size_t stdin_len,
+			 char *out, size_t out_cap)
+{
+	if (!script || !verb || !out || out_cap < 2)
+		return -1;
+	out[0] = '\0';
+
+	int in_pipe[2] = { -1, -1 };
+	int out_pipe[2] = { -1, -1 };
+
+	if (pipe(out_pipe) != 0)
+		return -1;
+	if (stdin_data && pipe(in_pipe) != 0) {
+		close(out_pipe[0]);
+		close(out_pipe[1]);
+		return -1;
+	}
+
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		close(out_pipe[0]);
+		close(out_pipe[1]);
+		if (in_pipe[0] >= 0) {
+			close(in_pipe[0]);
+			close(in_pipe[1]);
+		}
+		return -1;
+	}
+	if (pid == 0) {
+		if (in_pipe[0] >= 0) {
+			(void)dup2(in_pipe[0], STDIN_FILENO);
+			close(in_pipe[0]);
+			close(in_pipe[1]);
+		} else {
+			int dn = open("/dev/null", O_RDONLY);
+
+			if (dn >= 0) {
+				(void)dup2(dn, STDIN_FILENO);
+				close(dn);
+			}
+		}
+		(void)dup2(out_pipe[1], STDOUT_FILENO);
+		close(out_pipe[0]);
+		close(out_pipe[1]);
+		int dn2 = open("/dev/null", O_WRONLY);
+
+		if (dn2 >= 0) {
+			(void)dup2(dn2, STDERR_FILENO);
+			close(dn2);
+		}
+		long maxfd = sysconf(_SC_OPEN_MAX);
+
+		if (maxfd < 64 || maxfd > 4096)
+			maxfd = 1024;
+		for (int fd = 3; fd < (int)maxfd; fd++)
+			close(fd);
+		execl(script, script, verb, (char *)NULL);
+		_exit(127);
+	}
+
+	close(out_pipe[1]);
+	if (in_pipe[0] >= 0) {
+		close(in_pipe[0]);
+		size_t off = 0;
+
+		while (off < stdin_len) {
+			ssize_t w = write(in_pipe[1], stdin_data + off, stdin_len - off);
+
+			if (w > 0)
+				off += (size_t)w;
+			else if (w < 0 && errno == EINTR)
+				continue;
+			else
+				break;
+		}
+		close(in_pipe[1]);
+	}
+
+	int fl = fcntl(out_pipe[0], F_GETFL, 0);
+
+	if (fl >= 0)
+		(void)fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
+
+	size_t used = 0;
+	uint64_t deadline = now_ms() + 5000u;
+
+	for (;;) {
+		uint64_t t = now_ms();
+
+		if (t >= deadline) {
+			kill(pid, SIGKILL);
+			break;
+		}
+		struct pollfd pfd = { .fd = out_pipe[0], .events = POLLIN };
+		int wait_ms = (int)(deadline - t);
+
+		if (wait_ms > 200)
+			wait_ms = 200;
+		int prc = poll(&pfd, 1, wait_ms);
+
+		if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+			ssize_t r = read(out_pipe[0], out + used, out_cap - 1 - used);
+
+			if (r > 0) {
+				used += (size_t)r;
+				if (used + 1 >= out_cap)
+					break;
+			} else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+				break;
+			}
+		} else if (prc == 0) {
+			int st = 0;
+
+			if (waitpid(pid, &st, WNOHANG) == pid) {
+				/* Drain any remaining bytes */
+				for (;;) {
+					ssize_t r = read(out_pipe[0], out + used, out_cap - 1 - used);
+
+					if (r > 0)
+						used += (size_t)r;
+					else
+						break;
+				}
+				out[used] = '\0';
+				close(out_pipe[0]);
+				return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+			}
+		}
+	}
+	out[used] = '\0';
+	close(out_pipe[0]);
+	int st = 0;
+
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int parse_wg_action_verb(const char *body, size_t body_len, char *verb_out, size_t cap)
+{
+	if (!body || body_len == 0 || memchr(body, '\0', body_len) != NULL)
+		return -1;
+	const char *p = skip_ws(body);
+
+	if (*p != '{')
+		return -1;
+	p = skip_ws(p + 1);
+	char act[32] = "";
+
+	while (*p && *p != '}') {
+		if (*p != '"')
+			return -1;
+		const char *ks = p + 1;
+		const char *ke = skip_json_string(p);
+
+		if (!ke)
+			return -1;
+		size_t klen = (size_t)((ke - 1) - ks);
+
+		p = skip_ws(ke);
+		if (*p != ':')
+			return -1;
+		p = skip_ws(p + 1);
+		if (klen == 6 && memcmp(ks, "action", 6) == 0) {
+			if (*p != '"')
+				return -1;
+			const char *vs = p + 1;
+			const char *ve = skip_json_string(p);
+
+			if (!ve)
+				return -1;
+			size_t vlen = (size_t)((ve - 1) - vs);
+
+			if (vlen == 0 || vlen >= sizeof(act))
+				return -1;
+			memcpy(act, vs, vlen);
+			act[vlen] = '\0';
+			p = ve;
+		} else {
+			p = skip_json_value(p, 0);
+			if (!p)
+				return -1;
+		}
+		p = skip_ws(p);
+		if (*p == ',') {
+			p = skip_ws(p + 1);
+			continue;
+		}
+		if (*p != '}')
+			return -1;
+	}
+	if (*p != '}')
+		return -1;
+	p = skip_ws(p + 1);
+	if (*p != '\0')
+		return -1;
+	if (!strcmp(act, "start"))
+		snprintf(verb_out, cap, "start");
+	else if (!strcmp(act, "stop"))
+		snprintf(verb_out, cap, "stop");
+	else if (!strcmp(act, "load"))
+		snprintf(verb_out, cap, "load-durable");
+	else
+		return -1;
+	return 0;
+}
+
+static int try_handle_wireguard(struct hub_server *h, struct http_client *c,
+				const char *method, const char *path, const char *body)
+{
+	int is_root = (strcmp(path, "/api/wireguard") == 0);
+	int is_action = (strcmp(path, "/api/wireguard/action") == 0);
+	int is_genkey = (strcmp(path, "/api/wireguard/genkey") == 0);
+	int is_genpsk = (strcmp(path, "/api/wireguard/genpsk") == 0);
+
+	if (!is_root && !is_action && !is_genkey && !is_genpsk)
+		return 0;
+
+	const char *script = h->cfg.wireguard_script;
+	int installed = (script && script[0] == '/' && access(script, X_OK) == 0);
+
+	if (!installed) {
+		if (is_root && strcmp(method, "GET") == 0) {
+			const char *ni = "{\"ok\":true,\"installed\":false}\n";
+
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)ni, strlen(ni));
+			return 1;
+		}
+		const char *nf = "{\"ok\":false,\"installed\":false,\"error\":\"wireguard package is not installed\"}\n";
+
+		set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+		return 1;
+	}
+
+	char *out = malloc(4096);
+
+	if (!out) {
+		const char *oom = "{\"ok\":false,\"error\":\"oom\"}\n";
+
+		set_response(c, 503, "Service Unavailable", "application/json",
+			     (const uint8_t *)oom, strlen(oom));
+		return 1;
+	}
+	int rc = -1;
+
+	if (is_root && strcmp(method, "GET") == 0) {
+		rc = run_wg_helper(script, "status", NULL, 0, out, 4096);
+		if (rc == 0 && out[0] == '{')
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)out, strlen(out));
+		else {
+			const char *e = (out[0] == '{') ? out : "{\"ok\":false,\"error\":\"wireguard status failed\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)e, strlen(e));
+		}
+		free(out);
+		return 1;
+	}
+	if (is_root && strcmp(method, "POST") == 0) {
+		rc = run_wg_helper(script, "save", body, c->body_len, out, 4096);
+		if (rc == 0 && out[0] == '{')
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)out, strlen(out));
+		else {
+			const char *e = (out[0] == '{') ? out : "{\"ok\":false,\"error\":\"wireguard save failed\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json",
+				     (const uint8_t *)e, strlen(e));
+		}
+		free(out);
+		return 1;
+	}
+	if (is_genkey && strcmp(method, "POST") == 0) {
+		rc = run_wg_helper(script, "genkey", NULL, 0, out, 4096);
+		if (rc == 0 && out[0] == '{')
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)out, strlen(out));
+		else {
+			const char *e = (out[0] == '{') ? out : "{\"ok\":false,\"error\":\"key generation failed\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)e, strlen(e));
+		}
+		free(out);
+		return 1;
+	}
+	if (is_genpsk && strcmp(method, "POST") == 0) {
+		rc = run_wg_helper(script, "genpsk", NULL, 0, out, 4096);
+		if (rc == 0 && out[0] == '{')
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)out, strlen(out));
+		else {
+			const char *e = (out[0] == '{') ? out : "{\"ok\":false,\"error\":\"psk generation failed\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)e, strlen(e));
+		}
+		free(out);
+		return 1;
+	}
+	if (is_action && strcmp(method, "POST") == 0) {
+		char verb[24] = "";
+
+		if (parse_wg_action_verb(body, c->body_len, verb, sizeof(verb)) != 0) {
+			const char *e = "{\"ok\":false,\"error\":\"action must be start, stop, or load\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json",
+				     (const uint8_t *)e, strlen(e));
+			free(out);
+			return 1;
+		}
+		rc = run_wg_helper(script, verb, NULL, 0, out, 4096);
+		if (rc == 0 && out[0] == '{')
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)out, strlen(out));
+		else {
+			const char *e = (out[0] == '{') ? out : "{\"ok\":false,\"error\":\"wireguard action failed\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json",
+				     (const uint8_t *)e, strlen(e));
+		}
+		free(out);
+		return 1;
+	}
+
+	free(out);
+	const char *ma = "{\"error\":\"method not allowed\"}\n";
+
+	set_response(c, 405, "Method Not Allowed", "application/json",
+		     (const uint8_t *)ma, strlen(ma));
+	return 1;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -4209,6 +4541,9 @@ static void handle_request(struct hub_server *h, int cidx)
 		return;
 
 	if (try_handle_reboot(h, c, method, path, hdr_end + 4))
+		return;
+
+	if (try_handle_wireguard(h, c, method, path, hdr_end + 4))
 		return;
 
 	const char *nf = "{\"error\":\"not found\"}\n";
@@ -4609,7 +4944,7 @@ static int usage(void)
 		"       [--identify-file FILE] [--serial-file FILE] [--reboot-cmd PATH]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
-		"       [--gps-script PATH] [--efr32-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
+		"       [--gps-script PATH] [--efr32-script PATH] [--wireguard-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
 		"       [--elrs-script PATH] [--elrs-run DIR] [--elrs-port N]\n"
 		"       [--esb-script PATH] [--esb-run DIR] [--esb-pcap-port N] [--esb-http-port N]\n"
 		"       [--esb-video-script PATH] [--esb-video-run DIR] [--esb-video-port N]\n"
@@ -4688,6 +5023,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->gps_script = v;
 		} else if (!strcmp(a, "--efr32-script")) {
 			c->efr32_script = v;
+		} else if (!strcmp(a, "--wireguard-script")) {
+			c->wireguard_script = v;
 		} else if (!strcmp(a, "--sniffer-script")) {
 			c->svcs[SVC_SNIFFER].script = v;
 		} else if (!strcmp(a, "--sniffer-run")) {
@@ -4879,6 +5216,7 @@ int main(int argc, char **argv)
 	const char *env_identify = getenv("W1700K_LED_IDENTIFY_FILE");
 	const char *env_serial = getenv("W1700K_SERIAL_FILE");
 	const char *env_reboot = getenv("W1700K_REBOOT_CMD");
+	const char *env_wg = getenv("W1700K_WIREGUARD_SCRIPT");
 
 	h->cfg = (struct hub_cfg){
 		.listen = "0.0.0.0",
@@ -4894,6 +5232,7 @@ int main(int argc, char **argv)
 		.reboot_cmd = (env_reboot && env_reboot[0]) ? env_reboot : HUB_REBOOT_DEFAULT_CMD,
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
+		.wireguard_script = (env_wg && env_wg[0]) ? env_wg : "/usr/sbin/w1700k-wireguard",
 		.captures_dir = HUB_CAP_DEFAULT_DIR,
 		.captures_limit_bytes = HUB_CAP_HARD_MAX_BYTES,
 		.missions_file = PATROL_DEFAULT_MISSIONS_FILE,

@@ -694,6 +694,38 @@
       "recommends": [],
       "conflicts_with": [],
       "est_squashfs_bytes": 95000
+    },
+    {
+      "id": "wireguard",
+      "name": "WireGuard VPN Tunnel",
+      "description": "Zero-dependency in-kernel WireGuard VPN client/peer (w1700k-wgd) with RFC 7748 X25519 keygen, boot auto-start, durable persistence, and Control Hub configuration UI.",
+      "category": "network",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": false,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [51820],
+      "binaries": [
+        "usr/sbin/w1700k-wgd"
+      ],
+      "built_artifacts": [
+        "services/wireguard/build/unit/w1700k-wgd"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-wireguard",
+        "etc/w1700k/wireguard.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-wireguard run"
+      ],
+      "build_target": "wireguard",
+      "build_script": "services/wireguard/build.py",
+      "depends_on": ["base", "netd"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 42000
     }
   ],
   "profiles": [
@@ -819,6 +851,7 @@
         "netd",
         "mesh",
         "tap",
+        "wireguard",
         "sdr",
         "sniffer",
         "sigwatch",
@@ -849,6 +882,7 @@
         "wfb",
         "auracast",
         "tap",
+        "wireguard",
         "ism",
         "tx"
       ]
