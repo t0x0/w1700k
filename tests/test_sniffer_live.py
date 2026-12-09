@@ -18,6 +18,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -41,6 +42,7 @@ TOP_GAIN, STREAM = 'rf 2 band 0 4 9', 'radio 8 0 0 0 0'
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class Live(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -66,7 +66,8 @@ class Built(unittest.TestCase):
         cls.service = os.path.join(cls.built.name, 'w1700k-key')
         flags = [CC, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', f'-I{SDR}']
         subprocess.run(flags + [str(ROOT / 'tests/led_check.c'), '-lm', '-o', cls.check], check=True)
-        subprocess.run(flags + [str(SDR / 'keyd.c'), '-lm', '-o', cls.service], check=True)
+        if sys.platform == 'linux':
+            subprocess.run(flags + [str(SDR / 'keyd.c'), '-lm', '-o', cls.service], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -274,6 +275,7 @@ class Led(Built):
             self.assertEqual(self.at(record or ' ', 1.0)[0], 0.0)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux GPIO API (use `uv run build.py check` with Docker on macOS/Windows)')
 class Service(Built):
     """w1700k-key with presses from a FIFO, short times, and a slot program that only takes notes."""
     TOGGLE, PROGRAM, PURGE, WINDOW = 0.3, 0.7, 1.2, 2.5

@@ -110,6 +110,7 @@ esac''')
         path.write_text('\n'.join(lines + [f'{key}={value}' for key, value in values.items() if value is not None]) + '\n')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class ControlTest(Unit):
     def test_what_the_receiver_is_started_with(self):
         result = self.script(SNIFFER, 'args')
@@ -309,6 +310,7 @@ class ControlTest(Unit):
         self.assertEqual(result.stdout, self.script(DHCP, 'config').stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class LoadTest(Unit):
     def load(self):
         return self.script(SNIFFER, 'load')
@@ -470,6 +472,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(files['etc/w1700k/sniffer.conf'], (b'SNIFFER_ENABLE=0\n', 0o644))
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class DhcpTest(Unit):
     def config(self):
         result = self.script(DHCP, 'config')

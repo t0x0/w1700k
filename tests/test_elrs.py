@@ -683,6 +683,7 @@ class ProtocolUnitTest(unittest.TestCase):
                 'search_gem', hex(uid[4]), hex(uid[5]), ver, *obs6_gem).split()
             self.assertEqual((int(m), int(found_seed, 16), int(found_phase)), (1, seed, phase))
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux syscall/serial/socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_non_final_pipe_drain_and_out_of_order_proto(self):
         """Regression test: elrs_pipe_drain(p, upto_seq) stops on a non-final ring and
         out-of-order blind ELRS 4.x packet arrivals still discover and lock cleanly."""
@@ -807,6 +808,7 @@ int main(void)
 # ---- End-to-end wideband --replay tests -------------------------------------------------------
 
 @NEEDS_BOTH
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class ReplayEndToEndTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-elrs-replay-'))
@@ -1456,6 +1458,7 @@ class SourceAndCliTest(unittest.TestCase):
             self.assertNotRegex(text, r'\+=\s*vsnprintf\b', f'unsafe += vsnprintf in {path.name}')
 
     @NEEDS_CC
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_invalid_cli_options_refused(self):
         elrsd = build_elrsd()
         bad_invocations = [
@@ -1478,6 +1481,7 @@ class SourceAndCliTest(unittest.TestCase):
             self.assertEqual(res.returncode, 2, f'expected exit 2 for {args}, got {res.returncode}: {res.stderr}')
 
     @NEEDS_BOTH
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     @unittest.skipUnless(Path('/dev/full').exists(), 'needs /dev/full')
     def test_write_to_full_disk_fails_cleanly(self):
         tmp = Path(tempfile.mkdtemp(prefix='w1700k-elrs-full-'))
@@ -1497,6 +1501,7 @@ class SourceAndCliTest(unittest.TestCase):
 # ---- HTTP/1.1 + SSE server tests --------------------------------------------------------------
 
 @NEEDS_BOTH
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class HttpSseTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-elrs-http-'))

@@ -12,6 +12,7 @@ daemon is told of the steps (--gain-steps here; on a unit it makes them itself),
 measured figure (--cal) as well."""
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -49,6 +50,7 @@ def receiver(steps, behind_rms, seed=3):
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class LevelsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

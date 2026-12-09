@@ -97,6 +97,7 @@ def moment(t, lat=47.6520575, lon=-122.3366998, alt=56.7, date='221126', valid='
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux serial/socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class ReaderTest(unittest.TestCase):
     """Sentences in, fixes out."""
 
@@ -370,6 +371,7 @@ def port_link(directory):
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux serial/socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class PortTest(unittest.TestCase):
     """The receiver's port: opened at its speed, and one reader's at a time."""
 
@@ -482,6 +484,7 @@ def without_the_clock():
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux serial/socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class LocatorTest(unittest.TestCase):
     """The daemon reading a receiver as it does on a unit, the radio left out (--gps-only)."""
 
@@ -786,6 +789,7 @@ class LocatorTest(unittest.TestCase):
 
 
 @NEEDS_NUMPY
+@unittest.skipUnless(sys.platform == 'linux', 'Linux serial/socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class LocatedTest(unittest.TestCase):
     """Forty milliseconds of the band, and what the receiver said while they were recorded: a
     fix every ten of them (a receiver's second, made short), each a little further on."""

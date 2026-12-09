@@ -165,6 +165,7 @@ class Matching:
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class SceneTest(Matching, unittest.TestCase):
     """Thirteen milliseconds of a busy band."""
 
@@ -495,6 +496,7 @@ class SceneTest(Matching, unittest.TestCase):
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class BehindTest(Matching, unittest.TestCase):
     """A receiver that has fallen behind: what it still reads, what it leaves, and what it says.
 
@@ -574,6 +576,7 @@ class BehindTest(Matching, unittest.TestCase):
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class AirTest(unittest.TestCase):
     """What the band does to a receiver that takes all of it."""
 
@@ -829,6 +832,7 @@ class AirTest(unittest.TestCase):
 
 
 @NEEDS
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class ServedTest(unittest.TestCase):
     """The same capture to every connection (server.c)."""
 

@@ -37,6 +37,7 @@ def _wait_port(path: Path, timeout: float = 5.0) -> int:
     raise TimeoutError(f'port file not ready: {path}')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux kernel headers / socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class CtldCoreCTest(unittest.TestCase):
     """Compile and run tests/ctld_check.c with ASAN+UBSAN under strict -Os -Werror."""
 
@@ -64,6 +65,7 @@ class CtldCoreCTest(unittest.TestCase):
             self.assertIn('ALL ctld_check C tests passed!', run.stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class CtldEndToEndTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

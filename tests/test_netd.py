@@ -29,6 +29,7 @@ def _load(name, rel):
     return mod
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux netlink/packet socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class NetdCoreCTests(unittest.TestCase):
     """Compile and execute tests/netd_check.c under strict -Os -Wall -Wextra -Werror."""
 

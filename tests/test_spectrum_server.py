@@ -51,6 +51,8 @@ DUMP_BEHIND = 64     # slices a snapshot ends short of the newest (serve.cpp)
 
 def build_problem():
     """Why the server cannot be built here, or None."""
+    if sys.platform != "linux":
+        return "host stream/spectrum server requires Linux (use `uv run build.py check` with Docker on macOS/Windows)"
     if not shutil.which(os.environ.get("CXX", "c++")):
         return "no C++ compiler"
     probe = subprocess.run([os.environ.get("CXX", "c++"), "-x", "c++", "-fsyntax-only", "-"],

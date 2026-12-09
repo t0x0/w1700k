@@ -333,6 +333,7 @@ class VendoredTest(unittest.TestCase):
 
 
 @NEEDS_CC
+@unittest.skipUnless(sys.platform == 'linux', 'Linux socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class ServerTest(unittest.TestCase):
     """server.c: one ring, every connection its own place in it."""
 

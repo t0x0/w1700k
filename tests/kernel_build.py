@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -21,7 +22,9 @@ STUBS = ('linux/dma-mapping.h', 'linux/io.h', 'linux/mm.h', 'linux/slab.h',
 
 
 def have_compiler():
-    return shutil.which(CC) is not None
+    return (sys.platform == 'linux'
+            and shutil.which(CC) is not None
+            and Path('/usr/include/linux/ioctl.h').exists())
 
 
 class CProgram:

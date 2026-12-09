@@ -2,6 +2,7 @@
 """Unit tests for the tri-band hardware MAC monitor ring parser and w1700k-sniffer args."""
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ SCRIPT = ROOT / 'platform' / 'rootfs' / 'overlay' / 'usr' / 'sbin' / 'w1700k-sni
 
 
 class MacMonTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux kernel headers / syscall APIs (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_record_parser_c(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp, 'mac_mon_check')
