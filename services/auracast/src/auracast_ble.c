@@ -1038,6 +1038,8 @@ int auracast_ble_ingest_ext_adv(struct auracast_ble_engine *eng, const uint8_t *
 		} else if (changed_enc || !s->has_gsk) {
 			refresh_stream_gsk(eng, s);
 		}
+		if (big.encrypted && !s->unlocked && big.bis_payload_cnt > 0u)
+			s->have_last_cnt = 0;
 		eng->stats.biginfo_ok++;
 	}
 
@@ -1175,10 +1177,12 @@ int auracast_ble_ingest_bis(struct auracast_ble_engine *eng, uint32_t access_add
 			return -1;
 		}
 		if (!s->has_gsk) {
-			/* Locked stream — count packet, wait for user Broadcast_Code */
+			/* Locked stream — count packet, wait for user Broadcast_Code.
+			 * Never add wall-clock est_lost while locked so VM/CPU scheduling
+			 * jitter cannot push last_bis_cnt ahead of the true BIS counter. */
 			s->bis_packets++;
 			s->have_last_cnt = 1;
-			s->last_bis_cnt = expected + est_lost;
+			s->last_bis_cnt = expected;
 			s->last_bis_ms = now_ms;
 			eng->stats.bis_ok++;
 			return 1;
@@ -1203,14 +1207,48 @@ int auracast_ble_ingest_bis(struct auracast_ble_engine *eng, uint32_t access_add
 				break;
 			}
 		}
+		/* Initial unlock only (still locked): also search bounded backward window
+		 * and around authoritative BIGInfo bis_payload_cnt in case locked-phase
+		 * packet counting drifted relative to the broadcaster's 39-bit counter. */
+		if (!ok && !s->unlocked) {
+			uint64_t back_max = expected < 32u ? expected : 32u;
+
+			for (uint64_t off = 1u; off <= back_max; off++) {
+				uint64_t try_cnt = expected - off;
+				uint8_t nonce[13];
+
+				auracast_make_bis_nonce(try_cnt, access_addr, s->big.giv, nonce);
+				if (auracast_aes128_ccm_decrypt(s->gsk, nonce, &aad, 1u,
+								payload, ct_len, mic, dec_buf) == 0) {
+					cur_cnt = try_cnt;
+					ok = 1;
+					break;
+				}
+			}
+			if (!ok && s->big.bis_payload_cnt != expected) {
+				for (uint64_t off = 0; off < 24u; off++) {
+					uint64_t try_cnt = s->big.bis_payload_cnt + off;
+					uint8_t nonce[13];
+
+					auracast_make_bis_nonce(try_cnt, access_addr, s->big.giv, nonce);
+					if (auracast_aes128_ccm_decrypt(s->gsk, nonce, &aad, 1u,
+									payload, ct_len, mic, dec_buf) == 0) {
+						cur_cnt = try_cnt;
+						ok = 1;
+						break;
+					}
+				}
+			}
+		}
 		if (!ok) {
 			/* Keep BIS payload counter tracking synchronized across wrong-code attempts
 			 * while still locked so entering the correct Broadcast_Code later unlocks
-			 * immediately. Once unlocked, never let a spoofed/corrupt packet clobber
-			 * counter sync or knock the stream offline, and never emit unauthenticated PLC. */
+			 * immediately. Do not add wall-clock est_lost while locked. Once unlocked,
+			 * never let a spoofed/corrupt packet clobber counter sync or knock the
+			 * stream offline, and never emit unauthenticated PLC. */
 			if (!s->unlocked) {
 				s->have_last_cnt = 1;
-				s->last_bis_cnt = expected + est_lost;
+				s->last_bis_cnt = expected;
 				s->last_bis_ms = now_ms;
 			}
 			s->decrypt_errors++;

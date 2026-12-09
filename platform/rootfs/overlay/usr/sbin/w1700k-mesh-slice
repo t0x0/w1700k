@@ -132,6 +132,9 @@ function json_bool(obj, key,    raw) {
 function is_uint(v) {
 	return (v ~ /^[0-9]+$/)
 }
+function is_node_id(v) {
+	return (length(v) >= 1 && length(v) <= 16 && v ~ /^[A-Za-z0-9_-]+$/)
+}
 BEGIN { buf = "" }
 { buf = buf $0 "\n" }
 END {
@@ -145,7 +148,7 @@ END {
 		self_id = json_str(self_obj, "node_id")
 	}
 	if (self_id == "") self_id = json_str(buf, "node_id")
-	if (self_id !~ /^[A-Za-z0-9_-]{1,16}$/) exit 1
+	if (!is_node_id(self_id)) exit 1
 
 	parr = find_key_val(buf, "partitions")
 	if (substr(parr, 1, 1) != "[") exit 1
@@ -179,7 +182,7 @@ END {
 				nid = json_str(obj, "node_id")
 				r = json_str(obj, "role")
 				slots = json_int(obj, "slots")
-				if (nid == self_id && nid ~ /^[A-Za-z0-9_-]{1,16}$/ && r == want_role && is_uint(slots) && (slots + 0) >= 2) {
+				if (nid == self_id && is_node_id(nid) && r == want_role && is_uint(slots) && (slots + 0) >= 2) {
 					slot = json_int(obj, "slot")
 					bm = json_str(obj, "band_mode")
 					if (bm !~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/) bm = ""

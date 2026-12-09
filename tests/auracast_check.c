@@ -309,16 +309,19 @@ static void test_full_gfsk_auracast_pipeline(void)
 		src_pcm[i] = (int16_t)(sin(2.0 * M_PI * 660.0 * (double)i / 24000.0) * 20000.0);
 	assert(auracast_lc3_encode(24000u, 10000u, 1u, src_pcm, 240u, lc3_buf, 64u) == 64);
 
-	/* 3. Wrong code rejects decrypt across 50 consecutive BIS packets WITHOUT wedging counter sync! */
+	/* 3. Wrong code rejects decrypt across 50 consecutive BIS packets (including heavy
+	 *    25 ms VM scheduling jitter for a 10 ms cadence) WITHOUT wedging counter sync! */
 	auracast_ble_set_code(eng, (const uint8_t *)"WRONG", 5);
 	uint32_t crc_init = ((uint32_t)big_enc.base_crc_init << 8) | 1u;
+	uint64_t ts_ms = 1010u;
 
 	for (uint64_t seq = 0; seq < 50u; seq++) {
 		size_t bplen = auracast_build_bis_pdu(&big_enc, 1u, seq, gsk, lc3_buf, 64u, pdu, sizeof(pdu));
 
 		klen = auracast_ble_frame_packet(big_enc.bis_aa[0], 12u, crc_init, pdu, bplen, pkt, sizeof(pkt));
 		np = auracast_gfsk_mod(pkt, klen, 4, iq, 16384u);
-		assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, 1010u + seq * 10u) == 1);
+		assert(auracast_process_iq_slice(eng, iq, np, 4000000u, 2430u, 12u, ts_ms) == 1);
+		ts_ms += (seq >= 25u) ? 25u : 10u;
 	}
 	assert(eng->stats.decrypt_err == 50u);
 	assert(eng->streams[0].unlocked == 0);

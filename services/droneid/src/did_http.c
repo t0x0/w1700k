@@ -314,7 +314,9 @@ static void handle_request(struct did_http *h, struct http_client *c)
 
 		c->sse_hdr_len = (n > 0 && (size_t)n < sizeof(c->sse_hdr)) ? (size_t)n : sizeof(c->sse_hdr) - 1;
 		c->sse_hdr_sent = 0;
+		pthread_mutex_lock(&h->lock);
 		c->ring_at = atomic_load(&h->end);
+		pthread_mutex_unlock(&h->lock);
 		c->last_send_ms = now_ms();
 		c->stall_since_ms = 0;
 		c->mode = CLI_SSE;
@@ -680,9 +682,12 @@ void did_http_stop(struct did_http *h, int flush_ms)
 		atomic_store(&h->stopping, 1);
 		pthread_join(h->thread, NULL);
 	}
-	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
-		if (h->clients[i].fd >= 0)
+	for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
+		if (h->clients[i].fd >= 0) {
+			shutdown(h->clients[i].fd, SHUT_WR);
 			close_client(h, &h->clients[i]);
+		}
+	}
 	if (h->listener >= 0) {
 		close(h->listener);
 		h->listener = -1;
@@ -695,7 +700,7 @@ void did_http_stop(struct did_http *h, int flush_ms)
 
 int did_http_has_clients(const struct did_http *h)
 {
-	return h ? atomic_load_explicit(&h->sse_connected, memory_order_relaxed) > 0 : 0;
+	return h ? atomic_load_explicit(&h->sse_connected, memory_order_acquire) > 0 : 0;
 }
 
 void did_http_stats(struct did_http *h, struct did_http_stats *out)

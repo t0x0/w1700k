@@ -1710,8 +1710,20 @@ static void try_open_uart(struct gpsd_app *app, uint64_t now)
 		return;
 	app->last_open_try_ms = now;
 
-	speed_t sp = app->baud == 115200 ? B115200 : app->baud == 230400 ? B230400 :
-		     app->baud == 460800 ? B460800 : app->baud == 921600 ? B921600 : B0;
+	speed_t sp = B0;
+
+	if (app->baud == 115200)
+		sp = B115200;
+	else if (app->baud == 230400)
+		sp = B230400;
+#ifdef B460800
+	else if (app->baud == 460800)
+		sp = B460800;
+#endif
+#ifdef B921600
+	else if (app->baud == 921600)
+		sp = B921600;
+#endif
 	if (sp == B0) {
 		snprintf(app->port_state, sizeof(app->port_state), "error");
 		snprintf(app->port_error, sizeof(app->port_error), "unsupported baud %ld", app->baud);

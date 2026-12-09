@@ -187,7 +187,9 @@ static speed_t baud_to_speed(int baud)
 {
 	switch (baud) {
 	case 230400: return B230400;
+#ifdef B460800
 	case 460800: return B460800;
+#endif
 	default: return B115200;
 	}
 }

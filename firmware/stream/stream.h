@@ -108,14 +108,19 @@ static inline uint32_t ring_at(uint32_t k)
 
 static inline uint32_t rdcycle(void)
 {
+#ifdef __riscv
 	uint32_t v;
 
 	asm volatile("csrr %0, mcycle" : "=r"(v));
 	return v;
+#else
+	return 0;
+#endif
 }
 
 static inline uint64_t rdcycle64(void)
 {
+#ifdef __riscv
 	uint32_t hi, lo, hi2;
 
 	do {
@@ -124,6 +129,9 @@ static inline uint64_t rdcycle64(void)
 		asm volatile("csrr %0, mcycleh" : "=r"(hi2));
 	} while (hi != hi2);
 	return (uint64_t)hi << 32 | lo;
+#else
+	return 0;
+#endif
 }
 
 /* Bytes ICAP has written since its start, from CR9 (the last beat, 4-byte units). A lap is

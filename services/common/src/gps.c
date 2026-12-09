@@ -450,8 +450,20 @@ int gps_open(const char *path, long baud)
 {
 	struct termios tio;
 	struct stat st;
-	speed_t speed = baud == 115200 ? B115200 : baud == 230400 ? B230400 : baud == 460800 ? B460800 :
-			baud == 921600 ? B921600 : B0;
+	speed_t speed = B0;
+
+	if (baud == 115200)
+		speed = B115200;
+	else if (baud == 230400)
+		speed = B230400;
+#ifdef B460800
+	else if (baud == 460800)
+		speed = B460800;
+#endif
+#ifdef B921600
+	else if (baud == 921600)
+		speed = B921600;
+#endif
 	int fd, err;
 
 	if (speed == B0) {

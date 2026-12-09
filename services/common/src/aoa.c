@@ -12,7 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __linux__
 #include <sys/syscall.h>
+#else
+#include <pthread.h>
+#endif
 #include <unistd.h>
 
 #include "aoa.h"
@@ -388,6 +392,20 @@ static int ensure_parent_dir(const char *path)
 	return 0;
 }
 
+static unsigned long aoa_current_tid(void)
+{
+#if defined(__linux__) && defined(SYS_gettid)
+	return (unsigned long)syscall(SYS_gettid);
+#elif defined(__APPLE__)
+	uint64_t tid = 0;
+
+	pthread_threadid_np(NULL, &tid);
+	return (unsigned long)tid;
+#else
+	return (unsigned long)(uintptr_t)pthread_self();
+#endif
+}
+
 int aoa_cal_save_atomic(const struct aoa_cal *cal, const char *path)
 {
 	if (!cal || !path || !*path)
@@ -401,8 +419,8 @@ int aoa_cal_save_atomic(const struct aoa_cal *cal, const char *path)
 		return -1;
 
 	char tmp[512];
-	long tid = (long)syscall(SYS_gettid);
-	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%ld", path, (long)getpid(), tid);
+	unsigned long tid = aoa_current_tid();
+	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%lu", path, (long)getpid(), tid);
 
 	if (tlen <= 0 || (size_t)tlen >= sizeof(tmp))
 		return -1;

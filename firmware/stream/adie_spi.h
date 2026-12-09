@@ -21,10 +21,14 @@
 
 static inline uint32_t adie_rdcycle(void)
 {
+#ifdef __riscv
 	uint32_t v;
 
 	asm volatile("csrr %0, mcycle" : "=r"(v));
 	return v;
+#else
+	return 0;
+#endif
 }
 
 /* Where a register's transaction goes: the die's SPI block, the chip select, and the channel's

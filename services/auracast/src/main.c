@@ -546,16 +546,21 @@ static void run_demo_tick(struct auracast_app *app, uint64_t tick,
 
 	/* Broadcast ExtAdv + BIGInfo every 20 ticks (~200 ms) */
 	if ((tick % 20u) == 0) {
+		struct auracast_biginfo adv_open = *big_open;
+		struct auracast_biginfo adv_enc = *big_enc;
+
+		adv_open.bis_payload_cnt = tick;
+		adv_enc.bis_payload_cnt = tick;
 		size_t plen1 = auracast_build_ext_adv_pdu(
 			0x1A2B3Cu, "Airport Gate B12 (Open)", 48000u, 10000u, 1u, 100u,
-			big_open, pdu, sizeof(pdu));
+			&adv_open, pdu, sizeof(pdu));
 		size_t klen1 = auracast_ble_frame_packet(
 			BLE_ADV_ACCESS_ADDR, 38u, BLE_ADV_CRC_INIT, pdu, plen1, pkt, sizeof(pkt));
 		size_t n1 = auracast_gfsk_mod(pkt, klen1, 4, iq_buf, iq_cap);
 
 		size_t plen2 = auracast_build_ext_adv_pdu(
 			0x4D5E6Fu, "Lounge Audio (Encrypted)", 24000u, 10000u, 1u, 64u,
-			big_enc, pdu, sizeof(pdu));
+			&adv_enc, pdu, sizeof(pdu));
 		size_t klen2 = auracast_ble_frame_packet(
 			BLE_ADV_ACCESS_ADDR, 38u, BLE_ADV_CRC_INIT, pdu, plen2, pkt, sizeof(pkt));
 

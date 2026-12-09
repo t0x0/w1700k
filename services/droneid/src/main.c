@@ -1216,7 +1216,11 @@ static int replay(struct app_ctx *app)
 {
 	const struct options *o = app->o;
 	const uint32_t slots = 1536;
-	struct did_pipe_cfg cfg = o->pipe;
+	struct did_pipe_cfg cfg;
+
+	pthread_mutex_lock(&app->lock);
+	cfg = o->pipe;
+	pthread_mutex_unlock(&app->lock);
 	struct did_pipe_stats st;
 	struct did_ring_view view = { 0 };
 	struct stat sb;

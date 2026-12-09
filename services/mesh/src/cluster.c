@@ -162,6 +162,21 @@ void mesh_cluster_init(struct mesh_cluster *c, const char *node_id,
 	c->state_json_dirty = 1;
 }
 
+static void mesh_replay_reset(struct mesh_replay_win *w)
+{
+	w->initialized = 0;
+	w->max_seq = 0;
+	w->bitmap = 0;
+}
+
+static void mesh_peer_reset_replays(struct mesh_peer *p)
+{
+	mesh_replay_reset(&p->replay);
+	mesh_replay_reset(&p->esb_replay);
+	mesh_replay_reset(&p->radar_replay);
+	mesh_replay_reset(&p->rmode_replay);
+}
+
 void mesh_cluster_set_key(struct mesh_cluster *c, const uint8_t key[MESH_KEY_LEN])
 {
 	if (!c || !key)
@@ -176,10 +191,7 @@ void mesh_cluster_set_key(struct mesh_cluster *c, const uint8_t key[MESH_KEY_LEN
 			continue;
 		c->peers[i].paired = 0;
 		c->peers[i].hmac_authed = 0;
-		memset(&c->peers[i].replay, 0, sizeof(c->peers[i].replay));
-		memset(&c->peers[i].esb_replay, 0, sizeof(c->peers[i].esb_replay));
-		memset(&c->peers[i].radar_replay, 0, sizeof(c->peers[i].radar_replay));
-		memset(&c->peers[i].rmode_replay, 0, sizeof(c->peers[i].rmode_replay));
+		mesh_peer_reset_replays(&c->peers[i]);
 	}
 	c->state_json_dirty = 1;
 }
@@ -238,10 +250,7 @@ int mesh_cluster_set_trust_mode(struct mesh_cluster *c, enum mesh_trust_mode mod
 				p->paired = 0;
 				p->is_leader = 0;
 				p->desired_role[0] = '\0';
-				memset(&p->replay, 0, sizeof(p->replay));
-				memset(&p->esb_replay, 0, sizeof(p->esb_replay));
-				memset(&p->radar_replay, 0, sizeof(p->radar_replay));
-				memset(&p->rmode_replay, 0, sizeof(p->rmode_replay));
+				mesh_peer_reset_replays(p);
 			}
 		}
 	}
@@ -682,10 +691,7 @@ int mesh_cluster_elect(struct mesh_cluster *c, uint64_t now_ms)
 				/* Reset replay window on offline transition so RTC-less daemon
 				 * restarts (tx_seq=1) reconnect immediately instead of waiting
 				 * peer_expire_ms (60 s). */
-				memset(&p->replay, 0, sizeof(p->replay));
-				memset(&p->esb_replay, 0, sizeof(p->esb_replay));
-				memset(&p->radar_replay, 0, sizeof(p->radar_replay));
-				memset(&p->rmode_replay, 0, sizeof(p->rmode_replay));
+				mesh_peer_reset_replays(p);
 				c->state_json_dirty = 1;
 			}
 		}
