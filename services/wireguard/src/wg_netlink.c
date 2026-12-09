@@ -656,6 +656,20 @@ int wg_iface_up(const struct wg_config *cfg, char *err, size_t err_cap)
 			continue;
 		(void)rt_add_route(rfd, ifidx, &allowed[i], NULL);
 	}
+
+	/* Optional L3 LAN forwarding and nftables masquerade NAT */
+	if (cfg->forward_lan) {
+		if (wg_ip_forward_set(1, err, err_cap) != 0)
+			goto cleanup;
+		if (cfg->nat_lan) {
+			/* Non-fatal if kernel lacks nftables: pure L3 forwarding still works */
+			(void)wg_nat_up(cfg->ifname, NULL, 0);
+		} else {
+			(void)wg_nat_down(NULL, 0);
+		}
+	} else {
+		(void)wg_nat_down(NULL, 0);
+	}
 	rc = 0;
 
 cleanup:
@@ -677,6 +691,7 @@ int wg_iface_down(const char *ifname, char *err, size_t err_cap)
 			snprintf(err, err_cap, "invalid interface name");
 		return -1;
 	}
+	(void)wg_nat_down(NULL, 0);
 	unsigned int ifidx = if_nametoindex(ifname);
 
 	if (ifidx == 0)
@@ -783,6 +798,8 @@ void wg_iface_status(const struct wg_config *cfg, struct wg_live_status *out)
 	int fam_id = wg_genl_family_id();
 
 	out->kernel_supported = (fam_id > 0) ? 1 : 0;
+	out->ip_forward_active = wg_ip_forward_get();
+	out->nat_supported = wg_nat_probe(&out->nat_active);
 	if (!cfg || !wg_ifname_valid(cfg->ifname))
 		return;
 

@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-wgd'
-SOURCES = ('wg_crypto.c', 'wg_conf.c', 'wg_netlink.c', 'main.c')
+SOURCES = ('wg_crypto.c', 'wg_conf.c', 'wg_nat.c', 'wg_netlink.c', 'main.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
           '-fno-strict-aliasing', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)

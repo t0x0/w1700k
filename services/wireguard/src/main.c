@@ -162,6 +162,8 @@ int main(int argc, char **argv)
 			wg_secure_zero(&cfg, sizeof(cfg));
 			return 1;
 		}
+		if (cfg.forward_lan)
+			(void)wg_ip_forward_set(0, NULL, 0);
 		wg_iface_status(&cfg, &live);
 		wg_format_status_json(&cfg, &live, out, sizeof(out));
 		fputs(out, stdout);
@@ -179,6 +181,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		int want_apply = 0, want_persist = 1;
+		int old_forward_lan = cfg.forward_lan;
 		char old_ifname[WG_IFNAME_MAX];
 
 		snprintf(old_ifname, sizeof(old_ifname), "%s", cfg.ifname);
@@ -213,6 +216,8 @@ int main(int argc, char **argv)
 				wg_secure_zero(&cfg, sizeof(cfg));
 				return 1;
 			}
+			if (old_forward_lan && !cfg.forward_lan)
+				(void)wg_ip_forward_set(0, NULL, 0);
 		}
 		wg_iface_status(&cfg, &live);
 		wg_format_status_json(&cfg, &live, out, sizeof(out));

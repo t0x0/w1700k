@@ -26,6 +26,8 @@ void wg_config_defaults(struct wg_config *cfg)
 	snprintf(cfg->ifname, sizeof(cfg->ifname), "wg0");
 	cfg->mtu = 1420;
 	cfg->persistent_keepalive = 25;
+	cfg->forward_lan = 0;
+	cfg->nat_lan = 1;
 }
 
 int wg_ifname_valid(const char *s)
@@ -351,6 +353,10 @@ int wg_config_load(const char *path, struct wg_config *cfg, char *err, size_t er
 			snprintf(cfg->allowed_ips, sizeof(cfg->allowed_ips), "%s", v);
 		else if (!strcmp(k, "WIREGUARD_KEEPALIVE"))
 			cfg->persistent_keepalive = atoi(v);
+		else if (!strcmp(k, "WIREGUARD_FORWARD_LAN"))
+			cfg->forward_lan = (atoi(v) != 0);
+		else if (!strcmp(k, "WIREGUARD_NAT_LAN"))
+			cfg->nat_lan = (atoi(v) != 0);
 	}
 	fclose(fp);
 	wg_secure_zero(line, sizeof(line));
@@ -421,7 +427,9 @@ int wg_config_save(const char *path, const struct wg_config *cfg, char *err, siz
 		"WIREGUARD_PRESHARED_KEY='%s'\n"
 		"WIREGUARD_ENDPOINT='%s'\n"
 		"WIREGUARD_ALLOWED_IPS='%s'\n"
-		"WIREGUARD_KEEPALIVE=%d\n",
+		"WIREGUARD_KEEPALIVE=%d\n"
+		"WIREGUARD_FORWARD_LAN=%d\n"
+		"WIREGUARD_NAT_LAN=%d\n",
 		cfg->enabled ? 1 : 0,
 		cfg->ifname,
 		cfg->address,
@@ -432,7 +440,9 @@ int wg_config_save(const char *path, const struct wg_config *cfg, char *err, siz
 		cfg->preshared_key,
 		cfg->endpoint,
 		cfg->allowed_ips,
-		cfg->persistent_keepalive);
+		cfg->persistent_keepalive,
+		cfg->forward_lan ? 1 : 0,
+		cfg->nat_lan ? 1 : 0);
 	int werr = (fflush(fp) != 0 || ferror(fp));
 	int serr = (fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS);
 
@@ -579,6 +589,10 @@ int wg_config_apply_json(const char *json, size_t len, struct wg_config *cfg,
 
 		if (!strcmp(key, "enabled")) {
 			p = parse_json_bool(p, &next.enabled);
+		} else if (!strcmp(key, "forward_lan")) {
+			p = parse_json_bool(p, &next.forward_lan);
+		} else if (!strcmp(key, "nat_lan")) {
+			p = parse_json_bool(p, &next.nat_lan);
 		} else if (!strcmp(key, "apply")) {
 			int b = 0;
 
@@ -764,7 +778,14 @@ size_t wg_format_status_json(const struct wg_config *cfg, const struct wg_live_s
 	jsb_str(&s, cfg ? cfg->endpoint : "");
 	jsb_puts(&s, ",\"allowed_ips\":");
 	jsb_str(&s, cfg ? cfg->allowed_ips : "");
-	jsb_printf(&s, ",\"persistent_keepalive\":%d", cfg ? cfg->persistent_keepalive : 0);
+	jsb_printf(&s, ",\"persistent_keepalive\":%d,\"forward_lan\":%s,\"nat_lan\":%s",
+		   cfg ? cfg->persistent_keepalive : 0,
+		   (cfg && cfg->forward_lan) ? "true" : "false",
+		   (cfg && cfg->nat_lan) ? "true" : "false");
+	jsb_printf(&s, ",\"ip_forward_active\":%s,\"nat_supported\":%s,\"nat_active\":%s",
+		   (live && live->ip_forward_active) ? "true" : "false",
+		   (live && live->nat_supported) ? "true" : "false",
+		   (live && live->nat_active) ? "true" : "false");
 
 	jsb_puts(&s, ",\"live\":{");
 	jsb_printf(&s, "\"listen_port\":%d,\"last_handshake_sec\":%llu,"

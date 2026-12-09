@@ -32,11 +32,16 @@ struct wg_config {
 	char endpoint[WG_ENDPOINT_MAX];           /* "host:port" or "[v6]:port" or "" */
 	char allowed_ips[WG_ALLOWED_STR_MAX];     /* comma-separated CIDRs */
 	int persistent_keepalive;                 /* 0..65535 seconds */
+	int forward_lan;                          /* 1 = enable IPv4 L3 forwarding */
+	int nat_lan;                              /* 1 = masquerade wg->LAN via nftables when forward_lan=1 */
 };
 
 struct wg_live_status {
 	int kernel_supported;
 	int active;                               /* interface exists & IFF_UP */
+	int ip_forward_active;                    /* /proc/sys/net/ipv4/ip_forward == 1 */
+	int nat_supported;                        /* kernel supports NF_TABLES IPv4 NAT */
+	int nat_active;                           /* w1700k_wg nftables masquerade table present */
 	int listen_port;
 	int persistent_keepalive;
 	uint64_t last_handshake_sec;
@@ -77,5 +82,13 @@ int wg_kernel_supported(void);
 int wg_iface_up(const struct wg_config *cfg, char *err, size_t err_cap);
 int wg_iface_down(const char *ifname, char *err, size_t err_cap);
 void wg_iface_status(const struct wg_config *cfg, struct wg_live_status *out);
+
+/* wg_nat.c */
+int wg_ip_forward_get(void);
+int wg_ip_forward_set(int enable, char *err, size_t err_cap);
+int wg_nat_probe(int *active_out);
+int wg_nat_up(const char *ifname, char *err, size_t err_cap);
+int wg_nat_down(char *err, size_t err_cap);
+size_t wg_nat_build_up_batch(const char *ifname, uint8_t *buf, size_t cap);
 
 #endif /* W1700K_WG_H */

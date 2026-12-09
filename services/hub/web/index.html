@@ -290,6 +290,12 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg)">
           <input id="wg-enabled" type="checkbox"> Start on boot
         </label>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg)" title="Enable IPv4 forwarding so remote VPN clients can reach LAN and mesh peer devices through this unit">
+          <input id="wg-forward-lan" type="checkbox"> Forward LAN (L3 routing)
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg)" title="Masquerade forwarded VPN traffic onto the LAN via nftables so peers reply directly without static router routes">
+          <input id="wg-nat-lan" type="checkbox"> NAT / Masquerade LAN
+        </label>
         <button id="btn-wg-save" type="button">Save Config</button>
         <button id="btn-wg-save-apply" type="button" class="primary">Save &amp; Connect</button>
         <button id="btn-wg-load-durable" type="button" title="Restore saved WireGuard config from durable NAND storage">Load Durable</button>
@@ -3078,6 +3084,8 @@ function wgPopulateForm(d, force) {
   if ($('wg-allowed')) $('wg-allowed').value = d.allowed_ips || '';
   if ($('wg-keepalive')) $('wg-keepalive').value = String(d.persistent_keepalive != null ? d.persistent_keepalive : 25);
   if ($('wg-enabled')) $('wg-enabled').checked = !!d.enabled;
+  if ($('wg-forward-lan')) $('wg-forward-lan').checked = !!d.forward_lan;
+  if ($('wg-nat-lan')) $('wg-nat-lan').checked = d.nat_lan !== false;
   wgFormDirty = false;
 }
 
@@ -3109,6 +3117,7 @@ function renderWireguard(d, forceForm) {
   if (d.address) parts.push(d.address);
   if (d.endpoint) parts.push(d.endpoint);
   if (d.enabled) parts.push('boot:on');
+  if (d.forward_lan) parts.push(d.nat_lan ? (d.nat_active ? 'L3+NAT:on' : 'L3+NAT') : 'L3');
   const lv = d.live || {};
   if (d.active) {
     parts.push('rx ' + wgFmtBytes(lv.rx_bytes) + ' / tx ' + wgFmtBytes(lv.tx_bytes));
@@ -3143,6 +3152,8 @@ function wgBuildPayload(apply) {
     endpoint: ($('wg-endpoint') && $('wg-endpoint').value.trim()) || '',
     allowed_ips: ($('wg-allowed') && $('wg-allowed').value.trim()) || '',
     persistent_keepalive: Number(($('wg-keepalive') && $('wg-keepalive').value) || 0) || 0,
+    forward_lan: !!($('wg-forward-lan') && $('wg-forward-lan').checked),
+    nat_lan: !!($('wg-nat-lan') && $('wg-nat-lan').checked),
     apply: !!apply,
   };
   const pk = ($('wg-privkey') && $('wg-privkey').value.trim()) || '';
@@ -3267,7 +3278,8 @@ if ($('btn-wg-copy-pub')) {
   });
 }
 for (const id of ['wg-iface', 'wg-address', 'wg-port', 'wg-mtu', 'wg-privkey', 'wg-peer-pub',
-                  'wg-psk', 'wg-clear-psk', 'wg-endpoint', 'wg-allowed', 'wg-keepalive', 'wg-enabled']) {
+                  'wg-psk', 'wg-clear-psk', 'wg-endpoint', 'wg-allowed', 'wg-keepalive',
+                  'wg-enabled', 'wg-forward-lan', 'wg-nat-lan']) {
   const el = $(id);
   if (el) el.addEventListener('input', () => { wgFormDirty = true; });
   if (el) el.addEventListener('change', () => { wgFormDirty = true; });

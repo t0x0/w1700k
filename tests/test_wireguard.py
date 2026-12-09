@@ -123,6 +123,8 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
                 'endpoint': '198.51.100.10:51820',
                 'allowed_ips': '10.99.0.0/24, 192.0.2.0/24',
                 'persistent_keepalive': 25,
+                'forward_lan': True,
+                'nat_lan': True,
                 'apply': False,
             }
             r = subprocess.run(['sh', str(WG_SCRIPT), 'save'], input=json.dumps(payload),
@@ -132,6 +134,11 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
             self.assertTrue(st['ok'])
             self.assertTrue(st['enabled'])
             self.assertTrue(st['configured'])
+            self.assertTrue(st['forward_lan'])
+            self.assertTrue(st['nat_lan'])
+            self.assertIn('ip_forward_active', st)
+            self.assertIn('nat_supported', st)
+            self.assertIn('nat_active', st)
             self.assertTrue(st['has_private_key'])
             self.assertTrue(st['has_preshared_key'])
             self.assertEqual(st['public_key'], kp['public_key'])
@@ -275,8 +282,9 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
 
         # Verify Hub HTML contains WireGuard UI controls and passes node --check
         html = HUB_HTML.read_text(encoding='utf-8')
-        for tok in ('id="wg-panel"', 'id="wg-enabled"', 'id="wg-endpoint"', 'id="wg-allowed"',
-                    'id="btn-wg-genkey"', 'id="wg-privkey"', 'id="wg-pubkey"', './api/wireguard'):
+        for tok in ('id="wg-panel"', 'id="wg-enabled"', 'id="wg-forward-lan"', 'id="wg-nat-lan"',
+                    'id="wg-endpoint"', 'id="wg-allowed"', 'id="btn-wg-genkey"',
+                    'id="wg-privkey"', 'id="wg-pubkey"', './api/wireguard'):
             self.assertIn(tok, html)
         if NODE:
             scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, re.S)
@@ -288,6 +296,79 @@ class WireGuardPackageAndHubTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, f'node --check failed:\n{r.stderr}')
             finally:
                 js_path.unlink(missing_ok=True)
+
+    def test_l3_forwarding_and_nftables_nat_batch_asan_ubsan(self):
+        """Verify ip_forward toggle and nftables masquerade Netlink batch encoding under ASAN+UBSAN."""
+        harness = r'''
+#include "wg.h"
+#include <assert.h>
+#include <linux/netfilter/nf_tables.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netlink.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    /* 1. ip_forward get/set against temp file via W1700K_WG_IP_FORWARD */
+    char err[WG_ERR_MAX] = "";
+    assert(wg_ip_forward_get() == 0);
+    assert(wg_ip_forward_set(1, err, sizeof(err)) == 0);
+    assert(wg_ip_forward_get() == 1);
+    assert(wg_ip_forward_set(0, err, sizeof(err)) == 0);
+    assert(wg_ip_forward_get() == 0);
+
+    /* 2. nftables masquerade batch structure validation */
+    uint8_t buf[2048] __attribute__((aligned(4)));
+    assert(wg_nat_build_up_batch("wg0;bad", buf, sizeof(buf)) == 0);
+    assert(wg_nat_build_up_batch("wg0", buf, 128) == 0);
+    size_t blen = wg_nat_build_up_batch("wg0", buf, sizeof(buf));
+    assert(blen > 0 && blen <= sizeof(buf));
+
+    int count = 0;
+    uint16_t types[8];
+    unsigned int rem = (unsigned int)blen;
+    for (struct nlmsghdr *h = (struct nlmsghdr *)(void *)buf;
+         NLMSG_OK(h, rem);
+         h = NLMSG_NEXT(h, rem)) {
+        assert(count < 8);
+        types[count++] = h->nlmsg_type;
+    }
+    assert(count == 5);
+    assert(types[0] == NFNL_MSG_BATCH_BEGIN);
+    assert(types[1] == ((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWTABLE));
+    assert(types[2] == ((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN));
+    assert(types[3] == ((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE));
+    assert(types[4] == NFNL_MSG_BATCH_END);
+    /* Verify table, chain, and expression names are present in wire payload */
+    assert(memmem(buf, blen, "w1700k_wg", 10) != NULL);
+    assert(memmem(buf, blen, "postrouting", 12) != NULL);
+    assert(memmem(buf, blen, "masq", 5) != NULL);
+    puts("WG_NAT_CHECK_OK");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='w1700k-wg-nat-') as td:
+            td = Path(td)
+            cfile = td / 'wg_nat_check.c'
+            exe = td / 'wg_nat_check'
+            ipf = td / 'ip_forward'
+            ipf.write_text('0\n', encoding='utf-8')
+            cfile.write_text(harness, encoding='utf-8')
+            wg_src = ROOT / 'services/wireguard/src'
+            cmd = [
+                CC, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{wg_src}', str(cfile),
+                str(wg_src / 'wg_nat.c'), str(wg_src / 'wg_conf.c'), str(wg_src / 'wg_crypto.c'),
+                '-o', str(exe),
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f'compile failed:\n{r.stderr}')
+            env = dict(os.environ, W1700K_WG_IP_FORWARD=str(ipf))
+            rr = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+            self.assertEqual(rr.returncode, 0, f'run failed:\n{rr.stderr}\n{rr.stdout}')
+            self.assertIn('WG_NAT_CHECK_OK', rr.stdout)
 
 
 if __name__ == '__main__':
