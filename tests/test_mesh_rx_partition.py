@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import struct
 import subprocess
@@ -1192,6 +1193,71 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
 
         for c in conn1 + conn2:
             c.close()
+
+    def test_w17e_stream_refreshes_peer_liveness_and_rejects_replay_or_unauth(self):
+        """Regression: authenticated W17E ESB relay packets from an online peer MUST
+        refresh peer->last_seen_ms so beacon starvation under high-rate ESB traffic
+        never causes false peer expiry / cluster_size flapping, while replayed or
+        unauthenticated W17E frames MUST NOT extend peer liveness."""
+        in1_path = self.tmp / 'live-esb1.sock'
+        in2_path = self.tmp / 'live-esb2.sock'
+        p1, p2 = _free_udp_port(), _free_udp_port()
+        n1 = self._spawn_mesh('aa01', '02:00:00:00:04:01', p1, [p2], in1_path)
+        n2 = self._spawn_mesh('aa02', '02:00:00:00:04:02', p2, [p1], in2_path)
+
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+
+        def make_w17e(seq, flags=0x04):
+            fr = bytearray(108)
+            fr[0:4] = b'W17E'
+            fr[4] = 2           # v2
+            fr[5] = flags       # MESH_FLAG_OPEN_TRUST (0x04)
+            fr[6] = 36          # channel
+            fr[7] = 1           # pid
+            fr[8:12] = b'aa02'  # peer node_id
+            fr[16:21] = b'\xa1\xb2\xc3\xd4\xe5'
+            fr[21] = 5          # alen
+            fr[22] = (-62) & 0xff
+            fr[23] = 0x33
+            fr[24] = 2
+            fr[25] = 4          # plen
+            struct.pack_into('<H', fr, 26, 0x1234)
+            struct.pack_into('>II', fr, 28, (seq >> 32) & 0xffffffff, seq & 0xffffffff)
+            fr[36:40] = b'\xde\xad\xbe\xef'
+            return bytes(fr)
+
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+
+        # Freeze follower n2 so ZERO beacons are sent (simulating beacon starvation)
+        n2['proc'].send_signal(signal.SIGSTOP)
+        self.addCleanup(lambda: n2['proc'].poll() is None and n2['proc'].send_signal(signal.SIGCONT))
+
+        # 1. Valid monotonically increasing W17E stream for 1.4s (> lease_ms=800ms) keeps aa02 online
+        seq = 10000
+        t_end = time.monotonic() + 1.4
+        while time.monotonic() < t_end:
+            seq += 1
+            udp.sendto(make_w17e(seq, flags=0x04), ('127.0.0.1', p1))
+            time.sleep(0.12)
+
+        st_alive = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
+        self.assertEqual(st_alive['cluster_size'], 2)
+        aa02 = [p for p in st_alive['peers'] if p['node_id'] == 'aa02'][0]
+        self.assertTrue(aa02['online'], f'expected aa02 to remain online via W17E, got {aa02!r}')
+
+        # 2. Replayed seq and unauthenticated (flags=0) W17E MUST NOT extend lease past 800ms
+        replayed = make_w17e(seq, flags=0x04)
+        unauth = make_w17e(seq + 1, flags=0x00)
+        t_exp = time.monotonic() + 1.25
+        while time.monotonic() < t_exp:
+            udp.sendto(replayed, ('127.0.0.1', p1))
+            udp.sendto(unauth, ('127.0.0.1', p1))
+            time.sleep(0.12)
+
+        st_dead = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
+        self.assertEqual(st_dead['cluster_size'], 1, f'replayed/unauth W17E must not keep peer alive: {st_dead!r}')
 
 
 if __name__ == '__main__':

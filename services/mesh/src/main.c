@@ -50,7 +50,7 @@
 #define ESB_RELAY_CLIENTS_MAX 4
 #define ESB_RELAY_OUTBUF_CAP 65536u
 #define ESB_IN_BUF_CAP 16384u
-#define ESB_SOCK_BUF_BYTES (1024 * 1024)
+#define ESB_SOCK_BUF_BYTES (2 * 1024 * 1024)
 #define STATE_JSON_CAP 32768
 #define NET_STATE_BUF_CAP 8192
 #define ROLE_TIMEOUT_MS 15000u
@@ -1450,8 +1450,14 @@ static void set_sock_bufs(int fd, int sz)
 {
 	if (fd < 0 || sz <= 0)
 		return;
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+#ifdef SO_RCVBUFFORCE
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &sz, sizeof(sz)) != 0)
+#endif
+		(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+#ifdef SO_SNDBUFFORCE
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &sz, sizeof(sz)) != 0)
+#endif
+		(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
 }
 
 static int open_udp_socket(struct mesh_daemon *d)
@@ -1938,7 +1944,7 @@ static void handle_udp_rx(struct mesh_daemon *d, uint64_t now)
 {
 	uint8_t buf[256];
 
-	for (;;) {
+	for (int iter = 0; iter < 512; iter++) {
 		struct sockaddr_in src;
 		socklen_t slen = sizeof(src);
 		ssize_t n = recvfrom(d->udp_fd, buf, sizeof(buf), 0,
@@ -2809,6 +2815,8 @@ static void handle_esb_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_t 
 
 	if (channel > 125u || alen < 2u || alen > 5u || plen > MESH_ESB_PAYLOAD_MAX)
 		return;
+	if (now > peer->last_seen_ms)
+		peer->last_seen_ms = now;
 
 	struct mesh_esb_pkt pkt;
 
@@ -2884,7 +2892,7 @@ static void esb_in_on_readable(struct mesh_daemon *d, uint64_t now)
 {
 	if (!d || d->esb_in_fd < 0)
 		return;
-	for (int iter = 0; iter < 512; iter++) {
+	for (int iter = 0; iter < 16; iter++) {
 		if (d->esb_in_len < sizeof(d->esb_in_buf)) {
 			ssize_t n = recv(d->esb_in_fd, d->esb_in_buf + d->esb_in_len,
 					 sizeof(d->esb_in_buf) - d->esb_in_len, MSG_DONTWAIT);
@@ -3088,6 +3096,8 @@ static void handle_radar_udp_rx(struct mesh_daemon *d, const uint8_t *buf, size_
 
 	if (mesh_replay_check(&peer->radar_replay, seq) != 0)
 		return;
+	if (now > peer->last_seen_ms)
+		peer->last_seen_ms = now;
 
 	struct mesh_radar_obs obs;
 
@@ -3192,6 +3202,8 @@ static void handle_radar_mode_udp_rx(struct mesh_daemon *d, const uint8_t *buf, 
 		return;
 	if (buf[6] > 1u || buf[7] > 2u || buf[16] < 1u || buf[16] > 233u)
 		return;
+	if (now > peer->last_seen_ms)
+		peer->last_seen_ms = now;
 
 	enum mesh_radar_part_mode rm = (buf[6] == 1u) ? MESH_RADAR_MODE_MULTISTATIC :
 							MESH_RADAR_MODE_DUAL_BAND;
@@ -3293,6 +3305,8 @@ static void handle_esb_div_udp_rx(struct mesh_daemon *d, const uint8_t *buf, siz
 		return;
 	if (buf[6] > 1u)
 		return;
+	if (now > peer->last_seen_ms)
+		peer->last_seen_ms = now;
 
 	struct mesh_esb_diversity_cfg cfg;
 
