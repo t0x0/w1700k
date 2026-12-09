@@ -7,9 +7,92 @@
 set -u
 CONF=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
 NETD=${W1700K_NETD:-/usr/sbin/w1700k-netd}
+PROC_MTD=${W1700K_PROC_MTD:-/proc/mtd}
+MTD_DIR=${W1700K_MTD_DIR:-/dev}
+SERIAL_FILE=${W1700K_SERIAL_FILE:-/proc/device-tree/serial-number}
+SYS_NET=${W1700K_SYS_NET:-/sys/class/net}
+IP_BIN=${W1700K_IP_BIN:-ip}
 [ -r "$CONF" ] && . "$CONF"
 failed=0
 fail() { echo "w1700k-network: $*" >&2; failed=1; }
+
+# Derive a deterministic per-unit base MAC from read-only factory calibration MTD
+# (`lan_mac=`, zero NAND writes) or fallback SHA-256 of the unit serial number.
+# All interfaces share the exact same 3 MSBs (required by Airoha airoha_eth FE).
+derive_base_mac() {
+	cal_dev=""
+	if [ -r "$PROC_MTD" ]; then
+		mtd_name=$(awk -F: '/"calibration"[[:space:]]*$/ { print $1; exit }' "$PROC_MTD" 2>/dev/null)
+		case "$mtd_name" in
+		mtd[0-9]*) [ -r "$MTD_DIR/${mtd_name}ro" ] && cal_dev="$MTD_DIR/${mtd_name}ro" ;;
+		esac
+	fi
+
+	raw_mac=""
+	if [ -n "$cal_dev" ]; then
+		raw_mac=$(dd if="$cal_dev" bs=2048 count=1 2>/dev/null | tr '\000' '\n' | awk -F= '$1=="lan_mac"{print $2; exit}')
+	fi
+	raw_mac=$(printf '%s' "$raw_mac" | tr 'A-F' 'a-f' | tr -d ' \r\n')
+	if printf '%s\n' "$raw_mac" | grep -Eq '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$'; then
+		b0=${raw_mac%%:*}
+		if [ "$raw_mac" != "00:00:00:00:00:00" ] && [ $(( 0x$b0 & 1 )) -eq 0 ]; then
+			printf '%s\n' "$raw_mac"
+			return 0
+		fi
+	fi
+
+	# Fallback: deterministic locally-administered unicast MAC from serial number
+	ser=""
+	if [ -r "$SERIAL_FILE" ]; then
+		ser=$(tr -d '\000\r\n ' < "$SERIAL_FILE" 2>/dev/null)
+	fi
+	if [ -z "$ser" ] && [ -n "$cal_dev" ]; then
+		ser=$(dd if="$cal_dev" bs=2048 count=1 2>/dev/null | tr '\000' '\n' | awk -F= '$1=="serial_number"{print $2; exit}' | tr -d ' \r\n')
+	fi
+	[ -n "$ser" ] || return 1
+	h=$(printf 'w1700k-mac:%s' "$ser" | sha256sum 2>/dev/null | awk '{print $1}')
+	[ "${#h}" -ge 12 ] || return 1
+	b0=$(printf '%02x' $(( (0x$(printf '%s' "$h" | cut -c1-2) & 0xfe) | 0x02 )))
+	printf '%s:%s:%s:%s:%s:%s\n' \
+		"$b0" \
+		"$(printf '%s' "$h" | cut -c3-4)" \
+		"$(printf '%s' "$h" | cut -c5-6)" \
+		"$(printf '%s' "$h" | cut -c7-8)" \
+		"$(printf '%s' "$h" | cut -c9-10)" \
+		"$(printf '%s' "$h" | cut -c11-12)"
+	return 0
+}
+
+mac_with_offset() {
+	base=$1
+	off=$2
+	OLD_IFS=$IFS
+	IFS=:
+	set -- $base
+	IFS=$OLD_IFS
+	lo=$(( ( (0x$4 << 16) | (0x$5 << 8) | 0x$6 ) + off ))
+	lo=$(( lo & 0xffffff ))
+	printf '%s:%s:%s:%02x:%02x:%02x\n' \
+		"$1" "$2" "$3" \
+		$(( (lo >> 16) & 0xff )) \
+		$(( (lo >> 8) & 0xff )) \
+		$(( lo & 0xff ))
+}
+
+apply_deterministic_macs() {
+	[ "${NET_DETERMINISTIC_MAC:-1}" = 0 ] && return 0
+	base_mac=$(derive_base_mac) || return 0
+	# Order matters: set eth0 first so airoha_eth FE anchors MSBs, then eth1/eth2/lan3/lan4.
+	for spec in "eth0:0" "eth1:2" "eth2:3" "lan3:0" "lan4:1"; do
+		ifn=${spec%%:*}
+		off=${spec#*:}
+		[ -d "$SYS_NET/$ifn" ] || continue
+		want=$(mac_with_offset "$base_mac" "$off")
+		cur=$(cat "$SYS_NET/$ifn/address" 2>/dev/null | tr 'A-F' 'a-f')
+		[ "$cur" = "$want" ] && continue
+		"$IP_BIN" link set dev "$ifn" address "$want" 2>/dev/null || :
+	done
+}
 
 MGMT_IF=${MGMT_IF:-lan3}
 MGMT_ADDRESS=${MGMT_ADDRESS:-192.168.1.1/24}
@@ -24,48 +107,51 @@ LAN4_ROLE=${LAN4_ROLE:-${AUX_ROLE:-auto}}
 LAN4_MODE=${LAN4_MODE:-${AUX_MODE:-}}
 NET_MODE=${NET_MODE:-auto}
 
+# Assign deterministic per-unit MAC addresses before bringing links UP.
+apply_deterministic_macs
+
 # Loose reverse-path filtering so multi-interface SSH/HTTP replies never drop.
 [ -w /proc/sys/net/ipv4/conf/all/rp_filter ] && echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || :
 [ -w /proc/sys/net/ipv4/conf/default/rp_filter ] && echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || :
 
 # DSA CPU master (eth0) must stay UP with no IP so lan3/lan4 carry traffic.
-if [ -d /sys/class/net/eth0 ]; then
-	ip link set eth0 up || fail "cannot bring up eth0"
+if [ -d "$SYS_NET/eth0" ]; then
+	"$IP_BIN" link set eth0 up || fail "cannot bring up eth0"
 fi
 
 if [ "$NET_MODE" = static ] || [ ! -x "$NETD" ]; then
-	ip link set "$MGMT_IF" up || fail "cannot bring up $MGMT_IF"
-	ip address replace "$MGMT_ADDRESS" brd + dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
+	"$IP_BIN" link set "$MGMT_IF" up || fail "cannot bring up $MGMT_IF"
+	"$IP_BIN" address replace "$MGMT_ADDRESS" brd + dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
 
 	# The export pump sends 8 KiB slices in single datagrams, so the MTU must be set
 	# before the link carries traffic.
-	ip link set "$EXPORT_IF" mtu "$EXPORT_MTU" || fail "cannot set the $EXPORT_IF MTU"
-	ip link set "$EXPORT_IF" up || fail "cannot bring up $EXPORT_IF"
-	ip address replace "$EXPORT_ADDRESS" brd + dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
+	"$IP_BIN" link set "$EXPORT_IF" mtu "$EXPORT_MTU" || fail "cannot set the $EXPORT_IF MTU"
+	"$IP_BIN" link set "$EXPORT_IF" up || fail "cannot bring up $EXPORT_IF"
+	"$IP_BIN" address replace "$EXPORT_ADDRESS" brd + dev "$EXPORT_IF" || fail "cannot address $EXPORT_IF"
 else
 	# Bring managed interfaces admin-UP at safe MTU 1500 so slow PHYs start auto-negotiation.
 	# Leave off and tap_passive secondary ports to w1700k-netd so off stays admin-down and
 	# tap_passive sets IFF_NOARP + disable_ipv6 before link-up (zero L2/L3 leak).
 	for iface in "$MGMT_IF" "$EXPORT_IF"; do
-		[ -n "$iface" ] && [ -d "/sys/class/net/$iface" ] || continue
-		ip link set "$iface" mtu 1500 2>/dev/null || :
-		ip link set "$iface" up || fail "cannot bring up $iface"
+		[ -n "$iface" ] && [ -d "$SYS_NET/$iface" ] || continue
+		"$IP_BIN" link set "$iface" mtu 1500 2>/dev/null || :
+		"$IP_BIN" link set "$iface" up || fail "cannot bring up $iface"
 	done
 	case "${EXPORT2_ROLE}:${EXPORT2_MODE}" in
 	off:*|none:*|disabled:*|tap:*|tap_passive:*|*:off|*:none|*:disabled|*:tap|*:tap_passive) ;;
 	*)
-		if [ -n "$EXPORT2_IF" ] && [ -d "/sys/class/net/$EXPORT2_IF" ]; then
-			ip link set "$EXPORT2_IF" mtu 1500 2>/dev/null || :
-			ip link set "$EXPORT2_IF" up || fail "cannot bring up $EXPORT2_IF"
+		if [ -n "$EXPORT2_IF" ] && [ -d "$SYS_NET/$EXPORT2_IF" ]; then
+			"$IP_BIN" link set "$EXPORT2_IF" mtu 1500 2>/dev/null || :
+			"$IP_BIN" link set "$EXPORT2_IF" up || fail "cannot bring up $EXPORT2_IF"
 		fi
 		;;
 	esac
 	case "${LAN4_ROLE}:${LAN4_MODE}" in
 	off:*|none:*|disabled:*|tap:*|tap_passive:*|*:off|*:none|*:disabled|*:tap|*:tap_passive) ;;
 	*)
-		if [ -n "$AUX_IF" ] && [ -d "/sys/class/net/$AUX_IF" ]; then
-			ip link set "$AUX_IF" mtu 1500 2>/dev/null || :
-			ip link set "$AUX_IF" up || fail "cannot bring up $AUX_IF"
+		if [ -n "$AUX_IF" ] && [ -d "$SYS_NET/$AUX_IF" ]; then
+			"$IP_BIN" link set "$AUX_IF" mtu 1500 2>/dev/null || :
+			"$IP_BIN" link set "$AUX_IF" up || fail "cannot bring up $AUX_IF"
 		fi
 		;;
 	esac
