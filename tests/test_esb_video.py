@@ -538,6 +538,36 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 proc.stdout.close()
                 proc.stderr.close()
 
+    def test_esb_and_esb_video_spas_prefix_focus_and_mesh_diversity(self):
+        import re
+        import shutil
+        esbv_html = (ROOT / 'services/esb-video/web/index.html').read_text(encoding='utf-8')
+        esb_html = (ROOT / 'services/esb/web/index.html').read_text(encoding='utf-8')
+
+        # ESB-Video SPA has per-TX Focus TX (4-byte prefix) and 4-Ant Diversity buttons + mesh bar toggle
+        for tok in ('vt-focus', 'vt-div', 'txPrefix8', 'diversityParamsForDev',
+                    'api/mesh/esb/diversity', 'svc/esb/api/control', 'btnMeshDiversity'):
+            self.assertIn(tok, esbv_html, f'missing {tok} in esb-video SPA')
+
+        # ESB SPA focuses 4-byte TX prefix (not single 5-byte pipe) + has mesh diversity toggle
+        for tok in ('txPfx = normHex.length >= 10 ? normHex.slice(0, 8) : normHex',
+                    'Focus TX', 'btn-mesh-diversity', 'api/mesh/esb/diversity'):
+            self.assertIn(tok, esb_html, f'missing {tok} in esb SPA')
+
+        node = shutil.which('node')
+        if node:
+            for name, html in (('esb-video', esbv_html), ('esb', esb_html)):
+                scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, re.S)
+                self.assertTrue(scripts, name)
+                with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as f:
+                    f.write('\n'.join(scripts))
+                    js_path = Path(f.name)
+                try:
+                    r = subprocess.run([node, '--check', str(js_path)], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, f'{name} node --check failed:\n{r.stderr}')
+                finally:
+                    js_path.unlink(missing_ok=True)
+
 
 if __name__ == '__main__':
     unittest.main()

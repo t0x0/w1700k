@@ -486,7 +486,120 @@ html, body {
     nonce: {},
     es: null,
     reconTimer: null,
-    tiles: new Map()
+    tiles: new Map(),
+    meshClusterSize: 1,
+    meshPeers: [],
+    meshDiversity: { enabled: false, target_addr: '', lo_mhz: 0, filter_mhz: 0, chan_start: 0, chan_end: 0 },
+    esbFocusAddr: ''
+  };
+  const HUB_BASE = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname) ? '../../../../' : (location.pathname.indexOf('/svc/') >= 0 ? '../../' : './');
+  const ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+
+  function txPrefix8(dev) {
+    const raw = (dev && Array.isArray(dev.addresses) && dev.addresses.length)
+      ? dev.addresses[0]
+      : ((dev && (dev.display_addr || dev.id)) || '');
+    const hex = String(raw).split('/')[0].replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+    return hex.length >= 10 ? hex.slice(0, 8) : hex;
+  }
+
+  function devChannels(dev) {
+    const out = [];
+    const seen = new Set();
+    const add = (c) => {
+      const n = Number(c);
+      if (Number.isInteger(n) && n >= 0 && n <= 125 && !seen.has(n)) {
+        seen.add(n);
+        out.push(n);
+      }
+    };
+    if (dev && Array.isArray(dev.channels)) dev.channels.forEach(add);
+    if (dev && dev.current_channel != null) add(dev.current_channel);
+    out.sort((a, b) => a - b);
+    return out;
+  }
+
+  function diversityParamsForDev(dev) {
+    const chs = devChannels(dev);
+    const ta = txPrefix8(dev);
+    if (!chs.length) {
+      return { enabled: true, lo_mhz: 2460, filter_mhz: 160, chan_start: 0, chan_end: 125, target_addr: ta };
+    }
+    const cs = Math.max(0, chs[0] - 2);
+    const ce = Math.min(125, chs[chs.length - 1] + 2);
+    const span = ce - cs;
+    const flt = [20, 40, 80, 160, 320].find((w) => w >= span + 10) || 320;
+    const lo = Math.min(2525, Math.max(2400, Math.round(2400 + (cs + ce) / 2)));
+    return { enabled: true, lo_mhz: lo, filter_mhz: flt, chan_start: cs, chan_end: ce, target_addr: ta };
+  }
+
+  async function pollEsbFocus() {
+    try {
+      const r = await fetch(HUB_BASE + 'svc/esb/api/control', { cache: 'no-store' });
+      if (!r.ok) return;
+      const d = await r.json();
+      const fa = (d && d.focus && d.focus.active) ? String(d.focus.addr || '').toLowerCase() : '';
+      if (fa !== state.esbFocusAddr) {
+        state.esbFocusAddr = fa;
+        renderVideoWall();
+      }
+    } catch (_) {}
+  }
+
+  async function toggleTxFocus(dev) {
+    const pfx = txPrefix8(dev);
+    if (!pfx) return;
+    const active = !!(state.esbFocusAddr && pfx.startsWith(state.esbFocusAddr));
+    const chs = devChannels(dev);
+    const payload = active
+      ? { focus_addr: '', focus_channels: '' }
+      : (chs.length ? { focus_addr: pfx, focus_channels: chs.join(',') } : { focus_addr: pfx });
+    const urls = [HUB_BASE + 'svc/esb/api/control'];
+    for (const nid of state.meshPeers) {
+      urls.push(HUB_BASE + 'peer/' + encodeURIComponent(nid) + '/svc/esb/api/control');
+    }
+    await Promise.all(urls.map((u) => fetch(u, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(() => null)));
+    state.esbFocusAddr = active ? '' : pfx;
+    renderVideoWall();
+    pollEsbFocus();
+  }
+
+  async function toggleTxDiversity(dev) {
+    const pfx = txPrefix8(dev);
+    const dv = state.meshDiversity || {};
+    const activeForThis = !!(dv.enabled && (!dv.target_addr || (pfx && pfx.startsWith(String(dv.target_addr).toLowerCase()))));
+    const payload = activeForThis ? { enabled: false } : diversityParamsForDev(dev);
+    try {
+      const r = await fetch(HUB_BASE + 'api/mesh/esb/diversity', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (r.ok) {
+        const res = await r.json().catch(() => null);
+        if (res) {
+          state.meshDiversity = {
+            enabled: !!res.enabled,
+            target_addr: String(res.target_addr || '').toLowerCase(),
+            lo_mhz: Number(res.lo_mhz || 0),
+            filter_mhz: Number(res.filter_mhz || 0),
+            chan_start: Number(res.chan_start || 0),
+            chan_end: Number(res.chan_end || 0)
+          };
+          renderVideoWall();
+        }
+      }
+    } catch (_) {}
+    if (window.__w1700kPollMesh) window.__w1700kPollMesh();
+  }
+
+  window.__w1700kSyncMeshUi = (info) => {
+    state.meshClusterSize = Number((info && info.cluster_size) || 1);
+    state.meshPeers = Array.isArray(info && info.peers) ? info.peers : [];
+    state.meshDiversity = (info && info.diversity) || { enabled: false, target_addr: '', lo_mhz: 0, filter_mhz: 0, chan_start: 0, chan_end: 0 };
+    renderVideoWall();
   };
 
   const $ = (id) => document.getElementById(id);
@@ -610,6 +723,8 @@ html, body {
           `<label class="vt-label"><span>DQT Q</span><select class="input input-xs mono vt-qual">${qOpts}</select></label>` +
         `</div>` +
         `<div class="vt-actions">` +
+          `<button class="btn btn-sm vt-focus" title="Lock ESB onto all pipes of this 4-byte TX prefix">Focus TX</button>` +
+          `<button class="btn btn-sm vt-div" style="display:none" title="Tune all mesh units (4 antennas) onto this TX hop span">4-Ant Diversity</button>` +
           `<button class="btn btn-sm vt-recon">\u21bb Reconnect</button>` +
           `<a class="btn btn-sm vt-snap" target="_blank" style="display:none">\u2b07 Snapshot</a>` +
         `</div>` +
@@ -627,6 +742,14 @@ html, body {
       state.quality[dev.id] = Number(selQ.value);
       state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
       renderVideoWall();
+    });
+    el.querySelector('.vt-focus').addEventListener('click', () => {
+      const cur = ((state.snapshot && state.snapshot.devices) || []).find((d) => d.id === dev.id) || dev;
+      toggleTxFocus(cur);
+    });
+    el.querySelector('.vt-div').addEventListener('click', () => {
+      const cur = ((state.snapshot && state.snapshot.devices) || []).find((d) => d.id === dev.id) || dev;
+      toggleTxDiversity(cur);
     });
     el.querySelector('.vt-recon').addEventListener('click', () => {
       state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
@@ -676,6 +799,28 @@ html, body {
       el.querySelector('.vt-dot').classList.toggle('active', hasFrames);
       el.querySelector('.vt-addr').textContent = dev.display_addr;
       el.querySelector('.vt-mode').textContent = dev.active_mode;
+
+      const pfx = txPrefix8(dev);
+      const fBtn = el.querySelector('.vt-focus');
+      if (fBtn) {
+        const focused = !!(state.esbFocusAddr && pfx && pfx.startsWith(state.esbFocusAddr));
+        fBtn.textContent = focused ? 'Unlock Focus' : 'Focus TX';
+        fBtn.style.borderColor = focused ? 'var(--amber)' : '';
+        fBtn.style.color = focused ? 'var(--amber)' : '';
+      }
+      const dBtn = el.querySelector('.vt-div');
+      if (dBtn) {
+        if (state.meshClusterSize >= 2) {
+          dBtn.style.display = '';
+          const dv = state.meshDiversity || {};
+          const divHere = !!(dv.enabled && (!dv.target_addr || (pfx && pfx.startsWith(String(dv.target_addr).toLowerCase()))));
+          dBtn.textContent = divHere ? `4-Ant ON (${dv.filter_mhz}M) · Split` : '4-Ant Diversity';
+          dBtn.style.borderColor = divHere ? 'var(--emerald)' : '';
+          dBtn.style.color = divHere ? 'var(--emerald)' : '';
+        } else {
+          dBtn.style.display = 'none';
+        }
+      }
 
       const statsEl = el.querySelector('.vt-stats');
       if (hasFrames) {
@@ -1080,6 +1225,8 @@ html, body {
   });
 
   connectSSE();
+  pollEsbFocus();
+  setInterval(pollEsbFocus, 3000);
 })();
 (function(){
   const bar = document.getElementById('meshClusterBar');
@@ -1093,7 +1240,11 @@ html, body {
       const sr = await fetch(HUB_BASE + 'api/mesh/state', {cache:'no-store'});
       if (!sr.ok) { bar.classList.remove('show'); return; }
       const st = await sr.json();
-      if (Number(st?.cluster_size || 1) < 2) { bar.classList.remove('show'); return; }
+      if (Number(st?.cluster_size || 1) < 2) {
+        bar.classList.remove('show');
+        if (window.__w1700kSyncMeshUi) window.__w1700kSyncMeshUi({ cluster_size: 1, peers: [], diversity: { enabled: false } });
+        return;
+      }
       bar.classList.add('show');
       slicesEl.textContent = '';
       const lbl = document.createElement('span');
@@ -1107,6 +1258,47 @@ html, body {
         ch.textContent = `${p.node_id}: ${p.label || p.band_mode}`;
         slicesEl.appendChild(ch);
       }
+      const div = st.esb_diversity || {};
+      const peersOnline = (st.peers || []).filter(p => p.paired && p.online && ID_RE.test(p.node_id || ''));
+      if (window.__w1700kSyncMeshUi) {
+        window.__w1700kSyncMeshUi({
+          cluster_size: Number(st.cluster_size || 1),
+          peers: peersOnline.map(p => p.node_id),
+          diversity: div,
+        });
+      }
+      const divBtn = document.createElement('button');
+      divBtn.id = 'btnMeshDiversity';
+      divBtn.type = 'button';
+      divBtn.className = 'btn btn-sm';
+      divBtn.style.marginLeft = '4px';
+      if (div.enabled) {
+        divBtn.textContent = `4-Ant Diversity ON (${div.lo_mhz} MHz / ${div.filter_mhz}M) · Split Band`;
+        divBtn.style.borderColor = '#10b981';
+        divBtn.style.color = '#10b981';
+        divBtn.onclick = async () => {
+          divBtn.disabled = true;
+          try {
+            await fetch(HUB_BASE + 'api/mesh/esb/diversity', {
+              method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({enabled: false}),
+            });
+          } finally { pollMesh(); }
+        };
+      } else {
+        divBtn.textContent = '4-Ant Diversity (Wide)';
+        divBtn.title = 'Tune all mesh units (4 antennas) onto the full 2400-2525 MHz ESB band';
+        divBtn.onclick = async () => {
+          divBtn.disabled = true;
+          try {
+            await fetch(HUB_BASE + 'api/mesh/esb/diversity', {
+              method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({enabled: true, lo_mhz: 2460, filter_mhz: 160, chan_start: 0, chan_end: 125, target_addr: ''}),
+            });
+          } finally { pollMesh(); }
+        };
+      }
+      slicesEl.appendChild(divBtn);
       const er = await fetch(HUB_BASE + 'api/mesh/esb', {cache:'no-store'});
       const esb = er.ok ? await er.json() : null;
       if (esb) {
@@ -1148,6 +1340,7 @@ html, body {
       }
     } catch(_){ bar.classList.remove('show'); }
   }
+  window.__w1700kPollMesh = pollMesh;
   pollMesh();
   setInterval(pollMesh, 2500);
 })();

@@ -704,15 +704,20 @@ function renderDevices(devs){
     ];
     cells.forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
     const ftd = document.createElement('td');
-    const isFocused = !!(fAddr && d.addr && String(d.addr).toLowerCase().startsWith(fAddr));
+    const normHex = String(d.addr || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+    const txPfx = normHex.length >= 10 ? normHex.slice(0, 8) : normHex;
+    const isFocused = !!(fAddr && normHex && normHex.startsWith(fAddr));
     const fbtn = document.createElement('button');
-    fbtn.textContent = isFocused ? 'Unlock' : 'Focus';
+    fbtn.textContent = isFocused ? 'Unlock' : 'Focus TX';
+    fbtn.title = isFocused
+      ? `Unlock focus (${fAddr})`
+      : `Lock onto TX prefix ${txPfx} (all pipes sharing 4-byte base)`;
     fbtn.style.padding = '1px 7px';
     fbtn.style.fontSize = '11px';
     if(isFocused) fbtn.style.borderColor = 'var(--warn)';
     fbtn.onclick = ev => {
       ev.stopPropagation();
-      postControl({focus_addr: isFocused ? '' : d.addr});
+      postControl({focus_addr: isFocused ? '' : txPfx});
     };
     ftd.appendChild(fbtn);
     tr.appendChild(ftd);
@@ -838,6 +843,56 @@ setInterval(pollStatus, 1000);
         ch.textContent = `${p.node_id}: ${p.label || p.band_mode}`;
         slicesEl.appendChild(ch);
       }
+      const div = st.esb_diversity || {};
+      const divBtn = document.createElement('button');
+      divBtn.id = 'btn-mesh-diversity';
+      divBtn.type = 'button';
+      divBtn.style.padding = '2px 8px';
+      divBtn.style.fontSize = '11px';
+      divBtn.style.marginLeft = '4px';
+      if (div.enabled) {
+        divBtn.textContent = `4-Ant Diversity ON (${div.lo_mhz} MHz / ${div.filter_mhz}M) · Split Band`;
+        divBtn.style.borderColor = 'var(--ok)';
+        divBtn.style.color = 'var(--ok)';
+        divBtn.title = 'Disable 4-antenna macro-diversity and restore ISM/OOB split band';
+        divBtn.onclick = async () => {
+          divBtn.disabled = true;
+          try {
+            await fetch(HUB_BASE + 'api/mesh/esb/diversity', {
+              method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({enabled: false}),
+            });
+          } finally { pollMesh(); }
+        };
+      } else {
+        const fchs = (lastFocus && lastFocus.active && Array.isArray(lastFocus.channels) && lastFocus.channels.length)
+          ? lastFocus.channels.map(Number).filter(n => Number.isFinite(n) && n >= 0 && n <= 125)
+          : [];
+        const hasFocus = !!(lastFocus && lastFocus.active && lastFocus.addr);
+        divBtn.textContent = hasFocus ? `4-Ant Diversity (${lastFocus.addr})` : '4-Ant Diversity (Wide)';
+        divBtn.title = hasFocus
+          ? 'Tune all mesh units (4 antennas) onto the focused TX channel span'
+          : 'Tune all mesh units (4 antennas) onto the full 2400-2525 MHz ESB band';
+        divBtn.onclick = async () => {
+          divBtn.disabled = true;
+          try {
+            let cs = 0, ce = 125, lo = 2460, flt = 160, ta = '';
+            if (fchs.length > 0) {
+              cs = Math.max(0, Math.min(...fchs) - 2);
+              ce = Math.min(125, Math.max(...fchs) + 2);
+              const span = ce - cs;
+              flt = [20, 40, 80, 160, 320].find(w => w >= span + 10) || 320;
+              lo = Math.min(2525, Math.max(2400, Math.round(2400 + (cs + ce) / 2)));
+              ta = String(lastFocus.addr || '').replace(/[^0-9a-fA-F]/g, '').slice(0, 10).toLowerCase();
+            }
+            await fetch(HUB_BASE + 'api/mesh/esb/diversity', {
+              method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({enabled: true, lo_mhz: lo, filter_mhz: flt, chan_start: cs, chan_end: ce, target_addr: ta}),
+            });
+          } finally { pollMesh(); }
+        };
+      }
+      slicesEl.appendChild(divBtn);
       const er = await fetch(HUB_BASE + 'api/mesh/esb', {cache:'no-store'});
       const esb = er.ok ? await er.json() : null;
       if (esb) {
