@@ -43,6 +43,8 @@ def rolloff_320(x):
 
 
 def build_problem():
+    if sys.platform != "linux":
+        return "Linux host only (use `uv run build.py check --docker` on macOS/Windows)"
     if not shutil.which(os.environ.get("CXX", "c++")):
         return "no C++ compiler"
     probe = subprocess.run([os.environ.get("CXX", "c++"), "-x", "c++", "-fsyntax-only", "-"],

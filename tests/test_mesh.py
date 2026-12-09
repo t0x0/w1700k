@@ -156,6 +156,7 @@ class MeshCoreCTests(unittest.TestCase):
 
 
 @unittest.skipUnless(CC, 'no C compiler')
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -767,7 +768,8 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
         if hasattr(socket, 'SO_REUSEPORT'):
             obs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         obs.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        obs.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+        IP_PKTINFO = getattr(socket, 'IP_PKTINFO', 8)
+        obs.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
         IP_MULTICAST_ALL = getattr(socket, 'IP_MULTICAST_ALL', 49)
         try:
             obs.setsockopt(socket.IPPROTO_IP, IP_MULTICAST_ALL, 0)
@@ -822,7 +824,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 sender_id = data[8:16].split(b'\x00', 1)[0].decode('ascii', errors='ignore')
                 seen_senders.add(sender_id)
                 for level, ctype, cdata in ancdata:
-                    if level == socket.IPPROTO_IP and ctype == socket.IP_PKTINFO and len(cdata) >= 12:
+                    if level == socket.IPPROTO_IP and ctype == IP_PKTINFO and len(cdata) >= 12:
                         _, _, ipi_addr = struct.unpack('=i4s4s', cdata[:12])
                         seen_dsts.add(socket.inet_ntoa(ipi_addr))
             if '255.255.255.255' in seen_dsts and (seen_dsts & expected_bcasts) and {'bcast-a', 'bcast-b'} <= seen_senders:

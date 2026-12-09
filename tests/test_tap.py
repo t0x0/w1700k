@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -136,6 +137,7 @@ def _make_replay_frames():
     return frames, expected_ja4
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class TapUnitAndE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -170,10 +172,11 @@ class TapUnitAndE2ETest(unittest.TestCase):
 
         m = re.search(r'<script>(.*?)</script>', html, re.S)
         self.assertIsNotNone(m)
-        with tempfile.NamedTemporaryFile(suffix='.js', mode='w', encoding='utf-8') as tf:
-            tf.write(m.group(1))
-            tf.flush()
-            subprocess.run(['node', '--check', tf.name], check=True)
+        if shutil.which('node'):
+            with tempfile.NamedTemporaryFile(suffix='.js', mode='w', encoding='utf-8') as tf:
+                tf.write(m.group(1))
+                tf.flush()
+                subprocess.run(['node', '--check', tf.name], check=True)
 
     def test_overlay_wrapper_syntax_and_args(self):
         subprocess.run(['sh', '-n', str(TAP_SCRIPT)], check=True)

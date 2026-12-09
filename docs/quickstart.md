@@ -46,7 +46,7 @@ uv run build.py --with-tx
 uv run build.py sdr rootfs images             # RX-only unit daemons + SquashFS rootfs + update bundle
 uv run build.py sdr rootfs images --with-tx   # same, including w1700k-txd / w1700k-tx
 uv run build.py host                          # rebuild host stream/spectrum/recv/SoapySDR tools only
-uv run build.py check                         # run full test suite -> tests/build/report.html
+uv run build.py check                         # run full test suite -> tests/build/report.html (auto-uses Docker on macOS/Windows)
 ```
 
 ### Interactive Textual TUI Manager (`tools/w1700k_tui.py`)

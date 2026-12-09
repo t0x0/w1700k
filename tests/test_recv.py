@@ -210,7 +210,7 @@ class NotTheServicesRing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_path = os.path.join(td, "cap.ci16")
             result = subprocess.run(
-                [RECV_BINARY, "--out", out_path, "--capacity-mib", "2000000"],
+                [BINARY, "--out", out_path, "--capacity-mib", "2000000"],
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(result.returncode, 2)

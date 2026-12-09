@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -33,11 +34,12 @@ def http_json(url, method='GET', payload=None):
         return e.code, json.loads(e.read().decode())
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class SpectrumDaemonTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not SPEC_BIN.is_file():
-            subprocess.check_call(['uv', 'run', str(ROOT / 'services/spectrum/build.py'), 'host'])
+            subprocess.check_call([sys.executable, str(ROOT / 'services/spectrum/build.py'), 'host'])
 
     def test_demo_multiband_sse_control_and_idle(self):
         port = free_port()

@@ -99,6 +99,7 @@ def wait_http_ready(port: int, path: str = '/api/status', timeout: float = 6.0):
     raise AssertionError(f'Timed out waiting for 127.0.0.1:{port}{path}')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class FpvMosaicCTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -177,6 +178,7 @@ class FpvMosaicCTest(unittest.TestCase):
                 Path(js_path).unlink(missing_ok=True)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class FpvMosaicIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

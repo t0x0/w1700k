@@ -5,7 +5,9 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -23,6 +25,8 @@ SPA_SERVICES = (
 
 
 def run_node_json(script_body):
+    if not shutil.which('node'):
+        raise unittest.SkipTest('node not installed')
     out = subprocess.check_output(['node', '-e', script_body], text=True, cwd=str(ROOT))
     return json.loads(out)
 
@@ -37,11 +41,12 @@ def extract_c_asset_html(web_assets_c_path):
     return raw.decode('utf-8')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class OfflineGeoExportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         for _, build_py, _, _ in SPA_SERVICES:
-            subprocess.check_call(['uv', 'run', str(build_py), 'host'])
+            subprocess.check_call([sys.executable, str(build_py), 'host'])
 
     def test_geo_module_hygiene_and_syntax(self):
         """w1700k_geo.js must be syntax-valid, zero-innerHTML, zero-CDN, and compact."""
@@ -50,7 +55,8 @@ class OfflineGeoExportTest(unittest.TestCase):
         for forbidden in ('https://', 'cdn.', 'unpkg', 'jsdelivr', 'googleapis',
                           'openstreetmap', 'tile.', 'maps.google.com', '<script'):
             self.assertNotIn(forbidden, src, f'forbidden external ref {forbidden!r} in w1700k_geo.js')
-        subprocess.check_call(['node', '--check', str(GEO_JS)])
+        if shutil.which('node'):
+            subprocess.check_call(['node', '--check', str(GEO_JS)])
 
     def test_projection_haversine_and_bounds_math(self):
         """Verify Mercator & Equirectangular projection round-trips, Haversine distance, and GeoJSON bounds."""
@@ -234,14 +240,15 @@ console.log(JSON.stringify({{ gj, kml, wigle }}));
                 # Validate every inline <script> block with node --check
                 scripts = re.findall(r'<script>(.*?)</script>', built_html, re.S)
                 self.assertGreaterEqual(len(scripts), 1)
-                for idx, sc in enumerate(scripts):
-                    with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as tf:
-                        tf.write(sc)
-                        tf_path = Path(tf.name)
-                    try:
-                        subprocess.check_call(['node', '--check', str(tf_path)])
-                    finally:
-                        tf_path.unlink(missing_ok=True)
+                if shutil.which('node'):
+                    for idx, sc in enumerate(scripts):
+                        with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as tf:
+                            tf.write(sc)
+                            tf_path = Path(tf.name)
+                        try:
+                            subprocess.check_call(['node', '--check', str(tf_path)])
+                        finally:
+                            tf_path.unlink(missing_ok=True)
 
                 # Zero innerHTML in droneid completely and in new map/export sections of sigwatch & gps
                 if name == 'droneid':

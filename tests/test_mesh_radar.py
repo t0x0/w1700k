@@ -8,8 +8,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -190,6 +192,7 @@ int main(void)
             self.assertIn('ALL_RADAR_C_OK', rr.stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class MeshRadarE2ETest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -398,12 +401,13 @@ class MeshRadarE2ETest(unittest.TestCase):
             self.assertNotRegex(html, r"(?:fetch|EventSource)\(\s*['`]/", f'Root-absolute URL in {svc}')
             scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, re.S)
             self.assertTrue(scripts, f'No scripts in {svc}')
-            for idx, sc in enumerate(scripts):
-                with tempfile.NamedTemporaryFile('w', suffix='.js') as f:
-                    f.write(sc)
-                    f.flush()
-                    r = subprocess.run(['node', '--check', f.name], capture_output=True, text=True)
-                    self.assertEqual(r.returncode, 0, f'{svc} script[{idx}] syntax error: {r.stderr}')
+            if shutil.which('node'):
+                for idx, sc in enumerate(scripts):
+                    with tempfile.NamedTemporaryFile('w', suffix='.js') as f:
+                        f.write(sc)
+                        f.flush()
+                        r = subprocess.run(['node', '--check', f.name], capture_output=True, text=True)
+                        self.assertEqual(r.returncode, 0, f'{svc} script[{idx}] syntax error: {r.stderr}')
 
     def test_two_node_radar_auto_rebalance_dual_band_and_multistatic_switch(self):
         """Regression for #140 TC-29: 2-node radar slots 1->2 (5g ch 36 vs 2g4 ch 6) and

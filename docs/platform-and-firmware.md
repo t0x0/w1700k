@@ -6,7 +6,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 
 ## 1. Build System (`build.py`)
 
-`uv run build.py` orchestrates all targets in dependency order with pinned SHA-256 upstream archives ([`platform/sources.json`](../platform/sources.json)). On macOS or Windows (or with `--docker`), Linux-only targets automatically run inside the Debian container defined by [`platform/docker/Dockerfile`](../platform/docker/Dockerfile) and copy built artifacts back into the checkout.
+`uv run build.py` orchestrates all targets in dependency order with pinned SHA-256 upstream archives ([`platform/sources.json`](../platform/sources.json)). On macOS or Windows (or with `--docker`), Linux-only targets — including `check` when Docker or Podman is installed — automatically run inside the Debian container defined by [`platform/docker/Dockerfile`](../platform/docker/Dockerfile) and copy built artifacts back into the checkout. Pass `--native` to force local execution of portable targets/tests without a container.
 
 | Target | Script | Output |
 | --- | --- | --- |

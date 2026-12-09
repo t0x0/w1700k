@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -97,14 +98,15 @@ class IsmHygieneTest(unittest.TestCase):
         # Check JS syntax with node --check
         m = re.search(r'<script>(.*?)</script>', html, re.S)
         self.assertIsNotNone(m)
-        with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as f:
-            f.write(m.group(1))
-            js_path = f.name
-        try:
-            r = subprocess.run(['node', '--check', js_path], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, f'node --check failed:\n{r.stderr}')
-        finally:
-            os.unlink(js_path)
+        if shutil.which('node'):
+            with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as f:
+                f.write(m.group(1))
+                js_path = f.name
+            try:
+                r = subprocess.run(['node', '--check', js_path], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f'node --check failed:\n{r.stderr}')
+            finally:
+                os.unlink(js_path)
 
     def test_wrapper_shell_syntax(self):
         r = subprocess.run(['sh', '-n', str(ISM_SCRIPT)], capture_output=True, text=True)
@@ -113,6 +115,7 @@ class IsmHygieneTest(unittest.TestCase):
         self.assertNotIn('/durable', ISM_SCRIPT.read_text(encoding='utf-8'))
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class IsmDaemonDemoE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

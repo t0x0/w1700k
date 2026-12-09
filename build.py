@@ -46,8 +46,10 @@ about ten minutes on a 20-core machine plus downloads; later builds are incremen
 Where it runs. Buildroot, the kernel, U-Boot and the host programs build on Linux. On Linux
 (WSL included) every target runs here. Anywhere else, the targets that need Linux run in a
 container (Docker or Podman, platform/docker/Dockerfile): the checkout is copied into a volume,
-built there, and what was built is copied back to where a Linux build leaves it. `firmware` and
-`check` need only compilers and run here on any system that has them.
+built there, and what was built is copied back to where a Linux build leaves it. `firmware` runs
+here when a local RISC-V clang/zig toolchain is installed (and falls back to the container
+otherwise); `check` runs in the container on non-Linux when Docker/Podman is available (because
+most service tests build Linux daemons), or locally with `--native`.
 --docker runs every target in the container, also on Linux; --native never uses one.
 """
 import argparse
@@ -591,12 +593,14 @@ def main(argv=None):
             return 0
         # Where each target given runs: in the container when asked to, or when this is not
         # Linux and the target or something it needs builds on Linux only (or `firmware` when
-        # no local RISC-V clang/zig toolchain is installed and a container engine is present).
+        # no local RISC-V clang/zig toolchain is installed, or `check` when a container engine
+        # is present so Linux-only service tests run cleanly instead of failing on macOS/Windows).
         elsewhere = not args.native and (args.docker or platform.system() != 'Linux')
         contained = [t for t in targets if elsewhere and (
             args.docker
             or set(order([t], with_tx=effective_with_tx, selected_service_targets=selected_service_targets)) & LINUX_ONLY
             or (t == 'firmware' and _find_engine() is not None and not _has_local_firmware_toolchain())
+            or (t == 'check' and _find_engine() is not None)
         )]
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:

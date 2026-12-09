@@ -66,6 +66,7 @@ def recv_exact(sock, n, timeout=5.0):
     return bytes(buf)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class DdcCoreUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -173,6 +174,7 @@ class DdcCoreUnitTests(unittest.TestCase):
         self.assertIn('PASS', run.stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class DdcDaemonIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

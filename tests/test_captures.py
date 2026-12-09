@@ -174,6 +174,7 @@ def raw_http_request(port, method, raw_target, body=b'', headers=None):
     return status, resp_hdrs, resp_body
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux socket APIs (use `uv run build.py check` with Docker on macOS/Windows)')
 class CapturesCoreCTest(unittest.TestCase):
     def test_c_unit_strict_and_asan(self):
         gcc = shutil.which('gcc')
@@ -211,6 +212,7 @@ class CapturesCoreCTest(unittest.TestCase):
         self.assertIn('ALL PASS', run2.stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class HubRamCapturesIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -460,6 +462,7 @@ class HubRamCapturesIntegrationTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host build (use `uv run build.py check` with Docker on macOS/Windows)')
 class SdrRecvSigmfTest(unittest.TestCase):
     """End-to-end tests for host/recv/sdr-recv --sigmf using a real POSIX shm ring (zero FFTW3 dep)."""
 

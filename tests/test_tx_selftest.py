@@ -77,7 +77,7 @@ def _http_req(port: int, method: str, path: str, body: dict | None = None) -> tu
 
 def _ensure_host_binaries() -> None:
     if not TXD_BIN.is_file():
-        cmd = ['uv', 'run', '--with', 'ziglang', str(TX_DIR / 'build.py'), 'host']
+        cmd = [sys.executable, str(TX_DIR / 'build.py'), 'host']
         res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f'failed building w1700k-txd:\n{res.stderr}\n{res.stdout}')
@@ -93,6 +93,7 @@ def _ensure_host_binaries() -> None:
             raise RuntimeError(f'failed building w1700k-elrsd:\n{res.stderr}\n{res.stdout}')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class TxSelftestE2ETests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

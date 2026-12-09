@@ -250,6 +250,7 @@ class RcMultiCUnitTest(unittest.TestCase):
 
 
 @unittest.skipUnless(np is not None, 'needs NumPy')
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class RcMultiEndToEndTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

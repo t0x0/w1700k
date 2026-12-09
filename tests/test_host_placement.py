@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CXX = os.environ.get('CXX', 'c++')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host only (uses cpu_set_t / sysfs / procfs)')
 class Placement(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

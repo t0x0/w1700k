@@ -445,22 +445,33 @@ class ServerTest(unittest.TestCase):
         server = subprocess.Popen([program, str(port), str(1 << 20), str(count), str(length), '2', '200'],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         got = [[], [], []]
+        client_errors = []
 
         def client(into):
-            with self.connect(port) as sock:
-                self.read_all(sock, into)
+            try:
+                with self.connect(port) as sock:
+                    self.read_all(sock, into)
+            except BaseException as exc:
+                client_errors.append(exc)
         threads = [threading.Thread(target=client, args=(into,)) for into in got[:2]]
         for t in threads:
             t.start()
         time.sleep(0.2)
-        threads.append(threading.Thread(target=client, args=(got[2],)))
-        threads[-1].start()
+        if server.poll() is None:
+            threads.append(threading.Thread(target=client, args=(got[2],)))
+            threads[-1].start()
         stdout, stderr = server.communicate(timeout=180)
         for t in threads:
             t.join(30)
-        if 'FATAL: ThreadSanitizer' in stderr:      # its own trouble with the machine (the layout of memory, mostly)
-            self.skipTest('the thread sanitizer does not run here: ' +
-                          next(line for line in stderr.splitlines() if 'FATAL: ThreadSanitizer' in line)[:200])
+        tsan_env_err = next(
+            (line for line in stderr.splitlines()
+             if 'FATAL: ThreadSanitizer' in line or 'ThreadSanitizer: CHECK failed' in line),
+            None,
+        )
+        if tsan_env_err is not None:  # its own trouble with the machine/container (memory layout or seccomp personality)
+            self.skipTest('the thread sanitizer does not run here: ' + tsan_env_err[:200])
+        if client_errors:
+            raise client_errors[0]
         self.assertNotIn('ThreadSanitizer', stderr, stderr[-3000:])
         self.assertEqual(server.returncode, 0, stderr[-2000:])
         self.assertEqual(json.loads(stdout)['accepted'], 3)

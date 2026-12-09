@@ -25,7 +25,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         clang-19 lld-19 llvm-19 \
         pkg-config libfftw3-dev libsoapysdr-dev zlib1g-dev \
         python3-numpy python3-scipy python3-serial \
-        busybox-static iproute2 openssh-client squashfs-tools \
+        busybox-static iproute2 nodejs openssh-client squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
 
 # Buildroot does not build as root without being told to; nothing here needs root. On Linux

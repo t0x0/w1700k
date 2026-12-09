@@ -803,6 +803,34 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
         m_cont.assert_not_called()
         m_local.assert_called_once()
 
+    def test_non_linux_check_routes_to_docker_when_available_and_native_stays_local(self):
+        from unittest import mock
+
+        # On macOS/Windows with Docker available, `build.py check` runs in the Linux container
+        with mock.patch.object(build.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(build, '_find_engine', return_value='docker'), \
+             mock.patch.object(build, 'in_container') as m_cont, \
+             mock.patch.object(build, 'build') as m_local:
+            rc = build.main(['check'])
+        self.assertEqual(rc, 0)
+        m_local.assert_not_called()
+        m_cont.assert_called_once_with(
+            ['check'], None, with_tx=False,
+            packages=None, exclude_packages=None, profile=None,
+            without_tx=False,
+        )
+
+        # Without a container engine or with --native, `build.py check` runs locally
+        for argv, eng in ((['check'], None), (['--native', 'check'], 'docker')):
+            with mock.patch.object(build.platform, 'system', return_value='Darwin'), \
+                 mock.patch.object(build, '_find_engine', return_value=eng), \
+                 mock.patch.object(build, 'in_container') as m_cont, \
+                 mock.patch.object(build, 'build') as m_local:
+                rc = build.main(argv)
+            self.assertEqual(rc, 0)
+            m_cont.assert_not_called()
+            m_local.assert_called_once()
+
     def test_docker_clean_runs_before_contained_build_and_covers_npu_build(self):
         from unittest import mock
 

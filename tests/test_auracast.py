@@ -57,6 +57,7 @@ def wait_http(port, path='/api/status', timeout=5.0):
     return False
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class AuracastTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

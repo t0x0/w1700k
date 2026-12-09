@@ -55,6 +55,7 @@ class NetdCoreCTests(unittest.TestCase):
             self.assertIn('ALL netd_check C tests passed!', run.stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class NetdCliAndDryRunTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

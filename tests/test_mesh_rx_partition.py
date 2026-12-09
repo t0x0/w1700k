@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -471,6 +472,7 @@ class WrapperSliceArgsTests(unittest.TestCase):
         self.assertNotIn('--triband', a_sn)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class LiveEsbMeshRelayE2ETest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()

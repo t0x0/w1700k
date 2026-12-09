@@ -274,6 +274,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.ota_verify:
         return _run_ota_verify(args.ip, args.key, confirm=args.ota_confirm)
 
+    catalog = CatalogAdapter(root=ROOT)
+    if args.profile and catalog.get_profile(args.profile) is None:
+        valid = ', '.join(p.id for p in catalog.list_profiles())
+        parser.error(f'Unknown --profile "{args.profile}". Available profiles: {valid}')
+
     try:
         from tools.tui.app import W1700KTuiApp
     except ImportError as exc:
@@ -283,11 +288,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-
-    catalog = CatalogAdapter(root=ROOT)
-    if args.profile and catalog.get_profile(args.profile) is None:
-        valid = ', '.join(p.id for p in catalog.list_profiles())
-        parser.error(f'Unknown --profile "{args.profile}". Available profiles: {valid}')
 
     init_pkgs = _parse_packages(args.packages)
     exc_pkgs = _parse_packages(args.exclude_packages)

@@ -108,6 +108,7 @@ class LedIdentifyCTest(unittest.TestCase):
 
 
 @unittest.skipUnless(CC, 'no C compiler')
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class HubIdentifyAndMeshE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

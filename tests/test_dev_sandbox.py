@@ -158,6 +158,7 @@ class DevSandboxCliAndHygieneTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class DevSandboxEndToEndTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

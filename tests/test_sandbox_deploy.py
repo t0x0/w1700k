@@ -94,20 +94,30 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         )
 
     def test_find_squashfs_tool_discovery_order(self):
-        # 1. scratch/sqtools first
-        sq_local = self.sqtools / 'mksquashfs'
-        sq_local.write_text('#!/bin/sh\n', encoding='utf-8')
-        self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), sq_local)
-        sq_local.unlink()
+        fake_root = self.tmp / 'repo'
+        br_bin = fake_root / 'platform/build/buildroot/host/bin'
+        with mock.patch.object(sd, 'ROOT', fake_root):
+            # 1. scratch/sqtools first
+            sq_local = self.sqtools / 'mksquashfs'
+            sq_local.write_text('#!/bin/sh\n', encoding='utf-8')
+            self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), sq_local)
+            sq_local.unlink()
 
-        # 2. PATH fallback
-        with mock.patch.object(sd.shutil, 'which', return_value='/usr/bin/mksquashfs'):
-            self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), Path('/usr/bin/mksquashfs'))
+            # 2. Buildroot host/bin second
+            br_bin.mkdir(parents=True, exist_ok=True)
+            br_tool = br_bin / 'mksquashfs'
+            br_tool.write_text('#!/bin/sh\n', encoding='utf-8')
+            self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), br_tool)
+            br_tool.unlink()
 
-        # 3. Missing raises SystemExit
-        with mock.patch.object(sd.shutil, 'which', return_value=None):
-            with self.assertRaisesRegex(SystemExit, 'Missing required SquashFS tool'):
-                sd.find_squashfs_tool(self.scratch, 'mksquashfs')
+            # 3. PATH fallback
+            with mock.patch.object(sd.shutil, 'which', return_value='/usr/bin/mksquashfs'):
+                self.assertEqual(sd.find_squashfs_tool(self.scratch, 'mksquashfs'), Path('/usr/bin/mksquashfs'))
+
+            # 4. Missing raises SystemExit
+            with mock.patch.object(sd.shutil, 'which', return_value=None):
+                with self.assertRaisesRegex(SystemExit, 'Missing required SquashFS tool'):
+                    sd.find_squashfs_tool(self.scratch, 'mksquashfs')
 
     def test_verify_ownership_strict_mode_and_owner_column(self):
         good = (

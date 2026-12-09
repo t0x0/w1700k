@@ -837,7 +837,7 @@ class LiveHttpServerTest(unittest.TestCase):
 
             sse_text = b''.join(sse_chunks).decode('utf-8', errors='replace')
             events = [json.loads(line[6:]) for line in sse_text.splitlines() if line.startswith('data: ')]
-            self.assertEqual(len(events), 1)
+            self.assertEqual(len(events), 1, f'expected 1 SSE event, got {len(events)}; out={out!r} err={err!r} sse={sse_text!r}')
             self.assertEqual(events[0]['serial'], '1581FSSELIVE0001')
             self.assertEqual(events[0]['product'], 'DJI Mini 2')
         finally:

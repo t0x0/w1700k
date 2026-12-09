@@ -7,9 +7,11 @@ import http.client
 import json
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -77,10 +79,11 @@ def wifi_ctrl(subtype, ra, ta=None):
     return struct.pack('<HH6s6s', fc, 0, ra, ta) + b'\x00\x00\x00\x00'
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class AirspaceExplorerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(['uv', 'run', str(ROOT / 'services/sigwatch/build.py'), 'host'], check=True)
+        subprocess.run([sys.executable, str(ROOT / 'services/sigwatch/build.py'), 'host'], check=True)
 
     def _free_port(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -321,10 +324,11 @@ class AirspaceExplorerTest(unittest.TestCase):
         self.assertNotIn('innerHTML', air_js)
         self.assertNotIn('Math.max(24,', air_js)
         self.assertIn('chans.some(c => c.fps > 0)', air_js)
-        with tempfile.NamedTemporaryFile('w', suffix='.js') as jf:
-            jf.write(js_src)
-            jf.flush()
-            subprocess.run(['node', '--check', jf.name], check=True)
+        if shutil.which('node'):
+            with tempfile.NamedTemporaryFile('w', suffix='.js') as jf:
+                jf.write(js_src)
+                jf.flush()
+                subprocess.run(['node', '--check', jf.name], check=True)
 
         # POST /api/clear resets airspace cleanly
         code, _ = self._http(http_port, 'POST', '/api/clear', body='{}')

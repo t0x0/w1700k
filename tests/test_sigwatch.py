@@ -10,6 +10,7 @@ import pty
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -149,11 +150,12 @@ class FakeBGAPI:
                     time.sleep(0.003)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class SigWatchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not SIGWATCH_BIN.is_file():
-            subprocess.run(['uv', 'run', str(ROOT / 'services/sigwatch/build.py'), 'host'], check=True)
+            subprocess.run([sys.executable, str(ROOT / 'services/sigwatch/build.py'), 'host'], check=True)
 
     def _free_port(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

@@ -83,6 +83,7 @@ def parse_jpeg_sof0(jpg: bytes):
     return None
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class FpvCoreCTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -157,6 +158,7 @@ class FpvCoreCTest(unittest.TestCase):
                 os.unlink(jpath)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class FpvDaemonIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
