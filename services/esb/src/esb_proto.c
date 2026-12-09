@@ -349,6 +349,8 @@ static int addr_degenerate(const uint8_t *addr, int len)
 static int try_enhanced(const uint8_t *bits, int nbits, const uint8_t (*pbytes)[PACK_MAX_BITS / 8 + 1],
 			int off, int addr_len, int crc_len, struct esb_packet *p)
 {
+	if (addr_len < 1 || addr_len > ESB_ADDR_MAX)
+		return 0;
 	int pcf_at = off + addr_len * 8;
 
 	if (pcf_at + 9 > nbits)
@@ -603,6 +605,8 @@ static int try_xn297_standard(const uint8_t *bits, int nbits, int off, int addr_
 static int try_xn297_enhanced(const uint8_t *bits, int nbits, int off, int addr_len,
 			      uint16_t crc_init, uint16_t crc_xorout, struct esb_packet *p)
 {
+	if (addr_len < 1 || addr_len > ESB_ADDR_MAX)
+		return 0;
 	int pcf_at = addr_len * 8;
 
 	if (off + pcf_at + 9 + 16 > nbits)
@@ -664,6 +668,8 @@ static int try_xn297_enhanced(const uint8_t *bits, int nbits, int off, int addr_
 static int try_ext9(const uint8_t *bits, int nbits, const uint8_t (*pbytes)[PACK_MAX_BITS / 8 + 1],
 		    int off, int addr_len, struct esb_packet *p)
 {
+	if (addr_len < 1 || addr_len > ESB_ADDR_MAX)
+		return 0;
 	const int body_bits = addr_len * 8 + 257;
 	const int total_bits = body_bits + 16;
 
