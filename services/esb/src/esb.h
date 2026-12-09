@@ -153,11 +153,24 @@ struct esb_scan_cfg {
 	int addr_min, addr_max;		/* 3..5 */
 };
 
+#define ESB_KNOWN_ADDR_MAX 32
+
+struct esb_known_addr {
+	uint8_t addr[ESB_ADDR_MAX];
+	uint32_t prefix4;		/* big-endian first 4 bytes for fast O(1) prefix match */
+	int addr_len;
+	enum esb_kind kind;
+	int last_payload_len;		/* most common payload length (0..32), or -1 if unknown */
+};
+
 void esb_scan_cfg_default(struct esb_scan_cfg *cfg);
 
 typedef void (*esb_found_fn)(void *ctx, const struct esb_packet *p);
 
 int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb_found_fn cb, void *ctx);
+int esb_scan_soft(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
+		  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
+		  esb_found_fn cb, void *ctx);
 
 /* ---- wideband 126-channel burst detector (esb_detect.c) --------------------------------------- */
 
@@ -206,6 +219,7 @@ struct esb_ddc;
 #define ESB_DDC_MRC   0			/* coherent dual-RX MRC combining (paths 0 & 1) */
 #define ESB_DDC_PATH0 1			/* single-path extraction of path 0 from dual-RX beats */
 #define ESB_DDC_PATH1 2			/* single-path extraction of path 1 from dual-RX beats */
+#define ESB_DDC_ORTHO 3			/* dual-RX orthogonal-complement spatial nulling w_perp */
 
 struct esb_ddc *esb_ddc_new(const struct esb_ring_view *v, double fs, double lo_hz);
 void esb_ddc_free(struct esb_ddc *d);
@@ -252,10 +266,18 @@ struct esb_demod_seg {
 int esb_demod_prep(const cf *iq, int nsamp, float *freq_scratch, float *pwr_scratch,
 		   double *mean_freq, float *mean_pwr, float *p_thr_out,
 		   int *act_first_out, int *act_last_out);
+/* CFO-centered symmetric pre-discriminator complex LPF over [lo, hi) for weak 1M (half_taps=2)
+ * and 250k (half_taps=4) links, writing aligned freq[]/pwr[] without mutating iq[]. */
+void esb_demod_prep_lpf(const cf *iq, int nsamp, int lo, int hi, int act_first, int act_last,
+			double mean_freq, int half_taps, float *freq_out, float *pwr_out,
+			double *mean_freq_out, float *p_thr_out);
 int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_floor,
 		       struct esb_demod_seg *segs, int max_segs);
 int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
 		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out);
+int esb_demod_slice_soft(const float *freq, const float *pwr, int nf, int act_first, int act_last,
+			 int sps, double mean_freq, float p_thr, uint8_t *bits, float *soft,
+			 int max_bits, int *start_sample_out);
 int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq_scratch, float *pwr_scratch,
 		   uint8_t *bits, int max_bits, double *mean_freq, float *mean_pwr);
 
@@ -314,6 +336,7 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 int esb_track_add_rc(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m,
 		     const struct esb_rc_frame *rcf, struct esb_rc_frame *rc_out);
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps);
+int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps, struct esb_known_addr *out, int max_out);
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
 void esb_track_hid_counts(struct esb_tracker *t, int *hid_devs, int *unenc_devs, int *mousejack_devs);
@@ -381,7 +404,7 @@ struct esb_pipe_stats {
 	int hid_devices, hid_unencrypted, mousejack_exposed;
 	int rc_devices;
 	int tracking, tracked_channels;
-	uint64_t ddc_fast, ddc_mrc, ddc_batched;
+	uint64_t ddc_fast, ddc_mrc, ddc_batched, ddc_ortho, chase_repaired;
 	float floor_dbfs[ESB_NCHAN];
 	uint64_t ch_bursts[ESB_NCHAN];
 	uint64_t ch_dropped[ESB_NCHAN];

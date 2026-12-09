@@ -273,6 +273,7 @@ struct esbv_video_stats {
 	double fps;
 	uint64_t video_packets;
 	uint64_t audio_packets;
+	uint64_t arq_recovered_pkts;
 	double packet_loss_pct;
 	int last_frame_bytes;
 	int last_slices;

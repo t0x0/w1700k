@@ -173,6 +173,22 @@ def pack_raw14(scene):
     return words.astype('<u4').tobytes()
 
 
+def pack_raw14_dual(path0, path1):
+    """Pack two complex float [-1, 1] paths into MT7996 dual-RX 128-bit beats:
+    [p0[2k], p0[2k+1], p1[2k], p1[2k+1]] (1024 time samples per 8192-byte slice)."""
+    n_slices = min(len(path0), len(path1)) // 1024
+    s0 = path0[:n_slices * 1024]
+    s1 = path1[:n_slices * 1024]
+    def _words(s):
+        vi = np.clip(np.rint(s.real * 8191.0), -8192, 8191).astype(np.int32)
+        vq = np.clip(np.rint(s.imag * 8191.0), -8192, 8191).astype(np.int32)
+        return (((vi & 0x3FFF).astype(np.uint32) << 16) | (vq & 0x3FFF).astype(np.uint32))
+    w0 = _words(s0).reshape(-1, 2)
+    w1 = _words(s1).reshape(-1, 2)
+    beats = np.concatenate([w0, w1], axis=1).reshape(-1)
+    return beats.astype('<u4').tobytes()
+
+
 def pack_ci16(scene):
     n_slices = len(scene) // 2048
     s = scene[:n_slices * 2048]
@@ -382,6 +398,349 @@ int main(void)
                 str(ESB_SRC / 'esb_capture.c'), str(ROOT / 'services/common/src/aoa.c'), '-lm', '-pthread', '-o', str(exe),
             ]
             # Try ASan+UBSan first, fallback if sanitizer runtime not installed
+            res = subprocess.run([*base_cmd, '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
+                                 capture_output=True, text=True)
+            if res.returncode != 0:
+                res = subprocess.run(base_cmd, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('OK', run.stdout)
+
+    def test_chase_1_2_repair_zero_fp_and_detector_weak_signal_under_asan(self):
+        """Verify under ASan+UBSan:
+        1. Soft-bit Chase-1/2 CRC-16 repair on confirmed 5B ESB_ENHANCED & ESB_EXT9 (plus packet-0
+           preamble-free sync on corrupted preamble) restores exact payloads.
+        2. Strict zero-FP guard: unconfirmed addresses, 4B-prefix-only mismatches, and 10,000 random
+           noise bits produce 0 Chase repairs and 0 false positives.
+        3. esb_detect focused skirt exemption, dual-RX single-antenna null recovery, and zero false
+           alarms on pure dual-RX noise."""
+        cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('no C compiler found')
+        harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esb.h"
+
+struct hit_list {
+    struct esb_packet pkts[32];
+    int n;
+};
+
+static void on_hit(void *ctx, const struct esb_packet *p)
+{
+    struct hit_list *h = ctx;
+    if (h->n < 32)
+        h->pkts[h->n++] = *p;
+}
+
+static int push_byte(uint8_t *bits, int at, uint8_t b)
+{
+    for (int i = 7; i >= 0; i--)
+        bits[at++] = (b >> i) & 1u;
+    return at;
+}
+
+static int build_esb_frame(uint8_t *out, const uint8_t addr[5], const uint8_t *pay, int plen, int pid, int no_ack)
+{
+    int k = 0;
+    k = push_byte(out, k, (addr[0] & 0x80u) ? 0xAAu : 0x55u);
+    int b0 = k;
+    for (int i = 0; i < 5; i++) k = push_byte(out, k, addr[i]);
+    for (int i = 5; i >= 0; i--) out[k++] = (uint8_t)((plen >> i) & 1);
+    out[k++] = (uint8_t)((pid >> 1) & 1);
+    out[k++] = (uint8_t)(pid & 1);
+    out[k++] = (uint8_t)(no_ack & 1);
+    for (int i = 0; i < plen; i++) k = push_byte(out, k, pay[i]);
+    uint16_t c16 = esb_crc16(out + b0, k - b0);
+    k = push_byte(out, k, (uint8_t)(c16 >> 8));
+    k = push_byte(out, k, (uint8_t)(c16 & 0xff));
+    return k;
+}
+
+static int build_ext9_frame(uint8_t *out, const uint8_t addr[5], const uint8_t pay32[32])
+{
+    int k = 0;
+    k = push_byte(out, k, (addr[0] & 0x80u) ? 0xAAu : 0x55u);
+    int b0 = k;
+    for (int i = 0; i < 5; i++) k = push_byte(out, k, addr[i]);
+    out[k++] = 1u; /* MSB=1 ext9 flag */
+    for (int i = 0; i < 32; i++) k = push_byte(out, k, pay32[i]);
+    uint16_t c16 = esb_crc16(out + b0, k - b0);
+    k = push_byte(out, k, (uint8_t)(c16 >> 8));
+    k = push_byte(out, k, (uint8_t)(c16 & 0xff));
+    return k;
+}
+
+struct det_hits {
+    int ch_cnt[ESB_NCHAN];
+    int total;
+};
+
+static void on_burst(void *ctx, const struct esb_burst *b)
+{
+    struct det_hits *dh = ctx;
+    dh->total++;
+    if (b->channel >= 0 && b->channel < ESB_NCHAN)
+        dh->ch_cnt[b->channel]++;
+}
+
+static uint32_t rng_state = 0x12345678u;
+static uint32_t xorshift32(void)
+{
+    uint32_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng_state = x;
+    return x;
+}
+
+static float rand_gauss(void)
+{
+    float s = 0.0f;
+    for (int i = 0; i < 6; i++)
+        s += (float)(xorshift32() & 0xffffu) / 65536.0f - 0.5f;
+    return s * 1.41421356f;
+}
+
+static uint32_t pack14(float fi, float fq)
+{
+    int32_t vi = (int32_t)lrintf(fi);
+    int32_t vq = (int32_t)lrintf(fq);
+    if (vi > 8191) vi = 8191;
+    if (vi < -8192) vi = -8192;
+    if (vq > 8191) vq = 8191;
+    if (vq < -8192) vq = -8192;
+    return (((uint32_t)vi & 0x3fffu) << 16) | ((uint32_t)vq & 0x3fffu);
+}
+
+int main(void)
+{
+    /* ---- Part 1: Chase-1 / Chase-2 repair + preamble-free sync + zero-FP guards ---- */
+    struct esb_track_cfg tcfg;
+    esb_track_cfg_default(&tcfg);
+    struct esb_tracker *trk = esb_track_new(&tcfg);
+    assert(trk != NULL);
+
+    const uint8_t addr_e[5] = { 0xE7, 0xD3, 0xF0, 0x35, 0x77 };
+    const uint8_t pay_e[8]  = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    const uint8_t addr_x[5] = { 0x56, 0x95, 0xA9, 0xA9, 0xCC };
+    const uint8_t addr_x2[5]= { 0x56, 0x95, 0xA9, 0xA9, 0xCF }; /* sibling pipe (same 4B prefix) */
+    const uint8_t addr_u[5] = { 0xCA, 0xFE, 0xBA, 0xBE, 0x01 }; /* unconfirmed */
+    uint8_t pay_x[32];
+    for (int i = 0; i < 32; i++) pay_x[i] = (uint8_t)(0xA0 + i);
+
+    struct esb_scan_cfg scfg;
+    esb_scan_cfg_default(&scfg);
+    scfg.try_legacy = 1;
+
+    uint8_t bits[512];
+    float soft[512];
+    struct hit_list hl = { 0 };
+    struct esb_rx_meta meta = { .t_ns = 1000000000ull, .channel = 30, .rate_bps = 2000000 };
+
+    /* Confirm addr_e (ESB_ENHANCED) and addr_x (ESB_EXT9) with 2 clean hits each; addr_u gets 1 hit (unconfirmed). */
+    int n_e = build_esb_frame(bits, addr_e, pay_e, 8, 1, 0);
+    assert(esb_scan(bits, n_e, &scfg, on_hit, &hl) == 1);
+    assert(esb_track_add(trk, &hl.pkts[0], &meta) == 0);
+    meta.t_ns += 1000000ull;
+    assert(esb_track_add(trk, &hl.pkts[0], &meta) == 1);
+
+    memset(&hl, 0, sizeof(hl));
+    int n_x = build_ext9_frame(bits, addr_x, pay_x);
+    assert(esb_scan(bits, n_x, &scfg, on_hit, &hl) == 1);
+    assert(hl.pkts[0].kind == ESB_EXT9);
+    assert(esb_track_add(trk, &hl.pkts[0], &meta) == 0);
+    meta.t_ns += 1000000ull;
+    assert(esb_track_add(trk, &hl.pkts[0], &meta) == 1);
+
+    memset(&hl, 0, sizeof(hl));
+    int n_u = build_esb_frame(bits, addr_u, pay_e, 8, 2, 0);
+    assert(esb_scan(bits, n_u, &scfg, on_hit, &hl) == 1);
+    assert(esb_track_add(trk, &hl.pkts[0], &meta) == 0); /* still unconfirmed! */
+
+    struct esb_known_addr known[ESB_KNOWN_ADDR_MAX];
+    int n_known = esb_track_snapshot_known(trk, 2000000, known, ESB_KNOWN_ADDR_MAX);
+    assert(n_known == 2); /* only confirmed addr_e & addr_x; NOT addr_u */
+
+    /* 1a. Chase-1 (1 bit flipped in payload) on confirmed ESB_ENHANCED */
+    n_e = build_esb_frame(bits, addr_e, pay_e, 8, 1, 0);
+    for (int i = 0; i < n_e; i++) soft[i] = 0.85f;
+    bits[8 + 40 + 9 + 19] ^= 1u;
+    soft[8 + 40 + 9 + 19] = 0.02f;
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan(bits, n_e, &scfg, on_hit, &hl) == 0);
+    int rep = 0;
+    assert(esb_scan_soft(bits, soft, n_e, &scfg, known, n_known, &rep, on_hit, &hl) == 1);
+    assert(rep == 1 && hl.n == 1 && memcmp(hl.pkts[0].payload, pay_e, 8) == 0);
+
+    /* 1b. Chase-2 (2 bits flipped: 1 in payload + 1 in CRC) on confirmed ESB_ENHANCED */
+    n_e = build_esb_frame(bits, addr_e, pay_e, 8, 3, 1);
+    for (int i = 0; i < n_e; i++) soft[i] = 0.85f;
+    bits[8 + 40 + 9 + 7] ^= 1u;  soft[8 + 40 + 9 + 7] = 0.01f;
+    bits[n_e - 3] ^= 1u;         soft[n_e - 3] = 0.03f;
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan(bits, n_e, &scfg, on_hit, &hl) == 0);
+    assert(esb_scan_soft(bits, soft, n_e, &scfg, known, n_known, &rep, on_hit, &hl) == 1);
+    assert(rep == 1 && hl.n == 1 && memcmp(hl.pkts[0].payload, pay_e, 8) == 0 && hl.pkts[0].pid == 3);
+
+    /* 1c. Packet-0 corrupted preamble (>=3 preamble bits bad) + Chase-2 on confirmed ESB_EXT9 */
+    n_x = build_ext9_frame(bits, addr_x, pay_x);
+    for (int i = 0; i < n_x; i++) soft[i] = 0.85f;
+    bits[0] ^= 1u; bits[1] ^= 1u; bits[2] ^= 1u; /* ruin preamble */
+    bits[8 + 40 + 1 + 44] ^= 1u;  soft[8 + 40 + 1 + 44] = 0.02f;
+    bits[8 + 40 + 1 + 210] ^= 1u; soft[8 + 40 + 1 + 210] = 0.04f;
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan(bits, n_x, &scfg, on_hit, &hl) == 0);
+    assert(esb_scan_soft(bits, soft, n_x, &scfg, known, n_known, &rep, on_hit, &hl) == 1);
+    assert(rep == 1 && hl.n == 1 && hl.pkts[0].kind == ESB_EXT9 && memcmp(hl.pkts[0].payload, pay_x, 32) == 0);
+
+    /* 1d. Strict zero-FP guard: UNCONFIRMED address with 1 bit flip must NOT be Chase-repaired! */
+    n_u = build_esb_frame(bits, addr_u, pay_e, 8, 2, 0);
+    for (int i = 0; i < n_u; i++) soft[i] = 0.85f;
+    bits[8 + 40 + 9 + 12] ^= 1u; soft[8 + 40 + 9 + 12] = 0.01f;
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan_soft(bits, soft, n_u, &scfg, known, n_known, &rep, on_hit, &hl) == 0);
+    assert(rep == 0 && hl.n == 0);
+
+    /* 1e. Sibling pipe (4B prefix match, 5th byte differs): hard CRC-16 preamble-free sync works,
+     *     but 1-bit-corrupted frame MUST NOT trigger Chase repair (strict 5B exact match required). */
+    int n_x2 = build_ext9_frame(bits, addr_x2, pay_x);
+    for (int i = 0; i < n_x2; i++) soft[i] = 0.85f;
+    bits[0] ^= 1u; bits[1] ^= 1u; bits[2] ^= 1u;
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan_soft(bits, soft, n_x2, &scfg, known, n_known, &rep, on_hit, &hl) == 1);
+    assert(rep == 0 && hl.n == 1 && hl.pkts[0].addr[4] == 0xCF);
+    bits[8 + 40 + 1 + 20] ^= 1u; soft[8 + 40 + 1 + 20] = 0.01f;
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan_soft(bits, soft, n_x2, &scfg, known, n_known, &rep, on_hit, &hl) == 0);
+    assert(rep == 0 && hl.n == 0);
+
+    /* 1f. 10,000 random noise bits + random soft weights -> 0 false positives, 0 Chase repairs */
+    uint8_t *nbuf = malloc(10000);
+    float *sbuf = malloc(10000 * sizeof(float));
+    assert(nbuf && sbuf);
+    for (int i = 0; i < 10000; i++) {
+        nbuf[i] = (uint8_t)(xorshift32() & 1u);
+        sbuf[i] = (float)(xorshift32() & 0xffu) / 255.0f;
+    }
+    memset(&hl, 0, sizeof(hl));
+    assert(esb_scan_soft(nbuf, sbuf, 10000, &scfg, known, n_known, &rep, on_hit, &hl) == 0);
+    assert(rep == 0);
+    free(nbuf);
+    free(sbuf);
+    esb_track_free(trk);
+
+    /* ---- Part 2: Detector focused skirt exemption + dual-RX null recovery + pure-noise 0 FA ---- */
+    struct esb_detect_cfg dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.fs = 80e6;
+    dcfg.lo_hz = 2435e6;
+    dcfg.open_db = 10.0f;
+    dcfg.strong_db = 14.0f;
+    dcfg.max_us = 1600.0;
+    dcfg.dual_rx = 1;
+
+    struct det_hits dh = { 0 };
+    struct esb_detect *det = esb_detect_new(&dcfg, on_burst, &dh);
+    assert(det != NULL);
+
+    uint32_t slice[ESB_SLICE_SAMPLES];
+    /* 2a. Prime + 400 pure dual-RX noise slices -> MUST emit 0 false-alarm bursts! */
+    for (uint64_t seq = 0; seq < 500; seq++) {
+        for (int i = 0; i < 1024; i += 2) {
+            for (int k = 0; k < 2; k++) {
+                slice[2 * i + k]     = pack14(rand_gauss() * 20.0f, rand_gauss() * 20.0f);
+                slice[2 * i + 2 + k] = pack14(rand_gauss() * 20.0f, rand_gauss() * 20.0f);
+            }
+        }
+        esb_detect_slice(det, seq, slice);
+    }
+    assert(dh.total == 0);
+
+    /* 2b. Focused skirt exemption: strong ch 21 (+35 dB) + weak independent ch 24 (+15 dB, 3 MHz away):
+     *     - Unfocused suppresses ch 24 (avoids OFDM subcarrier ripple flood on Wi-Fi channels).
+     *     - Focused preserves independent ch 24 local peak even with adjacent skirt energy at ch 23! */
+    double f21 = (2421e6 - dcfg.lo_hz) / dcfg.fs;
+    double f23 = (2423e6 - dcfg.lo_hz) / dcfg.fs;
+    double f24 = (2424e6 - dcfg.lo_hz) / dcfg.fs;
+    uint64_t seq = 500;
+    for (int focused = 0; focused < 2; focused++) {
+        memset(&dh, 0, sizeof(dh));
+        if (focused)
+            esb_detect_set_focus(det, (1ull << 21) | (1ull << 24), 0);
+        else
+            esb_detect_set_focus(det, 0, 0);
+        for (int s = 0; s < 24; s++, seq++) {
+            for (int i = 0; i < 1024; i += 2) {
+                for (int k = 0; k < 2; k++) {
+                    double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                    float re = rand_gauss() * 20.0f, im = rand_gauss() * 20.0f;
+                    if (s >= 2 && s < 14) {
+                        re += 1800.0f * (float)cos(6.283185307179586 * f21 * t)
+                            + 130.0f  * (float)cos(6.283185307179586 * f24 * t)
+                            + 95.0f   * (float)cos(6.283185307179586 * f23 * t);
+                        im += 1800.0f * (float)sin(6.283185307179586 * f21 * t)
+                            + 130.0f  * (float)sin(6.283185307179586 * f24 * t)
+                            + 95.0f   * (float)sin(6.283185307179586 * f23 * t);
+                    }
+                    slice[2 * i + k]     = pack14(re, im);
+                    slice[2 * i + 2 + k] = pack14(re, im);
+                }
+            }
+            esb_detect_slice(det, seq, slice);
+        }
+        assert(dh.ch_cnt[21] >= 1);
+        if (!focused)
+            assert(dh.ch_cnt[24] == 0);
+        else
+            assert(dh.ch_cnt[24] >= 1);
+    }
+
+    /* 2c. Dual-RX single-antenna null recovery: weak signal on path 0 only, path 1 = pure noise. */
+    memset(&dh, 0, sizeof(dh));
+    esb_detect_set_focus(det, (1ull << 40), 0);
+    double f40 = (2440e6 - dcfg.lo_hz) / dcfg.fs;
+    for (int s = 0; s < 24; s++, seq++) {
+        for (int i = 0; i < 1024; i += 2) {
+            for (int k = 0; k < 2; k++) {
+                double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                float r0 = rand_gauss() * 20.0f, i0 = rand_gauss() * 20.0f;
+                float r1 = rand_gauss() * 20.0f, i1 = rand_gauss() * 20.0f;
+                if (s >= 2 && s < 14) {
+                    r0 += 120.0f * (float)cos(6.283185307179586 * f40 * t);
+                    i0 += 120.0f * (float)sin(6.283185307179586 * f40 * t);
+                }
+                slice[2 * i + k]     = pack14(r0, i0);
+                slice[2 * i + 2 + k] = pack14(r1, i1);
+            }
+        }
+        esb_detect_slice(det, seq, slice);
+    }
+    assert(dh.ch_cnt[40] >= 1);
+
+    esb_detect_free(det);
+    puts("OK");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'phase2_unit.c'
+            exe = Path(tmp) / 'phase2_unit'
+            src.write_text(harness)
+            base_cmd = [
+                cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
+                f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                str(src), str(ESB_SRC / 'esb_proto.c'), str(ESB_SRC / 'esb_rc.c'),
+                str(ESB_SRC / 'esb_track.c'), str(ESB_SRC / 'esb_detect.c'),
+                str(ROOT / 'services/common/src/aoa.c'), '-lm', '-pthread', '-o', str(exe),
+            ]
             res = subprocess.run([*base_cmd, '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
                                  capture_output=True, text=True)
             if res.returncode != 0:
@@ -832,35 +1191,126 @@ class WidebandReplayTest(unittest.TestCase):
 
     def test_dead_ch_idle_queue_bypass_zero_drops(self):
         """With live-mode throttling enabled (--drop-ms), a channel with >=16 zero-packet bursts
-        (dead_ch=1) must NOT drop bursts while workers have idle headroom (q_tot < 8), so a newly
-        arriving ESB device on that same channel still decodes cleanly with zero dropped bursts."""
+        (dead_ch=1) must NOT drop bursts while workers are idle (q_tot < 2), so a newly arriving
+        ESB device on that same channel still decodes cleanly with zero dropped bursts."""
         fs, lo = 80e6, 2435e6
-        scene = self.make_scene(dur_s=0.055, fs=fs)
+        scene = self.make_scene(dur_s=0.075, fs=fs)
         ch = 54  # 2454 MHz = LO + 19 MHz (cleanly inside +-36 MHz at 80 Msps)
 
-        # 20 non-ESB narrowband CW/FSK clutter bursts (200 us each, 1.8 ms apart) -> pushes ch into dead_ch (wb >= 16, wp == 0)
+        # 18 non-ESB narrowband CW clutter bursts spaced 3.2 ms apart -> pushes ch into dead_ch
+        # while giving workers headroom to drain (q_tot < 2) even at fast replay speed.
         burst_len = int(round(0.00020 * fs))
         clutter_iq = np.ones(burst_len, dtype=np.complex64)
-        for i in range(20):
-            mix_into_scene(scene, clutter_iq, 0.002 + i * 0.0018, fs, ch, lo, amp=0.16)
+        for i in range(18):
+            mix_into_scene(scene, clutter_iq, 0.002 + i * 0.0032, fs, ch, lo, amp=0.16)
 
         # Followed immediately by 2 real 2 Mbps ESB packets on the exact same dead_ch channel
         addr = bytes.fromhex('55aa778899')
         for idx in range(2):
             bits = esb_frame_bits(addr, b'wake-dead-ch', pid=idx, crc_len=2, enhanced=True)
             iq = gfsk_modulate(bits, fs, 2_000_000)
-            mix_into_scene(scene, iq, 0.042 + idx * 0.004, fs, ch, lo, amp=0.16)
+            mix_into_scene(scene, iq, 0.062 + idx * 0.004, fs, ch, lo, amp=0.16)
 
         iq_path = self.tmp / 'dead_ch.iq'
         iq_path.write_bytes(pack_raw14(scene))
         res = run_esb('--replay', str(iq_path), '--rate', '80', '--lo', str(int(lo)),
-                      '--drop-ms', '500', '--workers', '2', '--no-follow')
+                      '--drop-ms', '500', '--workers', '4', '--no-follow')
         self.assertEqual(res.returncode, 0, res.stderr)
         s = json.loads(res.stdout)
-        self.assertGreaterEqual(s['bursts'], 22, s)
+        self.assertGreaterEqual(s['bursts'], 20, s)
         self.assertEqual(s['bursts_dropped'], 0, f'idle workers dropped dead_ch bursts: {s}')
         self.assertEqual(s['packets'], 2, s)
         self.assertEqual(s['devices_confirmed'], 1, s)
+
+    def test_noisy_gfsk_matched_filter_and_slow_rate_lpf_sensitivity(self):
+        """Full-symbol Gaussian matched filter + CFO-centered pre-discriminator LPF for 1M/250k +
+        live soft-bit Chase-1/2 repair decodes noisy weak-signal packets across all 3 rates."""
+        fs, lo = 80e6, 2435e6
+        scene = self.make_scene(dur_s=0.060, fs=fs, noise_amp=0.12, seed=71)
+
+        # In 80 Msps noise_amp=0.12 -> in 2.64 MHz DDC passband sigma_ch ~ 0.0218:
+        #   2M: 2 initial packets at 0.120 (~14.8 dB) to confirm, then 5 noisy packets at 0.095 (~12.8 dB)
+        #   1M: 5 noisy packets at 0.092 (~12.5 dB) with +200 kHz CFO (5-tap CFO-centered LPF)
+        #   250k: 4 noisy packets at 0.060 (~8.8 dB!) with -180 kHz CFO (9-tap CFO-centered LPF)
+        a_2m = bytes.fromhex('a2b3c4d5e6')
+        for idx, (t_s, amp) in enumerate([
+            (0.002, 0.120), (0.004, 0.120),
+            (0.006, 0.095), (0.008, 0.095), (0.010, 0.095), (0.012, 0.095), (0.014, 0.095),
+        ]):
+            bits = esb_frame_bits(a_2m, b'weak-2m-gfsk', pid=idx & 3, crc_len=2, enhanced=True)
+            mix_into_scene(scene, gfsk_modulate(bits, fs, 2_000_000), t_s, fs, 20, lo, amp=amp, cfo_hz=80e3)
+
+        cases = [
+            (bytes.fromhex('1234abcd56'), b'weak-1m-lpf!', 1_000_000, 35, 0.092,  200e3, [0.018, 0.021, 0.024, 0.027, 0.030]),
+            (bytes.fromhex('f1e2d3c4b5'), b'weak-250k',      250_000, 50, 0.060, -180e3, [0.035, 0.041, 0.047, 0.053]),
+        ]
+        for addr, pay, rate, ch, amp, cfo, times in cases:
+            for idx, t_s in enumerate(times):
+                bits = esb_frame_bits(addr, pay, pid=idx & 3, crc_len=2, enhanced=True)
+                iq = gfsk_modulate(bits, fs, rate)
+                mix_into_scene(scene, iq, t_s, fs, ch, lo, amp=amp, cfo_hz=cfo)
+
+        iq_path = self.tmp / 'noisy_mf.iq'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '80', '--lo', str(int(lo)), '--workers', '1')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        s = json.loads(res.stdout)
+        self.assertEqual(s['devices_confirmed'], 3, s)
+        self.assertGreaterEqual(s['packets'], 12, s)
+        self.assertGreater(s['chase_repaired'], 0, f'expected Chase-1/2 to repair noisy packets: {s}')
+
+    def test_dual_rx_ortho_spatial_nulling_cochannel_interferer(self):
+        """Pass-2 orthogonal-complement spatial nulling (w_perp) recovers a weak ESB signal buried
+        under a +14 dB stronger co-channel directional interferer on both 80 Msps and 160 Msps."""
+        addr = bytes.fromhex('9a8b7c6d5e')
+        pay = b'nulled-cochan!'
+        for fs_mhz, lo_hz in [(80, 2435e6), (160, 2462.5e6)]:
+            with self.subTest(fs_mhz=fs_mhz):
+                fs = fs_mhz * 1e6
+                dur_s = 0.020
+                n = ((int(round(dur_s * fs)) + 1023) // 1024) * 1024
+                rng = np.random.default_rng(101 + fs_mhz)
+                noise0 = (0.004 / np.sqrt(2.0)) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+                noise1 = (0.004 / np.sqrt(2.0)) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+
+                ch = 35
+                # Build weak desired ESB bursts + strong (+15 dB) co-channel interferer on exact same channel!
+                sig = np.zeros(n, dtype=np.complex64)
+                interf = np.zeros(n, dtype=np.complex64)
+                t_list = [0.003, 0.007, 0.011, 0.015]
+                for idx, t_s in enumerate(t_list):
+                    bits = esb_frame_bits(addr, pay, pid=idx & 3, crc_len=2, enhanced=True)
+                    iq = gfsk_modulate(bits, fs, 2_000_000)
+                    mix_into_scene(sig, iq, t_s, fs, ch, lo_hz, amp=0.055)
+                    # Overlapping strong modulated co-channel interferer (+15 dB stronger!)
+                    i_len = len(iq) + int(round(0.0001 * fs))
+                    ph = 2.0 * np.pi * 120e3 / fs * np.arange(i_len, dtype=np.float64)
+                    fm_int = np.exp(1j * (ph + 2.0 * np.sin(2.0 * np.pi * 90e3 / fs * np.arange(i_len)))).astype(np.complex64)
+                    mix_into_scene(interf, fm_int, t_s - 0.00005, fs, ch, lo_hz, amp=0.30)
+
+                # Different spatial steering vectors on antennas 0 & 1:
+                # interferer at +0.6 rad phase shift, desired signal at +0.6 + pi rad (orthogonal!).
+                a_int1 = np.exp(1j * 0.6).astype(np.complex64)
+                a_sig1 = np.exp(1j * (0.6 + np.pi)).astype(np.complex64)
+                p0 = noise0 + interf + sig
+                p1 = noise1 + interf * a_int1 + sig * a_sig1
+
+                iq_dual = self.tmp / f'ortho_dual_{fs_mhz}.iq'
+                iq_dual.write_bytes(pack_raw14_dual(p0, p1))
+                res_dual = run_esb('--replay', str(iq_dual), '--dual-rx', '--rate', str(fs_mhz), '--lo', str(int(lo_hz)))
+                self.assertEqual(res_dual.returncode, 0, res_dual.stderr)
+                sd = json.loads(res_dual.stdout)
+                self.assertGreater(sd['ddc_ortho'], 0, f'expected Pass-2 w_perp fallback: {sd}')
+                self.assertEqual(sd['packets'], 4, f'w_perp should recover all 4 buried packets: {sd}')
+                self.assertEqual(sd['devices_confirmed'], 1, sd)
+
+                # Sanity check: single-RX path 0 alone is completely jammed (0 packets!)
+                iq_s0 = self.tmp / f'ortho_s0_{fs_mhz}.iq'
+                iq_s0.write_bytes(pack_raw14(p0))
+                res_s0 = run_esb('--replay', str(iq_s0), '--single-rx', '--rate', str(fs_mhz), '--lo', str(int(lo_hz)))
+                self.assertEqual(res_s0.returncode, 0, res_s0.stderr)
+                ss = json.loads(res_s0.stdout)
+                self.assertEqual(ss['packets'], 0, f'single-RX should be jammed by +15 dB interferer: {ss}')
 
     def test_pure_noise_zero_false_positives(self):
         scene = self.make_scene(dur_s=0.05, fs=160e6, noise_amp=0.01, seed=99)
@@ -1235,6 +1685,22 @@ class SourceAndCliTest(unittest.TestCase):
         for bw in ('20', '40', '80', '160', '320'):
             self.assertIn(f'<option value="{bw}">', html)
         self.assertIn('[20,40,80,160,320].includes(s.filter_mhz)', html)
+
+        # Verify hop-follow retention/discovery, ortho idle gate & wideband spike threshold parameters
+        pipe_c = (ESB_SRC / 'esb_pipe.c').read_text()
+        det_c = (ESB_SRC / 'esb_detect.c').read_text()
+        self.assertRegex(pipe_c, r'keep_samp\s*=\s*\(int64_t\)llround\(300\.0\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'scan_period\s*=\s*\(int64_t\)llround\(3\.5\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'scan_dur\s*=\s*\(int64_t\)llround\(0\.25\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'chase_dur\s*=\s*\(int64_t\)llround\(0\.25\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'chase_cool\s*=\s*\(int64_t\)llround\(2\.0\s*\*\s*p->cfg\.fs\)')
+        self.assertIn('wb >= 32 && wp * 40u < wb', pipe_c)
+        self.assertIn('wp >= 12 && (wb < 20 || wp * 10u >= wb)', pipe_c)
+        self.assertIn('atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= 2', pipe_c)
+        self.assertRegex(det_c, r'#define\s+NARROW1_PENALTY\s+2\.2f\b')
+        self.assertRegex(det_c, r'#define\s+WIDE_SPIKE_RATIO\s+25\.0f\b')
+        self.assertRegex(det_c, r'#define\s+WIDE_SPIKE_RATIO_FOCUSED\s+12\.0f\b')
+        self.assertRegex(det_c, r'#define\s+WIDE_OPEN_RATIO\s+4\.0f\b')
 
 
 # ---- 5. Unit Scripts, Coexistence & Rootfs Integration --------------------------------------

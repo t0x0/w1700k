@@ -634,7 +634,7 @@ static int ensure_mrc_cap(struct esb_ddc *d, int need)
 	return 1;
 }
 
-static inline void mrc_weights(double p0, double p1, double r_re, double r_im,
+static inline void mrc_weights(double p0, double p1, double r_re, double r_im, int ortho,
 			       float *alpha0, float *w1r, float *w1i)
 {
 	double p_tot = p0 + p1;
@@ -643,22 +643,32 @@ static inline void mrc_weights(double p0, double p1, double r_re, double r_im,
 
 	if (p_tot <= 1e-18) {
 		*alpha0 = 0.70710678f;
-		*w1r = 0.70710678f;
+		*w1r = ortho ? -0.70710678f : 0.70710678f;
 		*w1i = 0.0f;
 		return;
 	}
 	/* Coherent MRC when cross-correlation |r| > 0.20 (coh > 0.04); otherwise selection diversity
-	 * so a dead/null antenna or uncorrelated interferer never injects noise. */
+	 * so a dead/null antenna or uncorrelated interferer never injects noise.
+	 * In orthogonal-complement mode (ortho=1), apply unit-norm w_perp = [a1, -a0 * (r/|r|)]
+	 * (phase-rotated [-conj(w1), alpha0] so alpha0 stays real >= 0) to null a dominant interferer. */
 	if (p01 > 1e-18 && r2 > 0.04 * p01) {
 		double r_mag = sqrt(r2);
 		double inv_tot = 1.0 / p_tot;
 		float a0 = (float)sqrt(p0 * inv_tot);
 		float a1 = (float)sqrt(p1 * inv_tot);
+		float ur = (float)(r_re / r_mag);
+		float ui = (float)(r_im / r_mag);
 
-		*alpha0 = a0;
-		*w1r = a1 * (float)(r_re / r_mag);
-		*w1i = a1 * (float)(r_im / r_mag);
-	} else if (p0 >= p1) {
+		if (ortho) {
+			*alpha0 = a1;
+			*w1r = -a0 * ur;
+			*w1i = -a0 * ui;
+		} else {
+			*alpha0 = a0;
+			*w1r = a1 * ur;
+			*w1i = a1 * ui;
+		}
+	} else if ((p0 >= p1) != (ortho != 0)) {
 		*alpha0 = 1.0f;
 		*w1r = 0.0f;
 		*w1i = 0.0f;
@@ -702,7 +712,7 @@ static void mrc_apply_range(cf *restrict x0, const cf *restrict x1, int s, int e
 /* Per-segment coherent Maximal Ratio Combining of two 8.0 Msps complex baseband streams (x0 in-place).
  * Splits at TX/RX turnaround gaps (>= 16 us quiet) or >60-deg antenna phase jumps so TX + ACK packets
  * from different physical locations in the same burst each get their own exact coherent phase weights. */
-static void mrc_combine_chunk(struct esb_ddc *d, cf *restrict x0, const cf *restrict x1, int n)
+static void mrc_combine_chunk(struct esb_ddc *d, cf *restrict x0, const cf *restrict x1, int n, int ortho)
 {
 	enum { BLK = 64, MAX_BLKS = 1024 };
 	float *b_p0 = d->mrc_bp0, *b_p1 = d->mrc_bp1, *b_rr = d->mrc_brr, *b_ri = d->mrc_bri;
@@ -792,7 +802,7 @@ static void mrc_combine_chunk(struct esb_ddc *d, cf *restrict x0, const cf *rest
 
 				if (seg_end > n)
 					seg_end = n;
-				mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+				mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 				mrc_apply_range(x0, x1, applied_to, seg_end, last_a0, last_w1r, last_w1i);
 				applied_to = seg_end;
 				have_seg = 1;
@@ -815,7 +825,7 @@ static void mrc_combine_chunk(struct esb_ddc *d, cf *restrict x0, const cf *rest
 				if (dot < 0.5 * sqrt(sr2 * br2)) {
 					int seg_end = b * BLK;
 
-					mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+					mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 					mrc_apply_range(x0, x1, applied_to, seg_end, last_a0, last_w1r, last_w1i);
 					applied_to = seg_end;
 					have_seg = 1;
@@ -832,16 +842,16 @@ static void mrc_combine_chunk(struct esb_ddc *d, cf *restrict x0, const cf *rest
 		last_active_b = b;
 	}
 	if (seg_n > 0) {
-		mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+		mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 		mrc_apply_range(x0, x1, applied_to, n, last_a0, last_w1r, last_w1i);
 	} else if (applied_to < n) {
 		if (!have_seg)
-			mrc_weights(tot_p0, tot_p1, tot_rr, tot_ri, &last_a0, &last_w1r, &last_w1i);
+			mrc_weights(tot_p0, tot_p1, tot_rr, tot_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 		mrc_apply_range(x0, x1, applied_to, n, last_a0, last_w1r, last_w1i);
 	}
 }
 
-static void mrc_combine(struct esb_ddc *d, cf *restrict x0, const cf *restrict x1, int n)
+static void mrc_combine(struct esb_ddc *d, cf *restrict x0, const cf *restrict x1, int n, int ortho)
 {
 	const int step = 65536;
 
@@ -850,7 +860,7 @@ static void mrc_combine(struct esb_ddc *d, cf *restrict x0, const cf *restrict x
 
 		if (m > step)
 			m = step;
-		mrc_combine_chunk(d, x0 + off, x1 + off, m);
+		mrc_combine_chunk(d, x0 + off, x1 + off, m, ortho);
 	}
 }
 
@@ -1529,7 +1539,7 @@ static void mrc_apply_c8_range(int16_t *restrict r0, int16_t *restrict i0,
 static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 			   int16_t *restrict r0, int16_t *restrict i0,
 			   const int16_t *restrict r1, const int16_t *restrict i1,
-			   int c8_n)
+			   int c8_n, int ortho)
 {
 	enum { PROBE_STEP = 20, PROBES_PER_BLK = 8, BLK20 = PROBE_STEP * PROBES_PER_BLK, MAX_BLKS = 1536 };
 	const int center = FIR20_TAPS / 2 - 1;
@@ -1608,7 +1618,7 @@ static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 
 				if (seg_end > c8_n)
 					seg_end = c8_n;
-				mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+				mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 				mrc_apply_c8_range(r0, i0, r1, i1, applied_to, seg_end, last_a0, last_w1r, last_w1i);
 				applied_to = seg_end;
 				have_seg = 1;
@@ -1632,7 +1642,7 @@ static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 
 					if (seg_end > c8_n)
 						seg_end = c8_n;
-					mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+					mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 					mrc_apply_c8_range(r0, i0, r1, i1, applied_to, seg_end, last_a0, last_w1r, last_w1i);
 					applied_to = seg_end;
 					have_seg = 1;
@@ -1649,11 +1659,11 @@ static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 		last_active_b = b;
 	}
 	if (seg_n > 0) {
-		mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+		mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 		mrc_apply_c8_range(r0, i0, r1, i1, applied_to, c8_n, last_a0, last_w1r, last_w1i);
 	} else if (applied_to < c8_n) {
 		if (!have_seg)
-			mrc_weights(tot_p0, tot_p1, tot_rr, tot_ri, &last_a0, &last_w1r, &last_w1i);
+			mrc_weights(tot_p0, tot_p1, tot_rr, tot_ri, ortho, &last_a0, &last_w1r, &last_w1i);
 		mrc_apply_c8_range(r0, i0, r1, i1, applied_to, c8_n, last_a0, last_w1r, last_w1i);
 	}
 }
@@ -1887,7 +1897,7 @@ static int extract_cic8_dual(struct esb_ddc *d, int64_t first, int64_t last, int
 		atomic_fetch_add_explicit(&d->converted, (int64_t)n, memory_order_relaxed);
 	}
 	if (!single_path)
-		mrc_combine_c8(d, d->fir20[0], r0, i0, r1, i1, c8_n);
+		mrc_combine_c8(d, d->fir20[0], r0, i0, r1, i1, c8_n, rx_mode == ESB_DDC_ORTHO);
 	return fir20_to_8(d->fir20, r0, i0, c8_n, in_first, first, out, max_out, out_start_sample);
 }
 
@@ -1900,7 +1910,8 @@ void esb_ddc_extract2_dual(struct esb_ddc *d,
 {
 	*n_out0 = 0;
 	*n_out1 = 0;
-	if (!d || !d->use_cic8 || ch0 < 0 || ch0 >= ESB_NCHAN || ch1 < 0 || ch1 >= ESB_NCHAN ||
+	if (!d || !d->use_cic8 || mode0 == ESB_DDC_ORTHO || mode1 == ESB_DDC_ORTHO ||
+	    ch0 < 0 || ch0 >= ESB_NCHAN || ch1 < 0 || ch1 >= ESB_NCHAN ||
 	    max_out0 <= 0 || max_out1 <= 0 || last0 <= first0 || last1 <= first1) {
 		*n_out0 = esb_ddc_extract_dual(d, ch0, first0, last0, mode0, dc0_i, dc0_q, dc1_i, dc1_q,
 					       out0, max_out0, out_start0);
@@ -2066,10 +2077,10 @@ void esb_ddc_extract2_dual(struct esb_ddc *d,
 			atomic_fetch_add_explicit(&d->converted, conv_add, memory_order_relaxed);
 	}
 	if (mode0 == ESB_DDC_MRC)
-		mrc_combine_c8(d, d->fir20[0], r0a, i0a, r0b, i0b, n0);
+		mrc_combine_c8(d, d->fir20[0], r0a, i0a, r0b, i0b, n0, 0);
 	*n_out0 = fir20_to_8(d->fir20, r0a, i0a, n0, f0, first0, out0, max_out0, out_start0);
 	if (mode1 == ESB_DDC_MRC)
-		mrc_combine_c8(d, d->fir20[0], r1a, i1a, r1b, i1b, n1);
+		mrc_combine_c8(d, d->fir20[0], r1a, i1a, r1b, i1b, n1, 0);
 	*n_out1 = fir20_to_8(d->fir20, r1a, i1a, n1, f1, first1, out1, max_out1, out_start1);
 }
 
@@ -2462,7 +2473,7 @@ int esb_ddc_extract_dual(struct esb_ddc *d, int channel, int64_t first, int64_t 
 	int nm = n0 < n1 ? n0 : n1;
 
 	if (nm > 0)
-		mrc_combine(d, out, d->mrc_tmp, nm);
+		mrc_combine(d, out, d->mrc_tmp, nm, rx_mode == ESB_DDC_ORTHO);
 	return nm;
 }
 

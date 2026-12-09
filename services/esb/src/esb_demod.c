@@ -77,7 +77,7 @@ static void seg_estimate(const float *freq, const float *pwr, int lo, int hi,
 		if (pwr[i] > peak_p)
 			peak_p = pwr[i];
 
-	float p_thr = 0.20f * peak_p;
+	float p_thr = 0.12f * peak_p;
 	float p_sum = 0.0f, f_sum = 0.0f;
 	float f_min = 1e9f, f_max = -1e9f;
 	int active_n = 0, valid_f_n = 0, act_first = lo, act_last = hi;
@@ -237,6 +237,79 @@ int esb_demod_prep(const cf *iq, int nsamp, float *freq, float *pwr,
 	return nf;
 }
 
+void esb_demod_prep_lpf(const cf *iq, int nsamp, int lo, int hi, int act_first, int act_last,
+			double mean_freq, int half_taps, float *freq_out, float *pwr_out,
+			double *mean_freq_out, float *p_thr_out)
+{
+	if (!iq || !freq_out || !pwr_out || nsamp < 4)
+		return;
+	int nf = nsamp - 1;
+
+	if (lo < 0)
+		lo = 0;
+	if (hi > nf)
+		hi = nf;
+	if (hi <= lo)
+		return;
+
+	/* Symmetric Bartlett/triangular LPF frequency-shifted to mean_freq (unity gain at CFO,
+	 * zero group delay, exact sample alignment with iq[]/freq[]/pwr[]):
+	 *   half_taps=2 (5-tap): [1,2,3,2,1]/9 for 1 Mbps
+	 *   half_taps=4 (9-tap): [1,2,3,4,5,4,3,2,1]/25 for 250 kbps */
+	int m_max = (half_taps >= 4) ? 4 : 2;
+	float h[5];
+	float cr[5], ci[5];
+	float inv_sum = (m_max == 4) ? (1.0f / 25.0f) : (1.0f / 9.0f);
+
+	h[0] = (float)(m_max + 1) * inv_sum;
+	cr[0] = h[0];
+	ci[0] = 0.0f;
+	for (int m = 1; m <= m_max; m++) {
+		double ang = mean_freq * (double)m;
+
+		h[m] = (float)(m_max + 1 - m) * inv_sum;
+		cr[m] = h[m] * (float)cos(ang);
+		ci[m] = h[m] * (float)sin(ang);
+	}
+
+	/* Compute y[lo] first, then stream y[n+1] and output freq_out[n], pwr_out[n] for n in [lo, hi). */
+	float pr = 0.0f, pi_v = 0.0f;
+
+	for (int idx = lo; idx <= hi; idx++) {
+		float yr = cr[0] * crealf(iq[idx]);
+		float yi = cr[0] * cimagf(iq[idx]);
+
+		for (int m = 1; m <= m_max; m++) {
+			int i_m = idx - m >= 0 ? idx - m : 0;
+			int i_p = idx + m < nsamp ? idx + m : nsamp - 1;
+			float mr = crealf(iq[i_m]), mi = cimagf(iq[i_m]);
+			float pr_s = crealf(iq[i_p]), pi_s = cimagf(iq[i_p]);
+			float cm = cr[m], sm = ci[m];
+
+			/* x[n-m]*e^{+j*w*m} + x[n+m]*e^{-j*w*m} */
+			yr += cm * (mr + pr_s) + sm * (pi_s - mi);
+			yi += cm * (mi + pi_s) + sm * (mr - pr_s);
+		}
+		if (idx > lo) {
+			int n = idx - 1;
+			float re = yr * pr + yi * pi_v;
+			float im = yi * pr - yr * pi_v;
+
+			freq_out[n] = fast_atan2f(im, re);
+			pwr_out[n] = yr * yr + yi * yi;
+		}
+		pr = yr;
+		pi_v = yi;
+	}
+	if (mean_freq_out || p_thr_out) {
+		int af = act_first > lo ? act_first : lo;
+		int al = act_last < hi ? act_last : hi;
+
+		if (al - af >= 16)
+			seg_estimate(freq_out, pwr_out, af, al, NULL, NULL, mean_freq_out, NULL, p_thr_out);
+	}
+}
+
 static void seg_push_or_merge(const float *freq, const float *pwr, int rs, int re,
 			      struct esb_demod_seg *segs, int *n_segs, int max_segs)
 {
@@ -320,8 +393,8 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 	if (noise_floor > 0.0f && noise_floor < p_min)
 		p_min = noise_floor;
 
-	int use_quiet = (p_max > 6.0f * p_min && p_max > 0.0f);
-	float q_thr = (p_min > 0.0f) ? (3.5f * p_min) : (1e-6f * p_max);
+	int use_quiet = (p_max > 4.5f * p_min && p_max > 0.0f);
+	float q_thr = (p_min > 0.0f) ? (2.2f * p_min) : (1e-6f * p_max);
 	int n_segs = 0;
 	int in_run = 0, run_start = 0, last_act = 0, quiet_run = 0;
 	double run_p_sum = 0.0;
@@ -399,9 +472,20 @@ static inline float interp_f(const float *arr, int n, float pos)
 	return arr[i] + f * (arr[i + 1] - arr[i]);
 }
 
-int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
-		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out)
+int esb_demod_slice_soft(const float *freq, const float *pwr, int nf, int act_first, int act_last,
+			 int sps, double mean_freq, float p_thr, uint8_t *bits, float *soft,
+			 int max_bits, int *start_sample_out)
 {
+	static const float g8[8] = {
+		0.0450f, 0.0955f, 0.1574f, 0.2021f, 0.2021f, 0.1574f, 0.0955f, 0.0450f,
+	};
+	static const float g32[32] = {
+		0.007995f, 0.010107f, 0.012578f, 0.015411f, 0.018589f, 0.022075f, 0.025809f, 0.029706f,
+		0.033661f, 0.037552f, 0.041242f, 0.044594f, 0.047470f, 0.049748f, 0.051327f, 0.052135f,
+		0.052135f, 0.051327f, 0.049748f, 0.047470f, 0.044594f, 0.041242f, 0.037552f, 0.033661f,
+		0.029706f, 0.025809f, 0.022075f, 0.018589f, 0.015411f, 0.012578f, 0.010107f, 0.007995f,
+	};
+
 	if (!freq || !pwr || !bits || nf < sps || sps < 2 || sps > MAX_SPS || max_bits <= 0)
 		return 0;
 
@@ -473,28 +557,38 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 
 	if (start_sample_out)
 		*start_sample_out = s0;
-	/* Slice [s0, hi) with Gardner zero-crossing timing recovery so continuous multi-packet
-	 * bursts stay locked across crystal ppm drift and non-integer inter-packet turnarounds. */
+	/* Slice [s0, hi) with full-symbol Gaussian matched filter + Gardner timing recovery so
+	 * weak bursts gain +2.1..2.4 dB discriminator SNR while staying locked across ppm drift. */
 	if (sps == 4) {
+		const int nf4 = nf - 4;
+
 		while (pos + 4.0f <= fhi && nbits < max_bits) {
 			int i = (int)pos;
 			float f = pos - (float)i;
-			float f1 = freq[i + 1], f2 = freq[i + 2], f3 = freq[i + 3];
-			float sym = 0.5f * ((f1 + f2) + f * (f3 - f1)) - mf;
+			float f0 = freq[i], f1 = freq[i + 1], f2 = freq[i + 2], f3 = freq[i + 3];
+			float f4 = (i < nf4) ? freq[i + 4] : f3;
+			float s_lo = 0.15f * (f0 + f3) + 0.35f * (f1 + f2);
+			float d_hi = 0.15f * (f4 - f0) + 0.20f * (f3 - f1);
+			float sym = s_lo + f * d_hi - mf;
+			float asym = fabsf(sym);
 
-			bits[nbits++] = sym > 0.0f ? 1u : 0u;
+			bits[nbits] = sym > 0.0f ? 1u : 0u;
+			if (soft)
+				soft[nbits] = asym;
+			nbits++;
 			if (have_prev && i > 0) {
-				int mi = f >= 0.5f ? i : i - 1;
+				int hi_half = (f >= 0.5f);
+				int mi = hi_half ? i : i - 1;
 
 				if (pwr[mi] >= p_thr) {
-					float y_mid = (f >= 0.5f)
-							      ? (freq[i] + (f - 0.5f) * (f1 - freq[i]) - mf)
-							      : (freq[i - 1] + (f + 0.5f) * (freq[i] - freq[i - 1]) - mf);
+					float y_mid = hi_half
+							      ? (f0 + (f - 0.5f) * (f1 - f0) - mf)
+							      : (freq[i - 1] + (f + 0.5f) * (f0 - freq[i - 1]) - mf);
+					float aym = fabsf(y_mid);
 
-					if (fabsf(y_mid) <= 0.65f && fabsf(sym) <= 0.65f) {
+					if (aym <= 0.65f && asym <= 0.65f) {
 						if ((sym > 0.0f) != (prev_sym > 0.0f)) {
-							float denom = fabsf(sym - prev_sym) + 0.15f;
-							float err = y_mid / denom;
+							float err = y_mid / (fabsf(sym - prev_sym) + 0.15f);
 
 							if (sym > prev_sym)
 								err = -err;
@@ -504,8 +598,8 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 								err = -0.5f;
 							pos += 0.24f * err;
 						} else if (nbits < 32 &&
-							   fabsf(sym) < 0.20f * fabsf(y_mid) &&
-							   fabsf(prev_sym) < 0.20f * fabsf(y_mid)) {
+							   asym < 0.20f * aym &&
+							   fabsf(prev_sym) < 0.20f * aym) {
 							pos += 1.0f;
 						}
 					}
@@ -527,7 +621,21 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 				i0 = 0;
 			if (i0 + 8 > nf)
 				break;
-			sym = 0.25f * (freq[i0 + 2] + freq[i0 + 3] + freq[i0 + 4] + freq[i0 + 5]) - mf;
+			sym = g8[0] * (freq[i0 + 0] + freq[i0 + 7]) +
+			      g8[1] * (freq[i0 + 1] + freq[i0 + 6]) +
+			      g8[2] * (freq[i0 + 2] + freq[i0 + 5]) +
+			      g8[3] * (freq[i0 + 3] + freq[i0 + 4]) - mf;
+		} else if (sps == 32) {
+			int i0 = (int)(pos + 0.5f);
+			float d = 0.0f;
+
+			if (i0 < 0)
+				i0 = 0;
+			if (i0 + 32 > nf)
+				break;
+			for (int j = 0; j < 16; j++)
+				d += g32[j] * (freq[i0 + j] + freq[i0 + 31 - j]);
+			sym = d - mf;
 		} else {
 			int i0 = (int)(pos + 0.5f);
 			float d = 0.0f;
@@ -536,14 +644,14 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 				i0 = 0;
 			if (i0 + sps > nf)
 				break;
-			int j0 = sps >> 2;
-			int j1 = sps - j0;
-
-			for (int j = j0; j < j1; j++)
+			for (int j = 0; j < sps; j++)
 				d += freq[i0 + j];
-			sym = d / (float)(j1 - j0) - mf;
+			sym = d / fsps - mf;
 		}
-		bits[nbits++] = sym > 0.0f ? 1u : 0u;
+		bits[nbits] = sym > 0.0f ? 1u : 0u;
+		if (soft)
+			soft[nbits] = fabsf(sym);
+		nbits++;
 
 		if (have_prev) {
 			float mid = pos - 0.5f;
@@ -574,6 +682,13 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 		pos += fsps;
 	}
 	return nbits;
+}
+
+int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
+		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out)
+{
+	return esb_demod_slice_soft(freq, pwr, nf, act_first, act_last, sps, mean_freq, p_thr,
+				    bits, NULL, max_bits, start_sample_out);
 }
 
 int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq, float *pwr,

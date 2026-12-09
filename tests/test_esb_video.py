@@ -137,7 +137,7 @@ class EsbVideoCUnitTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f'compile failed:\n{res.stderr}')
             run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, f'C tests failed:\n{run.stderr}\n{run.stdout}')
-            self.assertIn('6/6 test groups passed', run.stdout)
+            self.assertIn('8/8 test groups passed', run.stdout)
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
@@ -224,6 +224,8 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 self.assertEqual(dev['id'], '56:95:a9:a9:cc/38')
                 self.assertEqual(dev['display_addr'], '56:95:a9:a9:cc..cf')
                 self.assertTrue(dev['is_video_tx'])
+                self.assertIn('arq_recovered_pkts', snap['video']['56:95:a9:a9:cc/38'])
+                self.assertEqual(snap['video']['56:95:a9:a9:cc/38']['arq_recovered_pkts'], 0)
                 self.assertEqual(snap['stats']['filtered_hid_devices'], 1)
 
                 # /api/snapshot?all=true includes both video TX and HID
@@ -431,6 +433,105 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 code, _, body = http_req(base + '/api/snapshot?all=true')
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body.decode())['devices'], [])
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+
+    def test_arq_recovery_and_weak_camera_snapshot_json(self):
+        """E2E daemon test: mid-frame + post-EOI ARQ hole-filling populates arq_recovered_pkts
+        in /api/snapshot JSON and stitches all 17 slices cleanly."""
+        row = bytes([0x28, 0xA2, 0x8A, 0x00]) * 30
+        scan = bytearray([0x5a, 0x5a, 0x5a, 0x5a, 0x45, 0xba, 0x00, 0xff, 0xf0, 0xc3])
+        for r in range(17):
+            if r > 0:
+                scan += bytes([0xFF, 0xD0 + ((r - 1) % 8)])
+            scan += row
+        scan += bytes([0xFF, 0xD9])
+
+        total_pkts = (len(scan) + 30) // 31
+        drop_mid = 10
+        drop_post = 35
+        records = []
+        ts = 3000.0
+        for i in range(total_pkts):
+            chunk = bytearray(31)
+            part = scan[i * 31:(i + 1) * 31]
+            chunk[:len(part)] = part
+            pipe = 0xcc + (i & 3)
+            hdr = bytes([
+                0x01, 20 + (i % 5), 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+                0x12, 0x34, 0x20, 0x00,
+                0x56, 0x95, 0xa9, 0xa9, pipe, 0x00,
+            ])
+            frame = hdr + bytes([10 + i]) + bytes(chunk)
+            if i not in (drop_mid, drop_post):
+                records.append((ts, frame))
+            ts += 0.000161
+            if i == drop_mid + 4:
+                # Mid-frame backward ARQ retransmit for drop_mid
+                mchunk = bytearray(31)
+                mpart = scan[drop_mid * 31:(drop_mid + 1) * 31]
+                mchunk[:len(mpart)] = mpart
+                mhdr = bytes([
+                    0x01, 20, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+                    0x12, 0x34, 0x20, 0x00,
+                    0x56, 0x95, 0xa9, 0xa9, 0xcc, 0x00,
+                ])
+                records.append((ts, mhdr + bytes([10 + drop_mid]) + bytes(mchunk)))
+                ts += 0.000161
+        # Post-EOI ARQ retransmit for drop_post within 45 ms holdoff
+        pchunk = bytearray(31)
+        ppart = scan[drop_post * 31:(drop_post + 1) * 31]
+        pchunk[:len(ppart)] = ppart
+        phdr = bytes([
+            0x01, 20, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+            0x12, 0x34, 0x20, 0x00,
+            0x56, 0x95, 0xa9, 0xa9, 0xcc, 0x00,
+        ])
+        records.append((ts + 0.010, phdr + bytes([10 + drop_post]) + bytes(pchunk)))
+        # Audio marker +0.1s later to flush reorder buffer
+        records.append((ts + 0.100, phdr + bytes([200, 0xa5, 0xa5, 0xa5, 0xa5]) + bytes(27)))
+
+        out = bytearray(struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147))
+        for rts, f in records:
+            sec = int(rts)
+            usec = int((rts - sec) * 1_000_000)
+            out += struct.pack('<IIII', sec, usec, len(f), len(f)) + f
+
+        port = free_port()
+        with tempfile.TemporaryDirectory(prefix='w1700k-esbv-arq-') as td:
+            pcap_path = Path(td) / 'arq.pcap'
+            pcap_path.write_bytes(bytes(out))
+            proc = subprocess.Popen(
+                [str(BIN), '-pcap-file', str(pcap_path), '-listen', f'127.0.0.1:{port}'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                base = f'http://127.0.0.1:{port}'
+                snap = None
+                for _ in range(60):
+                    try:
+                        code, _, body = http_req(base + '/api/snapshot')
+                        if code == 200:
+                            data = json.loads(body.decode())
+                            v = data.get('video', {}).get('56:95:a9:a9:cc/38')
+                            if v and v.get('frames_decoded', 0) >= 1:
+                                snap = data
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                self.assertIsNotNone(snap, 'timed out waiting for ARQ-repaired frame')
+                vinfo = snap['video']['56:95:a9:a9:cc/38']
+                self.assertEqual(vinfo['frames_decoded'], 1)
+                self.assertEqual(vinfo['arq_recovered_pkts'], 2)
+                self.assertEqual(vinfo['last_slices'], 17)
+                qdev = urllib.parse.quote('56:95:a9:a9:cc/38', safe='')
+                code, _, jpg = http_req(f'{base}/api/video/frame.jpg?device_id={qdev}')
+                self.assertEqual(code, 200)
+                self.assertEqual(parse_jpeg_sof0(jpg), (480, 272))
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait(timeout=5)

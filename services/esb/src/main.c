@@ -942,7 +942,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
 		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,\"rc_gfsk_packets\":%llu,\"rc_dsss_packets\":%llu,"
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
-		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
+		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,\"ddc_ortho\":%llu,\"chase_repaired\":%llu,"
 		      "\"top_burst_ch\":[",
 		      ps.listening ? "true" : "false", ps.connected, (unsigned long long)ps.sent,
 		      hs.listening ? "true" : "false", hs.sse_clients,
@@ -962,7 +962,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)st.rc_gfsk_packets, (unsigned long long)st.rc_dsss_packets,
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
 		      st.queued,
-		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched);
+		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched,
+		      (unsigned long long)st.ddc_ortho, (unsigned long long)st.chase_repaired);
 	{
 		int used[ESB_NCHAN] = { 0 };
 
@@ -1816,6 +1817,7 @@ static int replay(struct app_ctx *app)
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
 	       "\"devices_total\":%d,\"devices_confirmed\":%d,\"pcap_records\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
+	       "\"ddc_ortho\":%llu,\"chase_repaired\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
 	       (unsigned long long)st.slices, (unsigned long long)st.bursts,
 	       (unsigned long long)st.bursts_dropped, (unsigned long long)st.images,
@@ -1824,6 +1826,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
 	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,
+	       (unsigned long long)st.ddc_ortho, (unsigned long long)st.chase_repaired,
 	       (double)n * (double)esb_ring_slice_samples(&view) / cfg.fs,
 	       (double)(ended.tv_sec - began.tv_sec) + (double)(ended.tv_nsec - began.tv_nsec) / 1e9,
 	       (double)(cpu_ended.tv_sec - cpu_began.tv_sec) + (double)(cpu_ended.tv_nsec - cpu_began.tv_nsec) / 1e9);

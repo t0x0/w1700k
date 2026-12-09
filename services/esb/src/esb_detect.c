@@ -26,7 +26,8 @@
 #define N_MAX 256
 #define HALF_BINS 1			/* 3 bins per channel = 1.875 MHz (covers 250k/1M/2M) */
 #define QUARTER 0.2877f			/* 2-DoF chi-squared 25th percentile (-ln(0.75)) */
-#define QUARTER_DUAL 0.4806f		/* 4-DoF Erlang-2 25th percentile ((1+2q)e^-2q = 0.75) */
+#define QUARTER_DUAL 0.5517f		/* 25th percentile of max(0.5*(p0+p1), 0.75*max(p0,p1)) */
+#define NARROW1_PENALTY 2.2f		/* 1-bin narrowband center threshold factor (+3.4 dB vs 1-bin floor) */
 #define ETA 0.065f			/* updated every 4th look (153.6 us @ 160M) -> -11.4 dB settles in ~8 ms */
 #define LOOK_S 25.6e-6			/* 25.6 us @ 40/80 Msps; 38.4 us (stride 3) @ 160 Msps */
 #define QUIET_LOOKS 5			/* ~128-192 us quiet closes burst (bridges 1-pkt fades on -74 dBm video) */
@@ -38,8 +39,9 @@
 #define WIDE_MIN_SPAN 12		/* >= 12 MHz contiguous active span = wideband (20/40 MHz Wi-Fi) */
 #define WIDE_MIN_COUNT 10		/* at least 10 active channels in that span */
 #define WIDE_FLAT_MIN 6			/* >= 6 channels within 10 dB of peak = flat wideband OFDM (weak Wi-Fi) */
-#define WIDE_SPIKE_RATIO 25.0f		/* keep narrowband ESB burst sitting >= +14.0 dB above wideband median */
-#define WIDE_OPEN_RATIO 4.0f		/* keep already-open narrowband burst alive if >= +6.0 dB above Wi-Fi */
+#define WIDE_SPIKE_RATIO 25.0f		/* unfocused: keep narrowband burst sitting >= +14 dB above Wi-Fi median */
+#define WIDE_SPIKE_RATIO_FOCUSED 12.0f	/* focused tracked hop: keep burst sitting >= +10.8 dB above Wi-Fi */
+#define WIDE_OPEN_RATIO 4.0f		/* keep already-open narrowband burst alive if >= +6 dB above Wi-Fi */
 #define CLIP_LEVEL 7800.0f		/* near full-scale (8191) threshold for sustained clip counter */
 #define HOT_LEVEL 3800.0f		/* 1 rung (+5.8 dB = 1.95x) maps 3800 -> 7410 < CLIP_LEVEL */
 
@@ -88,6 +90,9 @@ struct esb_detect {
 	float ch_open_thr[ESB_NCHAN];	/* precomputed ch_qsum[ch] * open_db / QUARTER */
 	float ch_keep_thr[ESB_NCHAN];	/* precomputed ch_qsum[ch] * keep / QUARTER */
 	float ch_inv_floor[ESB_NCHAN];	/* precomputed QUARTER / ch_qsum[ch] */
+	float ch_open1_thr[ESB_NCHAN];	/* precomputed 1-bin center threshold for weak 1M/250k */
+	float ch_keep1_thr[ESB_NCHAN];	/* precomputed 1-bin center keep threshold */
+	float ch_inv_floor1[ESB_NCHAN];	/* precomputed QUARTER / (NARROW1_PENALTY * quarter[c]) */
 	_Atomic float ch_floor[ESB_NCHAN];
 	float (*prime)[N_MAX];
 	float dc_i, dc_q;
@@ -539,6 +544,9 @@ static void refresh_ch_qsum(struct esb_detect *d)
 	const float inv_q = 1.0f / qf;
 	const float open_thr = d->cfg.open_db * inv_q;
 	const float keep_thr = d->keep * inv_q;
+	const float open1_thr = open_thr * NARROW1_PENALTY;
+	const float keep1_thr = keep_thr * NARROW1_PENALTY;
+	const float q1_fac = qf / NARROW1_PENALTY;
 
 #if defined(__ARM_NEON)
 	for (int b = 0; b < d->n; b += 4) {
@@ -579,6 +587,10 @@ static void refresh_ch_qsum(struct esb_detect *d)
 		d->ch_qsum[c1] = qsa[1]; d->ch_open_thr[c1] = oa[1]; d->ch_keep_thr[c1] = ka[1]; d->ch_inv_floor[c1] = ifa[1];
 		d->ch_qsum[c2] = qsa[2]; d->ch_open_thr[c2] = oa[2]; d->ch_keep_thr[c2] = ka[2]; d->ch_inv_floor[c2] = ifa[2];
 		d->ch_qsum[c3] = qsa[3]; d->ch_open_thr[c3] = oa[3]; d->ch_keep_thr[c3] = ka[3]; d->ch_inv_floor[c3] = ifa[3];
+		d->ch_open1_thr[c0] = d->quarter[b0] * open1_thr; d->ch_keep1_thr[c0] = d->quarter[b0] * keep1_thr; d->ch_inv_floor1[c0] = d->inv_quarter[b0] * q1_fac;
+		d->ch_open1_thr[c1] = d->quarter[b1] * open1_thr; d->ch_keep1_thr[c1] = d->quarter[b1] * keep1_thr; d->ch_inv_floor1[c1] = d->inv_quarter[b1] * q1_fac;
+		d->ch_open1_thr[c2] = d->quarter[b2] * open1_thr; d->ch_keep1_thr[c2] = d->quarter[b2] * keep1_thr; d->ch_inv_floor1[c2] = d->inv_quarter[b2] * q1_fac;
+		d->ch_open1_thr[c3] = d->quarter[b3] * open1_thr; d->ch_keep1_thr[c3] = d->quarter[b3] * keep1_thr; d->ch_inv_floor1[c3] = d->inv_quarter[b3] * q1_fac;
 	}
 	for (; ui < d->n_usable; ui++) {
 		int ch = d->usable_ch[ui];
@@ -589,6 +601,9 @@ static void refresh_ch_qsum(struct esb_detect *d)
 		d->ch_open_thr[ch] = qs * open_thr;
 		d->ch_keep_thr[ch] = qs * keep_thr;
 		d->ch_inv_floor[ch] = qf / qs;
+		d->ch_open1_thr[ch] = d->quarter[c] * open1_thr;
+		d->ch_keep1_thr[ch] = d->quarter[c] * keep1_thr;
+		d->ch_inv_floor1[ch] = d->inv_quarter[c] * q1_fac;
 	}
 #else
 	for (int b = 0; b < d->n; b++)
@@ -602,6 +617,9 @@ static void refresh_ch_qsum(struct esb_detect *d)
 		d->ch_open_thr[ch] = qs * open_thr;
 		d->ch_keep_thr[ch] = qs * keep_thr;
 		d->ch_inv_floor[ch] = qf / qs;
+		d->ch_open1_thr[ch] = d->quarter[c] * open1_thr;
+		d->ch_keep1_thr[ch] = d->quarter[c] * keep1_thr;
+		d->ch_inv_floor1[ch] = d->inv_quarter[c] * q1_fac;
 	}
 #endif
 }
@@ -1117,19 +1135,26 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 	}
 	if (d->dual_rx) {
 		fast_fft_dual(d, re, im, re1, im1);
+		/* Dual-RX null-resilient power: max(0.5*(p0+p1), 0.75*max(p0,p1)) recovers +1.8 dB
+		 * when one antenna sits in a deep multipath fade while keeping 0 dB loss on balanced RX. */
 #if defined(__ARM_NEON)
 		const float32x4_t v_half = vdupq_n_f32(0.5f);
+		const float32x4_t v_075 = vdupq_n_f32(0.75f);
 
 		for (int b = 0; b < half; b += 4) {
 			float32x4_t r0 = vld1q_f32(re + b + half), i0 = vld1q_f32(im + b + half);
 			float32x4_t r1 = vld1q_f32(re + b), i1 = vld1q_f32(im + b);
 			float32x4_t a0 = vld1q_f32(re1 + b + half), b0 = vld1q_f32(im1 + b + half);
 			float32x4_t a1 = vld1q_f32(re1 + b), b1 = vld1q_f32(im1 + b);
-			float32x4_t p0 = vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(r0, r0), i0, i0), a0, a0), b0, b0);
-			float32x4_t p1 = vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(r1, r1), i1, i1), a1, a1), b1, b1);
+			float32x4_t p0_lo = vmlaq_f32(vmulq_f32(r0, r0), i0, i0);
+			float32x4_t p1_lo = vmlaq_f32(vmulq_f32(a0, a0), b0, b0);
+			float32x4_t p0_hi = vmlaq_f32(vmulq_f32(r1, r1), i1, i1);
+			float32x4_t p1_hi = vmlaq_f32(vmulq_f32(a1, a1), b1, b1);
 
-			vst1q_f32(p + b, vmulq_f32(p0, v_half));
-			vst1q_f32(p + b + half, vmulq_f32(p1, v_half));
+			vst1q_f32(p + b, vmaxq_f32(vmulq_f32(vaddq_f32(p0_lo, p1_lo), v_half),
+						   vmulq_f32(vmaxq_f32(p0_lo, p1_lo), v_075)));
+			vst1q_f32(p + b + half, vmaxq_f32(vmulq_f32(vaddq_f32(p0_hi, p1_hi), v_half),
+							  vmulq_f32(vmaxq_f32(p0_hi, p1_hi), v_075)));
 		}
 #else
 		for (int b = 0; b < half; b++) {
@@ -1137,9 +1162,11 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			float r1 = re[b], i1 = im[b];
 			float a0 = re1[b + half], b0 = im1[b + half];
 			float a1 = re1[b], b1 = im1[b];
+			float p0_lo = r0 * r0 + i0 * i0, p1_lo = a0 * a0 + b0 * b0;
+			float p0_hi = r1 * r1 + i1 * i1, p1_hi = a1 * a1 + b1 * b1;
 
-			p[b] = 0.5f * (r0 * r0 + i0 * i0 + a0 * a0 + b0 * b0);
-			p[b + half] = 0.5f * (r1 * r1 + i1 * i1 + a1 * a1 + b1 * b1);
+			p[b] = fmaxf(0.5f * (p0_lo + p1_lo), 0.75f * fmaxf(p0_lo, p1_lo));
+			p[b + half] = fmaxf(0.5f * (p0_hi + p1_hi), 0.75f * fmaxf(p0_hi, p1_hi));
 		}
 #endif
 	} else {
@@ -1196,22 +1223,26 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 	for (int ui = 0; ui < d->n_scan; ui++) {
 		int ch = d->scan_ch[ui];
 		int c = d->centre[ch];
-		float s = p[c - 1] + p[c] + p[c + 1];
-		int is_solid = s > d->ch_open_thr[ch];
+		float pc = p[c];
+		float s = p[c - 1] + pc + p[c + 1];
+		int allow1 = d->focused || !d->wide_prev[ch];
+		int is_solid = (s > d->ch_open_thr[ch]) || (allow1 && pc > d->ch_open1_thr[ch]);
 
-		if (is_solid || (d->at[ch].open && s > d->ch_keep_thr[ch])) {
+		if (is_solid || (d->at[ch].open && (s > d->ch_keep_thr[ch] || (allow1 && pc > d->ch_keep1_thr[ch])))) {
 			int lo = d->bin_lo[ch];
+			float r3 = s * d->ch_inv_floor[ch];
+			float r1 = allow1 ? pc * d->ch_inv_floor1[ch] : 0.0f;
 
 			active_list[n_active] = ch;
 			active_sig[n_active] = s;
-			active_ratio[n_active] = s * d->ch_inv_floor[ch];
+			active_ratio[n_active] = r1 > r3 ? r1 : r3;
 			active_peak[n_active] = d->bin_w0[ch] * p[lo] + d->bin_w1[ch] * p[lo + 1];
 			active_solid[n_active] = (uint8_t)is_solid;
 			n_active++;
 		}
 	}
 
-	if (n_active >= 3) {
+	if (!d->focused && n_active >= 3) {
 		/* Compensate instantaneous broadband floor lift (reciprocal mixing / TX phase noise /
 		 * ADC quantization noise raised across the entire 160 MHz band during a strong nearby
 		 * transmission). The lower quartile (4th of 16) of strided bins across the whole band
@@ -1303,7 +1334,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 					float med = nr[n_chk / 2];
 					float keep_ratio = (d->at[ch].open && d->at[ch].n_active >= 4)
 								   ? WIDE_OPEN_RATIO
-								   : WIDE_SPIKE_RATIO;
+								   : WIDE_SPIKE_RATIO_FOCUSED;
 
 					if (do_floor) {
 						for (int b = d->centre[ch] - HALF_BINS; b <= d->centre[ch] + HALF_BINS; b++)
@@ -1418,7 +1449,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			if (ch > 0) {
 				if (peak[ch - 1] > 0.0f) {
 					pkl = peak[ch - 1];
-				} else if (d->focused && d->usable[ch - 1]) {
+				} else if (d->usable[ch - 1]) {
 					int lo = d->bin_lo[ch - 1];
 
 					pkl = d->bin_w0[ch - 1] * p[lo] + d->bin_w1[ch - 1] * p[lo + 1];
@@ -1427,7 +1458,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			if (ch + 1 < ESB_NCHAN) {
 				if (peak[ch + 1] > 0.0f) {
 					pkr = peak[ch + 1];
-				} else if (d->focused && d->usable[ch + 1]) {
+				} else if (d->usable[ch + 1]) {
 					int lo = d->bin_lo[ch + 1];
 
 					pkr = d->bin_w0[ch + 1] * p[lo] + d->bin_w1[ch + 1] * p[lo + 1];
@@ -1453,9 +1484,21 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			}
 			for (int off = 2; off <= 4; off++) {
 				float thr = skirt_thr[off];
+				int left_hi = (ch >= off && !suppressed[ch - off] && ratio[ch - off] > thr * r);
+				int right_hi = (ch + off < ESB_NCHAN && !suppressed[ch + off] && ratio[ch + off] > thr * r);
 
-				if ((ch >= off && !suppressed[ch - off] && ratio[ch - off] > thr * r) ||
-				    (ch + off < ESB_NCHAN && !suppressed[ch + off] && ratio[ch + off] > thr * r)) {
+				if (!left_hi && !right_hi)
+					continue;
+				if (d->focused) {
+					/* Focused/tracked channel: only suppress a monotonically declining skirt
+					 * (pkl > pk from left or pkr > pk from right), preserving independent peaks. */
+					if ((left_hi && pkl > pk) || (right_hi && pkr > pk)) {
+						suppressed[ch] = 1;
+						break;
+					}
+				} else {
+					/* Unfocused discovery scan: unconditionally suppress ±2..±4 MHz skirts
+					 * so Wi-Fi OFDM subcarrier ripples cannot flood burst queues. */
 					suppressed[ch] = 1;
 					break;
 				}

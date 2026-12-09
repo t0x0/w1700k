@@ -100,6 +100,7 @@ void esb_sb_put_json_str(struct esb_sb *sb, const char *s)
 static uint16_t crc16_tab[256];
 static uint8_t crc8_tab[256];
 static uint8_t pre_ok_tab[2][256];	/* [addr_msb][pre_byte]: 1 if <=1 bit error vs 0x55/0xAA */
+static uint16_t crc16_bit_syn[512];	/* GF(2) CRC-16/CCITT syndrome for single bit flip at dist d from frame end */
 static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
 
 static void crc_build_tabs(void)
@@ -119,6 +120,14 @@ static void crc_build_tabs(void)
 
 		pre_ok_tab[0][i] = (uint8_t)((d55 & (d55 - 1u)) == 0);
 		pre_ok_tab[1][i] = (uint8_t)((daa & (daa - 1u)) == 0);
+	}
+	for (int d = 0; d < 16; d++)
+		crc16_bit_syn[d] = (uint16_t)(1u << d);
+	uint16_t syn = 0x1021u;
+
+	for (int d = 16; d < 512; d++) {
+		crc16_bit_syn[d] = syn;
+		syn = (syn & 0x8000u) ? (uint16_t)((syn << 1) ^ 0x1021u) : (uint16_t)(syn << 1);
 	}
 }
 
@@ -789,14 +798,266 @@ static int try_at_offset(const uint8_t *bits, int nbits, const uint8_t (*pbytes)
 	return consumed;
 }
 
-int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb_found_fn cb, void *ctx)
+/* ---- Soft-bit Chase-1/2 CRC-16 repair (strictly gated on exact 5B confirmed address) ---------- */
+
+#define CHASE_K 10
+
+/* Find 1-bit or 2-bit soft-decision repair in [mut_lo, total) solving CRC-16 syndrome `rem != 0`.
+ * Returns number of flips found (1 or 2) and writes bit positions relative to packet start into f0/f1. */
+static int chase_solve_syn(const float *soft, int off, int mut_lo, int total, uint16_t rem,
+			   int max_flips, int *f0, int *f1)
+{
+	if (rem == 0 || max_flips < 1 || mut_lo >= total || total > 512)
+		return 0;
+	int idx[CHASE_K];
+	float val[CHASE_K];
+	int k = 0;
+
+	/* Select the K lowest-|soft| (least reliable) bit positions in ascending reliability order. */
+	for (int pos = mut_lo; pos < total; pos++) {
+		float s = soft[off + pos];
+		int p = k;
+
+		if (p == CHASE_K) {
+			if (s >= val[CHASE_K - 1])
+				continue;
+			p = CHASE_K - 1;
+		} else {
+			k++;
+		}
+		while (p > 0 && val[p - 1] > s) {
+			idx[p] = idx[p - 1];
+			val[p] = val[p - 1];
+			p--;
+		}
+		idx[p] = pos;
+		val[p] = s;
+	}
+	if (k == 0)
+		return 0;
+
+	/* Chase-1: try 1-bit flips first (unique for CRC-16 up to 32767 bits). */
+	for (int i = 0; i < k; i++) {
+		int d = total - 1 - idx[i];
+
+		if (crc16_bit_syn[d] == rem) {
+			*f0 = idx[i];
+			*f1 = -1;
+			return 1;
+		}
+	}
+	if (max_flips < 2 || k < 2)
+		return 0;
+
+	/* Chase-2: try pairs, choosing the minimum combined reliability (maximum likelihood). */
+	float best_cost = 1e30f;
+	int bi = -1, bj = -1;
+
+	for (int i = 0; i < k; i++) {
+		uint16_t need = (uint16_t)(rem ^ crc16_bit_syn[total - 1 - idx[i]]);
+
+		for (int j = i + 1; j < k; j++) {
+			if (crc16_bit_syn[total - 1 - idx[j]] == need) {
+				float cost = val[i] + val[j];
+
+				if (cost < best_cost) {
+					best_cost = cost;
+					bi = idx[i];
+					bj = idx[j];
+				}
+			}
+		}
+	}
+	if (bi >= 0) {
+		*f0 = bi;
+		*f1 = bj;
+		return 2;
+	}
+	return 0;
+}
+
+static int try_chase_known(const uint8_t *bits, const float *soft, int nbits, int off,
+			   const struct esb_known_addr *ka, const struct esb_scan_cfg *cfg,
+			   struct esb_packet *p)
+{
+	if (!soft || !ka || ka->addr_len != ESB_ADDR_MAX)
+		return 0;
+	crc_init_tabs();
+
+	uint8_t fix[ESB_BODY_BITS_MAX + 16];
+
+	if (ka->kind == ESB_EXT9 && (cfg->try_enhanced || cfg->try_legacy)) {
+		const int body = ESB_ADDR_MAX * 8 + 257;
+		const int total = body + 16;
+
+		if (off + total > nbits)
+			return 0;
+		for (int i = 0; i < total; i++)
+			fix[i] = bits[off + i] & 1u;
+
+		int used = 0;
+
+		if (fix[ESB_ADDR_MAX * 8] == 0) {
+			fix[ESB_ADDR_MAX * 8] = 1u;
+			used = 1;
+		}
+		uint16_t calc = esb_crc16(fix, body);
+		uint16_t got = (uint16_t)bits_get(fix, body, 16);
+		uint16_t rem = (uint16_t)(calc ^ got);
+
+		if (rem != 0) {
+			int f0 = -1, f1 = -1;
+			int nf = chase_solve_syn(soft, off, ESB_ADDR_MAX * 8 + 1, total, rem, 2 - used, &f0, &f1);
+
+			if (nf <= 0)
+				return 0;
+			fix[f0] ^= 1u;
+			if (nf == 2)
+				fix[f1] ^= 1u;
+		} else if (used == 0) {
+			return 0;
+		}
+		/* Re-verify full reconstructed frame CRC-16 from scratch. */
+		uint16_t chk = esb_crc16(fix, body);
+		uint16_t fin = (uint16_t)bits_get(fix, body, 16);
+
+		if (chk != fin)
+			return 0;
+		memset(p, 0, sizeof(*p));
+		memcpy(p->addr, ka->addr, ESB_ADDR_MAX);
+		p->addr_len = ESB_ADDR_MAX;
+		bits_to_bytes(fix, ESB_ADDR_MAX * 8 + 1, 32, p->payload);
+		p->payload_len = 32;
+		p->crc_len = 2;
+		p->crc = fin;
+		p->kind = ESB_EXT9;
+		p->bit_offset = off;
+		return total;
+	}
+
+	if (ka->kind == ESB_ENHANCED && cfg->try_enhanced) {
+		int pcf_at = off + ESB_ADDR_MAX * 8;
+
+		if (pcf_at + 9 + 16 > nbits)
+			return 0;
+		int raw_pl = (int)bits_get(bits, pcf_at, 6);
+		int pl = raw_pl;
+		int used = 0;
+
+		if (pl > ESB_PAYLOAD_MAX) {
+			/* Allow 1-bit repair of a corrupted 6-bit PCF payload_len toward known length. */
+			if (ka->last_payload_len >= 0 && ka->last_payload_len <= ESB_PAYLOAD_MAX &&
+			    popcount32((uint32_t)(raw_pl ^ ka->last_payload_len)) == 1) {
+				pl = ka->last_payload_len;
+				used = 1;
+			} else {
+				return 0;
+			}
+		}
+		int body = ESB_ADDR_MAX * 8 + 9 + pl * 8;
+		int total = body + 16;
+
+		if (off + total > nbits)
+			return 0;
+		for (int i = 0; i < total; i++)
+			fix[i] = bits[off + i] & 1u;
+		if (used) {
+			for (int b = 0; b < 6; b++)
+				fix[ESB_ADDR_MAX * 8 + b] = (uint8_t)((pl >> (5 - b)) & 1);
+		}
+		uint16_t calc = esb_crc16(fix, body);
+		uint16_t got = (uint16_t)bits_get(fix, body, 16);
+		uint16_t rem = (uint16_t)(calc ^ got);
+
+		if (rem != 0) {
+			int f0 = -1, f1 = -1;
+			int nf = chase_solve_syn(soft, off, ESB_ADDR_MAX * 8 + 6, total, rem, 2 - used, &f0, &f1);
+
+			if (nf <= 0)
+				return 0;
+			fix[f0] ^= 1u;
+			if (nf == 2)
+				fix[f1] ^= 1u;
+		} else if (used == 0) {
+			return 0;
+		}
+		uint16_t chk = esb_crc16(fix, body);
+		uint16_t fin = (uint16_t)bits_get(fix, body, 16);
+
+		if (chk != fin)
+			return 0;
+		memset(p, 0, sizeof(*p));
+		memcpy(p->addr, ka->addr, ESB_ADDR_MAX);
+		p->addr_len = ESB_ADDR_MAX;
+		p->payload_len = pl;
+		if (pl > 0)
+			bits_to_bytes(fix, ESB_ADDR_MAX * 8 + 9, pl, p->payload);
+		p->pid = (int)bits_get(fix, ESB_ADDR_MAX * 8 + 6, 2);
+		p->no_ack = (int)(fix[ESB_ADDR_MAX * 8 + 8] & 1u);
+		p->crc_len = 2;
+		p->crc = fin;
+		p->kind = ESB_ENHANCED;
+		p->bit_offset = off;
+		return total;
+	}
+
+	if (ka->kind == ESB_LEGACY && cfg->try_legacy &&
+	    ka->last_payload_len >= 0 && ka->last_payload_len <= ESB_PAYLOAD_MAX) {
+		int pl = ka->last_payload_len;
+		int body = (ESB_ADDR_MAX + pl) * 8;
+		int total = body + 16;
+
+		if (off + total > nbits)
+			return 0;
+		for (int i = 0; i < total; i++)
+			fix[i] = bits[off + i] & 1u;
+		uint16_t calc = esb_crc16(fix, body);
+		uint16_t got = (uint16_t)bits_get(fix, body, 16);
+		uint16_t rem = (uint16_t)(calc ^ got);
+
+		if (rem == 0)
+			return 0;
+		int f0 = -1, f1 = -1;
+		int nf = chase_solve_syn(soft, off, ESB_ADDR_MAX * 8, total, rem, 2, &f0, &f1);
+
+		if (nf <= 0)
+			return 0;
+		fix[f0] ^= 1u;
+		if (nf == 2)
+			fix[f1] ^= 1u;
+		uint16_t chk = esb_crc16(fix, body);
+		uint16_t fin = (uint16_t)bits_get(fix, body, 16);
+
+		if (chk != fin)
+			return 0;
+		memset(p, 0, sizeof(*p));
+		memcpy(p->addr, ka->addr, ESB_ADDR_MAX);
+		p->addr_len = ESB_ADDR_MAX;
+		p->payload_len = pl;
+		if (pl > 0)
+			bits_to_bytes(fix, ESB_ADDR_MAX * 8, pl, p->payload);
+		p->crc_len = 2;
+		p->crc = fin;
+		p->kind = ESB_LEGACY;
+		p->bit_offset = off;
+		return total;
+	}
+	return 0;
+}
+
+int esb_scan_soft(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
+		  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
+		  esb_found_fn cb, void *ctx)
 {
 	int found = 0;
+	int repaired_cnt = 0;
 	int amin = (cfg->addr_min >= ESB_ADDR_MIN && cfg->addr_min <= ESB_ADDR_MAX) ? cfg->addr_min : ESB_ADDR_MIN;
 	int amax = (cfg->addr_max >= amin && cfg->addr_max <= ESB_ADDR_MAX) ? cfg->addr_max : ESB_ADDR_MAX;
 	uint8_t (*pbytes_buf)[PACK_MAX_BITS / 8 + 1] = NULL;
 	const uint8_t (*pbytes)[PACK_MAX_BITS / 8 + 1] = NULL;
 
+	if (chase_repaired_out)
+		*chase_repaired_out = 0;
 	if ((cfg->try_legacy || cfg->try_enhanced) && nbits <= PACK_MAX_BITS) {
 		pbytes_buf = malloc(8u * sizeof(*pbytes_buf));
 		if (pbytes_buf) {
@@ -815,6 +1076,21 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 		}
 	}
 
+	int nk = (known && n_known > 0) ? (n_known > ESB_KNOWN_ADDR_MAX ? ESB_KNOWN_ADDR_MAX : n_known) : 0;
+	uint32_t b0_mask[256];
+	uint32_t b1_mask[256];
+
+	if (nk > 0) {
+		memset(b0_mask, 0, sizeof(b0_mask));
+		memset(b1_mask, 0, sizeof(b1_mask));
+		for (int ki = 0; ki < nk; ki++) {
+			uint32_t bit = 1u << (unsigned int)ki;
+
+			b0_mask[known[ki].addr[0]] |= bit;
+			b1_mask[known[ki].addr[1]] |= bit;
+		}
+	}
+
 	/* Buffer hits within the burst so ambiguous 256-bit Legacy vs 257-bit Ext9 CRC-16
 	 * collisions (which occur 50% of the time when bit 0 == 1 and next_bit == 0) are
 	 * resolved cleanly by the burst's unambiguous packets. */
@@ -829,6 +1105,7 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 
 	for (int off = 0; off + amin * 8 + 8 <= nbits; off++) {
 		struct esb_packet p;
+		int was_repaired = 0;
 		int consumed = try_at_offset(bits, nbits, pbytes, off, amin, amax, cfg, &p);
 
 		/* Back-to-back 257-bit video packets have only ~9 bits between CRC end and next address;
@@ -842,6 +1119,90 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 			if (ab[0] == last_ext9_pfx[0] && ab[1] == last_ext9_pfx[1] &&
 			    ab[2] == last_ext9_pfx[2] && ab[3] == last_ext9_pfx[3])
 				consumed = try_ext9(bits, nbits, pbytes, off, ESB_ADDR_MAX, &p);
+		}
+
+		/* Persistent confirmed-address preamble-free sync (packet-0 PA ramp corruption) AND
+		 * soft-bit Chase-1/2 CRC-16 repair (strictly gated on exact 5-byte confirmed address).
+		 * O(1) 2-byte bitmap prefilter skips >99.9% of bit offsets in 2 L1 loads + 1 AND. */
+		if (!consumed && nk > 0 && amax >= ESB_ADDR_MAX &&
+		    off + ESB_ADDR_MAX * 8 + 16 <= nbits) {
+			uint8_t b0, b1;
+			const uint8_t *ab = NULL;
+
+			if (pbytes) {
+				ab = &pbytes[off & 7][off >> 3];
+				b0 = ab[0];
+				b1 = ab[1];
+			} else {
+				b0 = pack_byte(bits + off);
+				b1 = pack_byte(bits + off + 8);
+			}
+			uint32_t m = b0_mask[b0] & b1_mask[b1];
+
+			if (m != 0u) {
+				uint8_t ab_tmp[ESB_ADDR_MAX];
+
+				if (!ab) {
+					ab_tmp[0] = b0;
+					ab_tmp[1] = b1;
+					for (int k = 2; k < ESB_ADDR_MAX; k++)
+						ab_tmp[k] = pack_byte(bits + off + k * 8);
+					ab = ab_tmp;
+				}
+				uint32_t pfx4 = ((uint32_t)ab[0] << 24) | ((uint32_t)ab[1] << 16) |
+						((uint32_t)ab[2] << 8) | (uint32_t)ab[3];
+				const struct esb_known_addr *exact_match = NULL;
+				int ext9_pfx_match = 0;
+
+				while (m != 0u) {
+					int ki = __builtin_ctz(m);
+
+					m &= m - 1u;
+					if (known[ki].prefix4 != pfx4)
+						continue;
+					if (known[ki].addr[4] == ab[4]) {
+						exact_match = &known[ki];
+						break;
+					}
+					if (known[ki].kind == ESB_EXT9)
+						ext9_pfx_match = 1;
+				}
+
+				if (exact_match) {
+					/* 1. Preamble-free hard CRC-16 on exact 5-byte confirmed address (56-bit gate). */
+					if (exact_match->kind == ESB_EXT9 && (cfg->try_enhanced || cfg->try_legacy)) {
+						consumed = try_ext9(bits, nbits, pbytes, off, ESB_ADDR_MAX, &p);
+					} else if (exact_match->kind == ESB_ENHANCED && cfg->try_enhanced) {
+						consumed = try_enhanced(bits, nbits, pbytes, off, ESB_ADDR_MAX, 2, &p);
+					} else if (exact_match->kind == ESB_LEGACY && cfg->try_legacy) {
+						int max_bytes = (nbits - off) / 8;
+						uint8_t tmp[ESB_ADDR_MAX + ESB_PAYLOAD_MAX + 2];
+						const uint8_t *raw;
+
+						if (pbytes) {
+							raw = ab;
+						} else {
+							int nb = max_bytes > (int)sizeof(tmp) ? (int)sizeof(tmp) : max_bytes;
+
+							for (int k = 0; k < nb; k++)
+								tmp[k] = pack_byte(bits + off + k * 8);
+							raw = tmp;
+							max_bytes = nb;
+						}
+						consumed = try_legacy_all_fast(raw, max_bytes, off, ESB_ADDR_MAX,
+									       ESB_ADDR_MAX, 2, &p);
+					}
+					/* 2. Soft-bit Chase-1/2 repair if hard CRC-16 failed on exact confirmed address. */
+					if (!consumed && soft) {
+						consumed = try_chase_known(bits, soft, nbits, off, exact_match, cfg, &p);
+						if (consumed > 0)
+							was_repaired = 1;
+					}
+				} else if (ext9_pfx_match && (cfg->try_enhanced || cfg->try_legacy)) {
+					/* 4-byte confirmed ESB_EXT9 prefix + hard CRC-16 only (never Chase on 4B prefix). */
+					consumed = try_ext9(bits, nbits, pbytes, off, ESB_ADDR_MAX, &p);
+				}
+			}
 		}
 
 		if (!consumed)
@@ -863,6 +1224,10 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 
 				if (!qc || q.crc_len != 2)
 					continue;
+				if (was_repaired && q.addr_len >= p.addr_len) {
+					reject = 1;
+					break;
+				}
 				if (p.kind == ESB_LEGACY) {
 					if (q.kind != ESB_LEGACY || q.addr_len > p.addr_len ||
 					    (q.addr_len == p.addr_len && q.payload_len > p.payload_len)) {
@@ -896,7 +1261,7 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 					}
 				}
 			}
-			if (p.kind == ESB_LEGACY && !reject) {
+			if (p.kind == ESB_LEGACY && !reject && !was_repaired) {
 				int end = off + consumed;
 
 				if (end < nbits - 64) {
@@ -928,13 +1293,15 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 			if (reject)
 				continue;
 		}
+		if (was_repaired)
+			repaired_cnt++;
 		if (p.addr_len == ESB_ADDR_MAX && p.crc_len == 2)
 			n_5b_hits++;
 
 		struct scan_hit h = { .p = p, .is_ambig = 0 };
 		int step = consumed;
 
-		if (p.kind == ESB_EXT9 && cfg->try_legacy) {
+		if (p.kind == ESB_EXT9 && cfg->try_legacy && !was_repaired) {
 			/* Check if 256-bit Legacy (5B addr + 32B payload) also matches at `off`. */
 			int max_bytes = (nbits - off) / 8;
 			uint8_t tmp[ESB_ADDR_MAX + ESB_PAYLOAD_MAX + 2];
@@ -1000,6 +1367,13 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 		}
 		found++;
 	}
+	if (chase_repaired_out)
+		*chase_repaired_out = repaired_cnt;
 	free(pbytes_buf);
 	return found;
+}
+
+int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb_found_fn cb, void *ctx)
+{
+	return esb_scan_soft(bits, NULL, nbits, cfg, NULL, 0, NULL, cb, ctx);
 }

@@ -614,6 +614,68 @@ int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int add
 	return has_leg && !has_ext9;
 }
 
+int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps, struct esb_known_addr *out, int max_out)
+{
+	if (!t || !out || max_out <= 0)
+		return 0;
+	if (max_out > ESB_KNOWN_ADDR_MAX)
+		max_out = ESB_KNOWN_ADDR_MAX;
+
+	uint64_t hits_arr[ESB_KNOWN_ADDR_MAX];
+	int n = 0;
+
+	pthread_mutex_lock(&t->lock);
+	for (int ci = 0; ci < t->n_conf; ci++) {
+		const struct esb_device *e = &t->devs[t->conf_list[ci]];
+
+		if (!e->used || !e->confirmed || e->addr_len != ESB_ADDR_MAX || e->crc_len != 2)
+			continue;
+		if (e->rate_bps != rate_bps)
+			continue;
+		if (e->kind != ESB_ENHANCED && e->kind != ESB_EXT9 && e->kind != ESB_LEGACY)
+			continue;
+
+		int best_pl = -1;
+		uint16_t best_cnt = 0;
+
+		for (int pl = 0; pl <= ESB_PAYLOAD_MAX; pl++) {
+			if (e->plen_hits[pl] > best_cnt) {
+				best_cnt = e->plen_hits[pl];
+				best_pl = pl;
+			}
+		}
+
+		struct esb_known_addr ka;
+
+		memcpy(ka.addr, e->addr, ESB_ADDR_MAX);
+		ka.prefix4 = ((uint32_t)e->addr[0] << 24) | ((uint32_t)e->addr[1] << 16) |
+			     ((uint32_t)e->addr[2] << 8) | (uint32_t)e->addr[3];
+		ka.addr_len = e->addr_len;
+		ka.kind = e->kind;
+		ka.last_payload_len = best_pl;
+
+		/* Insertion-sort top max_out devices by descending hits. */
+		int pos = n;
+
+		if (pos == max_out) {
+			if (e->hits <= hits_arr[max_out - 1])
+				continue;
+			pos = max_out - 1;
+		} else {
+			n++;
+		}
+		while (pos > 0 && hits_arr[pos - 1] < e->hits) {
+			out[pos] = out[pos - 1];
+			hits_arr[pos] = hits_arr[pos - 1];
+			pos--;
+		}
+		out[pos] = ka;
+		hits_arr[pos] = e->hits;
+	}
+	pthread_mutex_unlock(&t->lock);
+	return n;
+}
+
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns)
 {
 	if (!t)

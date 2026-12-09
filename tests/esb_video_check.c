@@ -626,6 +626,348 @@ static void test_json_escaping_and_formatting(void)
 	g_passed++;
 }
 
+static void test_weak_camera_classifier_floor(void)
+{
+	struct esbv_tracker *tr = esbv_tracker_new(esbv_classifier_default_cfg());
+
+	CHECK(tr != NULL);
+	int64_t base = esbv_now_utc_ms();
+
+	/* 1. Weak camera at ~2.0 pps (< 12 pps) with explicit 5a5a5a5a video_start -> MUST classify as video_tx */
+	int matched_start = 0;
+
+	for (int i = 0; i < 6; i++) {
+		uint8_t raw[50] = { 0 };
+
+		raw[0] = 0x01; raw[1] = (uint8_t)(20 + (i % 3)); raw[2] = 5;
+		raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM | ESBV_FLAG_VIDEO257;
+		raw[5] = (uint8_t)(-86); raw[6] = (uint8_t)(-95); raw[7] = 2; raw[10] = 32;
+		raw[12] = 0xaa; raw[13] = 0x11; raw[14] = 0x22; raw[15] = 0x33; raw[16] = 0x40;
+		raw[18] = (uint8_t)(1 + i);
+		if (i == 0) {
+			raw[19] = 0x5a; raw[20] = 0x5a; raw[21] = 0x5a; raw[22] = 0x5a;
+		}
+		struct esbv_packet p;
+
+		CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+		p.received_at_ms = base + (int64_t)i * 500; /* ~2.0 pps */
+		if (esbv_tracker_ingest(tr, &p))
+			matched_start = 1;
+	}
+	CHECK(matched_start);
+
+	/* 2. Weak camera at ~2.0 pps with >= 2 FF D0..D7 RST markers -> MUST classify as video_tx */
+	int matched_rst = 0;
+
+	for (int i = 0; i < 6; i++) {
+		uint8_t raw[50] = { 0 };
+
+		raw[0] = 0x01; raw[1] = (uint8_t)(30 + (i % 3)); raw[2] = 5;
+		raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM | ESBV_FLAG_VIDEO257;
+		raw[5] = (uint8_t)(-87); raw[6] = (uint8_t)(-95); raw[7] = 2; raw[10] = 32;
+		raw[12] = 0xbb; raw[13] = 0x11; raw[14] = 0x22; raw[15] = 0x33; raw[16] = 0x40;
+		raw[18] = (uint8_t)(1 + i);
+		if (i == 1 || i == 3) {
+			raw[25] = 0xFF;
+			raw[26] = (uint8_t)(0xD0 + i);
+		}
+		struct esbv_packet p;
+
+		CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+		p.received_at_ms = base + (int64_t)i * 500;
+		if (esbv_tracker_ingest(tr, &p))
+			matched_rst = 1;
+	}
+	CHECK(matched_rst);
+
+	/* 3. Device at ~2.0 pps with only 1 RST marker and no 5a5a5a5a -> MUST NOT classify as video_tx */
+	for (int i = 0; i < 6; i++) {
+		uint8_t raw[50] = { 0 };
+
+		raw[0] = 0x01; raw[1] = (uint8_t)(40 + (i % 3)); raw[2] = 5;
+		raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM | ESBV_FLAG_VIDEO257;
+		raw[5] = (uint8_t)(-80); raw[6] = (uint8_t)(-95); raw[7] = 2; raw[10] = 32;
+		raw[12] = 0xcc; raw[13] = 0x11; raw[14] = 0x22; raw[15] = 0x33; raw[16] = 0x40;
+		raw[18] = (uint8_t)(1 + i);
+		if (i == 2) {
+			raw[25] = 0xFF;
+			raw[26] = 0xD0;
+		}
+		struct esbv_packet p;
+
+		CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+		p.received_at_ms = base + (int64_t)i * 500;
+		CHECK(!esbv_tracker_ingest(tr, &p));
+	}
+
+	/* 4. Ultra-sparse < 1.5 pps device even with 5a5a5a5a -> MUST NOT classify as video_tx */
+	for (int i = 0; i < 6; i++) {
+		uint8_t raw[50] = { 0 };
+
+		raw[0] = 0x01; raw[1] = 50; raw[2] = 5;
+		raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM | ESBV_FLAG_VIDEO257;
+		raw[5] = (uint8_t)(-85); raw[6] = (uint8_t)(-95); raw[7] = 2; raw[10] = 32;
+		raw[12] = 0xdd; raw[13] = 0x11; raw[14] = 0x22; raw[15] = 0x33; raw[16] = 0x40;
+		raw[18] = (uint8_t)(1 + i);
+		if (i == 0) {
+			raw[19] = 0x5a; raw[20] = 0x5a; raw[21] = 0x5a; raw[22] = 0x5a;
+		}
+		struct esbv_packet p;
+
+		CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+		p.received_at_ms = base + (int64_t)i * 1000; /* 1.0 pps < 1.5 */
+		CHECK(!esbv_tracker_ingest(tr, &p));
+	}
+
+	struct esbv_stats_snapshot st;
+	int cnt = 0;
+	struct esbv_device_summary *devs = esbv_tracker_snapshot(tr, 0, &st, &cnt);
+
+	CHECK(st.video_tx_devices == 2 && cnt == 2);
+	free(devs);
+	esbv_tracker_free(tr);
+	g_passed++;
+}
+
+static size_t build_neutral_frame_scan(uint8_t *scan, size_t cap)
+{
+	uint8_t neutral[120];
+
+	for (int i = 0; i < 30; i++) {
+		neutral[i * 4 + 0] = 0x28;
+		neutral[i * 4 + 1] = 0xA2;
+		neutral[i * 4 + 2] = 0x8A;
+		neutral[i * 4 + 3] = 0x00;
+	}
+	size_t scan_len = 0;
+	const uint8_t start_hdr[10] = { 0x5a, 0x5a, 0x5a, 0x5a, 0x45, 0xba, 0x00, 0xff, 0xf0, 0xc3 };
+
+	CHECK(10 + 17 * 122 + 2 <= cap);
+	memcpy(scan + scan_len, start_hdr, 10);
+	scan_len += 10;
+	for (int r = 0; r < 17; r++) {
+		if (r > 0) {
+			scan[scan_len++] = 0xFF;
+			scan[scan_len++] = (uint8_t)(0xD0 + ((r - 1) % 8));
+		}
+		memcpy(scan + scan_len, neutral, sizeof(neutral));
+		scan_len += sizeof(neutral);
+	}
+	scan[scan_len++] = 0xFF;
+	scan[scan_len++] = 0xD9;
+	return scan_len;
+}
+
+static void make_video_pkt(uint8_t seq, const uint8_t *chunk, size_t ncopy,
+			   double ts, int64_t recv_ms, struct esbv_packet *out)
+{
+	static const uint8_t base_hdr[18] = {
+		0x01, 0x34, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02, 0x12, 0x34,
+		0x20, 0x00, 0x56, 0x95, 0xa9, 0xa9, 0xcd, 0x00,
+	};
+	uint8_t raw[50] = { 0 };
+
+	memcpy(raw, base_hdr, 18);
+	raw[18] = seq;
+	if (ncopy > 0)
+		memcpy(raw + 19, chunk, ncopy);
+	CHECK(esbv_parse_esb_frame(raw, 50, out) == 0);
+	snprintf(out->device_id, sizeof(out->device_id), "56:95:a9:a9:cc/38");
+	out->timestamp = ts;
+	out->received_at_ms = recv_ms;
+}
+
+static void test_arq_harvesting_and_partial_row(void)
+{
+	uint8_t scan[4096];
+	size_t scan_len = build_neutral_frame_scan(scan, sizeof(scan));
+	int total_pkts = (int)((scan_len + 30) / 31);
+
+	CHECK(total_pkts > 60 && total_pkts < 100);
+	int64_t now = esbv_now_utc_ms();
+
+	/* 1. Zero-loss fast path: finalizes IMMEDIATELY on EOI (no POST_EOI_HOLDOFF_SEC wait) */
+	struct esbv_video_stream *st0 = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							      esbv_video_default_params(), NULL, NULL);
+	esbv_video_stream_sub_add(st0);
+	double ts = 100.0;
+
+	for (int i = 0; i < total_pkts; i++) {
+		size_t off = (size_t)i * 31;
+		size_t ncopy = (scan_len - off) < 31 ? (scan_len - off) : 31;
+		struct esbv_packet p;
+
+		make_video_pkt((uint8_t)(10 + i), scan + off, ncopy, ts, now, &p);
+		esbv_video_stream_ingest(st0, &p);
+		ts += 0.000161;
+	}
+	double t_eoi0 = ts - 0.000161;
+	/* Push EOI past 35 ms reorder window with a non-marker pkt at +36 ms (< 45 ms holdoff) */
+	uint8_t dummy_chunk[31] = { 0 };
+	struct esbv_packet p_push;
+
+	make_video_pkt((uint8_t)(10 + total_pkts - 2), dummy_chunk, 31, t_eoi0 + 0.036, now + 36, &p_push);
+	esbv_video_stream_ingest(st0, &p_push);
+	struct esbv_video_stats vs0;
+
+	esbv_video_stream_stats(st0, &vs0);
+	CHECK(vs0.frames_decoded == 1 && vs0.last_slices == 17 && vs0.arq_recovered_pkts == 0);
+	esbv_video_stream_free(st0);
+
+	/* 2. Mid-frame ARQ hole-filling (backward dseq >= 238) + immediate EOI once complete */
+	struct esbv_video_stream *st1 = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							      esbv_video_default_params(), NULL, NULL);
+	esbv_video_stream_sub_add(st1);
+	ts = 200.0;
+	int drop_mid = 12; /* inside row 2 */
+
+	for (int i = 0; i < total_pkts; i++) {
+		size_t off = (size_t)i * 31;
+		size_t ncopy = (scan_len - off) < 31 ? (scan_len - off) : 31;
+
+		if (i == drop_mid) {
+			ts += 0.000161;
+			continue;
+		}
+		struct esbv_packet p;
+
+		make_video_pkt((uint8_t)(10 + i), scan + off, ncopy, ts, now, &p);
+		esbv_video_stream_ingest(st1, &p);
+		ts += 0.000161;
+		/* Retransmit dropped packet #12 right after packet #17 (backward dseq = 249 >= 238) */
+		if (i == drop_mid + 5) {
+			size_t doff = (size_t)drop_mid * 31;
+			size_t dncopy = (scan_len - doff) < 31 ? (scan_len - doff) : 31;
+			struct esbv_packet parq;
+
+			make_video_pkt((uint8_t)(10 + drop_mid), scan + doff, dncopy, ts, now, &parq);
+			esbv_video_stream_ingest(st1, &parq);
+			ts += 0.000161;
+			/* Duplicate retransmit of already-received slot #13 MUST be ignored */
+			size_t dup_off = (size_t)(drop_mid + 1) * 31;
+			struct esbv_packet pdup;
+
+			make_video_pkt((uint8_t)(10 + drop_mid + 1), scan + dup_off, 31, ts, now, &pdup);
+			esbv_video_stream_ingest(st1, &pdup);
+			ts += 0.000161;
+		}
+	}
+	double t_eoi1 = ts - 0.000161;
+
+	make_video_pkt((uint8_t)(10 + total_pkts - 2), dummy_chunk, 31, t_eoi1 + 0.036, now + 36, &p_push);
+	esbv_video_stream_ingest(st1, &p_push);
+	struct esbv_video_stats vs1;
+
+	esbv_video_stream_stats(st1, &vs1);
+	CHECK(vs1.frames_decoded == 1 && vs1.last_slices == 17 && vs1.arq_recovered_pkts == 1);
+	esbv_video_stream_free(st1);
+
+	/* 3. Post-EOI ARQ hole-filling: EOI deferred while holes remain, heals & finalizes when filled */
+	struct esbv_video_stream *st2 = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							      esbv_video_default_params(), NULL, NULL);
+	esbv_video_stream_sub_add(st2);
+	ts = 300.0;
+	int drop_a = 20, drop_b = 42;
+
+	for (int i = 0; i < total_pkts; i++) {
+		if (i == drop_a || i == drop_b) {
+			ts += 0.000161;
+			continue;
+		}
+		size_t off = (size_t)i * 31;
+		size_t ncopy = (scan_len - off) < 31 ? (scan_len - off) : 31;
+		struct esbv_packet p;
+
+		make_video_pkt((uint8_t)(10 + i), scan + off, ncopy, ts, now, &p);
+		esbv_video_stream_ingest(st2, &p);
+		ts += 0.000161;
+	}
+	double t_eoi2 = ts - 0.000161;
+
+	/* Send first post-EOI ARQ (drop_a) at +36 ms (< 45 ms holdoff): this drains EOI out of
+	 * the 35 ms reorder buffer, verifying EOI is DEFERRED while 2 holes remain! */
+	struct esbv_packet pa, pb;
+
+	make_video_pkt((uint8_t)(10 + drop_a), scan + (size_t)drop_a * 31, 31, t_eoi2 + 0.036, now + 36, &pa);
+	esbv_video_stream_ingest(st2, &pa);
+	struct esbv_video_stats vs2;
+
+	esbv_video_stream_stats(st2, &vs2);
+	CHECK(vs2.frames_decoded == 0); /* Deferred waiting for holes! */
+
+	/* Send second post-EOI ARQ (drop_b) at +40 ms (< 45 ms holdoff), then push past reorder window */
+	make_video_pkt((uint8_t)(10 + drop_b), scan + (size_t)drop_b * 31, 31, t_eoi2 + 0.040, now + 40, &pb);
+	esbv_video_stream_ingest(st2, &pb);
+	make_video_pkt((uint8_t)(10 + total_pkts - 2), dummy_chunk, 31, t_eoi2 + 0.080, now + 80, &p_push);
+	esbv_video_stream_ingest(st2, &p_push);
+
+	esbv_video_stream_stats(st2, &vs2);
+	CHECK(vs2.frames_decoded == 1 && vs2.last_slices == 17 && vs2.arq_recovered_pkts == 2);
+	uint8_t *jpg = NULL;
+	size_t jlen = 0;
+	uint64_t jseq = 0;
+
+	CHECK(esbv_video_stream_latest_frame(st2, NULL, &jpg, &jlen, &jseq));
+	int w = 0, h = 0;
+
+	CHECK(jpeg_get_sof0_dims(jpg, jlen, &w, &h) && w == 480 && h == 272);
+	free(jpg);
+
+	/* 4. Partial-row recovery with 4 clean MCUs and 800 ms clean-row lockout */
+	uint8_t detail_row[2048];
+	size_t drow_len = build_high_detail_row(10, detail_row, sizeof(detail_row));
+	uint8_t scan_p[4096];
+	size_t sp_len = 0;
+	const uint8_t shdr[10] = { 0x5a, 0x5a, 0x5a, 0x5a, 0x45, 0xba, 0x00, 0xff, 0xf0, 0xc3 };
+
+	memcpy(scan_p + sp_len, shdr, 10);
+	sp_len += 10;
+	/* Row 0 uses high-detail MCUs (~33 bytes/MCU -> 5 MCUs fit in first 6 pkts); drop pkt 6 so
+	 * row 0 has a clean prefix of >= 4 MCUs (< 6 MCUs) followed by a gap! */
+	CHECK(sp_len + drow_len + 200 <= sizeof(scan_p));
+	memcpy(scan_p + sp_len, detail_row, drow_len);
+	sp_len += drow_len;
+	scan_p[sp_len++] = 0xFF;
+	scan_p[sp_len++] = 0xD9;
+	int p_pkts = (int)((sp_len + 30) / 31);
+	/* Choose cut_pkt where prefix (21 + (cut_pkt-1)*31 bytes) has 4 or 5 clean MCUs */
+	int cut_pkt = -1;
+
+	for (int k = 2; k < p_pkts - 2; k++) {
+		size_t pref = 21 + (size_t)(k - 1) * 31;
+		int mcus = 0, rem = 0, inv = 0;
+
+		esbv_count_clean_mcus_420(detail_row, pref < drow_len ? pref : drow_len,
+					  30, &mcus, &rem, &inv);
+		if (!inv && (mcus == 4 || mcus == 5) && pref >= 32) {
+			cut_pkt = k;
+			break;
+		}
+	}
+	CHECK(cut_pkt > 0);
+	/* Feed partial frame at now + 900 ms (> 800 ms clean-row lockout, < 1500 ms old lockout) */
+	ts = 301.0;
+	for (int i = 0; i < p_pkts; i++) {
+		if (i == cut_pkt) {
+			ts += 0.000161;
+			continue;
+		}
+		size_t off = (size_t)i * 31;
+		size_t ncopy = (sp_len - off) < 31 ? (sp_len - off) : 31;
+		struct esbv_packet p;
+
+		make_video_pkt((uint8_t)(10 + i), scan_p + off, ncopy, ts, now + 900, &p);
+		esbv_video_stream_ingest(st2, &p);
+		ts += 0.000161;
+	}
+	esbv_video_stream_flush(st2);
+	esbv_video_stream_stats(st2, &vs2);
+	CHECK(vs2.frames_decoded == 2 && vs2.last_slices >= 1);
+
+	esbv_video_stream_free(st2);
+	g_passed++;
+}
+
 int main(void)
 {
 	test_pcap_headers_and_real_frames();
@@ -634,6 +976,8 @@ int main(void)
 	test_dual_anchor_row_assignment();
 	test_video_reorder_high_detail_tdm_wrap_and_lazy();
 	test_json_escaping_and_formatting();
+	test_weak_camera_classifier_floor();
+	test_arq_harvesting_and_partial_row();
 	printf("esb_video_check: %d/%d test groups passed\n", g_passed, g_passed);
 	return 0;
 }

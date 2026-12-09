@@ -88,7 +88,10 @@ struct worker {
 	cf *iq2;
 	float *freq;
 	float *pwr;
+	float *freq_lpf;
+	float *pwr_lpf;
 	uint8_t *bits;
+	float *soft;
 	struct rc_gfsk_scratch *rc_sc;
 };
 
@@ -168,7 +171,7 @@ struct esb_pipe {
 	/* Counters. */
 	_Atomic uint64_t slices, slices_lost;
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
-	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched;
+	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched, ddc_ortho, chase_repaired;
 	_Atomic uint64_t packets, packets_confirmed, duplicates, rc_gfsk_packets, rc_dsss_packets;
 	_Atomic uint64_t located, clock_sets;
 	_Atomic int64_t newest_sample;
@@ -909,12 +912,13 @@ static void on_rc_gfsk_found(void *vctx, const struct rc_gfsk_hit *hit)
 	}
 }
 
-static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, int nsamp, int64_t out_start)
+static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, int nsamp, int64_t out_start, int is_ortho)
 {
 	struct esb_pipe *p = w->p;
+	int total_hits = 0;
 
 	if (nsamp < 64)
-		return;
+		return 0;
 
 	struct esb_scan_cfg scfg = p->cfg.scan;
 
@@ -938,7 +942,7 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 	int nf = esb_demod_prep(iq, nsamp, w->freq, w->pwr, NULL, NULL, NULL, NULL, NULL);
 
 	if (nf < 160)
-		return;
+		return 0;
 
 	struct esb_demod_seg segs[ESB_DEMOD_SEGS_MAX];
 	int n_segs = esb_demod_segments(w->freq, w->pwr, nf, j->b.floor, segs, ESB_DEMOD_SEGS_MAX);
@@ -947,16 +951,21 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 
 	if (p->cfg.drop_s < 1e8 && j->b.channel >= 0 && j->b.channel < ESB_NCHAN) {
 		int c = j->b.channel;
-		int64_t win = (int64_t)llround(30.0 * p->cfg.fs);
+		int64_t win = (int64_t)llround((is_ortho ? 300.0 : 30.0) * p->cfg.fs);
 		int64_t l2m = atomic_load_explicit(&p->ch_last_2m[c], memory_order_relaxed);
 		int64_t lsl = atomic_load_explicit(&p->ch_last_slow[c], memory_order_relaxed);
 		uint64_t cb = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
 
 		/* On a confirmed 2M-only channel, only probe 1M/250k on 1 in 16 2M-miss bursts
-		 * so collided/noise bursts don't waste 1.8 ms/burst scanning unused slower rates. */
-		if (j->b.last - l2m <= win && j->b.last - lsl > win && (cb & 15u) != 0)
+		 * (and never during a speculative ortho retry) so collided/noise bursts don't
+		 * waste 1.8 ms/burst scanning unused slower rates. */
+		if (l2m > 0 && j->b.last - l2m <= win && (lsl <= 0 || j->b.last - lsl > win) &&
+		    (is_ortho || (cb & 15u) != 0))
 			skip_slow_rates = 1;
 	}
+
+	struct esb_known_addr known_buf[3][ESB_KNOWN_ADDR_MAX];
+	int known_cnt[3] = { -1, -1, -1 };
 
 	for (int si = 0; si < n_segs; si++) {
 		double mean_w = segs[si].mean_freq;
@@ -1017,13 +1026,46 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 			}
 			if (r > 0 && !narrow_fsk_ok)
 				break;
+
+			const float *use_freq = w->freq;
+			const float *use_pwr = w->pwr;
+			double use_mean_w = mean_w;
+			float use_p_thr = p_thr;
+
+			if (r > 0 && (p->cfg.drop_s >= 1e8 ||
+				      atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 4)) {
+				/* Apply CFO-centered 5-tap (1M) / 9-tap (250k) pre-discriminator LPF to suppress
+				 * excess 1.32 MHz channel-filter noise when workers have headroom (or in replay),
+				 * then re-estimate clean CFO & p_thr. Under load, reuse NEON w->freq/w->pwr. */
+				int pad = 4 * rates[r].sps;
+				int slo = act_first > pad ? act_first - pad : 0;
+				int shi = act_last + pad < nf ? act_last + pad : nf;
+
+				if (shi - slo < rates[r].sps) {
+					slo = 0;
+					shi = nf;
+				}
+				int plo = slo > 1 ? slo - 1 : 0;
+				int phi = shi + 1 < nf ? shi + 1 : nf;
+
+				esb_demod_prep_lpf(iq, nsamp, plo, phi, act_first, act_last, mean_w,
+						   rates[r].sps == 32 ? 4 : 2, w->freq_lpf, w->pwr_lpf,
+						   &use_mean_w, &use_p_thr);
+				use_freq = w->freq_lpf;
+				use_pwr = w->pwr_lpf;
+			}
+
 			int slice_off = 0;
-			int nbits = esb_demod_slice(w->freq, w->pwr, nf, act_first, act_last,
-						    rates[r].sps, mean_w, p_thr,
-						    w->bits, WORKER_MAX_BITS, &slice_off);
+			int nbits = esb_demod_slice_soft(use_freq, use_pwr, nf, act_first, act_last,
+							 rates[r].sps, use_mean_w, use_p_thr,
+							 w->bits, w->soft, WORKER_MAX_BITS, &slice_off);
 
 			if (nbits < 40)
 				continue;
+
+			if (known_cnt[r] < 0)
+				known_cnt[r] = esb_track_snapshot_known(p->trk, rates[r].rate_bps,
+									known_buf[r], ESB_KNOWN_ADDR_MAX);
 
 			int64_t rate_start = out_start + (int64_t)llround((double)slice_off * (p->cfg.fs / ESB_CHAN_FS_HZ));
 			struct scan_ctx sc = {
@@ -1041,9 +1083,14 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 				.noise_dbfs = noise_dbfs,
 				.hits = 0,
 			};
+			int repaired = 0;
 
-			esb_scan(w->bits, nbits, &scfg, on_packet_found, &sc);
+			esb_scan_soft(w->bits, w->soft, nbits, &scfg,
+				      known_buf[r], known_cnt[r], &repaired, on_packet_found, &sc);
+			if (repaired > 0)
+				atomic_fetch_add_explicit(&p->chase_repaired, (uint64_t)repaired, memory_order_relaxed);
 			seg_esb_hits += sc.hits;
+			total_hits += sc.hits;
 			if (sc.strong_hits > 0)
 				break;
 		}
@@ -1055,7 +1102,7 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 		int en_gfsk = atomic_load_explicit(&p->try_rc_gfsk, memory_order_relaxed);
 		int en_dsss = atomic_load_explicit(&p->try_rc_dsss, memory_order_relaxed);
 
-		if (seg_esb_hits == 0 && w->rc_sc && (en_gfsk || en_dsss) &&
+		if (!is_ortho && seg_esb_hits == 0 && w->rc_sc && (en_gfsk || en_dsss) &&
 		    (act_last - act_first) >= 4800 && fabs(cfo_hz) <= 850000.0 &&
 		    (p->cfg.drop_s >= 1e8 || atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 6)) {
 			struct rc_gfsk_ctx rcx = {
@@ -1071,8 +1118,10 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 
 			rc_multi_scan_iq(iq, nsamp, act_first, act_last, mean_w, p_thr,
 					 en_gfsk, en_dsss, w->rc_sc, on_rc_gfsk_found, &rcx);
+			total_hits += rcx.hits;
 		}
 	}
+	return total_hits;
 }
 
 /* Pick dual-RX extraction mode from per-path burst SNR:
@@ -1112,6 +1161,33 @@ static void exclude_pump_cpu(int pump_cpu)
 	}
 }
 
+/* Lazy Pass-2 orthogonal-complement spatial nulling (w_perp) when Pass 1 decoded 0 packets
+ * on a dual-RX burst: nulls a strong co-channel directional interferer (20-35 dB) with zero cost
+ * on clean bursts. */
+static void try_ortho_fallback(struct worker *w, const struct job *j, int64_t first, int64_t last,
+			       int pass1_hits, int pass1_lapped)
+{
+	struct esb_pipe *p = w->p;
+
+	if (pass1_hits > 0 || pass1_lapped || !p->view.dual_rx)
+		return;
+	if (j->b.p0 <= 0.0f || j->b.p1 <= 0.0f)
+		return;
+	/* Gate speculative Pass-2 spatial nulling strictly on idle/low queue headroom (q_depth < 2)
+	 * even on productive channels so clutter bursts never amplify worker CPU under load. */
+	if (p->cfg.drop_s < 1e8 && atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= 2)
+		return;
+	int64_t out_start = 0;
+
+	atomic_fetch_add_explicit(&p->ddc_ortho, 1, memory_order_relaxed);
+	int nsamp = esb_ddc_extract_dual(w->ddc, j->b.channel, first, last, ESB_DDC_ORTHO,
+					 j->dc_i, j->dc_q, j->dc1_i, j->dc1_q,
+					 w->iq, WORKER_MAX_OUT, &out_start);
+	if (esb_ddc_lapped(w->ddc))
+		return;
+	(void)demod_and_scan(w, j, w->iq, nsamp, out_start, 1);
+}
+
 static void process_job(struct worker *w, const struct job *j)
 {
 	struct esb_pipe *p = w->p;
@@ -1129,10 +1205,13 @@ static void process_job(struct worker *w, const struct job *j)
 					 mode,
 					 j->dc_i, j->dc_q, j->dc1_i, j->dc1_q,
 					 w->iq, WORKER_MAX_OUT, &out_start);
+	int lapped = esb_ddc_lapped(w->ddc);
 
-	if (esb_ddc_lapped(w->ddc))
+	if (lapped)
 		atomic_fetch_add_explicit(&p->bursts_lapped, 1, memory_order_relaxed);
-	demod_and_scan(w, j, w->iq, nsamp, out_start);
+	int hits = demod_and_scan(w, j, w->iq, nsamp, out_start, 0);
+
+	try_ortho_fallback(w, j, first, last, hits, lapped);
 }
 
 static void process_job_pair(struct worker *w, const struct job *j0, const struct job *j1)
@@ -1155,10 +1234,15 @@ static void process_job_pair(struct worker *w, const struct job *j0, const struc
 			      j0->b.channel, f0, l0, m0, w->iq, WORKER_MAX_OUT, &os0, &n0,
 			      j1->b.channel, f1, l1, m1, w->iq2, WORKER_MAX_OUT, &os1, &n1,
 			      j0->dc_i, j0->dc_q, j0->dc1_i, j0->dc1_q);
-	if (esb_ddc_lapped(w->ddc))
+	int lapped = esb_ddc_lapped(w->ddc);
+
+	if (lapped)
 		atomic_fetch_add_explicit(&p->bursts_lapped, 1, memory_order_relaxed);
-	demod_and_scan(w, j0, w->iq, n0, os0);
-	demod_and_scan(w, j1, w->iq2, n1, os1);
+	int h0 = demod_and_scan(w, j0, w->iq, n0, os0, 0);
+	int h1 = demod_and_scan(w, j1, w->iq2, n1, os1, 0);
+
+	try_ortho_fallback(w, j0, f0, l0, h0, lapped);
+	try_ortho_fallback(w, j1, f1, l1, h1, lapped);
 }
 
 static void *worker_main(void *arg)
@@ -1322,7 +1406,7 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 
 	if (b->channel >= 0 && b->channel < ESB_NCHAN) {
 		int c = b->channel;
-		int64_t win = (int64_t)llround(45.0 * p->cfg.fs);
+		int64_t win = (int64_t)llround(300.0 * p->cfg.fs);
 		int64_t hot_win = (int64_t)llround(0.25 * p->cfg.fs);
 		int64_t lp = atomic_load_explicit(&p->ch_last_pkt[c], memory_order_relaxed);
 		/* Track demodulated (non-dropped) bursts in ch_win_bursts so dropped probe bursts
@@ -1331,10 +1415,10 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
 
 		cb = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
-		productive = (p->cfg.drop_s < 1e8) && (lp > 0) && (b->last - lp <= win) && (wb < 20 || wp * 20 >= wb);
+		productive = (p->cfg.drop_s < 1e8) && (lp > 0) && (b->last - lp <= win) && (wb < 32 || wp * 40u >= wb);
 		high_yield = (wb < 8 || wp >= wb * 2);
 		med_yield = (wb < 8 || wp * 2 >= wb);
-		dead_ch = (!productive && wb >= 16 && wp * 20 < wb);
+		dead_ch = (!productive && wb >= 16 && wp * 20u < wb);
 		ch_hot = (lp > 0 && b->last - lp <= hot_win);
 	}
 
@@ -1398,16 +1482,16 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		 * - Fresh/quiet channels (!dead_ch) promote sustained (>= 1.0 ms) narrowband bursts
 		 *   >= +9 dB SNR (8x floor) immediately into q_hi so weaker (-80 dBm) FHSS video hop
 		 *   channels lock on their very first burst.
-		 * - NEVER drop dead_ch bursts when workers have idle headroom (q_tot < 8); only engage
-		 *   dead_ch throttling once queue backlog reaches q_tot >= 8 (probing 1-in-4 on sustained
-		 *   bursts and 1-in-16 / 1-in-32 on short clutter under load). */
+		 * - NEVER drop dead_ch bursts when workers are idle (q_tot < 2); engage dead_ch
+		 *   throttling once queue backlog reaches q_tot >= 2 so idle workers probe every
+		 *   burst while preventing Wi-Fi/BLE clutter from saturating worker CPU. */
 		int long_nb = (double)(b->last - b->first) >= 0.0010 * p->cfg.fs;
 		int q_tot = p->q_lo_count + p->q_hi_count;
 		unsigned int dead_mask = (long_nb && q_tot < 16) ? 3u : (q_tot < 16 ? 15u : 31u);
 		unsigned int mask = dead_ch ? dead_mask : (long_nb ? 3u : 15u);
 
 		if (p->cfg.drop_s < 1e8 &&
-		    ((dead_ch && q_tot >= 8 && (cb & dead_mask) != 0) ||
+		    ((dead_ch && q_tot >= 2 && (cb & dead_mask) != 0) ||
 		     (q_tot >= 16 && cb >= 8 && (cb & mask) != 0))) {
 			atomic_fetch_add_explicit(&p->bursts_dropped, 1, memory_order_relaxed);
 			if (b->channel >= 0 && b->channel < ESB_NCHAN)
@@ -1461,21 +1545,21 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 
 /* Adaptive Hop-Follow + Periodic/Instant-Chase Discovery state machine:
  * - Tracks every channel with a confirmed CRC-16 packet in the last 5 minutes (learned hop set).
- * - Focuses the detector & workers exclusively on those channels (~90% of airtime, 0 clutter).
- * - Opens all 126 channels for 350 ms every 3.5 s to discover newly arriving devices.
- * - Immediately opens a 300 ms hop-chase discovery window if any active hot channel goes silent
- *   for > 120 ms (catching devices hopping to a brand-new channel in < 20 ms). */
+ * - Focuses the detector & workers on those channels (~93% of airtime, minimal clutter).
+ * - Opens all 126 channels for 250 ms every 3.5 s (~7% duty cycle) to discover new/slow hops.
+ * - Immediately opens a 250 ms hop-chase discovery window (2.0 s cooldown) if any active channel
+ *   (>= 12 window pkts) goes silent for > 180 ms. */
 static void follow_tick(struct esb_pipe *p, int64_t newest)
 {
 	if (!p->cfg.follow || p->cfg.drop_s >= 1e8)
 		return;
-	const int64_t keep_samp = (int64_t)llround(45.0 * p->cfg.fs);
+	const int64_t keep_samp = (int64_t)llround(300.0 * p->cfg.fs);
 	const int64_t hot_samp = (int64_t)llround(2.0 * p->cfg.fs);
 	const int64_t silence_samp = (int64_t)llround(0.18 * p->cfg.fs);
-	const int64_t scan_period = (int64_t)llround(4.0 * p->cfg.fs);
+	const int64_t scan_period = (int64_t)llround(3.5 * p->cfg.fs);
 	const int64_t scan_dur = (int64_t)llround(0.25 * p->cfg.fs);
 	const int64_t chase_dur = (int64_t)llround(0.25 * p->cfg.fs);
-	const int64_t chase_cool = (int64_t)llround(2.5 * p->cfg.fs);
+	const int64_t chase_cool = (int64_t)llround(2.0 * p->cfg.fs);
 
 	uint64_t lo = 0, hi = 0;
 	int n_trk = 0;
@@ -1486,11 +1570,12 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 
 		if (lp <= 0 || newest - lp > keep_samp)
 			continue;
-		/* Exclude low-yield Wi-Fi/BLE clutter channels that happened to catch 1 stray packet. */
+		/* Exclude only extreme low-yield (<2.5%) Wi-Fi/BLE clutter channels so FHSS hops
+		 * sharing spectrum with Wi-Fi/BLE are retained in follow_lo/hi. */
 		uint32_t wb = atomic_load_explicit(&p->ch_win_bursts[c], memory_order_relaxed);
 		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
 
-		if (wb >= 16 && wp * 10u < wb)
+		if (wb >= 32 && wp * 40u < wb)
 			continue;
 		if (c < 64)
 			lo |= 1ull << c;
@@ -1500,9 +1585,9 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 
 		int64_t age = newest - lp;
 
-		/* Only trigger instant hop-chase when a sustained high-yield stream (>= 20 window pkts)
-		 * suddenly goes silent for > 180 ms (prevents intermittent channels from holding discovery open). */
-		if (wp >= 20 && (wb < 20 || wp * 5u >= wb) &&
+		/* Trigger instant hop-chase when an active hop channel (>= 12 window pkts) goes
+		 * silent for > 180 ms so newly hopped channels open discovery without thrashing. */
+		if (wp >= 12 && (wb < 20 || wp * 10u >= wb) &&
 		    age > silence_samp && age <= hot_samp && p->follow_chased_pkt[c] != lp) {
 			p->follow_chased_pkt[c] = lp;
 			need_chase = 1;
@@ -1759,9 +1844,13 @@ struct esb_pipe *esb_pipe_new(const struct esb_pipe_cfg *cfg, const struct esb_r
 		w->iq2 = malloc(WORKER_MAX_OUT * sizeof(*w->iq2));
 		w->freq = malloc(WORKER_MAX_OUT * sizeof(*w->freq));
 		w->pwr = malloc(WORKER_MAX_OUT * sizeof(*w->pwr));
+		w->freq_lpf = malloc(WORKER_MAX_OUT * sizeof(*w->freq_lpf));
+		w->pwr_lpf = malloc(WORKER_MAX_OUT * sizeof(*w->pwr_lpf));
 		w->bits = malloc(WORKER_MAX_BITS);
+		w->soft = malloc(WORKER_MAX_BITS * sizeof(*w->soft));
 		w->rc_sc = rc_gfsk_scratch_new();
-		if (!w->ddc || !w->iq || !w->iq2 || !w->freq || !w->pwr || !w->bits || !w->rc_sc)
+		if (!w->ddc || !w->iq || !w->iq2 || !w->freq || !w->pwr ||
+		    !w->freq_lpf || !w->pwr_lpf || !w->bits || !w->soft || !w->rc_sc)
 			goto fail;
 	}
 	return p;
@@ -1783,7 +1872,10 @@ void esb_pipe_free(struct esb_pipe *p)
 		free(p->workers[i].iq2);
 		free(p->workers[i].freq);
 		free(p->workers[i].pwr);
+		free(p->workers[i].freq_lpf);
+		free(p->workers[i].pwr_lpf);
 		free(p->workers[i].bits);
+		free(p->workers[i].soft);
 		rc_gfsk_scratch_free(p->workers[i].rc_sc);
 	}
 	esb_detect_free(p->det);
@@ -1947,6 +2039,8 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->ddc_fast = atomic_load_explicit(&p->ddc_fast, memory_order_relaxed);
 	out->ddc_mrc = atomic_load_explicit(&p->ddc_mrc, memory_order_relaxed);
 	out->ddc_batched = atomic_load_explicit(&p->ddc_batched, memory_order_relaxed);
+	out->ddc_ortho = atomic_load_explicit(&p->ddc_ortho, memory_order_relaxed);
+	out->chase_repaired = atomic_load_explicit(&p->chase_repaired, memory_order_relaxed);
 
 	esb_track_counts(p->trk, &out->devices_total, &out->devices_confirmed);
 	esb_track_hid_counts(p->trk, &out->hid_devices, &out->hid_unencrypted, &out->mousejack_exposed);
