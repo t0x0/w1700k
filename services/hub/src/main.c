@@ -109,6 +109,7 @@ struct hub_cfg {
 	const char *port_file;
 	const char *identify_file;
 	const char *serial_file;
+	const char *reboot_cmd;
 	const char *gps_script;
 	const char *efr32_script;
 	const char *captures_dir;
@@ -228,6 +229,7 @@ struct hub_server {
 	char patrol_primary_err[128];
 	char patrol_pending_stop[16];
 	char unit_serial[32];
+	uint64_t reboot_started_ms;
 	uint64_t requests;
 	char *radio_buf;
 	char *svc_buf;
@@ -458,6 +460,9 @@ static int json_get_bool(const char *body, const char *key, int *out)
 /* ---- Runtime unit serial & LED identify helpers ---------------------------------------------- */
 
 #define HUB_IDENTIFY_DEFAULT_FILE "/run/w1700k-led/identify"
+#define HUB_REBOOT_DEFAULT_CMD "/sbin/reboot"
+#define HUB_REBOOT_DELAY_MS 250u
+#define HUB_REBOOT_COOLDOWN_MS 10000u
 #define HUB_SERIAL_DEFAULT_FILE   "/proc/device-tree/chosen/w1700k,serial"
 #define HUB_IDENTIFY_DEFAULT_S    60
 #define HUB_IDENTIFY_MAX_S        300
@@ -953,6 +958,143 @@ static int parse_identify_body(const char *body, size_t body_len,
 		}
 		p = skip_ws(p + 1);
 	}
+}
+
+static int parse_reboot_body(const char *body, size_t body_len,
+			     char *err, size_t err_cap)
+{
+	err[0] = '\0';
+	if (!body || body_len == 0)
+		return 0;
+	if (memchr(body, '\0', body_len) != NULL) {
+		snprintf(err, err_cap, "invalid JSON payload");
+		return -1;
+	}
+	const char *p = skip_ws(body);
+
+	if (*p == '\0')
+		return 0;
+	if (*p != '{') {
+		snprintf(err, err_cap, "expected JSON object");
+		return -1;
+	}
+	p = skip_ws(p + 1);
+	if (*p == '}') {
+		p = skip_ws(p + 1);
+		if (*p != '\0') {
+			snprintf(err, err_cap, "trailing data after JSON object");
+			return -1;
+		}
+		return 0;
+	}
+
+	for (;;) {
+		if (*p != '"') {
+			snprintf(err, err_cap, "expected JSON key string");
+			return -1;
+		}
+		const char *ks = p + 1;
+		const char *ke = skip_json_string(p);
+
+		if (!ke) {
+			snprintf(err, err_cap, "unterminated JSON key string");
+			return -1;
+		}
+		size_t klen = (size_t)((ke - 1) - ks);
+
+		p = skip_ws(ke);
+		if (*p != ':') {
+			snprintf(err, err_cap, "expected ':' after key");
+			return -1;
+		}
+		p = skip_ws(p + 1);
+
+		if (klen == 7 && memcmp(ks, "confirm", 7) == 0) {
+			if (!strncmp(p, "true", 4) &&
+			    (p[4] == '\0' || p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+				p += 4;
+			} else if (!strncmp(p, "false", 5) &&
+				   (p[5] == '\0' || p[5] == ',' || p[5] == '}' || isspace((unsigned char)p[5]))) {
+				snprintf(err, err_cap, "confirm must be true");
+				return -1;
+			} else {
+				snprintf(err, err_cap, "confirm must be a boolean");
+				return -1;
+			}
+		} else {
+			p = skip_json_value(p, 0);
+			if (!p) {
+				snprintf(err, err_cap, "invalid JSON value");
+				return -1;
+			}
+		}
+
+		p = skip_ws(p);
+		if (*p == '}') {
+			p = skip_ws(p + 1);
+			if (*p != '\0') {
+				snprintf(err, err_cap, "trailing data after JSON object");
+				return -1;
+			}
+			return 0;
+		}
+		if (*p != ',') {
+			snprintf(err, err_cap, "expected ',' or '}' in JSON object");
+			return -1;
+		}
+		p = skip_ws(p + 1);
+	}
+}
+
+static int spawn_detached_reboot(const char *cmd)
+{
+	if (!cmd || cmd[0] != '/' || access(cmd, X_OK) != 0)
+		return -1;
+	pid_t p1 = fork();
+
+	if (p1 < 0)
+		return -1;
+	if (p1 == 0) {
+		(void)setsid();
+		pid_t p2 = fork();
+
+		if (p2 < 0)
+			_exit(127);
+		if (p2 > 0)
+			_exit(0);
+
+		int dn = open("/dev/null", O_RDWR);
+
+		if (dn >= 0) {
+			(void)dup2(dn, STDIN_FILENO);
+			(void)dup2(dn, STDOUT_FILENO);
+			(void)dup2(dn, STDERR_FILENO);
+			if (dn > STDERR_FILENO)
+				close(dn);
+		}
+		long maxfd = sysconf(_SC_OPEN_MAX);
+
+		if (maxfd < 64 || maxfd > 4096)
+			maxfd = 1024;
+		for (int fd = 3; fd < (int)maxfd; fd++)
+			close(fd);
+
+		struct timespec ts = {
+			.tv_sec = (time_t)(HUB_REBOOT_DELAY_MS / 1000u),
+			.tv_nsec = (long)((HUB_REBOOT_DELAY_MS % 1000u) * 1000000u),
+		};
+
+		while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+			;
+		execl(cmd, cmd, (char *)NULL);
+		_exit(127);
+	}
+
+	int st = 0;
+
+	while (waitpid(p1, &st, 0) < 0 && errno == EINTR)
+		;
+	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
 /* Query `w1700k-gps status` or `w1700k-efr32 status` (cached 5s, forced after control actions). */
@@ -3900,6 +4042,72 @@ static int try_handle_identify(struct hub_server *h, struct http_client *c,
 	return 1;
 }
 
+static int try_handle_reboot(struct hub_server *h, struct http_client *c,
+			     const char *method, const char *path, const char *body)
+{
+	if (strcmp(path, "/api/reboot") != 0)
+		return 0;
+
+	if (strcmp(method, "POST") != 0) {
+		const char *ma = "{\"error\":\"method not allowed\"}\n";
+
+		set_response(c, 405, "Method Not Allowed", "application/json",
+			     (const uint8_t *)ma, strlen(ma));
+		return 1;
+	}
+
+	char err[128] = "";
+
+	if (parse_reboot_body(body, c->body_len, err, sizeof(err)) != 0) {
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, err[0] ? err : "invalid request");
+		sb_puts(&sb, "}\n");
+		set_response(c, 400, "Bad Request", "application/json",
+			     (const uint8_t *)resp, sb.len);
+		return 1;
+	}
+
+	const char *cmd = h->cfg.reboot_cmd;
+
+	if (!cmd || cmd[0] != '/' || access(cmd, X_OK) != 0) {
+		const char *e = "{\"ok\":false,\"error\":\"reboot command unavailable\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)e, strlen(e));
+		return 1;
+	}
+
+	uint64_t now = now_ms();
+
+	if (h->reboot_started_ms > 0 && now < h->reboot_started_ms + HUB_REBOOT_COOLDOWN_MS) {
+		const char *ok = "{\"ok\":true,\"rebooting\":true,\"already_pending\":true}\n";
+
+		set_response(c, 200, "OK", "application/json",
+			     (const uint8_t *)ok, strlen(ok));
+		return 1;
+	}
+
+	if (spawn_detached_reboot(cmd) != 0) {
+		const char *e = "{\"ok\":false,\"error\":\"failed to start reboot\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)e, strlen(e));
+		return 1;
+	}
+
+	h->reboot_started_ms = now ? now : 1u;
+	say("reboot requested via /api/reboot (%s)", cmd);
+	const char *ok = "{\"ok\":true,\"rebooting\":true}\n";
+
+	set_response(c, 200, "OK", "application/json",
+		     (const uint8_t *)ok, strlen(ok));
+	return 1;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -3998,6 +4206,9 @@ static void handle_request(struct hub_server *h, int cidx)
 		return;
 
 	if (try_handle_identify(h, c, method, path, hdr_end + 4))
+		return;
+
+	if (try_handle_reboot(h, c, method, path, hdr_end + 4))
 		return;
 
 	const char *nf = "{\"error\":\"not found\"}\n";
@@ -4395,7 +4606,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--net-dir DIR] [--net-state FILE]\n"
 		"       [--mesh-state FILE] [--mesh-host ADDRESS] [--mesh-port N] [--status FILE] [--port-file FILE]\n"
-		"       [--identify-file FILE] [--serial-file FILE]\n"
+		"       [--identify-file FILE] [--serial-file FILE] [--reboot-cmd PATH]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
 		"       [--gps-script PATH] [--efr32-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
@@ -4471,6 +4682,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->identify_file = v;
 		} else if (!strcmp(a, "--serial-file")) {
 			c->serial_file = v;
+		} else if (!strcmp(a, "--reboot-cmd")) {
+			c->reboot_cmd = v;
 		} else if (!strcmp(a, "--gps-script")) {
 			c->gps_script = v;
 		} else if (!strcmp(a, "--efr32-script")) {
@@ -4665,6 +4878,7 @@ int main(int argc, char **argv)
 	h->job.client_idx = -1;
 	const char *env_identify = getenv("W1700K_LED_IDENTIFY_FILE");
 	const char *env_serial = getenv("W1700K_SERIAL_FILE");
+	const char *env_reboot = getenv("W1700K_REBOOT_CMD");
 
 	h->cfg = (struct hub_cfg){
 		.listen = "0.0.0.0",
@@ -4677,6 +4891,7 @@ int main(int argc, char **argv)
 		.mesh_port = 57024,
 		.identify_file = (env_identify && env_identify[0]) ? env_identify : HUB_IDENTIFY_DEFAULT_FILE,
 		.serial_file = (env_serial && env_serial[0]) ? env_serial : HUB_SERIAL_DEFAULT_FILE,
+		.reboot_cmd = (env_reboot && env_reboot[0]) ? env_reboot : HUB_REBOOT_DEFAULT_CMD,
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.captures_dir = HUB_CAP_DEFAULT_DIR,

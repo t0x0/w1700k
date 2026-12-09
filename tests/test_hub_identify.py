@@ -140,7 +140,7 @@ class HubIdentifyAndMeshE2ETest(unittest.TestCase):
             if p.stderr:
                 p.stderr.close()
 
-    def _spawn_hub(self, tag, *, serial_file, identify_file, mesh_state=None, mesh_port=0, extra_env=None):
+    def _spawn_hub(self, tag, *, serial_file, identify_file, mesh_state=None, mesh_port=0, reboot_cmd=None, extra_env=None):
         ndir = self.tmp / f'hub-{tag}'
         ndir.mkdir(parents=True, exist_ok=True)
         pf = ndir / 'hub.port'
@@ -160,6 +160,8 @@ class HubIdentifyAndMeshE2ETest(unittest.TestCase):
             '--mesh-state', str(mesh_state or (ndir / 'no-mesh.json')),
             '--mesh-port', str(mesh_port),
         ]
+        if reboot_cmd:
+            cmd += ['--reboot-cmd', str(reboot_cmd)]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.procs.append(p)
         port = _wait_for_port_file(pf)
@@ -444,17 +446,102 @@ class HubIdentifyAndMeshE2ETest(unittest.TestCase):
         st, _, _ = _http_req(hub_a['port'], 'POST', '/peer/rogue99/api/identify', payload={'duration_s': 60})
         self.assertEqual(st, 403)
 
+    def test_reboot_api_validation_detached_exec_and_mesh_peer_proxy(self):
+        """E2E: POST /api/reboot validates method/JSON, executes detached --reboot-cmd
+        after returning 200 OK, deduplicates rapid repeats, and works via /peer/<id>/api/reboot."""
+        ser_a = self.tmp / 'reb-serial-a'
+        ser_b = self.tmp / 'reb-serial-b'
+        ser_a.write_text('SIM-REBOOT-A1\n', encoding='utf-8')
+        ser_b.write_text('SIM-REBOOT-B2\n', encoding='utf-8')
+
+        mark_a = self.tmp / 'rebooted-a.log'
+        mark_b = self.tmp / 'rebooted-b.log'
+        cmd_a = self.tmp / 'mock-reboot-a.sh'
+        cmd_b = self.tmp / 'mock-reboot-b.sh'
+        cmd_a.write_text(f'#!/bin/sh\necho reboot-a >> "{mark_a}"\n', encoding='utf-8')
+        cmd_b.write_text(f'#!/bin/sh\necho reboot-b >> "{mark_b}"\n', encoding='utf-8')
+        cmd_a.chmod(0o755)
+        cmd_b.chmod(0o755)
+
+        udp_a, udp_b = _free_udp_port(), _free_udp_port()
+        mesh_state_a = self.tmp / 'mesh-ralph1/state.json'
+        mesh_state_b = self.tmp / 'mesh-rbeta2/state.json'
+
+        hub_a = self._spawn_hub('reb-a', serial_file=ser_a, identify_file=self.tmp / 'rid-a',
+                                mesh_state=mesh_state_a, reboot_cmd=cmd_a)
+        hub_b = self._spawn_hub('reb-b', serial_file=ser_b, identify_file=self.tmp / 'rid-b',
+                                mesh_state=mesh_state_b, reboot_cmd=cmd_b)
+
+        self._spawn_mesh('ralph1', '02:aa:bb:cc:22:01', udp_a, [udp_b],
+                         hub_port=hub_a['port'], serial_file=ser_a, prio=200)
+        self._spawn_mesh('rbeta2', '02:aa:bb:cc:22:02', udp_b, [udp_a],
+                         hub_port=hub_b['port'], serial_file=ser_b, prio=100)
+
+        def peer_ready():
+            st, _, raw = _http_req(hub_a['port'], 'GET', '/api/services')
+            if st != 200:
+                return None
+            peers = (json.loads(raw).get('mesh') or {}).get('peers') or []
+            for p in peers:
+                if p.get('node_id') == 'rbeta2' and p.get('paired') and p.get('online'):
+                    return p
+            return None
+
+        _wait_until(peer_ready, timeout=6.0, msg='mesh peer rbeta2 online')
+
+        # Method & payload validation
+        st, _, _ = _http_req(hub_a['port'], 'GET', '/api/reboot')
+        self.assertEqual(st, 405)
+        st, _, _ = _http_req(hub_a['port'], 'POST', '/api/reboot', payload={'confirm': False})
+        self.assertEqual(st, 400)
+        st, _, _ = _http_req(hub_a['port'], 'POST', '/api/reboot', raw_body='not-json')
+        self.assertEqual(st, 400)
+        self.assertFalse(mark_a.exists())
+
+        # Proxy POST /peer/rbeta2/api/reboot -> triggers ONLY peer B
+        st, _, raw = _http_req(hub_a['port'], 'POST', '/peer/rbeta2/api/reboot', payload={'confirm': True})
+        self.assertEqual(st, 200)
+        d = json.loads(raw)
+        self.assertTrue(d['ok'])
+        self.assertTrue(d['rebooting'])
+        _wait_until(lambda: mark_b.is_file() and 'reboot-b' in mark_b.read_text(encoding='utf-8'),
+                    timeout=3.0, msg='peer B detached reboot executed')
+        self.assertFalse(mark_a.exists())
+
+        # Cooldown prevents duplicate spawn on peer B
+        st, _, raw = _http_req(hub_a['port'], 'POST', '/peer/rbeta2/api/reboot', payload={'confirm': True})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw).get('already_pending'))
+        time.sleep(0.4)
+        self.assertEqual(len(mark_b.read_text(encoding='utf-8').splitlines()), 1)
+
+        # Direct self POST /api/reboot -> triggers leader A
+        st, _, raw = _http_req(hub_a['port'], 'POST', '/api/reboot', payload={'confirm': True})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)['rebooting'])
+        _wait_until(lambda: mark_a.is_file() and 'reboot-a' in mark_a.read_text(encoding='utf-8'),
+                    timeout=3.0, msg='self detached reboot executed')
+
+        # SSRF guard: unknown peer rejected with 403
+        st, _, _ = _http_req(hub_a['port'], 'POST', '/peer/rogue99/api/reboot', payload={'confirm': True})
+        self.assertEqual(st, 403)
+
 
 class HubIdentifyUiAndDeployTest(unittest.TestCase):
     def test_hub_spa_identify_dom_hygiene_and_dropdown_logic(self):
         html = HUB_HTML.read_text(encoding='utf-8')
-        # Header button & dropdown present next to Refresh
+        # Header Identify & Reboot buttons & dropdowns present next to Refresh
         self.assertIn('id="btn-identify"', html)
         self.assertIn('id="identify-menu"', html)
         self.assertIn('id="identify-bar"', html)
-        self.assertLess(html.index('id="btn-identify"'), html.index('id="btn-refresh"'))
+        self.assertIn('id="btn-reboot"', html)
+        self.assertIn('id="reboot-menu"', html)
+        self.assertLess(html.index('id="btn-identify"'), html.index('id="btn-reboot"'))
+        self.assertLess(html.index('id="btn-reboot"'), html.index('id="btn-refresh"'))
         self.assertIn('./api/identify', html)
         self.assertIn("'/api/identify'", html)
+        self.assertIn('./api/reboot', html)
+        self.assertIn("'/api/reboot'", html)
 
         # Zero external CDN script/link references
         self.assertNotRegex(html, r'<(?:script|link)[^>]+https?://')

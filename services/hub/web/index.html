@@ -175,6 +175,12 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       </button>
       <div id="identify-menu" class="id-menu" role="menu" aria-label="Select device to identify"></div>
     </div>
+    <div id="reboot-wrap" class="id-wrap">
+      <button id="btn-reboot" type="button" class="danger" aria-haspopup="menu" aria-expanded="false" title="Reboot a W1700K unit">
+        <span id="reboot-btn-lbl">Reboot ▾</span>
+      </button>
+      <div id="reboot-menu" class="id-menu" role="menu" aria-label="Select device to reboot"></div>
+    </div>
     <button id="btn-refresh">Refresh</button>
     <button id="btn-stop-all" class="danger">Stop All (Free Radio)</button>
   </div>
@@ -2439,6 +2445,8 @@ if ($('btn-patrol-stop')) {
 let lastHubData = null;
 let identifyMenuOpen = false;
 const identifyUntilByKey = Object.create(null);
+let rebootMenuOpen = false;
+const rebootUntilByKey = Object.create(null);
 
 function identifyDeviceKey(dev) {
   return dev.is_self ? 'self' : ('peer:' + String(dev.node_id || ''));
@@ -2546,6 +2554,7 @@ async function triggerIdentify(dev) {
     identifyUntilByKey[key] = Date.now() + rem * 1000;
     setIdentifyMenuOpen(false);
     renderIdentifyUi();
+    if (rebootMenuOpen) renderRebootMenu();
     showToast('Identifying ' + dev.serial + ' (' + dev.ip + ') — ' + rem + 's', true);
     poll();
   } catch (e) {
@@ -2559,6 +2568,7 @@ async function stopIdentify(dev) {
     await sendIdentifyRequest(dev, {stop: true});
     delete identifyUntilByKey[key];
     renderIdentifyUi();
+    if (rebootMenuOpen) renderRebootMenu();
     showToast('Stopped identify on ' + dev.serial + ' (' + dev.ip + ')', true);
     poll();
   } catch (e) {
@@ -2568,6 +2578,7 @@ async function stopIdentify(dev) {
 
 function setIdentifyMenuOpen(open) {
   identifyMenuOpen = !!open;
+  if (identifyMenuOpen && rebootMenuOpen) setRebootMenuOpen(false);
   const menu = $('identify-menu');
   const btn = $('btn-identify');
   if (menu) menu.className = identifyMenuOpen ? 'id-menu open' : 'id-menu';
@@ -2593,6 +2604,7 @@ function syncPeerIdentifyStates() {
           delete identifyUntilByKey[key];
         }
         renderIdentifyUi();
+    if (rebootMenuOpen) renderRebootMenu();
       })
       .catch(() => {});
   }
@@ -2734,19 +2746,161 @@ function renderIdentifyUi() {
   if (identifyMenuOpen) renderIdentifyMenu();
 }
 
+function rebootPendingFor(dev) {
+  const key = identifyDeviceKey(dev);
+  const until = rebootUntilByKey[key] || 0;
+  if (!until) return false;
+  if (Date.now() >= until) {
+    delete rebootUntilByKey[key];
+    return false;
+  }
+  return true;
+}
+
+async function sendRebootRequest(dev) {
+  const url = dev.is_self
+    ? './api/reboot'
+    : ('./peer/' + encodeURIComponent(dev.node_id) + '/api/reboot');
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({confirm: true}),
+  });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.ok === false) {
+    throw new Error((d && d.error) || ('HTTP ' + r.status));
+  }
+  return d;
+}
+
+async function triggerReboot(dev) {
+  if (!window.confirm('Reboot ' + dev.serial + ' (' + dev.ip + ')?')) return;
+  const key = identifyDeviceKey(dev);
+  try {
+    await sendRebootRequest(dev);
+    rebootUntilByKey[key] = Date.now() + 30000;
+    setRebootMenuOpen(false);
+    showToast('Rebooting ' + dev.serial + ' (' + dev.ip + ')...', true);
+    poll();
+  } catch (e) {
+    showToast('Reboot failed for ' + dev.serial + ': ' + e.message, false);
+  }
+}
+
+function setRebootMenuOpen(open) {
+  rebootMenuOpen = !!open;
+  if (rebootMenuOpen && identifyMenuOpen) setIdentifyMenuOpen(false);
+  const menu = $('reboot-menu');
+  const btn = $('btn-reboot');
+  if (menu) menu.className = rebootMenuOpen ? 'id-menu open' : 'id-menu';
+  if (btn) btn.setAttribute('aria-expanded', rebootMenuOpen ? 'true' : 'false');
+  if (rebootMenuOpen) renderRebootMenu();
+}
+
+function renderRebootMenu() {
+  const menu = $('reboot-menu');
+  if (!menu) return;
+  menu.textContent = '';
+
+  const head = document.createElement('div');
+  head.className = 'id-menu-head';
+  head.textContent = 'Select device to reboot:';
+  menu.appendChild(head);
+
+  const devs = buildIdentifyDevices(lastHubData);
+  for (const dev of devs) {
+    const pending = rebootPendingFor(dev);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'id-item';
+    btn.setAttribute('role', 'menuitem');
+    btn.disabled = !dev.selectable || pending;
+
+    const main = document.createElement('span');
+    main.className = 'id-item-main';
+
+    const ser = document.createElement('span');
+    ser.className = 'id-item-serial';
+    ser.textContent = dev.serial;
+    main.appendChild(ser);
+
+    const sep = document.createElement('span');
+    sep.className = 'dim';
+    sep.textContent = '·';
+    main.appendChild(sep);
+
+    const ipEl = document.createElement('span');
+    ipEl.className = 'id-item-ip';
+    ipEl.textContent = dev.ip;
+    main.appendChild(ipEl);
+
+    btn.appendChild(main);
+
+    const badges = document.createElement('span');
+    badges.className = 'id-item-badges';
+    if (dev.is_self) {
+      const b = document.createElement('span');
+      b.className = 'id-badge self';
+      b.textContent = 'this unit';
+      badges.appendChild(b);
+    }
+    if (dev.is_leader) {
+      const b = document.createElement('span');
+      b.className = 'id-badge leader';
+      b.textContent = 'leader';
+      badges.appendChild(b);
+    }
+    if (!dev.paired) {
+      const b = document.createElement('span');
+      b.className = 'id-badge';
+      b.textContent = 'unpaired';
+      badges.appendChild(b);
+    } else if (!dev.online) {
+      const b = document.createElement('span');
+      b.className = 'id-badge';
+      b.textContent = 'offline';
+      badges.appendChild(b);
+    }
+    if (pending) {
+      const b = document.createElement('span');
+      b.className = 'id-badge live';
+      b.textContent = 'rebooting';
+      badges.appendChild(b);
+    }
+    btn.appendChild(badges);
+
+    btn.addEventListener('click', () => triggerReboot(dev));
+    menu.appendChild(btn);
+  }
+}
+
 if ($('btn-identify')) {
   $('btn-identify').addEventListener('click', ev => {
     ev.stopPropagation();
     setIdentifyMenuOpen(!identifyMenuOpen);
   });
 }
+if ($('btn-reboot')) {
+  $('btn-reboot').addEventListener('click', ev => {
+    ev.stopPropagation();
+    setRebootMenuOpen(!rebootMenuOpen);
+  });
+}
 document.addEventListener('click', ev => {
-  if (!identifyMenuOpen) return;
-  const wrap = $('identify-wrap');
-  if (wrap && !wrap.contains(ev.target)) setIdentifyMenuOpen(false);
+  if (identifyMenuOpen) {
+    const wrap = $('identify-wrap');
+    if (wrap && !wrap.contains(ev.target)) setIdentifyMenuOpen(false);
+  }
+  if (rebootMenuOpen) {
+    const rwrap = $('reboot-wrap');
+    if (rwrap && !rwrap.contains(ev.target)) setRebootMenuOpen(false);
+  }
 });
 document.addEventListener('keydown', ev => {
-  if (ev.key === 'Escape' && identifyMenuOpen) setIdentifyMenuOpen(false);
+  if (ev.key === 'Escape') {
+    if (identifyMenuOpen) setIdentifyMenuOpen(false);
+    if (rebootMenuOpen) setRebootMenuOpen(false);
+  }
 });
 setInterval(() => {
   if (Object.keys(identifyUntilByKey).length > 0) renderIdentifyUi();
@@ -2770,6 +2924,7 @@ async function poll() {
     renderFleet(data.mesh || null);
     render(data);
     renderIdentifyUi();
+    if (rebootMenuOpen) renderRebootMenu();
     if (cr && cr.ok) {
       const cap = await cr.json().catch(() => null);
       if (cap) renderCaptures(cap);
