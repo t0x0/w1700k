@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -41,9 +42,14 @@ class PatrolCoreCTest(unittest.TestCase):
         ]
         inc = [f'-I{ROOT / "services/hub/src"}']
 
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([gcc], [['-Wstack-usage=16384'], []])
+
         strict_bin = tmp / 'patrol_check_strict'
         r1 = subprocess.run(
-            [gcc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+            [gcc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', *stack_flags,
              *inc, *srcs, '-lm', '-o', str(strict_bin)],
             capture_output=True, text=True,
         )

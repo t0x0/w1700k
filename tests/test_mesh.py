@@ -125,12 +125,16 @@ class MeshCoreCTests(unittest.TestCase):
             MESH_SRC / 'cluster.c',
             NETD_SRC / 'mdns.c',
         ]
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([CC], [['-Wstack-usage=16384'], []])
         with tempfile.TemporaryDirectory(prefix='w1700k-mesh-c-') as td:
             td = Path(td)
             strict_exe = td / 'mesh_check_strict'
             cmd = [
                 CC, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
-                '-Wstack-usage=16384',
+                *stack_flags,
                 f'-I{MESH_SRC}', f'-I{NETD_SRC}',
                 *[str(s) for s in sources], '-o', str(strict_exe),
             ]

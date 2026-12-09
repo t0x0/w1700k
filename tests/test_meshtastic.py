@@ -311,8 +311,9 @@ class MeshtasticTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix='w1700k-mesh-c-'))
         self.addCleanup(shutil.rmtree, tmp, True)
         bin_path = tmp / 'meshtastic_check'
+        stack_flags = cbuild.first_accepted(['gcc'], [['-Wstack-usage=16384'], []])
         cmd = [
-            'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+            'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', *stack_flags,
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
             f'-I{ELRS / "src"}', f'-I{ROOT / "services/common/src"}',
             str(ROOT / 'tests/meshtastic_check.c'),
@@ -373,6 +374,7 @@ class MeshtasticTests(unittest.TestCase):
         return code, payload.decode(errors='replace')
 
     @NEEDS_BOTH
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_e2e_replay_api_sse_and_custom_psk(self):
         """Full 160 Msps wideband replay through w1700k-elrsd:
         - Off-grid LORA_24 frequency (2406.90625 MHz, between ELRS ch 6 & 7)
@@ -531,6 +533,7 @@ class MeshtasticTests(unittest.TestCase):
                     proc.wait()
 
     @NEEDS_BOTH
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_coexistence_both_mode_elrs_and_meshtastic(self):
         """In --mode both, w1700k-elrsd decodes ELRS 3.x links AND Meshtastic 2.4G packets
         from the same 160 Msps recording with zero cross-protocol false positives."""
@@ -572,6 +575,7 @@ class MeshtasticTests(unittest.TestCase):
         self.assertTrue(any(e.get('event') == 'meshtastic' and e.get('text') == 'Coexist OK!' for e in events))
 
     @NEEDS_BOTH
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_auto_preset_demodulates_all_five_presets(self):
         """Default AUTO preset demodulates LONG_FAST, MEDIUM_FAST, SHORT_FAST, SHORT_TURBO,
         and LONG_MODERATE bursts simultaneously in one wideband recording, tagging each

@@ -81,12 +81,16 @@ class LedIdentifyCTest(unittest.TestCase):
     def test_led_identify_strict_and_asan_ubsan(self):
         src = ROOT / 'tests/led_identify_check.c'
         inc = ROOT / 'kernel/w1700k_sdr'
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([CC], [['-Wstack-usage=16384'], []])
         with tempfile.TemporaryDirectory(prefix='w1700k-led-id-') as td:
             td = Path(td)
             strict_exe = td / 'led_identify_strict'
             cmd = [
                 CC, '-std=c11', '-Os', '-Wall', '-Wextra', '-Werror',
-                '-Wstack-usage=16384', f'-I{inc}', str(src), '-lm', '-o', str(strict_exe),
+                *stack_flags, f'-I{inc}', str(src), '-lm', '-o', str(strict_exe),
             ]
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f'strict compile failed:\n{r.stderr}')

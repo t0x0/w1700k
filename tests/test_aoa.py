@@ -126,10 +126,14 @@ class AoaLibraryUnitTest(unittest.TestCase):
         cc = shutil.which('gcc') or shutil.which('cc')
         if not cc:
             self.skipTest('no C compiler found')
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([cc], [['-Wstack-usage=16384'], []])
         with tempfile.TemporaryDirectory(prefix='w1700k-aoa-c-') as tmp:
             exe = Path(tmp) / 'aoa_check'
             base_cmd = [
-                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', *stack_flags,
                 f'-I{ROOT / "services/common/src"}',
                 str(ROOT / 'tests/aoa_check.c'),
                 str(ROOT / 'services/common/src/aoa.c'),

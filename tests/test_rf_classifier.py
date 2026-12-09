@@ -267,9 +267,10 @@ class CHarnessAsanUbsanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='w1700k-t216-c-') as td:
             exe = Path(td) / src_test.stem
             cc = shutil.which('gcc') or CC
+            stack_flags = cbuild.first_accepted([cc], [['-Wstack-usage=16384'], []])
             flags = [
                 cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
-                '-Wstack-usage=16384', '-fsanitize=address,undefined',
+                *stack_flags, '-fsanitize=address,undefined',
                 '-fno-omit-frame-pointer', '-pthread',
             ]
             for inc in includes:
@@ -297,6 +298,7 @@ class CHarnessAsanUbsanTest(unittest.TestCase):
 
 
 @NEEDS_BOTH
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class DroneidFpvLinksE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -448,6 +450,7 @@ class DroneidFpvLinksE2ETest(unittest.TestCase):
 
 
 @NEEDS_BOTH
+@unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
 class ElrsRcClassifierE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

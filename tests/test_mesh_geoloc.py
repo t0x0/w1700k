@@ -135,10 +135,14 @@ class MeshGeolocCTests(unittest.TestCase):
             MESH_SRC / 'tdoa.c',
             MESH_SRC / 'geoloc.c',
         ]
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([CC], [['-Wstack-usage=16384'], []])
         with tempfile.TemporaryDirectory(prefix='w1700k-mgeo-c-') as td:
             td = Path(td)
             for tag, flags in (
-                ('os', ['-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384']),
+                ('os', ['-Os', '-Wall', '-Wextra', '-Werror', *stack_flags]),
                 ('o3', ['-O3', '-Wall', '-Wextra', '-Werror']),
                 ('asan', ['-O1', '-g', '-Wall', '-Wextra', '-Werror',
                           '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -151,22 +155,24 @@ class MeshGeolocCTests(unittest.TestCase):
                 ]
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f'{tag} unit compile failed:\n{r.stderr}')
-                env = dict(os.environ, ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',
+                env = dict(os.environ,
+                           ASAN_OPTIONS='detect_leaks=1:halt_on_error=1' if sys.platform == 'linux' else 'halt_on_error=1',
                            UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1')
                 run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30, env=env)
                 self.assertEqual(run.returncode, 0, f'{tag} run failed:\n{run.stderr}\n{run.stdout}')
                 self.assertIn('ALL mesh_geoloc_check C tests passed!', run.stdout)
 
-            # Full-binary fatal ASAN+UBSAN compile check (zero -lm on daemon!)
-            d_asan = td / 'meshd_asan'
-            cmd_d = [
-                CC, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                '-fno-omit-frame-pointer', f'-I{MESH_SRC}',
-                *[str(s) for s in daemon_sources], '-o', str(d_asan),
-            ]
-            rd = subprocess.run(cmd_d, capture_output=True, text=True)
-            self.assertEqual(rd.returncode, 0, f'full meshd ASAN compile failed:\n{rd.stderr}')
+            # Full-binary fatal ASAN+UBSAN compile check (zero -lm on daemon!; Linux-only main.c)
+            if sys.platform == 'linux':
+                d_asan = td / 'meshd_asan'
+                cmd_d = [
+                    CC, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-fno-omit-frame-pointer', f'-I{MESH_SRC}',
+                    *[str(s) for s in daemon_sources], '-o', str(d_asan),
+                ]
+                rd = subprocess.run(cmd_d, capture_output=True, text=True)
+                self.assertEqual(rd.returncode, 0, f'full meshd ASAN compile failed:\n{rd.stderr}')
 
 
 @unittest.skipUnless(CC, 'no C compiler')

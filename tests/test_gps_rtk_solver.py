@@ -631,6 +631,7 @@ class RtkSolverTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, f'{run.stdout}\n{run.stderr}')
         self.assertIn('ALL RTK SOLVER C CHECKS PASSED!', run.stdout)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_e2e_tcp_base_and_pty_rover_fixed_rtk_and_dgps(self):
         """End-to-end w1700k-gpsd: Base RTCM3 over TCP + Rover RTCM3 over PTY -> FIXED < 0.05 m & DGPS < 0.5 m."""
         gpsd = build_gpsd()
@@ -739,6 +740,7 @@ class RtkSolverTests(unittest.TestCase):
         self.assertEqual(sj['rtk_solver']['status'], 'FIXED')
         self.assertAlmostEqual(sj['rtk_solver']['de_m'], 12.345, delta=0.05)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_mesh_auto_discovery_auto_msm7_reconnect_and_restore(self):
         """Mesh state auto-discovery switches WAAS -> rtk_msm7, reconnects on drop, and restores WAAS when stopped."""
         gpsd = build_gpsd()
@@ -886,6 +888,7 @@ class RtkSolverTests(unittest.TestCase):
         st = json.loads(http_req(http_port, 'GET', '/api/status')[1])
         self.assertEqual(st['control']['mode'], 'waas')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_two_node_meshd_rtk_base_auto_advertisement_and_override(self):
         """Two live w1700k-meshd nodes: Node A has rtk_base in gps status.json -> Node B auto-discovers it
         in /api/rtk and state.json, while explicit POST /api/rtk overrides are preserved."""
@@ -974,6 +977,7 @@ class RtkSolverTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(st_a['self']['rtk_base_active'])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_security_loopback_rejection_and_invalid_endpoints(self):
         """When not bound to loopback (0.0.0.0), POST rtk_solve rejects 127.0.0.0/8, multicast, 0.0.0.0, bad ports,
         and rejects rover solving while local mode is rtk_base."""
@@ -1020,6 +1024,7 @@ class RtkSolverTests(unittest.TestCase):
                               '{"action":"rtk_solve","enabled":true,"base":"10.77.0.2:57020"}')
         self.assertEqual(code, 400, body)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_uart_swfc_0x77_unescape_for_rtcm1005_and_raw_tcp(self):
         """AG3352Q UART0 escapes 0x11->77 EE, 0x13->77 EC, 0x77->77 88 (notably breaking 1005 length=0x13).
         Verify w1700k-gpsd unescapes across read() boundaries before both gnss_feed() and :57020 raw TCP."""
@@ -1101,6 +1106,7 @@ class RtkSolverTests(unittest.TestCase):
         self.assertEqual(types.get(1005), 1)
         self.assertEqual(types.get(1019), 1)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_e2e_mixed_gnss_galileo_beidou_fixed_rtk(self):
         """E2E w1700k-gpsd: 2 GPS + 3 GAL + 2 BDS (1019/1046/1042 + 1077->1087->1097->1127->1117)
         with inter-system biases -> DGPS < 0.5 m and LAMBDA FIXED < 0.01 m."""

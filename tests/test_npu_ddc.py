@@ -83,7 +83,14 @@ class NpuDdcCHarnessTest(unittest.TestCase):
             self.assertIn('ALL T3-08 NPU DDC CHECKS PASSED!', r.stdout)
 
     def test_gcc_os_stack_usage_and_werror(self):
-        self._compile_and_run(['-Os', '-Wstack-usage=16384'], 'os')
+        cc = shutil.which('gcc') or shutil.which('cc')
+        if not cc:
+            self.skipTest('no host C compiler available')
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([cc], [['-Wstack-usage=16384'], []])
+        self._compile_and_run(['-Os', *stack_flags], 'os')
 
     def test_gcc_o3_and_werror(self):
         self._compile_and_run(['-O3'], 'o3')

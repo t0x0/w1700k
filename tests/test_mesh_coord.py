@@ -87,10 +87,14 @@ class MeshCoordCTests(unittest.TestCase):
             MESH_SRC / 'federate.c',
             MESH_SRC / 'coord.c',
         ]
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([CC], [['-Wstack-usage=16384'], []])
         with tempfile.TemporaryDirectory(prefix='w1700k-mcoord-c-') as td:
             td = Path(td)
             for tag, flags in (
-                ('os', ['-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384']),
+                ('os', ['-Os', '-Wall', '-Wextra', '-Werror', *stack_flags]),
                 ('o3', ['-O3', '-Wall', '-Wextra', '-Werror']),
                 ('asan', ['-O1', '-g', '-Wall', '-Wextra', '-Werror',
                           '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -103,7 +107,8 @@ class MeshCoordCTests(unittest.TestCase):
                 ]
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f'{tag} compile failed:\n{r.stderr}')
-                env = dict(os.environ, ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',
+                env = dict(os.environ,
+                           ASAN_OPTIONS='detect_leaks=1:halt_on_error=1' if sys.platform == 'linux' else 'halt_on_error=1',
                            UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1')
                 run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30, env=env)
                 self.assertEqual(run.returncode, 0, f'{tag} run failed:\n{run.stderr}\n{run.stdout}')

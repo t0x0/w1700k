@@ -384,6 +384,7 @@ class WiringAndProvisioningSafetyTest(unittest.TestCase):
         self.assertIn('CONFIG_IP_MULTICAST=y', kcfg)
 
     @unittest.skipUnless(CC, 'no C compiler')
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
     def test_hubd_exposes_netd_state_json_on_wildcard_bind(self):
         import time
         import urllib.request

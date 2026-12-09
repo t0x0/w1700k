@@ -224,10 +224,14 @@ class RcMultiCUnitTest(unittest.TestCase):
             str(ROOT / 'services/common/src/aoa.c'),
         ]
         inc = [f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}']
+        if str(ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'tools'))
+        import cbuild
+        stack_flags = cbuild.first_accepted([cc], [['-Wstack-usage=16384'], []])
         with tempfile.TemporaryDirectory(prefix='w1700k-t207-c-') as td:
             strict_bin = Path(td) / 'rc_multi_strict'
             r = subprocess.run(
-                [cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                [cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', *stack_flags,
                  '-pthread', *inc, *srcs, '-lm', '-o', str(strict_bin)],
                 capture_output=True, text=True,
             )
