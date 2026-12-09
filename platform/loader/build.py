@@ -30,6 +30,8 @@ DEFCONFIG = 'an7581_w1700k_sdr_defconfig'
 # In the FIT's description, where a running unit can read it from its `loader`
 # partition: this loader applies a root staged in durable storage (init/flash --ssh).
 STAGED_UPDATE = 'staged-update 1'
+STAGED_FIT = 'staged-fit 1'
+SYSTEM_FIT_KIND = 'W1700K SDR system'
 # The loader comes in two images of one build. The first is what stock boots from
 # `loader`, written only over the serial console. The second, for `loader-b`, is
 # what an update over the network delivers: the first starts it when it is whole,
@@ -150,8 +152,8 @@ def main():
     payload = BUILD / 'loader/u-boot.bin.lzma'
     write_if_changed(payload, compress(image))
     IMAGES.mkdir(parents=True, exist_ok=True)
-    its = uboot.stock_fit(f'W1700K SDR persistent ARM loader, {STAGED_UPDATE}, {SECOND_LOADER}', 'loader',
-                          payload, 'lzma', out / 'u-boot.dtb')
+    its = uboot.stock_fit(f'W1700K SDR persistent ARM loader, {STAGED_UPDATE}, {SECOND_LOADER}, {STAGED_FIT}',
+                          'loader', payload, 'lzma', out / 'u-boot.dtb')
     uboot.make_fit(its, FIT, out / 'scripts/dtc', LOGS / 'loader.log')
     size = FIT.stat().st_size
     require(size <= partitions.GEOMETRY['loader'][1],
@@ -169,9 +171,12 @@ def main():
     environment = (UNIT / 'an7581_w1700k_sdr_env').read_text().splitlines()
     require(f'loader_b_kind={SECOND_KIND}' in environment and f'loader_b_at={SECOND_AT:#x}' in environment,
             'loader: the environment and build.py disagree about the second loader')
+    require(f'fit_system_kind={SYSTEM_FIT_KIND}' in environment,
+            'loader: the environment and build.py disagree about the system FIT kind')
     payload_b = BUILD / 'loader/u-boot-b.bin.lzma'
     write_if_changed(payload_b, compress(image.replace(SLOT_A, SLOT_B).replace(DELAY_A, DELAY_B)))
-    its = uboot.stock_fit(SECOND_KIND, 'loader', payload_b, 'lzma', out / 'u-boot.dtb')
+    its = uboot.stock_fit(SECOND_KIND, 'loader', payload_b, 'lzma', out / 'u-boot.dtb',
+                          node_description=STAGED_FIT)
     uboot.make_fit(its, FIT_B, out / 'scripts/dtc', LOGS / 'loader.log')
     size = FIT_B.stat().st_size
     require(size <= partitions.GEOMETRY['loader-b'][1],

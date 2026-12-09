@@ -11,6 +11,10 @@
 #                                       loader, with the running root beside it to go back to
 #                                       (omit the rollback copy with --no-rollback when durable
 #                                       storage cannot hold two copies, e.g. W25N04LV 256 KiB NAND)
+#   system-update stage-fit [--no-rollback] IMAGE SHA256
+#                                       leave IMAGE (a system FIT, w1700k-system.itb) for the
+#                                       loader to write to UBI volume `fit`, optionally with
+#                                       the running FIT beside it for rollback
 #   system-update stage-loader IMAGE SHA256
 #                                       leave IMAGE (a second loader, w1700k-loader-b.itb) for
 #                                       the first loader to put in `loader-b` and start
@@ -32,8 +36,10 @@ set -eu
 . /etc/w1700k/storage.conf
 STAGED=/durable/update
 MARK='staged-update 1'		# in the description of a loader that applies updates
+FIT_MARK='staged-fit 1'		# in a loader that also applies a staged system FIT
 SECOND_MARK='second-loader 1'	# and of one that starts a second loader from `loader-b`
 SECOND_KIND='W1700K SDR second ARM loader'	# the description of such a second loader
+FIT_KIND='W1700K SDR system'	# the description of a system FIT (w1700k-system.itb)
 
 fail() { echo "system-update: $*" >&2; exit 1; }
 
@@ -56,9 +62,15 @@ partition()	# the read-only node of the MTD partition named $1
 
 digest() { sha256sum | cut -d' ' -f1; }
 running() { digest < "$(volume rootfs)"; }
+running_fit() { digest < "$(volume fit)"; }
 installed() { grep -Eq '^/dev/ubiblock0_[0-9]+ /\.lower squashfs ' /proc/mounts; }
 loader_applies() { grep -q "$MARK" "$(partition loader)"; }
 loader_starts_second() { grep -q "$SECOND_MARK" "$(partition loader)"; }
+loader_applies_fit()
+{
+	grep -q "$FIT_MARK" "$(partition loader)" && return 0
+	[ -n "$(second_loader)" ] && grep -q "$FIT_MARK" "$(partition loader-b)"
+}
 
 second_loader()	# the digest of the image in `loader-b`; nothing when it holds no image
 {
@@ -105,9 +117,11 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }	# the field $2 of the reque
 unwritten()
 {
 	was_root=$(field "$1" update_new)
+	was_fit=$(field "$1" fit_new)
 	was_loader=$(field "$1" loader_new)
 	was_no_rb=$(field "$1" update_no_rollback)
-	if [ "$3" != loader ] && [ -n "$was_root" ] && [ "$(running)" = "$was_root" ]; then
+	was_fit_no_rb=$(field "$1" fit_no_rollback)
+	if [ "$3" != loader ] && [ "$3" != fit ] && [ -n "$was_root" ] && [ "$(running)" = "$was_root" ]; then
 		if [ "$was_no_rb" = 1 ]; then
 			[ "$2" = "not cancelled" ] ||
 				fail "$2: the staged root $was_root is written and runs, unconfirmed (--no-rollback: no" \
@@ -117,7 +131,17 @@ unwritten()
 				"the previous root is put back, or confirm it"
 		fi
 	fi
-	[ "$3" = root ] || [ -z "$was_loader" ] || [ "$(second_loader)" != "$was_loader" ] ||
+	if [ "$3" != loader ] && [ "$3" != root ] && [ -n "$was_fit" ] && [ "$(running_fit)" = "$was_fit" ]; then
+		if [ "$was_fit_no_rb" = 1 ]; then
+			[ "$2" = "not cancelled" ] ||
+				fail "$2: the staged fit $was_fit is written and runs, unconfirmed (--no-rollback: no" \
+					"previous fit backup exists). Confirm it (system-update confirm) or cancel it first"
+		else
+			fail "$2: the staged fit $was_fit is written and runs, unconfirmed. Restart the unit and" \
+				"the previous fit is put back, or confirm it"
+		fi
+	fi
+	[ "$3" = root ] || [ "$3" = fit ] || [ -z "$was_loader" ] || [ "$(second_loader)" != "$was_loader" ] ||
 		fail "$2: the staged loader $was_loader is written to loader-b, unconfirmed. Restart the" \
 			"unit and the first loader removes it, or confirm it"
 }
@@ -147,6 +171,13 @@ status)
 	echo "loader_tried=$(loader_note loader_tried)"
 	echo "loader_booted=$(loader_note loader_booted)"
 	echo "loader_failed=$(loader_note loader_failed)"
+	echo "fit_running=$(running_fit)"
+	loader_applies_fit && echo "loader_fit=applies" || echo "loader_fit=unsupported"
+	echo "fit_staged=$(field "$request" fit_new)"
+	echo "fit_previous=$(field "$request" fit_old)"
+	echo "fit_no_rollback=$(field "$request" fit_no_rollback)"
+	echo "fit_tried=$(loader_note fit_tried)"
+	echo "fit_failed=$(loader_note fit_failed)"
 	;;
 stage)
 	no_rollback=0
@@ -181,8 +212,8 @@ stage)
 	/usr/sbin/durable-run sh -eu -c '
 		staged=$1 image=$2 want=$3 root=$4 old=$5 size=$6 old_size=$7 no_rollback=$8
 		mkdir -p "$staged"
-		# A loader staged beside it stays; the request goes first, so nothing half is acted on.
-		keep=$(sed -n "/^loader_new=/p" "$staged/request" 2>/dev/null || :)
+		# A loader or FIT staged beside it stays; the request goes first, so nothing half is acted on.
+		keep=$(sed -n -e "/^loader_new=/p" -e "/^fit_/p" "$staged/request" 2>/dev/null || :)
 		rm -f "$staged/request" "$staged/request.part" "$staged/rootfs.new" "$staged/rootfs.old"
 		sync
 		free=$(($(df -k /durable | sed -n 2p | tr -s " " | cut -d" " -f4) * 1024))
@@ -214,6 +245,90 @@ stage)
 		echo "system-update: staged $want over $old; reboot to have the loader write it"
 	fi
 	;;
+stage-fit)
+	no_rollback=0
+	shift
+	if [ "${1:-}" = --no-rollback ]; then
+		no_rollback=1
+		shift
+	fi
+	image=${1:-} want=${2:-}
+	[ -f "$image" ] && [ -n "$want" ] || fail "usage: system-update stage-fit [--no-rollback] IMAGE SHA256"
+	installed || fail "this boot runs from RAM, not from the installed root"
+	[ "$(digest < "$image")" = "$want" ] || fail "$image is not $want"
+	[ "$(od -An -tx1 -N4 "$image" 2>/dev/null | tr -d ' \t\r\n')" = d00dfeed ] ||
+		fail "$image is not a FIT image"
+	head -c 512 "$image" | grep -q "$FIT_KIND" ||
+		fail "$image is not a system FIT (w1700k-system.itb)"
+	! head -c 512 "$image" | grep -q "$SECOND_KIND" ||
+		fail "$image is a second loader, not a system FIT"
+	! head -c 512 "$image" | grep -qi "recovery" ||
+		fail "$image is a recovery FIT, not a system FIT"
+	fit_vol=$(volume fit)
+	sys=/sys/class/ubi/${fit_vol##*/}
+	room=$(($(cat "$sys/reserved_ebs") * $(cat "$sys/usable_eb_size")))
+	size=$(wc -c < "$image")
+	[ "$size" -le "$room" ] || fail "$image ($size bytes) does not fit the fit volume ($room)"
+	old=$(running_fit)
+	[ "$old" != "$want" ] || { echo "system-update: this fit already runs"; exit 0; }
+	request=$(request)
+	unwritten "$request" "not staged" fit
+	fit_cap=0
+	loader_applies_fit && fit_cap=1 || :
+	/usr/sbin/durable-run sh -eu -c '
+		staged=$1 image=$2 want=$3 fit_vol=$4 old=$5 no_rollback=$6 fit_cap=$7 fit_mark=$8
+		mkdir -p "$staged"
+		if [ "$fit_cap" != 1 ]; then
+			staged_loader=$(sed -n "s/^loader_new=//p" "$staged/request" 2>/dev/null || :)
+			if [ -z "$staged_loader" ] || [ ! -f "$staged/loader.new" ] || ! grep -q "$fit_mark" "$staged/loader.new"; then
+				echo "the loader on this unit does not apply staged FIT updates: stage a newer second loader first (system-update stage-loader)" >&2
+				exit 1
+			fi
+		fi
+		keep=$(sed -n -e "/^update_/p" -e "/^loader_new=/p" "$staged/request" 2>/dev/null || :)
+		rm -f "$staged/request" "$staged/request.part" "$staged/fit.new" "$staged/fit.old"
+		sync
+		if ! cp "$image" "$staged/fit.new"; then
+			rm -f "$staged/fit.new"
+			echo "durable storage ran out of space writing fit.new" >&2
+			exit 1
+		fi
+		sync
+		free=$(($(df -k /durable | sed -n 2p | tr -s " " | cut -d" " -f4) * 1024))
+		if [ "$free" -lt 524288 ]; then
+			rm -f "$staged/fit.new"
+			echo "durable storage has only $free bytes free after fit.new (need at least 524288 B headroom)" >&2
+			exit 1
+		fi
+		if [ "$no_rollback" != 1 ]; then
+			if ! cat "$fit_vol" > "$staged/fit.old"; then
+				rm -f "$staged/fit.new" "$staged/fit.old"
+				echo "durable storage ran out of space for fit.old rollback; pass --no-rollback to omit fit.old" >&2
+				exit 1
+			fi
+			sync
+			free=$(($(df -k /durable | sed -n 2p | tr -s " " | cut -d" " -f4) * 1024))
+			if [ "$free" -lt 524288 ]; then
+				rm -f "$staged/fit.new" "$staged/fit.old"
+				echo "durable storage has only $free bytes free after fit.old (need at least 524288 B headroom; pass --no-rollback to omit fit.old)" >&2
+				exit 1
+			fi
+		fi
+		[ "$(sha256sum < "$staged/fit.new" | cut -d" " -f1)" = "$want" ]
+		if [ "$no_rollback" != 1 ]; then
+			[ "$(sha256sum < "$staged/fit.old" | cut -d" " -f1)" = "$old" ]
+		fi
+		{ [ -z "$keep" ] || printf "%s\n" "$keep"; printf "fit_new=%s\nfit_old=%s\n" "$want" "$old"; [ "$no_rollback" != 1 ] || echo "fit_no_rollback=1"; } > "$staged/request.part"
+		sync
+		mv "$staged/request.part" "$staged/request"
+		sync
+	' sh "$STAGED" "$image" "$want" "$fit_vol" "$old" "$no_rollback" "$fit_cap" "$FIT_MARK" || fail "fit was not staged"
+	if [ "$no_rollback" = 1 ]; then
+		echo "system-update: staged fit $want over $old (no rollback copy); reboot to have the loader write it"
+	else
+		echo "system-update: staged fit $want over $old; reboot to have the loader write it"
+	fi
+	;;
 stage-loader)
 	image=${2:-} want=${3:-}
 	[ -f "$image" ] && [ -n "$want" ] || fail "usage: system-update stage-loader IMAGE SHA256"
@@ -233,7 +348,7 @@ stage-loader)
 	/usr/sbin/durable-run sh -eu -c '
 		staged=$1 image=$2 want=$3 size=$4
 		mkdir -p "$staged"
-		keep=$(sed -n "/^update_/p" "$staged/request" 2>/dev/null || :)
+		keep=$(sed -n -e "/^update_/p" -e "/^fit_/p" "$staged/request" 2>/dev/null || :)
 		rm -f "$staged/request" "$staged/request.part" "$staged/loader.new"
 		sync
 		free=$(($(df -k /durable | sed -n 2p | tr -s " " | cut -d" " -f4) * 1024))
@@ -250,18 +365,21 @@ stage-loader)
 	;;
 confirm)
 	now=$(running)
+	now_fit=$(running_fit)
 	request=$(request)
 	root=$(field "$request" update_new)
+	fit=$(field "$request" fit_new)
 	loader=$(field "$request" loader_new)
-	[ -n "$root" ] || [ -n "$loader" ] || fail "nothing is staged"
+	[ -n "$root" ] || [ -n "$fit" ] || [ -n "$loader" ] || fail "nothing is staged"
 	[ -z "$root" ] || [ "$now" = "$root" ] || fail "the staged root is $root, and $now runs"
+	[ -z "$fit" ] || [ "$now_fit" = "$fit" ] || fail "the staged fit is $fit, and $now_fit runs"
 	if [ -n "$loader" ]; then
 		[ "$(loader_note loader_booted)" = "$loader" ] ||
 			fail "the staged loader $loader did not start this boot"
 		[ "$(second_loader)" = "$loader" ] || fail "loader-b does not hold the staged loader $loader"
 	fi
 	forget
-	echo "system-update: settled on root $now${loader:+ and loader $loader}"
+	echo "system-update: settled on root $now${fit:+ and fit $now_fit}${loader:+ and loader $loader}"
 	;;
 cancel)
 	request=$(request)
@@ -270,7 +388,7 @@ cancel)
 	echo "system-update: nothing is staged"
 	;;
 *)
-	echo "usage: system-update status | stage [--no-rollback] IMAGE SHA256 | stage-loader IMAGE SHA256 | confirm | cancel" >&2
+	echo "usage: system-update status | stage [--no-rollback] IMAGE SHA256 | stage-fit [--no-rollback] IMAGE SHA256 | stage-loader IMAGE SHA256 | confirm | cancel" >&2
 	exit 2
 	;;
 esac

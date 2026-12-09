@@ -32,10 +32,10 @@ setenv() { if [ $# -ge 2 ]; then eval "$1=\$2"; else unset "$1"; fi; }
 run() { for name; do eval "$(cat "$M/env/$name")" || return 1; done; }
 saveenv() {
     note saveenv
-    for name in update_tried update_failed loader_tried loader_failed loader_booted; do
+    for name in update_tried update_failed fit_tried fit_failed loader_tried loader_failed loader_booted; do
         eval "[ -z \"\${$name+x}\" ]" || eval "echo \"$name=\$$name\""
     done > "$M/saved"
-    for name in update_new update_old update_no_rollback update_file update_want update_got loader_new loader_kind key_line key_on gps_v serial_number efr32_v efr32_keep efr32_port gps_keep gps_port; do
+    for name in update_new update_old update_no_rollback fit_new fit_old fit_no_rollback fit_kind update_file update_want update_got loader_new loader_kind key_line key_on gps_v serial_number efr32_v efr32_keep efr32_port gps_keep gps_port; do
         eval "[ -z \"\${$name+x}\" ]" || { echo "saved a scratch variable: $name" >> "$M/log"; }
     done
 }
@@ -59,16 +59,19 @@ ubi() {
         [ "$2" != durable ] || [ -d "$M/durable" ] || return 1
         attached=$2 mode=${1#part.} ;;
     write)
-        [ "$attached" = system ] && [ "$mode" = rw ] && [ "$3" = rootfs ] || { echo "ubi write outside system rw" >&2; return 1; }
-        note "write rootfs"
-        head -c "$((0x$4))" "$M/ram/$2" > "$M/rootfs"
-        if [ -e "$M/fail-write" ]; then
+        [ "$attached" = system ] && [ "$mode" = rw ] && { [ "$3" = rootfs ] || [ "$3" = fit ]; } || { echo "ubi write outside system rw" >&2; return 1; }
+        note "write $3"
+        head -c "$((0x$4))" "$M/ram/$2" > "$M/$3"
+        if [ "$3" = rootfs ] && [ -e "$M/fail-write" ]; then
             rm "$M/fail-write"; printf garbage > "$M/rootfs"
+        fi
+        if [ "$3" = fit ] && [ -e "$M/fail-fit-write" ]; then
+            rm "$M/fail-fit-write"; printf garbage > "$M/fit"
         fi
         [ ! -e "$M/power-loss-after-write" ] || { rm "$M/power-loss-after-write"; note "power lost"; exit 0; } ;;
     read)
-        [ "$attached" = system ] && [ "$3" = rootfs ] || return 1
-        head -c "$((0x$4))" "$M/rootfs" > "$M/ram/$2" ;;
+        [ "$attached" = system ] && { [ "$3" = rootfs ] || [ "$3" = fit ]; } || return 1
+        head -c "$((0x$4))" "$M/$3" > "$M/ram/$2" ;;
     *) echo "ubi $*: not modelled" >&2; return 1 ;;
     esac
 }
@@ -227,10 +230,11 @@ class Model(unittest.TestCase):
         (self.model / 'env').mkdir()
         (self.model / 'durable').mkdir()
         (self.model / 'rootfs').write_bytes(self.OLD)
+        (self.model / 'fit').write_bytes(b'FIT:W1700K SDR system\nold kernel image\nEND\n')
         defaults = []
         for line in ENV_FILE.read_text().splitlines():
             name, _, value = line.partition('=')
-            if '${' in value or ';' in value or name.startswith('update_') and ' ' in value:
+            if '${' in value or ';' in value or (name.startswith(('update_', 'fit_')) and ' ' in value and name != 'fit_system_kind'):
                 (self.model / 'env' / name).write_text(value)     # a script: run by name
             else:
                 defaults.append(f"{name}='{value}'")
@@ -1110,6 +1114,117 @@ class KeySlot(Model):
         args = self.bootargs()
         self.assertIn('the second loader starts', self.lines)
         self.assertEqual(args, f'{self.PLAIN} w1700k.keyslot=on w1700k.key={self.KEY}')
+
+
+class StagedFit(Model):
+    """Staged system FIT updates (fit_apply / fit_decide / fit_back) alone and alongside loader+root."""
+    OLD_FIT = b'FIT:W1700K SDR system\nold kernel image\nEND\n'
+    NEW_FIT = b'FIT:W1700K SDR system\nnew kernel with wireguard + nftables\nEND\n'
+    BAD_KIND = b'FIT:W1700K SDR second ARM loader\nwrong kind\nEND\n'
+    TRUNC_FIT = b'FIT:W1700K SDR system\ntruncated payload'
+    B1 = b'FIT:W1700K SDR second ARM loader\nsecond loader with staged-fit 1\nEND\n'
+
+    def fit(self):
+        return (self.model / 'fit').read_bytes()
+
+    def stage_fit(self, new=None, old=None, *, no_rollback=False, announced=None,
+                  with_root=False, with_loader=False):
+        new = self.NEW_FIT if new is None else new
+        old = self.OLD_FIT if old is None else old
+        staged = self.model / 'durable' / 'update'
+        staged.mkdir(exist_ok=True)
+        (staged / 'fit.new').write_bytes(new)
+        if not no_rollback:
+            (staged / 'fit.old').write_bytes(old)
+        lines = []
+        if with_loader:
+            (staged / 'loader.new').write_bytes(self.B1)
+            lines.append(f'loader_new={digest(self.B1)}')
+        if with_root:
+            (staged / 'rootfs.new').write_bytes(self.NEW)
+            (staged / 'rootfs.old').write_bytes(self.OLD)
+            lines += [f'update_new={digest(self.NEW)}', f'update_old={digest(self.OLD)}']
+        lines += [f'fit_new={announced or digest(new)}', f'fit_old={digest(old)}']
+        if no_rollback:
+            lines.append('fit_no_rollback=1')
+        (staged / 'request').write_text('\n'.join(lines) + '\n')
+
+    def test_fit_staged_written_verified_and_settled(self):
+        self.stage_fit()
+        self.assertEqual(self.boot(), ['write fit', 'saveenv', f'booted {digest(self.OLD)}'])
+        self.assertEqual(self.fit(), self.NEW_FIT)
+        self.assertEqual(self.saved(), {'fit_tried': digest(self.NEW_FIT)})
+        self.settle()
+        self.assertEqual(self.boot(), ['env erase', f'booted {digest(self.OLD)}'])
+        self.assertIsNone(self.saved())
+
+    def test_unconfirmed_fit_rolls_back_and_does_not_loop(self):
+        self.stage_fit()
+        self.boot()
+        self.assertEqual(self.fit(), self.NEW_FIT)
+        # Next boot without confirmation rolls back to fit.old
+        self.assertEqual(self.boot(), ['write fit', 'saveenv', f'booted {digest(self.OLD)}'])
+        self.assertEqual(self.fit(), self.OLD_FIT)
+        self.assertEqual(self.saved(), {'fit_failed': digest(self.NEW_FIT)})
+        # A third boot leaves fit alone (no rewrite loop)
+        self.assertEqual(self.boot(), [f'booted {digest(self.OLD)}'])
+        self.assertEqual(self.fit(), self.OLD_FIT)
+
+    def test_no_rollback_fit_written_once_and_does_not_loop_if_unconfirmed(self):
+        self.stage_fit(no_rollback=True)
+        self.assertEqual(self.boot(), ['write fit', 'saveenv', f'booted {digest(self.OLD)}'])
+        self.assertEqual(self.fit(), self.NEW_FIT)
+        self.assertEqual(self.saved(), {'fit_tried': digest(self.NEW_FIT)})
+        # Unconfirmed reboot does not rewrite NAND or loop
+        self.assertEqual(self.boot(), [f'booted {digest(self.OLD)}'])
+        self.assertEqual(self.fit(), self.NEW_FIT)
+
+    def test_corrupt_or_wrong_kind_fit_never_writes_nand(self):
+        for label, img, announced in (
+            ('wrong digest', self.NEW_FIT, '0' * 64),
+            ('wrong FIT kind', self.BAD_KIND, None),
+            ('truncated FIT failing iminfo', self.TRUNC_FIT, None),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                self.stage_fit(new=img, announced=announced)
+                self.assertEqual(self.boot(), [f'booted {digest(self.OLD)}'])
+                self.assertEqual(self.fit(), self.OLD_FIT)
+                self.assertIsNone(self.saved())
+
+    def test_fit_write_failure_rolls_back_automatically(self):
+        self.stage_fit()
+        (self.model / 'fail-fit-write').write_text('')
+        self.assertEqual(self.boot(), ['write fit', 'write fit', 'saveenv', f'booted {digest(self.OLD)}'])
+        self.assertEqual(self.fit(), self.OLD_FIT)
+        self.assertEqual(self.saved(), {'fit_failed': digest(self.NEW_FIT)})
+
+    def test_three_way_joint_loader_fit_and_rootfs_boot_and_rollback(self):
+        self.stage_fit(with_root=True, with_loader=True)
+        lines = self.boot()
+        self.assertEqual(lines, [
+            'erase loader-b', 'write loader-b', 'saveenv', 'the second loader starts', 'saveenv',
+            'write rootfs', 'saveenv', 'write fit', 'saveenv',
+            f'booted {digest(self.NEW)} by the second loader',
+        ])
+        self.assertEqual(self.fit(), self.NEW_FIT)
+        self.assertEqual(self.root(), self.NEW)
+        self.assertEqual(self.saved(), {
+            'loader_tried': digest(self.B1),
+            'loader_booted': digest(self.B1),
+            'update_tried': digest(self.NEW),
+            'fit_tried': digest(self.NEW_FIT),
+        })
+        # Power-cycle without confirmation undoes ALL THREE (loader-b, rootfs, fit)
+        rb = self.boot()
+        self.assertIn('erase loader-b', rb)
+        self.assertEqual(self.fit(), self.OLD_FIT)
+        self.assertEqual(self.root(), self.OLD)
+        self.assertFalse((self.model / 'loaderb').exists())
+        # Settling afterwards clears all 7 state variables
+        self.settle()
+        self.assertEqual(self.boot(), ['env erase', f'booted {digest(self.OLD)}'])
+        self.assertIsNone(self.saved())
 
 
 if __name__ == '__main__':

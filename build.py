@@ -588,8 +588,9 @@ def main(argv=None):
     parser.add_argument('--list', action='store_true', help='print the targets and what each needs')
     parser.add_argument('--list-packages', action='store_true',
                         help='print the declarative package catalog, built-in profiles, and SquashFS estimates')
-    parser.add_argument('--packages', action='append', default=None, metavar='PKG[,PKG...]',
-                        help='select specific service packages (comma-separated or repeatable; dependencies auto-added)')
+    parser.add_argument('--packages', action='append', nargs='?', const='', default=None,
+                        metavar='PKG[,PKG...]',
+                        help='select specific service packages (comma-separated or repeatable; omit value to list)')
     parser.add_argument('--exclude-packages', action='append', default=None, metavar='PKG[,PKG...]',
                         help='exclude optional service packages from the selected set')
     parser.add_argument('--profile', default=None, metavar='PROFILE',
@@ -606,6 +607,13 @@ def main(argv=None):
     where.add_argument('--native', action='store_true', help='run every target here, whatever the system')
     where.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.packages is not None and any(p == '' for p in args.packages):
+        non_empty = [p for p in args.packages if p]
+        if not non_empty and not args.targets and not args.profile and not args.exclude_packages:
+            args.list_packages = True
+        else:
+            parser.error('--packages requires a package name or comma-separated list '
+                         '(e.g. --profile default --packages wireguard)')
     with_tx = True if args.with_tx else (False if args.without_tx else os.environ.get('W1700K_TX') == '1')
     if args.tui:
         tui_script = str(ROOT / 'tools/w1700k_tui.py')

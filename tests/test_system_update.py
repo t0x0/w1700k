@@ -16,14 +16,18 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'platform/rootfs/overlay/usr/sbin/system-update'
 OLD_ROOT, NEW_ROOT = b'hsqs the root that runs', b'hsqs the root to come'
-LOADER = b'\xd0\x0d\xfe\xed' + b'W1700K SDR second ARM loader' + bytes(range(256)) * 4
+OLD_FIT = b'\xd0\x0d\xfe\xedW1700K SDR system\0old kernel' + bytes(range(256))
+NEW_FIT = b'\xd0\x0d\xfe\xedW1700K SDR system\0new kernel' + bytes(range(256))
+RECOVERY_FIT = b'\xd0\x0d\xfe\xedW1700K SDR system recovery\0ram' + bytes(range(256))
+LOADER = b'\xd0\x0d\xfe\xed' + b'W1700K SDR second ARM loader' + b'\0staged-fit 1\0' + bytes(range(256)) * 4
 
 OVERRIDES = '''
 installed() { :; }
 loader_applies() { :; }
 loader_starts_second() { :; }
+loader_applies_fit() { [ ! -e "@D@/no-fit-loader" ]; }
 partition() { echo "@D@/dev/mtd5ro"; }
-volume() { echo "@D@/dev/ubi0_1"; }
+volume() { [ "$1" = fit ] && echo "@D@/dev/ubi0_2" || echo "@D@/dev/ubi0_1"; }
 loader_note() { cat "@D@/notes/$1" 2>/dev/null || :; }
 second_loader() { cat "@D@/second" 2>/dev/null || :; }
 '''
@@ -56,12 +60,15 @@ class Unit(unittest.TestCase):
     def setUp(self):
         self.dir = d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
-        for name in ('durable', 'dev', 'notes', 'sys/mtd/mtd5', 'sys/ubi/ubi0_1', 'work', 'bin'):
+        for name in ('durable', 'dev', 'notes', 'sys/mtd/mtd5', 'sys/ubi/ubi0_1', 'sys/ubi/ubi0_2', 'work', 'bin'):
             (d / name).mkdir(parents=True)
         (d / 'dev/ubi0_1').write_bytes(OLD_ROOT)
+        (d / 'dev/ubi0_2').write_bytes(OLD_FIT)
         (d / 'sys/mtd/mtd5/size').write_text('786432\n')
         (d / 'sys/ubi/ubi0_1/reserved_ebs').write_text('30\n')
         (d / 'sys/ubi/ubi0_1/usable_eb_size').write_text('126976\n')
+        (d / 'sys/ubi/ubi0_2/reserved_ebs').write_text('128\n')
+        (d / 'sys/ubi/ubi0_2/usable_eb_size').write_text('126976\n')
         text = SCRIPT.read_text()
         for old, new in (('. /etc/w1700k/storage.conf\n', ''),
                          ('/usr/sbin/durable-run', f'{d}/durable-run'),
@@ -97,11 +104,14 @@ class Unit(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return dict(line.split('=', 1) for line in result.stdout.splitlines())
 
-    def written(self, root=True, loader=False):
+    def written(self, root=True, loader=False, fit=False):
         """The reboot: the loader wrote what was staged, and it runs."""
         if root:
             (self.dir / 'dev/ubi0_1').write_bytes(NEW_ROOT)
             (self.dir / 'notes/update_tried').write_text(digest(NEW_ROOT))
+        if fit:
+            (self.dir / 'dev/ubi0_2').write_bytes(NEW_FIT)
+            (self.dir / 'notes/fit_tried').write_text(digest(NEW_FIT))
         if loader:
             (self.dir / 'second').write_text(digest(LOADER))
             (self.dir / 'notes/loader_booted').write_text(digest(LOADER))
@@ -316,6 +326,86 @@ class Cancelling(Unit):
     def test_with_nothing_staged_there_is_nothing_to_cancel_and_that_is_fine(self):
         result = self.update('cancel')
         self.assertEqual((result.returncode, result.stdout.strip()), (0, 'system-update: nothing is staged'))
+
+
+class StagedFit(Unit):
+    def test_stage_fit_with_rollback_and_confirm(self):
+        r = self.stage('stage-fit', NEW_FIT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.staged / 'fit.new').read_bytes(), NEW_FIT)
+        self.assertEqual((self.staged / 'fit.old').read_bytes(), OLD_FIT)
+        st = self.state()
+        self.assertEqual(st['fit_running'], digest(OLD_FIT))
+        self.assertEqual(st['fit_staged'], digest(NEW_FIT))
+        self.assertEqual(st['fit_previous'], digest(OLD_FIT))
+        self.assertEqual(st['loader_fit'], 'applies')
+        # Cannot confirm before reboot
+        self.assertEqual(self.update('confirm').returncode, 1)
+        # After loader writes fit, confirm succeeds
+        self.written(root=False, fit=True)
+        rc = self.update('confirm')
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        self.assertIn(f'fit {digest(NEW_FIT)}', rc.stdout)
+        self.assertFalse(self.staged.exists())
+
+    def test_stage_fit_no_rollback_and_cancel_replace(self):
+        p = self.dir / 'work/fit.itb'
+        p.write_bytes(NEW_FIT)
+        r = self.update('stage-fit', '--no-rollback', p, digest(NEW_FIT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.staged / 'fit.new').is_file())
+        self.assertFalse((self.staged / 'fit.old').exists())
+        self.assertEqual(self.state()['fit_no_rollback'], '1')
+        self.written(root=False, fit=True)
+        # Cancel allowed on unconfirmed --no-rollback fit
+        self.assertEqual(self.update('cancel').returncode, 0)
+        self.assertFalse(self.staged.exists())
+
+    def test_stage_fit_rejects_non_system_fit_images(self):
+        for label, data, needle in (
+            ('squashfs', NEW_ROOT, 'not a FIT image'),
+            ('loader-b', LOADER, 'not a system FIT'),
+            ('recovery', RECOVERY_FIT, 'recovery FIT'),
+        ):
+            with self.subTest(label):
+                r = self.stage('stage-fit', data)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(needle, r.stderr)
+                self.assertIsNone(self.request())
+
+    def test_stage_fit_requires_capable_loader_or_staged_loader_b(self):
+        (self.dir / 'no-fit-loader').write_text('')
+        self.assertEqual(self.state()['loader_fit'], 'unsupported')
+        # Refused alone when running loader lacks staged-fit 1
+        r = self.stage('stage-fit', NEW_FIT)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('does not apply staged FIT updates', r.stderr)
+        # Allowed once a staged-fit-capable loader-b is staged alongside it!
+        self.assertEqual(self.stage('stage-loader', LOADER).returncode, 0)
+        r2 = self.stage('stage-fit', NEW_FIT)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        # Staging rootfs afterwards preserves ALL THREE entries in request!
+        self.assertEqual(self.stage('stage', NEW_ROOT).returncode, 0)
+        req = self.request()
+        self.assertIn(f'loader_new={digest(LOADER)}\n', req)
+        self.assertIn(f'fit_new={digest(NEW_FIT)}\n', req)
+        self.assertIn(f'update_new={digest(NEW_ROOT)}\n', req)
+        # Confirm verifies ALL THREE hashes
+        self.written(root=True, fit=True, loader=True)
+        rc = self.update('confirm')
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        self.assertIn(digest(NEW_FIT), rc.stdout)
+        self.assertIn(digest(NEW_ROOT), rc.stdout)
+        self.assertIn(digest(LOADER), rc.stdout)
+
+    def test_stage_fit_low_headroom_fails_cleanly_with_actionable_message(self):
+        fake_df = self.dir / 'bin/df'
+        fake_df.write_text('#!/bin/sh\necho "Filesystem 1K-blocks Used Available Use% Mounted"\necho "ubi 10000 9800 200 98% /durable"\n')
+        fake_df.chmod(0o755)
+        r = self.stage('stage-fit', NEW_FIT)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('524288', r.stderr)
+        self.assertFalse((self.staged / 'fit.new').exists())
 
 
 if __name__ == '__main__':

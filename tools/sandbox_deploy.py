@@ -39,6 +39,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1079,13 +1080,61 @@ def ssh_run(c, cmd):
         ch.close()
 
 
+def _ssh_upload_and_verify(c, remote_path, data, sha, label):
+    print(f'Uploading {label} ({len(data):,} B) to {remote_path} ...')
+    ch = c.get_transport().open_session()
+    try:
+        ch.exec_command(f'mkdir -p /work && cat > {remote_path} && sha256sum {remote_path}')
+        mv = memoryview(data)
+        for off in range(0, len(data), 65536):
+            ch.sendall(mv[off:off + 65536])
+        ch.shutdown_write()
+        rc, out, err = _drain_channel(ch)
+    finally:
+        ch.close()
+    tokens = out.strip().split()
+    if rc != 0 or not tokens or tokens[0] != sha:
+        raise SystemExit(f'Upload checksum mismatch for {label} (rc={rc}): {out}{err}')
+
+
+def _ssh_system_update(c, *args):
+    """Run this repo's system-update script over SSH so newer subcommands (e.g. stage-fit)
+    work even before the unit has rebooted into a newer rootfs."""
+    script_bytes = (ROOT / 'platform/rootfs/overlay/usr/sbin/system-update').read_bytes()
+    cmd = 'sh -s -- ' + ' '.join(shlex.quote(str(a)) for a in args)
+    ch = c.get_transport().open_session()
+    try:
+        ch.exec_command(cmd)
+        ch.sendall(script_bytes)
+        ch.shutdown_write()
+        return _drain_channel(ch)
+    finally:
+        ch.close()
+
+
 def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=False,
-             *, docker=False, native=False):
+             *, docker=False, native=False, loader_path=None, fit_path=None):
     scratch = Path(scratch)
     prov = scratch / 'provision'
     img = prov / 'rootfs-10.77.0.1.squashfs'
     if not img.is_file():
         raise SystemExit(f'Missing {img}; run `pack` first')
+
+    loader_data = loader_sha = None
+    if loader_path is not None:
+        lp = Path(loader_path)
+        if not lp.is_file():
+            raise SystemExit(f'Missing second-loader image {lp}')
+        loader_data = lp.read_bytes()
+        loader_sha = hashlib.sha256(loader_data).hexdigest()
+
+    fit_data = fit_sha = None
+    if fit_path is not None:
+        fp = Path(fit_path)
+        if not fp.is_file():
+            raise SystemExit(f'Missing system FIT image {fp}')
+        fit_data = fp.read_bytes()
+        fit_sha = hashlib.sha256(fit_data).hexdigest()
 
     use_container = _should_use_container_for_unsquashfs(scratch, docker=docker, native=native)
     unsq = None if use_container else find_squashfs_tool(scratch, 'unsquashfs')
@@ -1098,55 +1147,71 @@ def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=Fals
         for rel, backup, _mode in PROVISIONED_FILES
     }
 
+    use_streamed_tool = (loader_data is not None or fit_data is not None)
     c = ssh_connect(ip, key_path)
     try:
         # Gate #2b: prevent flashing one unit's network.conf/authorized_keys onto a different unit
         if not allow_provision_change:
             verify_live_provision_match(c, ip, img_prov_hashes)
 
-        rc, st, err_st = ssh_run(c, 'system-update status')
+        rc, st, err_st = (_ssh_system_update(c, 'status') if use_streamed_tool
+                          else ssh_run(c, 'system-update status'))
         if rc != 0:
             raise SystemExit(f'system-update status failed on {ip} (rc={rc}): {(err_st or st).strip()}')
         status = parse_kv_status(st)
-        if status.get('running') == sha and not status.get('staged'):
-            print(f'Unit {ip} is already running and confirmed on {sha}.')
+        need_root = (status.get('running') != sha)
+        need_loader = (loader_sha is not None and status.get('second_loader') != loader_sha)
+        need_fit = (fit_sha is not None and status.get('fit_running') != fit_sha)
+        if not need_root and not need_loader and not need_fit and not status.get('staged') \
+                and not status.get('fit_staged') and not status.get('loader_staged'):
+            print(f'Unit {ip} is already running and confirmed on requested image(s).')
             return
 
         # If a previous unconfirmed update is currently running, confirm it before staging over it.
-        # (If a different unbooted image is staged, system-update stage replaces it cleanly.)
-        staged_hash = status.get('staged', '')
-        if staged_hash and staged_hash == status.get('running'):
+        if ((status.get('staged') and status.get('staged') == status.get('running'))
+                or (status.get('fit_staged') and status.get('fit_staged') == status.get('fit_running'))
+                or (status.get('loader_staged') and status.get('loader_staged') == status.get('second_loader'))):
             print('Confirming currently running update before staging next...')
-            rc_c, out_c, err_c = ssh_run(c, 'system-update confirm')
+            rc_c, out_c, err_c = (_ssh_system_update(c, 'confirm') if use_streamed_tool
+                                  else ssh_run(c, 'system-update confirm'))
             if rc_c != 0:
                 raise SystemExit(f'confirm failed: {out_c}{err_c}')
-        elif staged_hash:
-            print(f'Replacing previously staged (unbooted) update {staged_hash[:12]}...')
+        elif status.get('staged') or status.get('fit_staged') or status.get('loader_staged'):
+            print('Replacing previously staged (unbooted) update...')
 
-        print(f'Uploading {len(data):,} B to {ip}:/work/system-update.squashfs ...')
-        ch = c.get_transport().open_session()
-        try:
-            ch.exec_command('mkdir -p /work && cat > /work/system-update.squashfs && sha256sum /work/system-update.squashfs')
-            mv = memoryview(data)
-            for off in range(0, len(data), 65536):
-                ch.sendall(mv[off:off + 65536])
-            ch.shutdown_write()
-            rc, out, err = _drain_channel(ch)
-        finally:
-            ch.close()
-        tokens = out.strip().split()
-        if rc != 0 or not tokens or tokens[0] != sha:
-            raise SystemExit(f'Upload checksum mismatch (rc={rc}): {out}{err}')
+        if need_loader:
+            _ssh_upload_and_verify(c, '/work/system-update.loader', loader_data, loader_sha, 'loader-b')
+            print('Staging second loader ...')
+            rc, out, err = _ssh_system_update(c, 'stage-loader', '/work/system-update.loader', loader_sha)
+            ssh_run(c, 'rm -f /work/system-update.loader')
+            if rc != 0:
+                raise SystemExit(f'Stage loader failed (rc={rc}):\n{out}{err}')
+            print(out.strip())
 
-        print('Staging with --no-rollback ...')
-        rc, out, err = ssh_run(
-            c,
-            f'system-update stage --no-rollback /work/system-update.squashfs {sha} '
-            '&& rm -f /work/system-update.squashfs',
-        )
-        if rc != 0:
-            raise SystemExit(f'Stage failed (rc={rc}):\n{out}{err}')
-        print(out.strip())
+        if need_fit:
+            _ssh_upload_and_verify(c, '/work/system-update.itb', fit_data, fit_sha, 'system FIT')
+            print('Staging system FIT with --no-rollback ...')
+            rc, out, err = _ssh_system_update(c, 'stage-fit', '--no-rollback', '/work/system-update.itb', fit_sha)
+            ssh_run(c, 'rm -f /work/system-update.itb')
+            if rc != 0:
+                raise SystemExit(f'Stage FIT failed (rc={rc}):\n{out}{err}')
+            print(out.strip())
+
+        if need_root:
+            _ssh_upload_and_verify(c, '/work/system-update.squashfs', data, sha, 'rootfs')
+            print('Staging rootfs with --no-rollback ...')
+            if use_streamed_tool:
+                rc, out, err = _ssh_system_update(c, 'stage', '--no-rollback', '/work/system-update.squashfs', sha)
+                ssh_run(c, 'rm -f /work/system-update.squashfs')
+            else:
+                rc, out, err = ssh_run(
+                    c,
+                    f'system-update stage --no-rollback /work/system-update.squashfs {sha} '
+                    '&& rm -f /work/system-update.squashfs',
+                )
+            if rc != 0:
+                raise SystemExit(f'Stage failed (rc={rc}):\n{out}{err}')
+            print(out.strip())
 
         if no_reboot:
             print('Staged (skipping reboot due to --no-reboot).')
@@ -1180,13 +1245,23 @@ def cmd_push(scratch, ip, key_path, no_reboot=False, allow_provision_change=Fals
                     if rc_b != 0 or cur_bid_out.strip() == pre_boot_id:
                         print(f'  waiting (attempt {attempt + 1}): kernel boot_id unchanged')
                         continue
-                rc, st, _ = ssh_run(c2, 'system-update status')
-                if rc == 0 and parse_kv_status(st).get('running') == sha:
-                    rc_c, out_c, err_c = ssh_run(c2, 'system-update confirm && system-update status')
-                    if rc_c != 0:
-                        raise SystemExit(f'Post-reboot confirm failed: {out_c}{err_c}')
-                    print(f'DEPLOYED & CONFIRMED: {ip} running {sha}')
-                    return
+                rc, st, _ = (_ssh_system_update(c2, 'status') if use_streamed_tool
+                             else ssh_run(c2, 'system-update status'))
+                if rc == 0:
+                    cur = parse_kv_status(st)
+                    ok_root = (not need_root or cur.get('running') == sha)
+                    ok_fit = (not need_fit or cur.get('fit_running') == fit_sha)
+                    ok_loader = (not need_loader or (cur.get('second_loader') == loader_sha
+                                                     and cur.get('loader_booted') == loader_sha))
+                    if ok_root and ok_fit and ok_loader:
+                        rc_c, out_c, err_c = (_ssh_system_update(c2, 'confirm') if use_streamed_tool
+                                              else ssh_run(c2, 'system-update confirm && system-update status'))
+                        if rc_c != 0:
+                            raise SystemExit(f'Post-reboot confirm failed: {out_c}{err_c}')
+                        print(f'DEPLOYED & CONFIRMED: {ip} root={sha[:12]}'
+                              + (f' fit={fit_sha[:12]}' if fit_sha else '')
+                              + (f' loader={loader_sha[:12]}' if loader_sha else ''))
+                        return
                 print(f'  waiting (attempt {attempt + 1}): running hash not yet updated')
             finally:
                 c2.close()
@@ -1291,10 +1366,18 @@ def main(argv=None):
 
     pp = sub.add_parser('push', parents=[common], help='Upload, stage, reboot, and confirm over SSH')
     pp.add_argument('--no-reboot', action='store_true')
+    pp.add_argument('--loader', nargs='?', const=str(ROOT / 'platform/build/images/w1700k-loader-b.itb'),
+                    default=None, help='Also stage w1700k-loader-b.itb (optional custom path)')
+    pp.add_argument('--fit', nargs='?', const=str(ROOT / 'platform/build/images/w1700k-system.itb'),
+                    default=None, help='Also stage w1700k-system.itb kernel FIT (optional custom path)')
 
     pa = sub.add_parser('all', parents=[common], help='Build, pack, and push in one guarded flow')
     pa.add_argument('services', nargs='*')
     pa.add_argument('--no-reboot', action='store_true')
+    pa.add_argument('--loader', nargs='?', const=str(ROOT / 'platform/build/images/w1700k-loader-b.itb'),
+                    default=None, help='Also stage w1700k-loader-b.itb (optional custom path)')
+    pa.add_argument('--fit', nargs='?', const=str(ROOT / 'platform/build/images/w1700k-system.itb'),
+                    default=None, help='Also stage w1700k-system.itb kernel FIT (optional custom path)')
 
     ppkg = sub.add_parser('packages', parents=[common], help='Inspect declarative package catalog and SquashFS budgets')
     pkg_sub = ppkg.add_subparsers(dest='pkg_cmd', required=True)
@@ -1368,6 +1451,8 @@ def main(argv=None):
             allow_provision_change=args.allow_provision_change,
             docker=args.docker,
             native=args.native,
+            loader_path=args.loader,
+            fit_path=args.fit,
         )
     elif args.cmd == 'all':
         cmd_build(args.services, with_tx=with_tx, docker=args.docker, native=args.native, **pkg_kwargs)
@@ -1381,6 +1466,8 @@ def main(argv=None):
             allow_provision_change=args.allow_provision_change,
             docker=args.docker,
             native=args.native,
+            loader_path=args.loader,
+            fit_path=args.fit,
         )
 
 

@@ -13,6 +13,8 @@
     init/flash --rootfs            # the unit's root only
     init/flash --rootfs --ssh      # the same over the network alone, no serial console
     init/flash --rootfs --ssh --no-rollback  # omit rootfs.old backup (W25N04LV)
+    init/flash --fit --ssh         # system FIT (kernel + DTB) over the network alone
+    init/flash --system --ssh      # FIT and root together over the network alone
     init/flash --loader            # our U-Boot in the loader partition (the one stock boots)
     init/flash --loader --ssh      # a newer U-Boot over the network alone: beside the first,
                                    # which starts it, and removes it again if it is not confirmed
@@ -50,8 +52,8 @@ def main():
     parser.add_argument('--detect-only', action='store_true',
                         help='report the console state and exit')
     parser.add_argument('--ssh', action='store_true',
-                        help="with --rootfs or --loader: over the network alone; the unit's "
-                             'loader does the writing at its next boot')
+                        help="with --rootfs, --fit, --system, or --loader: over the network alone; "
+                             "the unit's loader does the writing at its next boot")
     parser.add_argument('--bundle', metavar='FILE', type=Path,
                         help='over the network alone: the loader and the root from this update '
                              'archive (w1700k-update.tar), with one reboot')
@@ -80,19 +82,22 @@ def main():
     targets = (args.system, args.fit, args.rootfs, args.loader, args.durable)
     if not (args.detect_only or args.recovery or args.bundle or any(targets)):
         parser.error('say what to update: --system, --fit, --rootfs, --loader or --durable')
-    if args.ssh and (not (args.rootfs or args.loader) or args.system or args.fit or args.durable
+    if args.ssh and (not (args.rootfs or args.loader or args.fit or args.system) or args.durable
                      or args.detect_only or args.no_boot):
-        parser.error('--ssh updates the root or the loader: use it with --rootfs, --loader or both')
-    if args.no_rollback and not (args.bundle or (args.ssh and args.rootfs)):
-        parser.error('--no-rollback applies only to network rootfs updates (--rootfs --ssh, --ssh, or --bundle)')
+        parser.error('--ssh updates the root, FIT, or loader: use it with --rootfs, --fit, --system, --loader or any combination')
+    if args.no_rollback and not (args.bundle or (args.ssh and (args.rootfs or args.fit or args.system))):
+        parser.error('--no-rollback applies only to network rootfs/FIT updates (--rootfs --ssh, --fit --ssh, --system --ssh, --ssh, or --bundle)')
     settings = session.settings_from(args)
     try:
         if args.detect_only:
             return update.detect(settings)
-        if args.bundle or (args.ssh and args.loader and args.rootfs):
+        if args.bundle or (args.ssh and (args.fit or args.system or (args.loader and args.rootfs))):
             return remote.run_joint(settings, args.unit, authorized_key=args.authorized_key,
                                     bundle_path=args.bundle, no_login_key=args.no_login_key,
-                                    no_rollback=args.no_rollback)
+                                    no_rollback=args.no_rollback,
+                                    want_loader=bool(args.bundle or args.loader),
+                                    want_fit=bool(args.fit or args.system),
+                                    want_root=bool(args.bundle or args.rootfs or args.system))
         if args.ssh and args.loader:
             return remote.run_loader(settings, args.unit, authorized_key=args.authorized_key)
         if args.ssh:

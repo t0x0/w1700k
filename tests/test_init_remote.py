@@ -399,11 +399,18 @@ class JointUnit:
     """A unit that takes a second loader and a root in one reboot. `loader_takes`, `root_takes`:
     its loaders write and start what is staged."""
 
-    def __init__(self, loader_takes=True, root_takes=True, geometry=None):
+    def __init__(self, loader_takes=True, root_takes=True, fit_takes=True,
+                 loader_fit='applies', geometry=None):
         self.address, self.geometry = '192.168.1.1', geometry
-        self.loader_takes, self.root_takes = loader_takes, root_takes
+        self.loader_takes, self.root_takes, self.fit_takes = loader_takes, root_takes, fit_takes
+        self.loader_fit = loader_fit
         self.running, self.second = OLD, ''
         self.staged = self.previous = self.tried = self.failed = ''
+        self.fit_running, self.fit_staged, self.fit_previous, self.fit_tried, self.fit_failed = (
+            'f' * 64, '', '', '', ''
+        )
+        self.no_rollback = False
+        self.fit_no_rollback = False
         self.lstaged = self.ltried = self.lbooted = self.lfailed = ''
         self.files, self.calls, self.down, self.unanswered = {}, [], 0, 0
 
@@ -437,29 +444,41 @@ class JointUnit:
                 ('running', self.running), ('boot', 'installed'), ('loader', 'applies'), ('staged', self.staged),
                 ('previous', self.previous), ('tried', self.tried), ('failed', self.failed),
                 ('second_loader', self.second), ('loader_staged', self.lstaged), ('loader_tried', self.ltried),
-                ('loader_booted', self.lbooted), ('loader_failed', self.lfailed)))
-        if verb in ('stage', 'stage-loader'):
+                ('loader_booted', self.lbooted), ('loader_failed', self.lfailed),
+                ('fit_running', self.fit_running), ('loader_fit', self.loader_fit),
+                ('fit_staged', self.fit_staged), ('fit_previous', self.fit_previous),
+                ('fit_no_rollback', '1' if self.fit_no_rollback else ''),
+                ('fit_tried', self.fit_tried), ('fit_failed', self.fit_failed)))
+        if verb in ('stage', 'stage-fit', 'stage-loader'):
             if verb == 'stage':
                 self.no_rollback = False
                 if arguments and arguments[0] == '--no-rollback':
                     self.no_rollback = True
+                    arguments = arguments[1:]
+            elif verb == 'stage-fit':
+                self.fit_no_rollback = False
+                if arguments and arguments[0] == '--no-rollback':
+                    self.fit_no_rollback = True
                     arguments = arguments[1:]
             path, digest = arguments
             self.files[path] = self.files.get(path + '.part', self.files.get(path))
             assert hashlib.sha256(self.files[path]).hexdigest() == digest
             if verb == 'stage':
                 self.staged, self.previous = digest, self.running
+            elif verb == 'stage-fit':
+                self.fit_staged, self.fit_previous = digest, self.fit_running
             else:
                 self.lstaged = digest
             return 0, 'system-update: staged\n'
         if verb == 'confirm':
             if (self.staged and self.running != self.staged) or \
+                    (self.fit_staged and self.fit_running != self.fit_staged) or \
                     (self.lstaged and (self.lbooted != self.lstaged or self.second != self.lstaged)):
                 return 1, 'system-update: not what was staged\n'
-            self.staged = self.previous = self.lstaged = ''
+            self.staged = self.previous = self.fit_staged = self.fit_previous = self.lstaged = ''
             return 0, 'system-update: settled\n'
         if verb == 'cancel':
-            self.staged = self.previous = self.lstaged = ''
+            self.staged = self.previous = self.fit_staged = self.fit_previous = self.lstaged = ''
             return 0, 'system-update: nothing is staged\n'
         raise AssertionError(command)
 
@@ -474,8 +493,12 @@ class JointUnit:
             self.running, self.tried, self.failed = self.previous, '', self.staged
         elif self.staged and self.root_takes and self.failed != self.staged:
             self.running = self.tried = self.staged
-        if not self.staged and not self.lstaged:                # settled
-            self.tried = self.failed = self.ltried = self.lfailed = ''
+        if self.fit_staged and self.fit_tried == self.fit_staged:
+            self.fit_running, self.fit_tried, self.fit_failed = self.fit_previous, '', self.fit_staged
+        elif self.fit_staged and self.fit_takes and self.fit_failed != self.fit_staged:
+            self.fit_running = self.fit_tried = self.fit_staged
+        if not self.staged and not self.fit_staged and not self.lstaged:  # settled
+            self.tried = self.failed = self.fit_tried = self.fit_failed = self.ltried = self.lfailed = ''
 
 
 class RemoteJoint(unittest.TestCase):
@@ -488,9 +511,12 @@ class RemoteJoint(unittest.TestCase):
         self.root_image = self.work / 'rootfs.squashfs'
         self.root_image.write_bytes(b'hsqs the new root' * 1000)
         self.loader_image = self.work / 'w1700k-loader-b.itb'
-        self.loader_image.write_bytes(b'\xd0\x0d\xfe\xed a second loader' * 500)
+        self.loader_image.write_bytes(b'\xd0\x0d\xfe\xed a second loader staged-fit 1' * 500)
+        self.fit_image = self.work / 'w1700k-system.itb'
+        self.fit_image.write_bytes(b'\xd0\x0d\xfe\xed W1700K SDR system kernel' * 500)
         self.root = hashlib.sha256(self.root_image.read_bytes()).hexdigest()
         self.loader = hashlib.sha256(self.loader_image.read_bytes()).hexdigest()
+        self.fit = hashlib.sha256(self.fit_image.read_bytes()).hexdigest()
         self.settings = argparse.Namespace(device_ip='192.168.1.1', data_dir=self.work)
         self.now = 0.0
         self.provisioned = []
@@ -502,6 +528,7 @@ class RemoteJoint(unittest.TestCase):
         for patcher in (mock.patch.object(config, 'require_images'),
                         mock.patch.object(config, 'pick_unit', return_value='SERIAL'),
                         mock.patch.object(config, 'LOADER_B', self.loader_image),
+                        mock.patch.object(config, 'SYSTEM_FIT', self.fit_image),
                         mock.patch.object(provision, 'provision', side_effect=provisioned),
                         mock.patch('builtins.print')):
             self.printed = patcher.start()
@@ -609,6 +636,32 @@ class RemoteJoint(unittest.TestCase):
         self.assertTrue(unit.no_rollback)
         self.assertEqual((unit.running, unit.second), (self.root, self.loader))
         self.assertIn('--no-rollback', self.said())
+
+    def test_three_way_loader_fit_and_rootfs_in_one_reboot(self):
+        unit = JointUnit(loader_fit='unsupported')
+        self.assertEqual(
+            self.run_update(unit, want_loader=True, want_fit=True, want_root=True, no_rollback=True),
+            0,
+        )
+        self.assertEqual((unit.running, unit.fit_running, unit.second), (self.root, self.fit, self.loader))
+        self.assertEqual(self.verbs(unit), [
+            'status', 'cat', 'stage-loader', 'cat', 'stage-fit', 'cat', 'stage',
+            'reboot', '/usr/sbin/verify-storage', 'status', 'confirm',
+        ])
+        self.assertTrue(unit.fit_no_rollback)
+        self.assertTrue(unit.no_rollback)
+
+    def test_fit_only_refused_without_capable_loader(self):
+        unit = JointUnit(loader_fit='unsupported')
+        with self.assertRaisesRegex(StepFailed, 'does not apply staged FIT updates'):
+            self.run_update(unit, want_loader=False, want_fit=True, want_root=False)
+        self.assertEqual(self.verbs(unit), ['status'])
+
+    def test_fit_that_did_not_take_leaves_nothing_confirmed(self):
+        unit = JointUnit(fit_takes=False)
+        with self.assertRaisesRegex(StepFailed, 'the new fit does not run.*Nothing was confirmed'):
+            self.run_update(unit, want_loader=False, want_fit=True, want_root=True)
+        self.assertEqual((unit.staged, unit.fit_staged), ('', ''))
 
 
 if __name__ == '__main__':

@@ -24,6 +24,7 @@ from .console import StepFailed
 
 SCRIPT = config.ROOT / 'platform/rootfs/overlay/usr/sbin/system-update'
 STAGING = '/work/system-update.squashfs'      # in RAM on the unit
+FIT_STAGING = '/work/system-update.itb'
 LOADER_STAGING = '/work/system-update.loader'
 DOWN_SECONDS = 90           # for a rebooting unit to stop answering
 UP_SECONDS = 240            # for it to answer again: the loader's write, then the boot
@@ -208,28 +209,45 @@ def check_layout(link, expected=None):
 
 
 def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link=None,
-              clock=time.monotonic, sleep=time.sleep, no_login_key=False, no_rollback=False):
-    """The loader and the root in one go, with one reboot: from the update archive at
-    `bundle_path` (init/flash --bundle), or from this build's images. Both are staged, the
-    first loader writes and starts the second, which writes the root, and once the system is
-    up on both they are confirmed together. A part that is already what the unit has is left
-    out; what is not confirmed is undone by the next boot, each part as it is alone."""
+              clock=time.monotonic, sleep=time.sleep, no_login_key=False, no_rollback=False,
+              want_loader=True, want_fit=False, want_root=True):
+    """The loader, system FIT, and/or root in one go, with one reboot: from the update archive at
+    `bundle_path` (init/flash --bundle), or from this build's images. Selected parts are staged,
+    the first loader writes and starts the second (if staged), which writes the root and/or FIT,
+    and once the system is up on all requested parts they are confirmed together. A part that is
+    already what the unit has is left out; what is not confirmed is undone by the next boot."""
     serial = config.pick_unit(settings.data_dir, serial)
     directory = config.unit_dir(settings.data_dir, serial)
     layout = None
+    loader_data = fit_data = root_data = None
     with tempfile.TemporaryDirectory(prefix='w1700k-update-') as temporary:
         if bundle_path is not None:
             manifest, files = bundle.read(bundle_path)
             layout, loader_data = manifest['partitions'], files[bundle.LOADER]
             generic = Path(temporary) / bundle.ROOT
             generic.write_bytes(files[bundle.ROOT])
+            want_loader, want_root, want_fit = True, True, False
         else:
-            config.require_images(config.ROOTFS, config.LOADER_B)
-            loader_data, generic = config.LOADER_B.read_bytes(), None
-        image, _ = provision.provision(directory, authorized_key, address=settings.device_ip, generic=generic,
-                                       no_login_key=no_login_key)
-    root_data = Path(image).read_bytes()
-    root, loader = hashlib.sha256(root_data).hexdigest(), hashlib.sha256(loader_data).hexdigest()
+            req = []
+            if want_root:
+                req.append(config.ROOTFS)
+            if want_loader:
+                req.append(config.LOADER_B)
+            if want_fit:
+                req.append(config.SYSTEM_FIT)
+            config.require_images(*req)
+            if want_loader:
+                loader_data = config.LOADER_B.read_bytes()
+            if want_fit:
+                fit_data = config.SYSTEM_FIT.read_bytes()
+            generic = None
+        if want_root:
+            image, _ = provision.provision(directory, authorized_key, address=settings.device_ip, generic=generic,
+                                           no_login_key=no_login_key)
+            root_data = Path(image).read_bytes()
+    root = hashlib.sha256(root_data).hexdigest() if root_data is not None else None
+    fit = hashlib.sha256(fit_data).hexdigest() if fit_data is not None else None
+    loader = hashlib.sha256(loader_data).hexdigest() if loader_data is not None else None
     link = link or Link(settings, directory, authorized_key)
 
     state = status(link)
@@ -238,44 +256,62 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
                          'without it, update over the serial console (init/flash --system --loader)')
     if state.get('boot') != 'installed':
         raise StepFailed('the unit runs from RAM, not from its installed root')
-    if state.get('loader') != 'applies' or state.get('second_loader', 'unsupported') == 'unsupported':
+    if want_root and state.get('loader') != 'applies':
         raise StepFailed('the loader on this unit does not take updates of both: flash it once over '
                          'the serial console (init/flash --loader)')
+    if want_loader and state.get('second_loader', 'unsupported') == 'unsupported':
+        raise StepFailed('the loader on this unit does not take updates of both: flash it once over '
+                         'the serial console (init/flash --loader)')
+    if want_fit and state.get('loader_fit') != 'applies':
+        if not (want_loader and loader_data is not None and b'staged-fit 1' in loader_data):
+            raise StepFailed('the loader on this unit does not apply staged FIT updates: include '
+                             '--loader --ssh (or update the second loader first)')
     check_layout(link, layout)
     print(f'flash: the unit runs root {state["running"][:12]}, second loader '
-          f'{state["second_loader"][:12] or "absent"}')
-    need_root, need_loader = state['running'] != root, state['second_loader'] != loader
+          f'{state["second_loader"][:12] or "absent"}'
+          + (f', fit {state.get("fit_running", "")[:12]}' if want_fit else ''))
+    need_root = bool(want_root and state['running'] != root)
+    need_loader = bool(want_loader and state['second_loader'] != loader)
+    need_fit = bool(want_fit and state.get('fit_running') != fit)
     if no_login_key and need_root:
         check_paperclip_key(link)
     # Something still staged is an earlier run's; the loader's own notes without it are those of
     # an update that was settled, and go with the next boot.
-    if state.get('staged') or state.get('loader_staged'):
-        ours = (state.get('staged') in ('', root) and state.get('loader_staged') in ('', loader)
-                and (state.get('staged') or state.get('loader_staged')))
-        if ours and not need_root and not (state.get('loader_staged') and state.get('loader_booted') != loader) \
-                and not need_loader:
+    if state.get('staged') or state.get('loader_staged') or state.get('fit_staged'):
+        ours = (state.get('staged', '') in ('', root)
+                and state.get('loader_staged', '') in ('', loader)
+                and state.get('fit_staged', '') in ('', fit)
+                and (state.get('staged') or state.get('loader_staged') or state.get('fit_staged')))
+        if ours and not need_root and not need_fit and not need_loader \
+                and not (state.get('loader_staged') and state.get('loader_booted') != loader):
             print('  already written, by a run that did not get to confirm it')
             return confirm_joint(link, root if state.get('staged') else None,
-                                 loader if state.get('loader_staged') else None)
-        if state.get('no_rollback') == '1' and state['running'] == state.get('staged'):
+                                 loader if state.get('loader_staged') else None,
+                                 fit=fit if state.get('fit_staged') else None)
+        if ((state.get('no_rollback') == '1' and state['running'] == state.get('staged'))
+                or (state.get('fit_no_rollback') == '1' and state.get('fit_running') == state.get('fit_staged'))):
             print('  clearing an earlier unconfirmed --no-rollback update')
         else:
             print('  clearing an earlier update that was left staged')
         cancel(link)
-    if not need_root and not need_loader:
-        print('  loader and rootfs: already current')
+    if not need_root and not need_loader and not need_fit:
+        print('  requested images: already current')
         return 0
 
-    for wanted, name, data, path, verb in ((need_loader, 'loader', loader_data, LOADER_STAGING, 'stage-loader'),
-                                           (need_root, 'rootfs', root_data, STAGING, 'stage')):
+    for wanted, name, data, path, verb in (
+        (need_loader, 'loader', loader_data, LOADER_STAGING, 'stage-loader'),
+        (need_fit, 'fit', fit_data, FIT_STAGING, 'stage-fit'),
+        (need_root, 'rootfs', root_data, STAGING, 'stage'),
+    ):
         if not wanted:
-            print(f'  {name}: already current')
+            if data is not None:
+                print(f'  {name}: already current')
             continue
         print(f'  {name}: sending {len(data)} bytes')
         code, text = link.call(f'cat > {path}.part && mv {path}.part {path}', data=data, timeout=300)
         if code:
             raise StepFailed(f'the {name} image did not reach the unit: {text.strip()[-300:]}')
-        if verb == 'stage' and no_rollback:
+        if verb in ('stage', 'stage-fit') and no_rollback:
             stage_args = (verb, '--no-rollback', path, hashlib.sha256(data).hexdigest())
         else:
             stage_args = (verb, path, hashlib.sha256(data).hexdigest())
@@ -283,8 +319,8 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
         if code:
             cancel(link)
             raise StepFailed(f'the unit did not stage the {name}: {text.strip()[-300:]}')
-    if no_rollback and need_root:
-        print('  staged without rootfs rollback copy (--no-rollback); rebooting once, and the loader does the writing')
+    if no_rollback and (need_root or need_fit):
+        print('  staged without rollback copy (--no-rollback); rebooting once, and the loader does the writing')
     else:
         print('  staged; rebooting once, and the loader does the writing')
     link.call('reboot', timeout=20)
@@ -292,14 +328,14 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
         cancel(link)
         raise StepFailed('the unit did not reboot; nothing was written')
     if not wait(link, True, UP_SECONDS, clock, sleep):
-        if no_rollback and need_root:
+        if no_rollback and (need_root or need_fit):
             print(f'  the unit has not answered for {UP_SECONDS} s.\n'
-                  '  --no-rollback was used (no rootfs.old backup in durable storage); '
-                  'if it does not come up, recover over the serial console (init/flash --rootfs).\n'
+                  '  --no-rollback was used (no rollback backup in durable storage); '
+                  'if it does not come up, recover over the serial console (init/flash --system).\n'
                   f'  waiting up to {POWER_CYCLE_SECONDS // 60} min')
         else:
             print(f'  the unit has not answered for {UP_SECONDS} s.\n'
-                  '  POWER-CYCLE THE UNIT NOW: its first loader then undoes what was not confirmed.\n'
+                  '  POWER-CYCLE THE UNIT NOW: its loader then undoes what was not confirmed.\n'
                   f'  waiting up to {POWER_CYCLE_SECONDS // 60} min')
         if not wait(link, True, POWER_CYCLE_SECONDS, clock, sleep):
             raise StepFailed('the unit does not answer; reach it over the serial console '
@@ -309,18 +345,22 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
     if state is None:
         raise StepFailed('the unit stopped answering again')
     root_ok = not need_root or state['running'] == root
+    fit_ok = not need_fit or state.get('fit_running') == fit
     loader_ok = not need_loader or (state.get('second_loader') == loader and state.get('loader_booted') == loader)
-    if root_ok and loader_ok:
-        return confirm_joint(link, root if need_root else None, loader if need_loader else None, storage)
+    if root_ok and fit_ok and loader_ok:
+        return confirm_joint(link, root if need_root else None, loader if need_loader else None,
+                             storage, fit=fit if need_fit else None)
     cancel(link)
-    what = [text for ok, text in ((loader_ok, 'the new loader did not start, or was removed again'),
-                                  (root_ok, f'the new root does not run (root {state["running"][:12]} does)'))
-            if not ok]
+    what = [text for ok, text in (
+        (loader_ok, 'the new loader did not start, or was removed again'),
+        (fit_ok, f'the new fit does not run (fit {state.get("fit_running", "")[:12]} does)'),
+        (root_ok, f'the new root does not run (root {state["running"][:12]} does)'),
+    ) if not ok]
     raise StepFailed('; '.join(what) + '. Nothing was confirmed: the unit is on what it had, or will be '
                      'after its next reboot. The serial console shows why (init/flash --detect-only)')
 
 
-def confirm_joint(link, root, loader, storage=None):
+def confirm_joint(link, root, loader, storage=None, fit=None):
     """The system is up on what was staged: with its storage check passed, have it kept."""
     if storage is not None and (storage[0] or 'W1700K_STORAGE_READY' not in storage[1]):
         raise StepFailed('the update runs but the storage check fails; it is left unconfirmed, and the '
@@ -328,7 +368,7 @@ def confirm_joint(link, root, loader, storage=None):
     code, text = tool(link, 'confirm')
     if code:
         raise StepFailed(f'the update runs but could not be confirmed: {text.strip()[-300:]}')
-    parts = [f'{name} {digest[:12]}' for name, digest in (('loader', loader), ('root', root)) if digest]
+    parts = [f'{name} {digest[:12]}' for name, digest in (('loader', loader), ('fit', fit), ('root', root)) if digest]
     print('flash: done; ' + ' and '.join(parts)
           + (' run and are confirmed' if len(parts) > 1 else ' runs and is confirmed'))
     return 0

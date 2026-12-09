@@ -124,18 +124,19 @@ def require_config(name, config, enabled=(), disabled=()):
     require(not present, f'{name}: forbidden options are on: {", ".join(present)}')
 
 
-def stock_fit(description, node, payload, compression, dtb_path):
+def stock_fit(description, node, payload, compression, dtb_path, node_description=None):
     """A FIT stock U-Boot can boot: one ARM64 'kernel' at ENTRY plus our control DTB.
 
     Stock U-Boot 2014.04 verifies one SHA-1 hash per image and fails on an
     algorithm it does not know, so every image carries exactly that.
     """
+    node_desc = f'\n            description = "{node_description}";' if node_description else ''
     return f'''/dts-v1/;
 / {{
     description = "{description}";
     #address-cells = <1>;
     images {{
-        {node} {{
+        {node} {{{node_desc}
             data = /incbin/("{Path(payload).as_posix()}");
             type = "kernel"; arch = "arm64"; os = "linux"; compression = "{compression}";
             load = <{ENTRY:#x}>; entry = <{ENTRY:#x}>;
