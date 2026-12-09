@@ -696,6 +696,365 @@ int main(int argc, char **argv) {
                                  capture_output=True, text=True, check=True, timeout=15)
             self.assertIn('DFS_SESSION_STATE_OK', res.stdout)
 
+    def test_emitter_cap_ttl_pruning_hash_invariants_and_small_buf_asan(self):
+        """ASan/UBSan C unit test for 2048 emitter cap, monotonic counters, O(1) backward-shift
+        deletion hash invariants, ambient TTL pruning (preserving matched), and matched-first
+        /api/sightings ordering + buffer-clip truncation flag."""
+        import shutil
+        if not shutil.which('gcc'):
+            self.skipTest('gcc not available')
+        sig_src = ROOT / 'services' / 'sigwatch' / 'src'
+        harness = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "sigwatch.h"
+
+static void verify_hash_invariants(struct sw_engine *e) {
+    int used_cnt = 0;
+    int seen[SW_MAX_SIGHTINGS];
+    memset(seen, 0, sizeof(seen));
+    for (int i = 0; i < SW_MAX_SIGHTINGS; i++) {
+        if (e->sightings[i].used)
+            used_cnt++;
+    }
+    assert(used_cnt == e->n_sightings_used);
+
+    int hash_entries = 0;
+    for (int h = 0; h < SW_HASH_SZ; h++) {
+        int idx = e->hash_slot[h];
+        if (idx < 0)
+            continue;
+        assert(idx >= 0 && idx < SW_MAX_SIGHTINGS);
+        assert(e->sightings[idx].used);
+        assert(seen[idx] == 0);
+        seen[idx] = 1;
+        hash_entries++;
+    }
+    assert(hash_entries == used_cnt);
+
+    /* Every used sighting must be reachable by linear probe without hitting -1 first. */
+    for (int i = 0; i < SW_MAX_SIGHTINGS; i++) {
+        if (!e->sightings[i].used)
+            continue;
+        uint32_t h = (uint32_t)e->sightings[i].is_ble * 0x9e3779b1u;
+        const uint8_t *m = e->sightings[i].mac;
+        h ^= (uint32_t)m[0] | ((uint32_t)m[1] << 8) | ((uint32_t)m[2] << 16) | ((uint32_t)m[3] << 24);
+        h *= 0x85ebca6bu;
+        h ^= (uint32_t)m[4] | ((uint32_t)m[5] << 8);
+        h ^= h >> 16;
+        h &= (SW_HASH_SZ - 1u);
+        int found = 0;
+        for (int step = 0; step < SW_HASH_SZ; step++) {
+            int idx = e->hash_slot[h];
+            if (idx < 0)
+                break;
+            if (idx == i) {
+                found = 1;
+                break;
+            }
+            h = (h + 1u) & (SW_HASH_SZ - 1u);
+        }
+        assert(found == 1);
+    }
+}
+
+static void feed_wifi(struct sw_engine *e, const uint8_t mac[6], const char *ssid, uint64_t ts_ms) {
+    struct sw_wifi_frame f;
+    memset(&f, 0, sizeof(f));
+    f.ts_ms = ts_ms;
+    f.band = SW_BAND_2G;
+    f.freq_mhz = 2437;
+    f.channel = 6;
+    f.rssi_dbm = -60;
+    f.frame_type = 0;
+    f.subtype = 0x08;
+    memcpy(f.sa, mac, 6);
+    memcpy(f.bssid, mac, 6);
+    if (ssid && ssid[0]) {
+        snprintf(f.ssid, sizeof(f.ssid), "%s", ssid);
+        f.ssid_len = (int)strlen(f.ssid);
+    } else {
+        f.ssid_len = -1;
+    }
+    sw_engine_on_wifi(e, &f);
+}
+
+int main(void) {
+    assert(SW_MAX_SIGHTINGS == 2048);
+    assert(SW_HASH_SZ == 4096);
+
+    struct sw_engine *e = calloc(1, sizeof(*e));
+    assert(e != NULL);
+    sw_engine_init(e, NULL);
+    sw_engine_set_ambient_ttl_ms(e, 10000u);
+
+    /* 1. Insert 2 matched emitters at t=1000 (oldest timestamps). */
+    uint8_t flock_mac[6] = {0xb4, 0x1e, 0x52, 0x00, 0x00, 0x01};
+    uint8_t axon_mac[6]  = {0x00, 0x25, 0xdf, 0x00, 0x00, 0x02};
+    feed_wifi(e, flock_mac, "Flock-Test1", 1000u);
+    feed_wifi(e, axon_mac,  "AxonBody-2",  1001u);
+
+    /* 2. Insert 2200 unique ambient emitters (past 1024 and past 2048!). */
+    for (int i = 0; i < 2200; i++) {
+        uint8_t mac[6] = {0x02, 0xaa, (uint8_t)((i >> 8) & 0xff), (uint8_t)(i & 0xff), 0x00, 0x11};
+        feed_wifi(e, mac, "AmbientAP", 2000u + (uint64_t)i);
+    }
+    verify_hash_invariants(e);
+    assert(e->n_sightings_used == 2048);
+    assert(e->st.total_unique_sightings == 2202u);
+    assert(e->st.evicted_sightings == 154u);
+    assert(e->st.expired_sightings == 0u);
+
+    /* Re-seeing an existing matched MAC must not allocate or evict. */
+    feed_wifi(e, flock_mac, "Flock-Test1", 1005u);
+    assert(e->st.total_unique_sightings == 2202u);
+    assert(e->st.evicted_sightings == 154u);
+
+    /* Both matched emitters must still be present despite being the oldest! */
+    int found_flock = 0, found_axon = 0;
+    for (int i = 0; i < SW_MAX_SIGHTINGS; i++) {
+        if (!e->sightings[i].used) continue;
+        if (memcmp(e->sightings[i].mac, flock_mac, 6) == 0) found_flock = 1;
+        if (memcmp(e->sightings[i].mac, axon_mac, 6) == 0) found_axon = 1;
+    }
+    assert(found_flock == 1);
+    assert(found_axon == 1);
+
+    /* 3. Small buffer serialization: matched MUST appear first and truncated MUST be true. */
+    char small_buf[2048];
+    struct sw_sb sb;
+    sw_sb_init(&sb, small_buf, sizeof(small_buf));
+    sw_json_sightings_limited(e, &sb, 0, 0);
+    assert(sb.truncated == 1);
+    assert(strstr(sb.buf, "\"truncated\":true") != NULL);
+    assert(strstr(sb.buf, "\"total_active\":2048") != NULL);
+    const char *p_flock = strstr(sb.buf, "b4:1e:52:00:00:01");
+    const char *p_axon  = strstr(sb.buf, "00:25:df:00:00:02");
+    assert(p_flock != NULL && p_axon != NULL);
+    /* flock was refreshed at t=1005 > axon t=1001, so flock must precede axon. */
+    assert(p_flock < p_axon);
+
+    /* 4. Ambient TTL pruning: tick at t=13200 expires ambient with last_seen_ms <= 3200
+     *    (2000..3200 minus the 154 already evicted = 1047 ambient entries), while preserving
+     *    fresh ambient (>3200) and ALL matched entries (even though t=1005/1001 are stale!). */
+    sw_engine_tick(e, 13200u);
+    verify_hash_invariants(e);
+    assert(e->st.expired_sightings == 1047u);
+    assert(e->n_sightings_used == 2048 - 1047);
+
+    /* Tick far in the future (t=50000): all remaining ambient expire; 2 matched stay intact! */
+    sw_engine_tick(e, 50000u);
+    verify_hash_invariants(e);
+    assert(e->n_sightings_used == 2);
+    assert(e->st.expired_sightings == 2046u);
+
+    /* New ambient emitter after expiry uses a freed slot (no eviction!) and increments total_unique. */
+    uint8_t fresh_mac[6] = {0x02, 0xbb, 0x00, 0x01, 0x02, 0x03};
+    feed_wifi(e, fresh_mac, "FreshAfterTTL", 50001u);
+    verify_hash_invariants(e);
+    assert(e->n_sightings_used == 3);
+    assert(e->st.evicted_sightings == 154u);
+    assert(e->st.total_unique_sightings == 2203u);
+
+    /* Clear resets counters & table while keeping ambient_ttl_ms config intact. */
+    sw_engine_clear(e);
+    verify_hash_invariants(e);
+    assert(e->n_sightings_used == 0);
+    assert(e->st.total_unique_sightings == 0u);
+    assert(e->st.evicted_sightings == 0u);
+    assert(e->st.expired_sightings == 0u);
+    assert(e->ambient_ttl_ms == 10000u);
+
+    sw_engine_destroy(e);
+    free(e);
+    printf("SIGWATCH_CAP_TTL_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = td / 'chk_cap.c'
+            exe = td / 'chk_cap'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run([
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ROOT / "include"}', f'-I{ROOT / "include/uapi"}', f'-I{sig_src}',
+                str(src), str(sig_src / 'engine.c'), str(sig_src / 'audit.c'),
+                str(sig_src / 'airspace.c'), str(sig_src / 'ble_sensors.c'),
+                '-lpthread', '-lm', '-o', str(exe),
+            ], check=True)
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(res.returncode, 0, f'chk_cap failed (rc={res.returncode}):\nstdout={res.stdout}\nstderr={res.stderr}')
+            self.assertIn('SIGWATCH_CAP_TTL_OK', res.stdout)
+
+    def test_http_2048_emitter_cap_honest_counters_and_sightings_limit(self):
+        """End-to-end HTTP test with >2048 unique Wi-Fi emitters verifying:
+        - active_sightings reaches 2048 (max_sightings=2048)
+        - total_unique_sightings increments past 2048 and evicted_sightings increments accurately
+        - matched emitters inserted early survive eviction and appear first in /api/sightings
+        - ?limit=N clamping, total_active, and truncated flags behave accurately."""
+        wifi_port = self._free_port()
+        http_port = self._free_port()
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+
+        wifi_pkts = [
+            # 2 matched emitters inserted FIRST so they have the oldest timestamps
+            ppi_header(2437, -55) + wifi_mgmt(0x08, bytes.fromhex('b41e52100001'), ssid='Flock-Early'),
+            ppi_header(5180, -58) + wifi_mgmt(0x08, bytes.fromhex('0025df100002'), ssid='Axon-Early'),
+        ]
+        # 2150 unique synthetic ambient emitters (total 2152 > 2048)
+        for i in range(2150):
+            mac = bytes([0x02, 0xca, (i >> 8) & 0xff, i & 0xff, 0x00, 0x01])
+            wifi_pkts.append(ppi_header(2412, -70) + wifi_mgmt(0x08, mac, ssid=f'Amb-{i:04d}'))
+
+        wifi_stream = pcapng_preamble(192) + b''.join(pcapng_epb(p) for p in wifi_pkts)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', wifi_port))
+        srv.listen(2)
+        srv.settimeout(5.0)
+        self.addCleanup(srv.close)
+
+        def wifi_serve():
+            try:
+                conn, _ = srv.accept()
+                conn.sendall(wifi_stream)
+                time.sleep(3.0)
+                conn.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=wifi_serve, daemon=True).start()
+
+        proc = subprocess.Popen(
+            [
+                str(SIGWATCH_BIN),
+                '--listen', '127.0.0.1', '--port', str(http_port),
+                '--wifi-host', '127.0.0.1', '--wifi-port', str(wifi_port),
+                '--no-ble', '--no-dfs',
+                '--rules', str(Path(td.name) / 'rules.jsonl'),
+                '--status', str(Path(td.name) / 'status.json'),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+        def cleanup_proc():
+            proc.terminate()
+            proc.wait(timeout=3)
+            proc.stdout.close()
+            proc.stderr.close()
+
+        self.addCleanup(cleanup_proc)
+
+        st = None
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                code, raw = self._http(http_port, 'GET', '/api/status')
+                if code == 200:
+                    st = json.loads(raw)
+                    if st['wifi_frames'] >= len(wifi_pkts):
+                        break
+            except OSError:
+                pass
+            time.sleep(0.05)
+
+        self.assertIsNotNone(st)
+        self.assertEqual(st['wifi_frames'], 2152)
+        self.assertEqual(st['max_sightings'], 2048)
+        self.assertEqual(st['active_sightings'], 2048)
+        self.assertEqual(st['matched_sightings'], 2)
+        self.assertEqual(st['total_unique_sightings'], 2152)
+        self.assertEqual(st['evicted_sightings'], 2152 - 2048)
+        self.assertEqual(st['expired_sightings'], 0)
+
+        # Full /api/sightings?matches=0 returns all 2048 without buffer truncation, matched first
+        code, raw_all = self._http(http_port, 'GET', '/api/sightings?matches=0')
+        self.assertEqual(code, 200)
+        doc_all = json.loads(raw_all)
+        self.assertEqual(doc_all['total_active'], 2048)
+        self.assertFalse(doc_all['truncated'])
+        self.assertEqual(len(doc_all['sightings']), 2048)
+        top2_macs = {doc_all['sightings'][0]['mac'], doc_all['sightings'][1]['mac']}
+        self.assertEqual(top2_macs, {'b4:1e:52:10:00:01', '00:25:df:10:00:02'})
+        self.assertNotEqual(doc_all['sightings'][0]['category'], 'AMBIENT')
+        self.assertNotEqual(doc_all['sightings'][1]['category'], 'AMBIENT')
+        self.assertEqual(doc_all['sightings'][2]['category'], 'AMBIENT')
+
+        # ?limit=20 returns 20 sightings, matched first, truncated=True, total_active=2048
+        code, raw_lim = self._http(http_port, 'GET', '/api/sightings?matches=0&limit=20')
+        self.assertEqual(code, 200)
+        doc_lim = json.loads(raw_lim)
+        self.assertEqual(len(doc_lim['sightings']), 20)
+        self.assertTrue(doc_lim['truncated'])
+        self.assertEqual(doc_lim['total_active'], 2048)
+        self.assertEqual({doc_lim['sightings'][0]['mac'], doc_lim['sightings'][1]['mac']}, top2_macs)
+
+        # ?limit=0 and ?limit=-5 clamp safely to 1 (returning a matched emitter)
+        for q in ('limit=0', 'limit=-5'):
+            code, raw_c = self._http(http_port, 'GET', f'/api/sightings?matches=0&{q}')
+            self.assertEqual(code, 200)
+            doc_c = json.loads(raw_c)
+            self.assertEqual(len(doc_c['sightings']), 1)
+            self.assertTrue(doc_c['truncated'])
+            self.assertIn(doc_c['sightings'][0]['mac'], top2_macs)
+
+        # ?limit=99999 clamps to 2048 and is not truncated
+        code, raw_hi = self._http(http_port, 'GET', '/api/sightings?matches=0&limit=99999')
+        self.assertEqual(code, 200)
+        doc_hi = json.loads(raw_hi)
+        self.assertEqual(len(doc_hi['sightings']), 2048)
+        self.assertFalse(doc_hi['truncated'])
+
+        # ?matches=1 returns only matched (2), truncated=False; ?matches=1&limit=1 -> 1, truncated=True
+        code, raw_m = self._http(http_port, 'GET', '/api/sightings?matches=1')
+        self.assertEqual(code, 200)
+        doc_m = json.loads(raw_m)
+        self.assertEqual(len(doc_m['sightings']), 2)
+        self.assertFalse(doc_m['truncated'])
+        self.assertEqual(doc_m['total_active'], 2048)
+
+        code, raw_m1 = self._http(http_port, 'GET', '/api/sightings?matches=1&limit=1')
+        self.assertEqual(code, 200)
+        doc_m1 = json.loads(raw_m1)
+        self.assertEqual(len(doc_m1['sightings']), 1)
+        self.assertTrue(doc_m1['truncated'])
+        self.assertEqual(doc_m1['total_active'], 2048)
+
+    def test_web_ui_js_syntax_and_honest_labels(self):
+        """Verify embedded JS syntax in sigwatch and hub web UIs and honest active/total labels."""
+        import re
+        import shutil
+        sig_html = (ROOT / 'services/sigwatch/web/index.html').read_text(encoding='utf-8')
+        hub_html = (ROOT / 'services/hub/web/index.html').read_text(encoding='utf-8')
+
+        self.assertIn('Active Emitters', sig_html)
+        self.assertIn('Total Seen', sig_html)
+        self.assertIn('total_unique_sightings', sig_html)
+        self.assertIn('max_sightings', sig_html)
+        self.assertNotIn('<span>Total Sightings</span>', sig_html)
+        self.assertIn('total_unique_sightings', hub_html)
+
+        if not shutil.which('node'):
+            self.skipTest('node not available for JS syntax check')
+
+        geo_js = (ROOT / 'services/common/web/w1700k_geo.js').read_text(encoding='utf-8')
+        for label, html in (('sigwatch', sig_html), ('hub', hub_html)):
+            scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, flags=re.S | re.I)
+            self.assertTrue(scripts, f'No inline script found in {label} index.html')
+            with tempfile.TemporaryDirectory() as td:
+                for idx, sc in enumerate(scripts):
+                    js_src = sc.replace('/*__W1700K_GEO_JS__*/', geo_js)
+                    js_path = Path(td) / f'{label}_{idx}.js'
+                    js_path.write_text(js_src, encoding='utf-8')
+                    res = subprocess.run(['node', '--check', str(js_path)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f'{label} script #{idx} JS syntax error:\n{res.stderr}')
+
 
 if __name__ == '__main__':
     unittest.main()

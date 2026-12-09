@@ -23,7 +23,7 @@ extern const size_t sigwatch_web_index_html_len;
 
 #define HTTP_MAX_CLIENTS 24
 #define REQ_BUF_SZ 8192
-#define RESP_BUF_SZ (384 * 1024)
+#define RESP_BUF_SZ (1024 * 1024)
 
 struct sw_client {
 	int fd;
@@ -251,6 +251,29 @@ bad_val:
 		  "{\"ok\":false,\"error\":\"invalid kind or value\"}", 44, 1);
 }
 
+static int query_param_value(const char *query, const char *key, const char **val_out, size_t *len_out)
+{
+	if (!query || !key)
+		return 0;
+	size_t klen = strlen(key);
+	const char *p = query;
+
+	while (*p) {
+		const char *amp = strchr(p, '&');
+		size_t seg_len = amp ? (size_t)(amp - p) : strlen(p);
+
+		if (seg_len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+			*val_out = p + klen + 1;
+			*len_out = seg_len - klen - 1;
+			return 1;
+		}
+		if (!amp)
+			break;
+		p = amp + 1;
+	}
+	return 0;
+}
+
 static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 			   struct sw_client *c, char *work_buf, size_t work_cap, int sse_clients)
 {
@@ -381,11 +404,38 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 	}
 	if (!strcmp(method, "GET") && !strncmp(path, "/api/sightings", 14) &&
 	    (path[14] == '\0' || path[14] == '?')) {
-		int matches_only = strstr(path, "matches=1") != NULL;
+		int matches_only = 0;
+		int limit = 0;
+		const char *q = (path[14] == '?') ? path + 15 : NULL;
+		const char *val = NULL;
+		size_t vlen = 0;
+
+		if (query_param_value(q, "matches", &val, &vlen) && vlen == 1 && val[0] == '1')
+			matches_only = 1;
+		if (query_param_value(q, "limit", &val, &vlen) && vlen > 0 && vlen < 24) {
+			char lbuf[24];
+
+			memcpy(lbuf, val, vlen);
+			lbuf[vlen] = '\0';
+			errno = 0;
+			char *end = NULL;
+			long v = strtol(lbuf, &end, 10);
+
+			if (end && *end == '\0' && end != lbuf) {
+				if (errno == ERANGE)
+					limit = (v == LONG_MIN) ? 1 : SW_MAX_SIGHTINGS;
+				else if (v < 1)
+					limit = 1;
+				else if (v > SW_MAX_SIGHTINGS)
+					limit = SW_MAX_SIGHTINGS;
+				else
+					limit = (int)v;
+			}
+		}
 		struct sw_sb sb;
 
 		sw_sb_init(&sb, work_buf, work_cap);
-		sw_json_sightings(e, &sb, matches_only);
+		sw_json_sightings_limited(e, &sb, matches_only, limit);
 		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
 		return;
 	}

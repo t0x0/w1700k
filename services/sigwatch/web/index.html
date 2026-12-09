@@ -122,7 +122,8 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
 <main>
   <div class="stats-bar">
     <div class="stat"><b id="s-matched">0</b><span>Matched Devices</span></div>
-    <div class="stat"><b id="s-active">0</b><span>Total Sightings</span></div>
+    <div class="stat"><b id="s-active">0 / 2048</b><span>Active Emitters</span></div>
+    <div class="stat"><b id="s-total">0</b><span>Total Seen</span></div>
     <div class="stat"><b id="s-wifi">0</b><span>Wi-Fi (2.4 / 5 / 6G)</span></div>
     <div class="stat"><b id="s-ble">0</b><span>BLE Advs (Passive)</span></div>
     <div class="stat"><b id="s-dfs">0 / 0</b><span>DFS Pulses / Radar</span></div>
@@ -546,7 +547,14 @@ function renderStatus(st) {
   }
 
   $('s-matched').textContent = st.matched_sightings ?? 0;
-  $('s-active').textContent = st.active_sightings ?? 0;
+  const act = st.active_sightings ?? 0;
+  const maxS = st.max_sightings ?? 2048;
+  $('s-active').textContent = act + ' / ' + maxS;
+  const totalEl = $('s-total');
+  if (totalEl) {
+    totalEl.textContent = st.total_unique_sightings ?? act;
+    totalEl.title = 'Unique emitters seen (expired: ' + (st.expired_sightings ?? 0) + ', evicted: ' + (st.evicted_sightings ?? 0) + ')';
+  }
   $('s-wifi').textContent = (st.wifi_2g ?? 0) + ' / ' + (st.wifi_5g ?? 0) + ' / ' + (st.wifi_6g ?? 0);
   $('s-ble').textContent = st.ble_advs ?? 0;
   $('s-dfs').textContent = (st.dfs_pulses ?? 0) + ' / ' + (st.dfs_radar_events ?? 0);
@@ -584,7 +592,7 @@ async function refreshSightings() {
     if (a.weight !== b.weight) return b.weight - a.weight;
     return a.age_s - b.age_s;
   });
-  $('scope-count').textContent = rows.length + ' shown';
+  $('scope-count').textContent = rows.length + ' shown' + (d.truncated ? ' (truncated)' : '');
   $('tbody-sightings').innerHTML = rows.slice(0, 250).map(s => {
     const tierCls = s.category === 'AMBIENT' ? 'tag-AMBIENT' : ('tag-' + esc(s.tier));
     let ridHtml = '';

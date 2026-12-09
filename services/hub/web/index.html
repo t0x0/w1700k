@@ -562,7 +562,7 @@ function serviceMetrics(s, radio) {
     return [
       ['Threat', (st.threat_level || 'CLEAR') + ' (' + (st.threat_score ?? 0) + ')'],
       ['Sensors', wf + ' + ' + bl],
-      ['Matched / Seen', (st.matched_sightings ?? 0) + ' / ' + (st.active_sightings ?? 0)],
+      ['Matched / Active / Seen', (st.matched_sightings ?? 0) + ' / ' + (st.active_sightings ?? 0) + ' / ' + (st.total_unique_sightings ?? st.active_sightings ?? 0)],
       ['Alerts / RID', (st.alerts ?? 0) + ' / ' + (st.rid_decoded ?? 0)],
     ];
   }

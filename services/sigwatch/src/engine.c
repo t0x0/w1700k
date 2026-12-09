@@ -649,6 +649,47 @@ static inline uint32_t mac_hash(const uint8_t mac[6], int is_ble)
 	return h & (SW_HASH_SZ - 1u);
 }
 
+static void hash_insert_locked(struct sw_engine *e, int idx)
+{
+	const struct sw_sighting *s = &e->sightings[idx];
+	uint32_t h = mac_hash(s->mac, s->is_ble);
+
+	while (e->hash_slot[h] >= 0)
+		h = (h + 1u) & (SW_HASH_SZ - 1u);
+	e->hash_slot[h] = (int16_t)idx;
+}
+
+/* O(1) amortized backward-shift deletion (Knuth Algorithm R) for linear-probing hash_slot[].
+ * Must be called while e->sightings[idx].mac and .is_ble still hold the key being removed. */
+static int hash_remove_locked(struct sw_engine *e, int idx)
+{
+	const struct sw_sighting *s = &e->sightings[idx];
+	uint32_t mask = SW_HASH_SZ - 1u;
+	uint32_t pos = mac_hash(s->mac, s->is_ble);
+
+	while (e->hash_slot[pos] >= 0) {
+		if (e->hash_slot[pos] == idx) {
+			uint32_t hole = pos;
+			uint32_t cur = (hole + 1u) & mask;
+
+			while (e->hash_slot[cur] >= 0) {
+				int cidx = e->hash_slot[cur];
+				uint32_t home = mac_hash(e->sightings[cidx].mac, e->sightings[cidx].is_ble);
+
+				if (((hole - home) & mask) < ((cur - home) & mask)) {
+					e->hash_slot[hole] = (int16_t)cidx;
+					hole = cur;
+				}
+				cur = (cur + 1u) & mask;
+			}
+			e->hash_slot[hole] = -1;
+			return 1;
+		}
+		pos = (pos + 1u) & mask;
+	}
+	return 0;
+}
+
 static void hash_rebuild_locked(struct sw_engine *e)
 {
 	for (int i = 0; i < SW_HASH_SZ; i++)
@@ -658,11 +699,7 @@ static void hash_rebuild_locked(struct sw_engine *e)
 		if (!e->sightings[i].used)
 			continue;
 		e->n_sightings_used++;
-		uint32_t h = mac_hash(e->sightings[i].mac, e->sightings[i].is_ble);
-
-		while (e->hash_slot[h] >= 0)
-			h = (h + 1u) & (SW_HASH_SZ - 1u);
-		e->hash_slot[h] = (int16_t)i;
+		hash_insert_locked(e, i);
 	}
 }
 
@@ -757,7 +794,7 @@ static struct sw_sighting *find_or_alloc_sighting(struct sw_engine *e, const uin
 		}
 	}
 	if (idx < 0) {
-		/* Table full: evict oldest ambient sighting (or oldest any) and rebuild hash index */
+		/* Table full: evict oldest ambient sighting (or oldest any) via O(1) backward-shift delete */
 		int oldest_ambient = -1, oldest_any = 0;
 		uint64_t oldest_ambient_ts = ~0ull, oldest_any_ts = ~0ull;
 
@@ -774,6 +811,7 @@ static struct sw_sighting *find_or_alloc_sighting(struct sw_engine *e, const uin
 			}
 		}
 		idx = oldest_ambient >= 0 ? oldest_ambient : oldest_any;
+		int removed = hash_remove_locked(e, idx);
 		struct sw_sighting *s = &e->sightings[idx];
 
 		memset(s, 0, sizeof(*s));
@@ -784,7 +822,12 @@ static struct sw_sighting *find_or_alloc_sighting(struct sw_engine *e, const uin
 		s->rssi_max = -128;
 		s->first_seen_ms = now_ms;
 		s->last_seen_ms = now_ms;
-		hash_rebuild_locked(e);
+		if (removed)
+			hash_insert_locked(e, idx);
+		else
+			hash_rebuild_locked(e);
+		e->st.evicted_sightings++;
+		e->st.total_unique_sightings++;
 		return s;
 	}
 
@@ -798,6 +841,7 @@ static struct sw_sighting *find_or_alloc_sighting(struct sw_engine *e, const uin
 	s->rssi_max = -128;
 	s->first_seen_ms = now_ms;
 	s->last_seen_ms = now_ms;
+	e->st.total_unique_sightings++;
 	return s;
 }
 
@@ -1500,10 +1544,43 @@ void sw_engine_on_dfs(struct sw_engine *e, const struct sw_dfs_pulse *p)
 	pthread_mutex_unlock(&e->lock);
 }
 
+static void prune_stale_ambient_locked(struct sw_engine *e, uint64_t now_ms)
+{
+	uint64_t ttl = e->ambient_ttl_ms ? e->ambient_ttl_ms : SW_AMBIENT_TTL_MS;
+	int need_rebuild = 0;
+
+	for (int i = 0; i < SW_MAX_SIGHTINGS; i++) {
+		struct sw_sighting *s = &e->sightings[i];
+
+		if (!s->used || s->cat != SW_CAT_NONE)
+			continue;
+		if (now_ms > s->last_seen_ms && (now_ms - s->last_seen_ms) >= ttl) {
+			if (!hash_remove_locked(e, i))
+				need_rebuild = 1;
+			memset(s, 0, sizeof(*s));
+			if (e->n_sightings_used > 0)
+				e->n_sightings_used--;
+			e->st.expired_sightings++;
+		}
+	}
+	if (need_rebuild)
+		hash_rebuild_locked(e);
+}
+
+void sw_engine_set_ambient_ttl_ms(struct sw_engine *e, uint64_t ttl_ms)
+{
+	if (!e)
+		return;
+	pthread_mutex_lock(&e->lock);
+	e->ambient_ttl_ms = ttl_ms ? ttl_ms : SW_AMBIENT_TTL_MS;
+	pthread_mutex_unlock(&e->lock);
+}
+
 void sw_engine_tick(struct sw_engine *e, uint64_t now_ms)
 {
 	pthread_mutex_lock(&e->lock);
 	apply_decay_locked(e, now_ms);
+	prune_stale_ambient_locked(e, now_ms);
 	sw_airspace_tick_locked(e, now_ms);
 	sw_sensors_tick_locked(e, now_ms);
 	pthread_mutex_unlock(&e->lock);
@@ -1527,6 +1604,9 @@ void sw_engine_clear(struct sw_engine *e)
 	e->st.threat_level = SW_THREAT_CLEAR;
 	e->st.total_matches = 0;
 	e->st.total_alerts = 0;
+	e->st.total_unique_sightings = 0;
+	e->st.evicted_sightings = 0;
+	e->st.expired_sightings = 0;
 	e->st.dfs_pulses = 0;
 	e->st.dfs_radar_events = 0;
 	e->st.dfs_test_pulses = 0;
@@ -1890,6 +1970,7 @@ void sw_engine_init(struct sw_engine *e, const char *rules_path)
 	atomic_store(&e->dfs_rssi_dbm, -128);
 	atomic_store(&e->dfs_req_freq, -1);
 	e->last_decay_ms = sw_now_ms();
+	e->ambient_ttl_ms = SW_AMBIENT_TTL_MS;
 	if (rules_path && rules_path[0])
 		snprintf(e->rules_path, sizeof(e->rules_path), "%s", rules_path);
 	load_builtin_rules(e);
@@ -1923,6 +2004,8 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 		if (e->sightings[i].cat != SW_CAT_NONE && !e->sightings[i].allowlisted)
 			matched++;
 	}
+	e->st.active_sightings = active;
+	e->st.matched_sightings = matched;
 	int wc = atomic_load(&e->wifi_connected);
 	int bc = atomic_load(&e->ble_connected);
 	int dc = atomic_load(&e->dfs_connected);
@@ -1949,7 +2032,9 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 		     "\"wifi_frames\":%llu,\"wifi_2g\":%llu,\"wifi_5g\":%llu,\"wifi_6g\":%llu,"
 		     "\"ble_advs\":%llu,\"matches\":%llu,\"alerts\":%llu,"
 		     "\"spam_suppressed\":%llu,\"deauth_frames\":%llu,\"rid_decoded\":%llu,"
-		     "\"active_sightings\":%d,\"matched_sightings\":%d,\"rules_count\":%d,\"allow_count\":%d,"
+		     "\"active_sightings\":%d,\"matched_sightings\":%d,\"max_sightings\":%d,"
+		     "\"total_unique_sightings\":%llu,\"evicted_sightings\":%llu,\"expired_sightings\":%llu,"
+		     "\"rules_count\":%d,\"allow_count\":%d,"
 		     "\"categories\":{",
 		     wc ? "true" : "false", bc ? "true" : "false", dc ? "true" : "false", sse_clients,
 		     dfreq, dtfreq, drssi, dhops,
@@ -1967,7 +2052,11 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 		     (unsigned long long)e->st.spam_suppressed,
 		     (unsigned long long)e->st.deauth_frames,
 		     (unsigned long long)e->st.rid_decoded,
-		     active, matched, e->n_rules, e->n_allow);
+		     active, matched, SW_MAX_SIGHTINGS,
+		     (unsigned long long)e->st.total_unique_sightings,
+		     (unsigned long long)e->st.evicted_sightings,
+		     (unsigned long long)e->st.expired_sightings,
+		     e->n_rules, e->n_allow);
 
 	for (int c = 1; c < SW_CAT_COUNT; c++) {
 		if (c > 1)
@@ -2003,27 +2092,66 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 	pthread_mutex_unlock(&e->lock);
 }
 
-void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
+static int cmp_sighting_ord(const void *pa, const void *pb)
+{
+	const struct sw_sighting_ord *a = (const struct sw_sighting_ord *)pa;
+	const struct sw_sighting_ord *b = (const struct sw_sighting_ord *)pb;
+
+	if (a->matched != b->matched)
+		return a->matched ? -1 : 1;
+	if (a->last_seen_ms != b->last_seen_ms)
+		return (b->last_seen_ms > a->last_seen_ms) ? 1 : -1;
+	if (a->tier != b->tier)
+		return (b->tier > a->tier) ? 1 : -1;
+	if (a->weight != b->weight)
+		return (b->weight > a->weight) ? 1 : -1;
+	return (int)a->idx - (int)b->idx;
+}
+
+void sw_json_sightings_limited(struct sw_engine *e, struct sw_sb *sb, int matches_only, int limit)
 {
 	uint64_t now = sw_now_ms();
 	int any_trunc = 0;
+	int eff_limit = SW_MAX_SIGHTINGS;
+
+	if (limit > 0)
+		eff_limit = limit < SW_MAX_SIGHTINGS ? limit : SW_MAX_SIGHTINGS;
+	else if (limit < 0)
+		eff_limit = 1;
 
 	pthread_mutex_lock(&e->lock);
-	sw_sb_puts(sb, "{\"sightings\":[");
-	int first = 1;
+	int n_cand = 0;
+	int total_active = 0;
 
 	for (int i = 0; i < SW_MAX_SIGHTINGS; i++) {
 		const struct sw_sighting *s = &e->sightings[i];
 
 		if (!s->used)
 			continue;
+		total_active++;
 		if (matches_only && s->cat == SW_CAT_NONE)
 			continue;
+		e->sightings_ord[n_cand].idx = (int16_t)i;
+		e->sightings_ord[n_cand].matched = (s->cat != SW_CAT_NONE) ? 1u : 0u;
+		e->sightings_ord[n_cand].tier = (uint8_t)s->tier;
+		e->sightings_ord[n_cand].weight = (int16_t)s->weight;
+		e->sightings_ord[n_cand].last_seen_ms = s->last_seen_ms;
+		n_cand++;
+	}
+	if (n_cand > 1)
+		qsort(e->sightings_ord, (size_t)n_cand, sizeof(e->sightings_ord[0]), cmp_sighting_ord);
+
+	int emit_cap = n_cand < eff_limit ? n_cand : eff_limit;
+	int emitted = 0;
+
+	sw_sb_puts(sb, "{\"sightings\":[");
+	for (int k = 0; k < emit_cap; k++) {
+		const struct sw_sighting *s = &e->sightings[e->sightings_ord[k].idx];
 		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(s->mac, mac);
-		if (!first)
+		if (emitted > 0)
 			sw_sb_puts(sb, ",");
 		double age_s = now >= s->last_seen_ms ? (double)(now - s->last_seen_ms) / 1000.0 : 0.0;
 		double dur_s = s->last_seen_ms >= s->first_seen_ms ?
@@ -2064,14 +2192,22 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
 		if (s->gps.valid)
 			sw_sb_printf(sb, ",\"gps\":{\"lat\":%.6f,\"lon\":%.6f}", s->gps.lat, s->gps.lon);
 		sw_sb_puts(sb, "}");
-		if (!sw_sb_try_commit(sb, mark, 32u, &any_trunc))
+		if (!sw_sb_try_commit(sb, mark, 64u, &any_trunc))
 			break;
-		first = 0;
+		emitted++;
 	}
-	sw_sb_puts(sb, "]}");
+	int is_truncated = any_trunc || (emitted < n_cand);
+
+	sw_sb_printf(sb, "],\"truncated\":%s,\"total_active\":%d}",
+		     is_truncated ? "true" : "false", total_active);
 	if (any_trunc)
 		sb->truncated = 1;
 	pthread_mutex_unlock(&e->lock);
+}
+
+void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
+{
+	sw_json_sightings_limited(e, sb, matches_only, 0);
 }
 
 void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)

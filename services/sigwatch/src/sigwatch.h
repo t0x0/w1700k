@@ -10,8 +10,9 @@
 
 #define SW_MAX_RULES 192
 #define SW_MAX_ALLOW 128
-#define SW_MAX_SIGHTINGS 1024
-#define SW_HASH_SZ 2048
+#define SW_MAX_SIGHTINGS 2048
+#define SW_HASH_SZ 4096
+#define SW_AMBIENT_TTL_MS (300u * 1000u)
 #define SW_MAX_ALERTS 256
 #define SW_MAX_UUID16 12
 #define SW_MAX_UUID128 4
@@ -427,6 +428,17 @@ struct sw_engine_stats {
 	enum sw_threat_level threat_level;
 	int active_sightings;
 	int matched_sightings;
+	uint64_t total_unique_sightings;
+	uint64_t evicted_sightings;
+	uint64_t expired_sightings;
+};
+
+struct sw_sighting_ord {
+	uint64_t last_seen_ms;
+	int16_t idx;
+	uint8_t matched;
+	uint8_t tier;
+	int16_t weight;
 };
 
 struct sw_sb {
@@ -447,7 +459,9 @@ struct sw_engine {
 	int n_allow;
 	struct sw_sighting sightings[SW_MAX_SIGHTINGS];
 	int16_t hash_slot[SW_HASH_SZ];	/* open-addressing index into sightings[], -1=empty */
+	struct sw_sighting_ord sightings_ord[SW_MAX_SIGHTINGS];
 	int n_sightings_used;
+	uint64_t ambient_ttl_ms;
 
 	/* Pre-indexed rule fast paths (rebuilt whenever rules change) */
 	uint64_t oui_b0_mask[4];	/* 256-bit bloom for OUI/MAC first byte */
@@ -556,6 +570,7 @@ int sw_json_get_int(const char *obj, const char *key, int def);
 void sw_engine_init(struct sw_engine *e, const char *rules_path);
 void sw_engine_destroy(struct sw_engine *e);
 void sw_engine_tick(struct sw_engine *e, uint64_t now_ms);
+void sw_engine_set_ambient_ttl_ms(struct sw_engine *e, uint64_t ttl_ms);
 void sw_engine_on_wifi(struct sw_engine *e, const struct sw_wifi_frame *f);
 void sw_engine_on_ble(struct sw_engine *e, const struct sw_ble_adv *a);
 void sw_engine_on_dfs(struct sw_engine *e, const struct sw_dfs_pulse *p);
@@ -571,6 +586,7 @@ int sw_engine_del_allow(struct sw_engine *e, int idx);
 void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
 		    const char *wifi_src, const char *ble_dev, const char *dfs_dev, int sse_clients);
 void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only);
+void sw_json_sightings_limited(struct sw_engine *e, struct sw_sb *sb, int matches_only, int limit);
 void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq);
 void sw_json_rules(struct sw_engine *e, struct sw_sb *sb);
 void sw_json_dfs(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq);
