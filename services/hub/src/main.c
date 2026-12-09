@@ -1495,7 +1495,10 @@ static int job_try_spawn_radio_reset(struct hub_server *h)
 {
 	struct action_job *j = &h->job;
 
-	if (!j->need_radio_reset || j->in_radio_reset || j->any_fail != 0)
+	/* For single-service stops, skip radio reset if the stop script failed.
+	 * For Stop All (j->is_all), still attempt recovery reset when a sub-script
+	 * failed/timed out, provided no radio-owning process is still alive below. */
+	if (!j->need_radio_reset || j->in_radio_reset || (!j->is_all && j->any_fail != 0))
 		return 0;
 	const char *rbin = h->cfg.reset_bin;
 	const char *dev = h->cfg.ctl_device;

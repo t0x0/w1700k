@@ -43,8 +43,8 @@
 #define RING_MASK           (RING_WORDS - 1u)
 
 static volatile sig_atomic_t g_stop = 0;
-static void on_sig(int s) { (void)s; g_stop = 1; }
-static void on_usr1(int s) { (void)s; }
+static inline void on_sig(int s) { (void)s; g_stop = 1; }
+static inline void on_usr1(int s) { (void)s; }
 
 struct dev {
 	int fd;
@@ -94,7 +94,7 @@ static inline double now_sec(void)
 	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static int dev_ctl(void *ctx, const uint32_t *a, const uint32_t *v, int n,
+static inline int dev_ctl(void *ctx, const uint32_t *a, const uint32_t *v, int n,
 		   uint32_t ra, uint32_t *rv, int rn)
 {
 	struct dev *d = ctx;
@@ -116,13 +116,13 @@ static int dev_ctl(void *ctx, const uint32_t *a, const uint32_t *v, int n,
 }
 
 /* ---- Single-radio-owner state file (/tmp/w1700k-state.json) ---- */
-static const char *tx_state_path(void)
+static inline const char *tx_state_path(void)
 {
 	const char *env = getenv("W1700K_STATE");
 	return (env && env[0]) ? env : "/tmp/w1700k-state.json";
 }
 
-static void tx_read_boot_id(char *out, size_t cap)
+static inline void tx_read_boot_id(char *out, size_t cap)
 {
 	if (!out || cap == 0u) return;
 	out[0] = '\0';
@@ -136,7 +136,7 @@ static void tx_read_boot_id(char *out, size_t cap)
 	fclose(f);
 }
 
-static int tx_state_json_str(const char *buf, const char *key, char *out, size_t cap)
+static inline int tx_state_json_str(const char *buf, const char *key, char *out, size_t cap)
 {
 	if (!buf || !key || !out || cap == 0u) return 0;
 	out[0] = '\0';
@@ -178,7 +178,7 @@ static int tx_state_json_str(const char *buf, const char *key, char *out, size_t
 	return 0;
 }
 
-static int tx_state_json_i64(const char *buf, const char *key, long long *out)
+static inline int tx_state_json_i64(const char *buf, const char *key, long long *out)
 {
 	if (!buf || !key || !out) return 0;
 	size_t klen = strlen(key);
@@ -216,7 +216,7 @@ static int tx_state_json_i64(const char *buf, const char *key, long long *out)
 	return 0;
 }
 
-static int tx_state_owned_by_other(const char *state_file, char *owner_out, size_t owner_cap)
+static inline int tx_state_owned_by_other(const char *state_file, char *owner_out, size_t owner_cap)
 {
 	if (owner_out && owner_cap > 0u) owner_out[0] = '\0';
 	if (!state_file || !state_file[0]) return 0;
@@ -264,7 +264,7 @@ static int tx_state_owned_by_other(const char *state_file, char *owner_out, size
 	return 0;
 }
 
-static int tx_write_file_atomic(const char *path, const char *content)
+static inline int tx_write_file_atomic(const char *path, const char *content)
 {
 	if (!path || !path[0] || !content) return -1;
 	char tmp[512];
@@ -295,7 +295,7 @@ static int tx_write_file_atomic(const char *path, const char *content)
 	return 0;
 }
 
-static void tx_state_write(const char *state_file, uint32_t band, double freq_mhz, const char *mode_str)
+static inline void tx_state_write(const char *state_file, uint32_t band, double freq_mhz, const char *mode_str)
 {
 	if (!state_file || !state_file[0]) return;
 	char boot_id[64];
@@ -310,7 +310,7 @@ static void tx_state_write(const char *state_file, uint32_t band, double freq_mh
 	(void)tx_write_file_atomic(state_file, buf);
 }
 
-static void tx_state_clear_if_owned(const char *state_file)
+static inline void tx_state_clear_if_owned(const char *state_file)
 {
 	if (!state_file || !state_file[0]) return;
 	FILE *f = fopen(state_file, "rb");
@@ -327,9 +327,9 @@ static void tx_state_clear_if_owned(const char *state_file)
 	}
 }
 
-static void dev_nap(void *ctx, int ms) { (void)ctx; usleep((useconds_t)ms * 1000u); }
+static inline void dev_nap(void *ctx, int ms) { (void)ctx; usleep((useconds_t)ms * 1000u); }
 
-static int sram_write(const struct radio_io *io, uint32_t addr, const uint32_t *words, unsigned n)
+static inline int sram_write(const struct radio_io *io, uint32_t addr, const uint32_t *words, unsigned n)
 {
 	unsigned off = 0;
 	while (off < n) {
@@ -344,7 +344,7 @@ static int sram_write(const struct radio_io *io, uint32_t addr, const uint32_t *
 	return 0;
 }
 
-static int wm_unlock_guarded(const struct radio_io *io, int allow_antenna)
+static inline int wm_unlock_guarded(const struct radio_io *io, int allow_antenna)
 {
 	uint32_t a = WM_STATUS + WM_UNLOCK;
 	uint32_t v = allow_antenna ? WM_UNLOCK_MAGIC : MT7996_PROBE_OWN_WM_LOOPBACK_MAGIC;
@@ -352,7 +352,7 @@ static int wm_unlock_guarded(const struct radio_io *io, int allow_antenna)
 }
 
 /* Re-lock the live WM hardware guard (WM_UNLOCK = 0: strictly RX-only). */
-static int wm_lock(const struct radio_io *io)
+static inline int wm_lock(const struct radio_io *io)
 {
 	if (!io || !io->ctl) return -1;
 	uint32_t a = WM_STATUS + WM_UNLOCK;
@@ -361,7 +361,7 @@ static int wm_lock(const struct radio_io *io)
 }
 
 /* Enforce and verify the hardware 'LPBK' loopback-only WM guard (fail-closed). */
-static int wm_verify_lpbk_guard(const struct radio_io *io, uint32_t *out_word)
+static inline int wm_verify_lpbk_guard(const struct radio_io *io, uint32_t *out_word)
 {
 	uint32_t rd = 0;
 	if (out_word) *out_word = 0;
@@ -372,12 +372,37 @@ static int wm_verify_lpbk_guard(const struct radio_io *io, uint32_t *out_word)
 	return (rd == MT7996_PROBE_OWN_WM_LOOPBACK_MAGIC) ? 0 : -1;
 }
 
-static int wm_unlock(const struct radio_io *io)
+static inline int wm_unlock(const struct radio_io *io)
 {
 	return wm_unlock_guarded(io, 1);
 }
 
-static int wm_call(const struct radio_io *io, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t *ret)
+/* Return 1 iff WM is alive: valid WM_MAGIC, WM_STATE_RUNNING, and advancing WM_BEATS. */
+static inline int wm_is_alive(const struct radio_io *io)
+{
+	if (!io || !io->ctl) return 0;
+	uint32_t st[4] = { 0 };
+	if (io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS, st, 4) != 0)
+		return 0;
+	if (st[WM_MAGIC_AT / 4] != WM_MAGIC || st[WM_STATE_AT / 4] != WM_STATE_RUNNING)
+		return 0;
+	uint32_t first_beats = st[WM_BEATS_AT / 4];
+	for (int attempt = 0; attempt < 20; attempt++) {
+		if (io->nap)
+			io->nap(io->ctx, 5);
+		else
+			usleep(5000);
+		if (io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS, st, 4) != 0)
+			return 0;
+		if (st[WM_MAGIC_AT / 4] != WM_MAGIC || st[WM_STATE_AT / 4] != WM_STATE_RUNNING)
+			return 0;
+		if (st[WM_BEATS_AT / 4] != first_beats)
+			return 1;
+	}
+	return 0;
+}
+
+static inline int wm_call(const struct radio_io *io, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t *ret)
 {
 	uint32_t before = 0, denied_before = 0;
 	int rc = io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS + WM_CALLS, &before, 1);
@@ -408,7 +433,7 @@ static int wm_call(const struct radio_io *io, uint32_t fn, uint32_t a0, uint32_t
 	return -ETIMEDOUT;
 }
 
-static int run_ops(const struct radio_io *io, const uint32_t ops[][4], unsigned n, uint32_t *outs)
+static inline int run_ops(const struct radio_io *io, const uint32_t ops[][4], unsigned n, uint32_t *outs)
 {
 	if (!io || !io->ctl || n == 0u || n > 15u) return -EINVAL;
 	uint32_t req_now = 0;
@@ -442,7 +467,7 @@ static int run_ops(const struct radio_io *io, const uint32_t ops[][4], unsigned 
 	return 0;
 }
 
-static int w32_bulk(const struct radio_io *io, uint32_t dst, const uint32_t *words, unsigned n)
+static inline int w32_bulk(const struct radio_io *io, uint32_t dst, const uint32_t *words, unsigned n)
 {
 	unsigned off = 0;
 	while (off < n) {
@@ -462,39 +487,39 @@ static int w32_bulk(const struct radio_io *io, uint32_t dst, const uint32_t *wor
 	return 0;
 }
 
-static int r32(const struct radio_io *io, uint32_t addr, uint32_t *val)
+static inline int r32(const struct radio_io *io, uint32_t addr, uint32_t *val)
 {
 	uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_R32, addr, 0, 0 } };
 	return run_ops(io, op, 1, val);
 }
-static int w32(const struct radio_io *io, uint32_t addr, uint32_t val)
+static inline int w32(const struct radio_io *io, uint32_t addr, uint32_t val)
 {
 	uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_W32, addr, val, 0 } };
 	return run_ops(io, op, 1, NULL);
 }
-static int rmw32(const struct radio_io *io, uint32_t addr, uint32_t mask, uint32_t val)
+static inline int rmw32(const struct radio_io *io, uint32_t addr, uint32_t mask, uint32_t val)
 {
 	uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_RMW32, addr, mask, val } };
 	return run_ops(io, op, 1, NULL);
 }
-static int aw(const struct radio_io *io, uint32_t die, uint32_t k, uint32_t idx, uint32_t val)
+static inline int aw(const struct radio_io *io, uint32_t die, uint32_t k, uint32_t idx, uint32_t val)
 {
 	uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_AW, (die << 16) | (k << 12) | (idx & 0xfffu), val, 0 } };
 	return run_ops(io, op, 1, NULL);
 }
-static int armw(const struct radio_io *io, uint32_t die, uint32_t k, uint32_t idx, uint32_t mask, uint32_t val)
+static inline int armw(const struct radio_io *io, uint32_t die, uint32_t k, uint32_t idx, uint32_t mask, uint32_t val)
 {
 	uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_ARMW, (die << 16) | (k << 12) | (idx & 0xfffu), mask, val } };
 	return run_ops(io, op, 1, NULL);
 }
 
-static int stage_wm_helper(const struct radio_io *io)
+static inline int stage_wm_helper(const struct radio_io *io)
 {
 	unsigned nw = (unsigned)(sizeof(wm_helper_blob) / sizeof(wm_helper_blob[0]));
 	return sram_write(io, WM_HELPER_CODE_ADDR, wm_helper_blob, nw);
 }
 
-static int fast_write_words(const struct radio_io *io, uint32_t dst, const uint32_t *words, unsigned n)
+static inline int fast_write_words(const struct radio_io *io, uint32_t dst, const uint32_t *words, unsigned n)
 {
 	unsigned off = 0;
 	while (off < n) {
@@ -513,7 +538,7 @@ static int fast_write_words(const struct radio_io *io, uint32_t dst, const uint3
 	return 0;
 }
 
-static int fast_ring_push(const struct radio_io *io, uint32_t dtcm, const uint32_t *words, unsigned n, uint32_t *new_head)
+static inline int fast_ring_push(const struct radio_io *io, uint32_t dtcm, const uint32_t *words, unsigned n, uint32_t *new_head)
 {
 	if (n > WM_HELPER_MAX_WORDS) return -EINVAL;
 	if (sram_write(io, WM_HELPER_DATA_ADDR, words, n)) return -1;
@@ -534,16 +559,17 @@ static int fast_ring_push(const struct radio_io *io, uint32_t dtcm, const uint32
 	return rc;
 }
 
-static int dsp_boot_tx(const struct radio_io *io, uint32_t b)
+static inline int dsp_boot_tx(const struct radio_io *io, uint32_t b)
 {
 	if (b > 2u) return -EINVAL;
 	uint32_t bit = 1u << b;
 	uint32_t itcm = MT7996_DSP_MCU_ITCM(b);
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(b);
 	uint32_t ctrl = MT7996_DSP_MCU_CTRL(b);
-	uint32_t magic = 0;
+	uint32_t magic = 0, dsp_en = 0;
 
-	if (!r32(io, dtcm, &magic) && magic == DSP_TX_MAGIC) {
+	if (!r32(io, MT7996_DSP_CORE_ENABLE, &dsp_en) && (dsp_en & bit) &&
+	    !r32(io, dtcm, &magic) && magic == DSP_TX_MAGIC) {
 		w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
 		return 0;
 	}
@@ -574,7 +600,7 @@ static int dsp_boot_tx(const struct radio_io *io, uint32_t b)
 	return -1;
 }
 
-static int tx_dfe_arm(const struct radio_io *io, uint32_t b, uint32_t ant_mask, uint32_t idle_word, int dig_gain_q3)
+static inline int tx_dfe_arm(const struct radio_io *io, uint32_t b, uint32_t ant_mask, uint32_t idle_word, int dig_gain_q3)
 {
 	uint32_t B = b << 20;
 	if (dig_gain_q3 < -128) dig_gain_q3 = -128;
@@ -614,7 +640,7 @@ static int tx_dfe_arm(const struct radio_io *io, uint32_t b, uint32_t ant_mask, 
 	return run_ops(io, ops2, 2, NULL);
 }
 
-static void tx_dfe_disarm(const struct radio_io *io, uint32_t b)
+static inline int tx_dfe_disarm(const struct radio_io *io, uint32_t b)
 {
 	uint32_t B = b << 20;
 	uint32_t ops[15][4] = {
@@ -634,14 +660,15 @@ static void tx_dfe_disarm(const struct radio_io *io, uint32_t b)
 		{ MT7996_PROBE_CTL_OP_RMW32, 0x8303d008u + B, 0xc0u, 0 },
 		{ MT7996_PROBE_CTL_OP_W32,   0x83080070u + B, 0, 0 },
 	};
-	run_ops(io, ops, 15, NULL);
-	w32(io, 0x83081044u + B, 0);
+	if (run_ops(io, ops, 15, NULL) != 0) return -1;
+	if (w32(io, 0x83081044u + B, 0) != 0) return -1;
 	for (uint32_t wf = 0; wf < 4; wf++)
-		w32(io, 0x83007254u + (wf << 16) + B, 0);
+		if (w32(io, 0x83007254u + (wf << 16) + B, 0) != 0) return -1;
+	return 0;
 }
 
 /* Strictly 'LPBK'-guard-compliant loopback enable (exact ADIE_CHAIN_EN_LOOP only, ePA OFF). */
-static int adie_loopback_enable_guarded(const struct radio_io *io, uint32_t b)
+static inline int adie_loopback_enable_guarded(const struct radio_io *io, uint32_t b)
 {
 	if (b == 0) {
 		for (uint32_t k = 0; k < 4; k++) {
@@ -686,34 +713,39 @@ static int adie_loopback_enable_guarded(const struct radio_io *io, uint32_t b)
 	return 0;
 }
 
-static void adie_loopback_disable(const struct radio_io *io, uint32_t b)
+static inline int adie_loopback_disable(const struct radio_io *io, uint32_t b)
 {
 	if (b == 0) {
 		for (uint32_t k = 0; k < 4; k++) {
-			aw(io, 0, k, 0x011, 0);
-			aw(io, 0, k, 0x010, 0);
-			aw(io, 0, k, 0x001, 0);
-			aw(io, 0, k, 0x605, 0x00010000u);
+			if (aw(io, 0, k, 0x011, 0) != 0 ||
+			    aw(io, 0, k, 0x010, 0) != 0 ||
+			    aw(io, 0, k, 0x001, 0) != 0 ||
+			    aw(io, 0, k, 0x605, 0x00010000u) != 0)
+				return -1;
 		}
-		aw(io, 0, 0, 0x060, 0);
-		aw(io, 0, 0, 0x200, 0);
-		aw(io, 0, 0, 0x600, 0x00000806u);
-		aw(io, 0, 15, 0x070, 0x00000005u);
+		if (aw(io, 0, 0, 0x060, 0) != 0 ||
+		    aw(io, 0, 0, 0x200, 0) != 0 ||
+		    aw(io, 0, 0, 0x600, 0x00000806u) != 0 ||
+		    aw(io, 0, 15, 0x070, 0x00000005u) != 0)
+			return -1;
 	} else {
 		for (uint32_t k = 0; k < 4; k++) {
-			aw(io, b, k, 0x011, 0);
-			aw(io, b, k, 0x010, 0);
-			aw(io, b, k, 0x001, 0);
-			aw(io, b, k, 0x4a0, 0x00080000u);
-			aw(io, b, k, 0x477, 0xd0f01007u);
+			if (aw(io, b, k, 0x011, 0) != 0 ||
+			    aw(io, b, k, 0x010, 0) != 0 ||
+			    aw(io, b, k, 0x001, 0) != 0 ||
+			    aw(io, b, k, 0x4a0, 0x00080000u) != 0 ||
+			    aw(io, b, k, 0x477, 0xd0f01007u) != 0)
+				return -1;
 		}
-		aw(io, b, 0, 0x13b, 0x04da6d36u);
-		aw(io, b, 0, 0x12b, b == 1 ? 0x2u : 0x0u);
-		aw(io, b, 15, 0x043, 0);
-		aw(io, b, 0, 0x600, 0x00000806u);
-		aw(io, b, 0, 0x240, 0);
-		aw(io, b, 0, 0x241, 0);
+		if (aw(io, b, 0, 0x13b, 0x04da6d36u) != 0 ||
+		    aw(io, b, 0, 0x12b, b == 1 ? 0x2u : 0x0u) != 0 ||
+		    aw(io, b, 15, 0x043, 0) != 0 ||
+		    aw(io, b, 0, 0x600, 0x00000806u) != 0 ||
+		    aw(io, b, 0, 0x240, 0) != 0 ||
+		    aw(io, b, 0, 0x241, 0) != 0)
+			return -1;
 	}
+	return 0;
 }
 
 enum tx_rf_mode {
@@ -738,7 +770,7 @@ static inline int tx_mode_parse(const char *s)
 	return -1;
 }
 
-static void adie_tx_antenna_enable(const struct radio_io *io, uint32_t b)
+static inline void adie_tx_antenna_enable(const struct radio_io *io, uint32_t b)
 {
 	if (b == 0) {
 		for (uint32_t k = 0; k < 4; k++) {
@@ -775,14 +807,58 @@ static void adie_tx_antenna_enable(const struct radio_io *io, uint32_t b)
 	}
 }
 
-static void adie_tx_antenna_disable(const struct radio_io *io, uint32_t b)
+static inline int adie_tx_antenna_disable(const struct radio_io *io, uint32_t b)
 {
 	/* Turn off external FEM/ePA first before disarming A-die chains */
-	if (b == 0)
-		armw(io, 0, 15, 0x744, 0x000cc033u, 0x00000000u);
-	else
-		aw(io, b, 15, 0x4a8, 0x00000000u);
-	adie_loopback_disable(io, b);
+	if (b == 0) {
+		if (armw(io, 0, 15, 0x744, 0x000cc033u, 0x00000000u) != 0)
+			return -1;
+	} else {
+		if (aw(io, b, 15, 0x4a8, 0x00000000u) != 0)
+			return -1;
+	}
+	return adie_loopback_disable(io, b);
+}
+
+/* Cleanly disarm all 3 TX bands if WM is alive.
+ * Returns:
+ *   0  WM was alive and all 3 bands were disarmed,
+ *   1  WM is not alive (skipped all CTL/DTCM access cleanly),
+ *  -1  CTL op failed/timed out (bailed out immediately on first error).
+ */
+static inline int tx_stop_all_bands(const struct radio_io *io)
+{
+	if (!wm_is_alive(io))
+		return 1;
+	if (wm_unlock(io) != 0)
+		return -1;
+	int rc = 0;
+	uint32_t dsp_en = 0;
+	if (r32(io, MT7996_DSP_CORE_ENABLE, &dsp_en) != 0) {
+		rc = -1;
+		goto out;
+	}
+	for (uint32_t b = 0; b < 3; b++) {
+		if (dsp_en & MT7996_DSP_CORE_BIT(b)) {
+			uint32_t dtcm = MT7996_DSP_MCU_DTCM(b), magic = 0;
+			if (r32(io, dtcm, &magic) != 0) {
+				rc = -1;
+				goto out;
+			}
+			if (magic == DSP_TX_MAGIC &&
+			    w32(io, dtcm + 0x08u, DSP_CMD_IDLE) != 0) {
+				rc = -1;
+				goto out;
+			}
+		}
+		if (tx_dfe_disarm(io, b) != 0 || adie_tx_antenna_disable(io, b) != 0) {
+			rc = -1;
+			goto out;
+		}
+	}
+out:
+	(void)wm_lock(io);
+	return rc;
 }
 
 static inline int32_t clamp_f32_to_i32(float v, double scale)
@@ -809,7 +885,7 @@ static inline int32_t unpack_s14(uint32_t u)
 	return (v >= 0x2000) ? (v - 0x4000) : v;
 }
 
-static void *pump_main(void *arg)
+static inline void *pump_main(void *arg)
 {
 	struct dev *d = arg;
 	d->rc = ioctl(d->fd, W1700K_SDR_STREAM_RX, &d->rx);
@@ -821,7 +897,7 @@ static void *pump_main(void *arg)
 /* Capture n_slices of raw 14-bit IQ from rx_band into malloc'd uint32_t array (2048 samples/slice)
  * and optionally save to out_path. Returns sample count or -1.
  */
-static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_band,
+static inline int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_band,
 			  unsigned n_slices, uint32_t **out_words, const char *out_path)
 {
 	if (!d || d->fd < 0 || !io || rx_band > 2u || n_slices == 0u)
@@ -950,7 +1026,7 @@ static int rx_capture_buf(struct dev *d, const struct radio_io *io, uint32_t rx_
 }
 
 /* Measure single-frequency complex DFT response (Goertzel-style direct correlation) in dB & phase */
-static void dft_tone(const uint32_t *words, int n, double fs_hz, double f_hz, double *mag_db, double *phase_deg)
+static inline void dft_tone(const uint32_t *words, int n, double fs_hz, double f_hz, double *mag_db, double *phase_deg)
 {
 	if (n > 16384) n = 16384;
 	double re = 0.0, im = 0.0;
@@ -973,7 +1049,7 @@ static void dft_tone(const uint32_t *words, int n, double fs_hz, double f_hz, do
 }
 
 /* Simple in-place radix-2 Cooley-Tukey FFT on ARM (for radar pulse compression & spectrum) */
-static void fft_c64(double *re, double *im, int n, int inv)
+static inline void fft_c64(double *re, double *im, int n, int inv)
 {
 	for (int i = 1, j = 0; i < n; i++) {
 		int bit = n >> 1;
@@ -1007,7 +1083,7 @@ static void fft_c64(double *re, double *im, int n, int inv)
 }
 
 /* Full standalone 3-band radio bring-up (loads firmware via w1700k-sniffer load + brings up all 3 bands) */
-static int do_bringup(struct dev *d, const struct radio_io *io, uint32_t bw)
+static inline int do_bringup(struct dev *d, const struct radio_io *io, uint32_t bw)
 {
 	uint8_t ee[RADIO_EEPROM_BYTES];
 	struct radio_err err = { "" };
@@ -1054,13 +1130,16 @@ static int do_bringup(struct dev *d, const struct radio_io *io, uint32_t bw)
 	return 0;
 }
 
-/* Check if WM is up; if not, run bringup automatically */
-static int ensure_radio_up(struct dev *d, const struct radio_io *io, uint32_t bw)
+#ifndef TX_HAL_DO_BRINGUP
+#define TX_HAL_DO_BRINGUP do_bringup
+#endif
+
+/* Check if WM is up and actively running its main loop; if not, run bringup automatically */
+static inline int ensure_radio_up(struct dev *d, const struct radio_io *io, uint32_t bw)
 {
-	uint32_t magic = 0;
-	if (!io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS + WM_MAGIC_AT, &magic, 1) && magic == WM_MAGIC)
+	if (wm_is_alive(io))
 		return 0;
-	return do_bringup(d, io, bw);
+	return TX_HAL_DO_BRINGUP(d, io, bw);
 }
 
 #endif

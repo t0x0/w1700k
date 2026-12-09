@@ -96,8 +96,14 @@ stop() {
 	mkdir -p "$RUN"
 	: > "$HOLD"
 	rm -f "$RUN/wanted"
+	was_running=0
+	tx_owned=0
+	if [ -r "$STATE" ] && grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null; then
+		tx_owned=1
+	fi
 	n=0
 	while pids=$(pidof "$DAEMON"); do
+		was_running=1
 		if [ "$n" -eq 0 ] || [ "$n" -eq 30 ] || [ "$n" -eq 60 ]; then
 			kill -TERM $pids 2>/dev/null || true
 		elif [ "$n" -ge 100 ]; then
@@ -107,11 +113,13 @@ stop() {
 		sleep 0.1
 		n=$((n + 1))
 	done
-	if ! radio_busy_other && [ -c "$DEV" ] && command -v "$DAEMON" >/dev/null 2>&1; then
-		"$DAEMON" stop >/dev/null 2>&1 || true
+	if [ "$was_running" -eq 1 ] || [ "$tx_owned" -eq 1 ]; then
+		if ! radio_busy_other && [ -c "$DEV" ] && command -v "$DAEMON" >/dev/null 2>&1; then
+			"$DAEMON" stop >/dev/null 2>&1 || true
+		fi
 	fi
 	rm -f "$RUN/status.json"
-	if grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null; then rm -f "$STATE"; fi
+	if [ -r "$STATE" ] && grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null; then rm -f "$STATE"; fi
 	return 0
 }
 

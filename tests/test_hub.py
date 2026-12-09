@@ -578,6 +578,102 @@ class HubServerTest(unittest.TestCase):
             p.stdout.close()
             p.stderr.close()
 
+    def test_stop_all_runs_radio_reset_after_subscript_failure_only_when_idle(self):
+        """Stop All still invokes mt7996-download --reset after a sub-script failure when no radio proc is alive,
+        but refuses --reset if a radio-owning process is still running."""
+        reset_log = self.tmp / 'rst-fail-reset.log'
+        reset_bin = self.tmp / 'rst-fail-reset'
+        reset_bin.write_text(f'#!/bin/sh\necho "$*" >> "{reset_log}"\n')
+        reset_bin.chmod(0o755)
+        pf = self.tmp / 'rst-fail-hub.port'
+        st_file = self.tmp / 'rst-fail-state.json'
+        sn_run = self.tmp / 'rst-fail-sniffer'
+        sn_run.mkdir()
+        (sn_run / 'hold').write_text('')
+        sn_sc = self.tmp / 'rst-fail-sniffer-ctl'
+        sn_sc.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            f'  stop) rm -f "{sn_run}/wanted" "{sn_run}/status.json"; : > "{sn_run}/hold" ;;\n'
+            'esac\n'
+        )
+        sn_sc.chmod(0o755)
+        tx_run = self.tmp / 'rst-fail-tx'
+        tx_run.mkdir()
+        (tx_run / 'hold').write_text('')
+        tx_sc = self.tmp / 'rst-fail-tx-ctl'
+        tx_sc.write_text(
+            '#!/bin/sh\n'
+            'echo "simulated tx stop failure" >&2\n'
+            'exit 1\n'
+        )
+        tx_sc.chmod(0o755)
+        p = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--port-file', str(pf), '--state', str(st_file),
+                '--status', str(self.tmp / 'rst-fail-hub-status.json'),
+                '--sniffer-script', str(sn_sc), '--sniffer-run', str(sn_run),
+                '--tx-script', str(tx_sc), '--tx-run', str(tx_run),
+                '--ctl-dry-run', '--reset-bin', str(reset_bin),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = 0
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if pf.is_file() and pf.read_text().strip().isdigit():
+                    port = int(pf.read_text().strip())
+                    if port > 0:
+                        break
+                time.sleep(0.02)
+            self.assertGreater(port, 0)
+
+            def req(method, path, payload=None):
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    c.request(method, path, body=payload, headers={'Content-Type': 'application/json'} if payload else {})
+                    r = c.getresponse()
+                    return r.status, r.read()
+                finally:
+                    c.close()
+
+            # 1. Sub-script fails, NO radio process running -> Stop All MUST still run --reset & clear stale state
+            st_file.write_text('{"session":"tx","pid":99999}\n')
+            code, raw = req('POST', '/api/action', json.dumps({'service': 'all', 'action': 'stop'}).encode())
+            self.assertEqual(code, 500, raw)
+            doc = json.loads(raw)
+            self.assertFalse(doc['ok'])
+            self.assertIn('tx', doc['output'])
+            self.assertTrue(reset_log.is_file(), 'Stop All must still invoke --reset-bin after sub-script failure when radio is idle')
+            self.assertIn('--reset', reset_log.read_text())
+            self.assertFalse(st_file.exists(), 'stale state.json must be unlinked after recovery reset')
+
+            # 2. Sub-script fails AND a radio-owning process IS still alive -> MUST NOT run --reset
+            reset_log.unlink()
+            st_file.write_text('{"session":"sniffer","pid":99999}\n')
+            sleep_bin = shutil.which('sleep')
+            self.assertIsNotNone(sleep_bin, 'needs sleep binary')
+            fake_radio_bin = self.tmp / 'w1700k-sniffd'
+            shutil.copy2(sleep_bin, fake_radio_bin)
+            fake_radio_bin.chmod(0o755)
+            live_proc = subprocess.Popen([str(fake_radio_bin), '30'])
+            try:
+                time.sleep(0.05)
+                code, raw = req('POST', '/api/action', json.dumps({'service': 'all', 'action': 'stop'}).encode())
+                self.assertEqual(code, 500, raw)
+                self.assertFalse(reset_log.exists(), 'Stop All MUST NOT invoke --reset-bin while a radio-owning process is still alive')
+                self.assertTrue(st_file.is_file(), 'state.json must not be unlinked while a radio process is alive')
+            finally:
+                live_proc.terminate()
+                live_proc.wait(timeout=5)
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+            p.stdout.close()
+            p.stderr.close()
+
     def test_dynamic_tx_tile_present_only_when_installed(self):
         # Default hub instance has no --tx-script (or non-existent /usr/sbin/w1700k-tx): tx is hidden
         code, body = self.request('GET', '/api/services')

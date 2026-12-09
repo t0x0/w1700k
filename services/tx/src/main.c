@@ -252,16 +252,17 @@ int main(int argc, char **argv)
 		rc = do_bringup(&d, &io, bw);
 	} else if (!strcmp(sub, "stop")) {
 		if (check_radio_free_or_err("stop") != 0 || open_sdr_dev(&d) != 0) return 1;
-		wm_unlock(&io);
-		for (uint32_t b = 0; b < 3; b++) {
-			uint32_t dtcm = MT7996_DSP_MCU_DTCM(b), magic = 0;
-			if (!r32(&io, dtcm, &magic) && magic == DSP_TX_MAGIC)
-				w32(&io, dtcm + 0x08u, DSP_CMD_IDLE);
-			tx_dfe_disarm(&io, b);
-			adie_tx_antenna_disable(&io, b);
+		int sret = tx_stop_all_bands(&io);
+		if (sret == 1) {
+			printf("WM not running; nothing to disarm\n");
+			rc = 0;
+		} else if (sret == 0) {
+			printf("all 3 bands disarmed and silent\n");
+			rc = 0;
+		} else {
+			fprintf(stderr, "w1700k-txd stop: disarm aborted due to radio CTL error\n");
+			rc = 1;
 		}
-		(void)wm_lock(&io);
-		printf("all 3 bands disarmed and silent\n");
 	} else if (!strcmp(sub, "bench")) {
 		uint32_t band = 0;
 		for (int i = 2; i < argc; i++) {
