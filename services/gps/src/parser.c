@@ -11,6 +11,27 @@
 #include <string.h>
 #include <time.h>
 
+int gnss_clock_should_set(int *doubted, int64_t *by_ms, int64_t off_ms)
+{
+	const int64_t slack_ms = 250ll;
+	int64_t apart = 0;
+
+	if (!doubted || !by_ms)
+		return 0;
+	if (off_ms <= slack_ms && off_ms >= -slack_ms) {
+		*doubted = 0;
+		return 0;
+	}
+	if (*doubted && !__builtin_sub_overflow(off_ms, *by_ms, &apart) &&
+	    apart <= slack_ms && apart >= -slack_ms) {
+		*doubted = 0;
+		return 1;
+	}
+	*doubted = 1;
+	*by_ms = off_ms;
+	return 0;
+}
+
 const char *gps_mode_name(enum gps_op_mode m)
 {
 	switch (m) {
@@ -1094,6 +1115,9 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 							int64_t sys_ms = (int64_t)sys_ts.tv_sec * 1000ll + sys_ts.tv_nsec / 1000000ll;
 							st->clock_off_ms = sys_ms - st->utc_epoch_ms;
 							st->have_clock_off = 1;
+							if (st->on_utc_fix)
+								st->on_utc_fix(st->cb_ctx, st->utc_epoch_ms,
+									       st->utc_epoch_ms - sys_ms);
 						}
 					}
 				}

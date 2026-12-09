@@ -43,6 +43,7 @@ arguments() {
 		--mode "$mode" \
 		--rate-ms "$rate_ms" \
 		--status "$RUN/status.json"
+	[ "${GPSVIEW_GPS_CLOCK:-1}" != 1 ] || printf '%s\n' --set-clock
 	if [ -n "${GPSVIEW_EXTRA:-}" ]; then
 		set -f
 		# shellcheck disable=SC2086

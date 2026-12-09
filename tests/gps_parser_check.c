@@ -320,12 +320,69 @@ static void test_bug4_nan_inf_bounds_and_gsa_talker_sysid(void)
 	assert(ga_used == 1);
 }
 
+static int utc_fix_calls;
+static int64_t utc_fix_last_ms;
+
+static void on_test_utc_fix(void *ctx, int64_t utc_epoch_ms, int64_t off_ms)
+{
+	(void)ctx;
+	(void)off_ms;
+	utc_fix_calls++;
+	utc_fix_last_ms = utc_epoch_ms;
+}
+
+static void test_clock_sync_hysteresis_and_utc_callback(void)
+{
+	int doubted = 0;
+	int64_t by_ms = 0;
+
+	/* Within +/-250 ms slack -> never set */
+	assert(gnss_clock_should_set(&doubted, &by_ms, 0) == 0);
+	assert(gnss_clock_should_set(&doubted, &by_ms, 250) == 0);
+	assert(gnss_clock_should_set(&doubted, &by_ms, -250) == 0);
+	assert(doubted == 0);
+
+	/* Single large offset -> doubted only (must not jump on one corrupted sentence) */
+	assert(gnss_clock_should_set(&doubted, &by_ms, 50000) == 0);
+	assert(doubted == 1);
+
+	/* Disagreeing second offset -> still doubted, updates reference */
+	assert(gnss_clock_should_set(&doubted, &by_ms, 120000) == 0);
+	assert(doubted == 1);
+
+	/* Agreeing consecutive offset within 250 ms -> triggers clock set and clears doubt */
+	assert(gnss_clock_should_set(&doubted, &by_ms, 120180) == 1);
+	assert(doubted == 0);
+
+	/* Negative offset (system clock ahead of UTC) also requires 2 agreeing fixes */
+	assert(gnss_clock_should_set(&doubted, &by_ms, -90000) == 0);
+	assert(gnss_clock_should_set(&doubted, &by_ms, -90100) == 1);
+	assert(doubted == 0);
+
+	/* Parser callback fires only on validated RMC UTC (>= 2024), never on void or 1980 epoch */
+	struct gnss_state st;
+
+	gnss_init(&st);
+	utc_fix_calls = 0;
+	utc_fix_last_ms = 0;
+	st.on_utc_fix = on_test_utc_fix;
+
+	feed_nmea(&st, "GNRMC,000010.000,V,,,,,,,060180,,,N", 1000);
+	assert(utc_fix_calls == 0);
+	feed_nmea(&st, "GNRMC,120000.000,A,3746.4940,N,12225.1640,W,0.0,0.0,060180,,,A", 2000);
+	assert(utc_fix_calls == 0);
+	feed_nmea(&st, "GNRMC,120005.250,A,3746.4940,N,12225.1640,W,0.0,0.0,010626,,,A", 3000);
+	assert(utc_fix_calls == 1);
+	assert(utc_fix_last_ms > 1704067200000ll);
+}
+
 int main(void)
 {
 	test_bug1_unlocked_date_and_clock_offset();
 	test_bug2_gst_and_epe_sentinels();
 	test_bug3_ag3352_pairjam_and_waterfall();
 	test_bug4_nan_inf_bounds_and_gsa_talker_sysid();
+	test_clock_sync_hysteresis_and_utc_callback();
 	printf("GPS_PARSER_CHECK_OK\n");
 	return 0;
 }

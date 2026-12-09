@@ -383,6 +383,11 @@ struct gpsd_app {
 	uint64_t last_orphan_jam_ms;
 
 	struct gnss_state st;
+	int set_clock;
+	int clock_doubted;
+	int64_t clock_doubted_off_ms;
+	uint64_t clock_sets;
+	int clock_err;
 	char *json_buf;
 	uint64_t last_status_ms;
 	uint64_t last_sse_ms;
@@ -917,6 +922,29 @@ static void on_clean_nmea(void *ctx, const char *line, size_t len)
 	buf[len] = '\r';
 	buf[len + 1] = '\n';
 	broadcast_fds(app->nmea_fds, app->nmea_stall_ms, MAX_TCP_CLIENTS, buf, len + 2);
+}
+
+static void on_utc_fix(void *ctx, int64_t utc_epoch_ms, int64_t off_ms)
+{
+	struct gpsd_app *app = (struct gpsd_app *)ctx;
+
+	if (!app || !app->set_clock || utc_epoch_ms <= 0)
+		return;
+	if (!gnss_clock_should_set(&app->clock_doubted, &app->clock_doubted_off_ms, off_ms))
+		return;
+	struct timespec ts = {
+		.tv_sec = (time_t)(utc_epoch_ms / 1000ll),
+		.tv_nsec = (long)((utc_epoch_ms % 1000ll) * 1000000ll),
+	};
+	int rc = clock_settime(CLOCK_REALTIME, &ts);
+
+	app->clock_err = (rc != 0) ? errno : 0;
+	if (rc == 0) {
+		app->clock_sets++;
+		app->st.clock_off_ms = 0;
+		fprintf(stderr, "w1700k-gpsd: set system clock from GNSS UTC (%s %s, off=%+lld ms)\n",
+			app->st.utc_date, app->st.utc_time, (long long)off_ms);
+	}
 }
 
 static void close_http_client(struct http_client *c);
@@ -1951,9 +1979,11 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 	sb_json_str(&sb, st->utc_time);
 	sb_puts(&sb, ",\"utc_date\":");
 	sb_json_str(&sb, st->utc_date);
-	sb_printf(&sb, ",\"have_clock_off\":%s,\"clock_off_ms\":%lld,\"age_ms\":%lld}",
+	sb_printf(&sb, ",\"have_clock_off\":%s,\"clock_off_ms\":%lld,\"set_clock\":%s,"
+		  "\"clock_sets\":%llu,\"clock_err\":%d,\"age_ms\":%lld}",
 		  st->have_clock_off ? "true" : "false", (long long)st->clock_off_ms,
-		  st->last_fix_ms ? (long long)(now - st->last_fix_ms) : -1ll);
+		  app->set_clock ? "true" : "false", (unsigned long long)app->clock_sets,
+		  app->clock_err, st->last_fix_ms ? (long long)(now - st->last_fix_ms) : -1ll);
 
 	/* Precision & kinematics */
 	sb_printf(&sb, ",\"dop\":{\"pdop\":%.2f,\"hdop\":%.2f,\"vdop\":%.2f}", st->pdop, st->hdop, st->vdop);
@@ -2811,7 +2841,7 @@ static void usage(void)
 		"usage: w1700k-gpsd [--listen IP] [--port 57019] [--raw-port 57020] [--nmea-port 57021]\n"
 		"                   [--device /dev/ttyS2] [--baud 921600]\n"
 		"                   [--mode waas|standard|rtk_msm4|rtk_msm7|rtk_base] [--rate-ms 1000]\n"
-		"                   [--mesh-state PATH] [--rtk-base HOST[:PORT]]\n"
+		"                   [--mesh-state PATH] [--rtk-base HOST[:PORT]] [--set-clock]\n"
 		"                   [--status PATH] [--port-file PATH]\n");
 }
 
@@ -2845,6 +2875,7 @@ int main(int argc, char **argv)
 	app->st.on_jam_done = on_jam_done;
 	app->st.on_wf_sweep = on_wf_sweep;
 	app->st.on_unexpected_jam = on_unexpected_jam;
+	app->st.on_utc_fix = on_utc_fix;
 	app->st.cb_ctx = app;
 
 	for (int i = 1; i < argc; i++) {
@@ -2881,6 +2912,8 @@ int main(int argc, char **argv)
 			snprintf(app->port_file, sizeof(app->port_file), "%s", argv[++i]);
 		} else if (!strcmp(argv[i], "--mesh-state") && i + 1 < argc) {
 			snprintf(app->mesh_state_path, sizeof(app->mesh_state_path), "%s", argv[++i]);
+		} else if (!strcmp(argv[i], "--set-clock")) {
+			app->set_clock = 1;
 		} else if (!strcmp(argv[i], "--rtk-base") && i + 1 < argc) {
 			const char *spec = argv[++i];
 

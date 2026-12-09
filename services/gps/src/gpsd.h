@@ -131,6 +131,7 @@ typedef void (*rtcm_frame_cb)(void *ctx, const uint8_t *frame, size_t len);
 typedef void (*jam_done_cb)(void *ctx);
 typedef void (*wf_sweep_cb)(void *ctx, int band, const struct wf_sweep *sw);
 typedef void (*unexpected_jam_cb)(void *ctx);
+typedef void (*utc_fix_cb)(void *ctx, int64_t utc_epoch_ms, int64_t off_ms);
 
 struct gnss_state {
 	/* Fix & Position */
@@ -285,6 +286,7 @@ struct gnss_state {
 	jam_done_cb on_jam_done;
 	wf_sweep_cb on_wf_sweep;
 	unexpected_jam_cb on_unexpected_jam;
+	utc_fix_cb on_utc_fix;
 	void *cb_ctx;
 	int dirty;
 	uint64_t last_fix_ms;
@@ -313,6 +315,7 @@ const char *rtcm_msg_name(uint16_t type);
 const char *nmea_sig_name(const char *talker, int sig_id);
 const char *jam_band_name(int band);
 double jam_band_center_mhz(int band);
+int gnss_clock_should_set(int *doubted, int64_t *by_ms, int64_t off_ms);
 uint8_t wf_db_to_q(double db);
 float wf_q_to_db(uint8_t q);
 

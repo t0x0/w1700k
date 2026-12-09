@@ -414,6 +414,12 @@ class GpsViewScriptTest(unittest.TestCase):
             self.assertEqual(args[args.index('--port') + 1], '57019')
             self.assertEqual(args[args.index('--raw-port') + 1], '57020')
             self.assertEqual(args[args.index('--mode') + 1], 'waas')
+            self.assertIn('--set-clock', args)
+
+            conf.write_text('GPSVIEW_PORT=57019\nGPSVIEW_GPS_CLOCK=0\n')
+            ares_off = subprocess.run(['sh', str(GPSVIEW_SCRIPT), 'args'], capture_output=True, text=True, env=env)
+            self.assertEqual(ares_off.returncode, 0, ares_off.stderr)
+            self.assertNotIn('--set-clock', ares_off.stdout.splitlines())
 
 
 if __name__ == '__main__':
