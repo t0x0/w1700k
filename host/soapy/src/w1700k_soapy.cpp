@@ -142,6 +142,47 @@ std::string tx_mode_of(const std::string &mode)
     throw std::runtime_error("w1700k: tx_mode= is loopback (default, ePA OFF), digital, or antenna");
 }
 
+#ifdef MSG_NOSIGNAL
+constexpr int kMsgNoSignal = MSG_NOSIGNAL;
+#else
+constexpr int kMsgNoSignal = 0;
+#endif
+
+int open_socket_nonblock_cloexec(int family, int socktype, int protocol)
+{
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    int fd = socket(family, socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol);
+    if (fd < 0) return -1;
+#else
+    int fd = socket(family, socktype, protocol);
+    if (fd < 0) return -1;
+    const int fd_flags = fcntl(fd, F_GETFD);
+    if (fd_flags < 0 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) {
+        const int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    const int fl_flags = fcntl(fd, F_GETFL);
+    if (fl_flags < 0 || fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK) < 0) {
+        const int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+#endif
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
+        const int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+#endif
+    return fd;
+}
+
 int tx_tcp_connect(const std::string &host, int port, int timeout_ms)
 {
     struct addrinfo hints {};
@@ -156,7 +197,7 @@ int tx_tcp_connect(const std::string &host, int port, int timeout_ms)
     int fd = -1;
     int last_err = ECONNREFUSED;
     for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+        fd = open_socket_nonblock_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) {
             last_err = errno;
             continue;
@@ -237,7 +278,7 @@ std::string tx_ctl_rpc(const std::string &host, int ctl_port, const std::string 
             throw std::runtime_error(std::string("w1700k: tx ctl poll: ") + std::strerror(errno));
         }
         if (pr == 0) throw std::runtime_error("w1700k: tx ctl send timeout");
-        const ssize_t n = send(fd, msg.data() + sent, msg.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        const ssize_t n = send(fd, msg.data() + sent, msg.size() - sent, kMsgNoSignal | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             throw std::runtime_error(std::string("w1700k: tx ctl send: ") + std::strerror(errno));
@@ -969,7 +1010,7 @@ int W1700K::writeStream(SoapySDR::Stream *stream, const void *const *buffers, co
             if (errno == EINTR) continue;
             return SOAPY_SDR_STREAM_ERROR;
         }
-        const ssize_t n = send(tx->iq_fd, tx->carry, tx->carry_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        const ssize_t n = send(tx->iq_fd, tx->carry, tx->carry_len, kMsgNoSignal | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return SOAPY_SDR_STREAM_ERROR;
@@ -1002,7 +1043,7 @@ int W1700K::writeStream(SoapySDR::Stream *stream, const void *const *buffers, co
             if (errno == EINTR) continue;
             return SOAPY_SDR_STREAM_ERROR;
         }
-        const ssize_t n = send(tx->iq_fd, ptr + sent, total - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        const ssize_t n = send(tx->iq_fd, ptr + sent, total - sent, kMsgNoSignal | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return SOAPY_SDR_STREAM_ERROR;

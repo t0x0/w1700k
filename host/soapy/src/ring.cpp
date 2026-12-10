@@ -15,7 +15,6 @@ namespace {
 template <class T> T load(const T *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 template <class T> void store(T *p, T v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
-constexpr unsigned kSlice = W1700K_STREAM_SLICE;
 constexpr float kToFloat = 1.0f / W1700K_STREAM_FULL_SCALE;
 
 uint64_t tag_at(const w1700k_stream_header *h, uint64_t index)

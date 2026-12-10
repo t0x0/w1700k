@@ -220,8 +220,9 @@ class ContainerTest(unittest.TestCase):
         self.assertRegex(tag, r'^w1700k-sdr-build:[0-9a-f]{12}$')
         text = build.DOCKERFILE.read_text(encoding='utf-8')
         self.assertRegex(text, r'(?m)^FROM debian:\S+$')
-        for package in ('build-essential', 'clang', 'lld', 'libfftw3-dev', 'libssl-dev', 'python3', 'rsync', 'cpio', 'unzip',
-                        'bc', 'file', 'wget', 'git', 'squashfs-tools', 'ziglang'):
+        for package in ('build-essential', 'clang', 'lld', 'pkg-config', 'libfftw3-dev', 'libsoapysdr-dev',
+                        'libssl-dev', 'python3', 'rsync', 'cpio', 'unzip', 'bc', 'file', 'wget', 'git',
+                        'squashfs-tools', 'ziglang'):
             self.assertRegex(text, rf'(?m)^.*(?:\b|[\'"]){re.escape(package)}\b', package)
         self.assertRegex(text, r'(?m)^USER build$', 'Buildroot is not built as root')
         # The firmware needs clang 17 or newer (firmware/build.py), which the `clang` of Debian 12
@@ -507,6 +508,243 @@ class HostBuildTest(unittest.TestCase):
         self.assertIn("'services/droneid/build/unit/w1700k-droneidd'", rootfs)
         self.assertIn("'services/hub/build/unit/w1700k-hubd'", rootfs)
         self.assertIn("'services/hub/build/unit/w1700k-sdrd'", rootfs)
+
+    def test_host_build_delegates_to_docker_on_non_linux_and_respects_native(self):
+        from unittest import mock
+
+        # Non-Linux hosts automatically delegate to Docker, forwarding args.programs verbatim.
+        for host_os in ('Darwin', 'Windows'):
+            for argv, expected in ((['soapy'], ['soapy']), ([], [])):
+                with mock.patch.object(host_build_script.platform, 'system', return_value=host_os), \
+                     mock.patch.object(host_build_script, '_in_container', return_value=0) as m_cont, \
+                     mock.patch.dict(host_build_script.BUILDERS, {'soapy': mock.MagicMock()}, clear=False):
+                    rc = host_build_script.main(argv)
+                self.assertEqual(rc, 0, f'{host_os} {argv}')
+                m_cont.assert_called_once_with(expected)
+
+        # --docker forces delegation on Linux too.
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Linux'), \
+             mock.patch.object(host_build_script, '_in_container', return_value=0) as m_cont:
+            rc = host_build_script.main(['--docker', 'soapy'])
+        self.assertEqual(rc, 0)
+        m_cont.assert_called_once_with(['soapy'])
+
+        # --native bypasses Docker on macOS and runs the requested builder locally.
+        fake_soapy = mock.MagicMock(return_value=ROOT / 'host/soapy/build/libw1700kSupport.so')
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(host_build_script, '_in_container') as m_cont, \
+             mock.patch.dict(host_build_script.BUILDERS, {'soapy': fake_soapy}, clear=False):
+            rc = host_build_script.main(['--native', 'soapy'])
+        self.assertEqual(rc, 0)
+        m_cont.assert_not_called()
+        fake_soapy.assert_called_once_with(install=False)
+
+        # _rt_libs() omits -lrt on Darwin and includes it on Linux.
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'):
+            self.assertEqual(host_build_script._rt_libs(), [])
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Linux'):
+            self.assertEqual(host_build_script._rt_libs(), ['-lrt'])
+
+        # --docker and --native are mutually exclusive.
+        result = subprocess.run([sys.executable, str(ROOT / 'host/build.py'), '--docker', '--native', 'soapy'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
+        # Missing container engine fails closed on Darwin without falling back to a local build.
+        fake_bmod = mock.MagicMock()
+        fake_bmod.Failed = build.Failed
+        fake_bmod.engine.side_effect = build.Failed('neither docker nor podman is here')
+        fake_soapy.reset_mock()
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(host_build_script, '_load_build_mod', return_value=fake_bmod), \
+             mock.patch.dict(host_build_script.BUILDERS, {'soapy': fake_soapy}, clear=False):
+            rc = host_build_script.main(['soapy'])
+        self.assertEqual(rc, 1)
+        fake_soapy.assert_not_called()
+
+    def test_host_build_install_refused_in_docker_and_allowed_with_native(self):
+        import io
+        from unittest import mock
+
+        for host_os, argv in (('Darwin', ['--install', 'soapy']),
+                              ('Windows', ['--install']),
+                              ('Linux', ['--docker', '--install', 'soapy'])):
+            stderr = io.StringIO()
+            with mock.patch.object(host_build_script.platform, 'system', return_value=host_os), \
+                 mock.patch.object(host_build_script, '_in_container') as m_cont, \
+                 mock.patch.object(sys, 'stderr', stderr):
+                rc = host_build_script.main(argv)
+            self.assertEqual(rc, 1, f'{host_os} {argv}')
+            self.assertIn('--install', stderr.getvalue())
+            self.assertIn('--native --install', stderr.getvalue())
+            m_cont.assert_not_called()
+
+        # --native --install runs locally even on Darwin.
+        fake_soapy = mock.MagicMock(return_value=ROOT / 'host/soapy/build/libw1700kSupport.so')
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(host_build_script, '_in_container') as m_cont, \
+             mock.patch.dict(host_build_script.BUILDERS, {'soapy': fake_soapy}, clear=False):
+            rc = host_build_script.main(['--native', '--install', 'soapy'])
+        self.assertEqual(rc, 0)
+        m_cont.assert_not_called()
+        fake_soapy.assert_called_once_with(install=True)
+
+        # --inside --install is rejected by CLI parser.
+        result = subprocess.run([sys.executable, str(ROOT / 'host/build.py'), '--inside', '--install', 'soapy'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
+    def test_host_build_clean_delegates_when_volume_exists_and_skips_mirror_inside(self):
+        from unittest import mock
+
+        # On Darwin with engine + existing volume: clean container first, then host checkout.
+        events = []
+        fake_bmod = mock.MagicMock()
+        fake_bmod.Failed = build.Failed
+        fake_bmod._find_engine.return_value = 'docker'
+        fake_bmod.volume_exists.return_value = True
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(host_build_script, '_load_build_mod', return_value=fake_bmod), \
+             mock.patch.object(host_build_script, '_in_container',
+                               side_effect=lambda progs, clean_only=False, tool=None: events.append(('container', list(progs), clean_only, tool)) or 0), \
+             mock.patch.object(host_build_script, 'clean',
+                               side_effect=lambda names: events.append(('host', list(names)))):
+            rc = host_build_script.main(['--clean', 'soapy'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [
+            ('container', ['soapy'], True, 'docker'),
+            ('host', ['soapy']),
+        ])
+
+        # On Darwin with no Docker installed: clean host checkout gracefully without failing.
+        events.clear()
+        fake_bmod._find_engine.return_value = None
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(host_build_script, '_load_build_mod', return_value=fake_bmod), \
+             mock.patch.object(host_build_script, '_in_container') as m_cont, \
+             mock.patch.object(host_build_script, 'clean',
+                               side_effect=lambda names: events.append(('host', list(names)))):
+            rc = host_build_script.main(['--clean', 'soapy'])
+        self.assertEqual(rc, 0)
+        m_cont.assert_not_called()
+        self.assertEqual(events, [('host', ['soapy'])])
+
+        # With explicit --docker --clean and no engine: fail closed.
+        fake_bmod.engine.side_effect = build.Failed('neither docker nor podman is here')
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Linux'), \
+             mock.patch.object(host_build_script, '_load_build_mod', return_value=fake_bmod), \
+             mock.patch.object(host_build_script, 'clean') as m_clean:
+            rc = host_build_script.main(['--docker', '--clean', 'soapy'])
+        self.assertEqual(rc, 1)
+        m_clean.assert_not_called()
+
+        # --native --clean on Darwin skips container lookup completely.
+        events.clear()
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(host_build_script, '_load_build_mod') as m_load, \
+             mock.patch.object(host_build_script, 'clean',
+                               side_effect=lambda names: events.append(('host', list(names)))):
+            rc = host_build_script.main(['--native', '--clean', 'recv'])
+        self.assertEqual(rc, 0)
+        m_load.assert_not_called()
+        self.assertEqual(events, [('host', ['recv'])])
+
+        # _inside(..., clean_only=True) removes only the requested build dir and never calls mirror/export.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / 'work'
+            soapy_dir = work / 'src/host/soapy/build'
+            recv_dir = work / 'src/host/recv/build'
+            soapy_dir.mkdir(parents=True)
+            recv_dir.mkdir(parents=True)
+            (soapy_dir / 'libw1700kSupport.so').write_bytes(b'so')
+            (recv_dir / 'sdr-recv').write_bytes(b'bin')
+            fake_inside_bmod = mock.MagicMock()
+            fake_inside_bmod.INSIDE_WORK = str(work)
+            with mock.patch.object(host_build_script, '_load_build_mod', return_value=fake_inside_bmod):
+                rc = host_build_script._inside(['soapy'], clean_only=True)
+            self.assertEqual(rc, 0)
+            self.assertFalse(soapy_dir.exists())
+            self.assertTrue(recv_dir.exists())
+            fake_inside_bmod.mirror.assert_not_called()
+            fake_inside_bmod.export.assert_not_called()
+
+    def test_host_build_container_command_inside_export_and_soapy_handling(self):
+        from unittest import mock
+
+        # container_command env forwarding: omits CC/CXX on Darwin, forwards bare CC/CXX on Linux.
+        env = {'JOBS': '4', 'CXXFLAGS': '-O2', 'WARNINGS': '-Wall',
+               'CC': '/opt/homebrew/bin/clang', 'CXX': '/opt/homebrew/bin/clang++'}
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(host_build_script.platform, 'system', return_value='Darwin'):
+            cmd_mac = host_build_script.container_command(build, 'docker', 'img:1', ['soapy'], False)
+        self.assertIn(f'{ROOT}:/src', cmd_mac)
+        self.assertIn(f'{build.VOLUME}:/work', cmd_mac)
+        self.assertIn('JOBS', cmd_mac)
+        self.assertIn('CXXFLAGS', cmd_mac)
+        self.assertNotIn('CC', cmd_mac)
+        self.assertNotIn('CXX', cmd_mac)
+        self.assertEqual(cmd_mac[-4:], ['python3', '/src/host/build.py', '--inside', 'soapy'])
+
+        with mock.patch.dict(os.environ, {'CC': 'gcc', 'CXX': 'g++'}, clear=False), \
+             mock.patch.object(host_build_script.platform, 'system', return_value='Linux'):
+            cmd_linux = host_build_script.container_command(build, 'docker', 'img:1', [], True, clean_only=True)
+        self.assertIn('-t', cmd_linux)
+        self.assertIn('CC', cmd_linux)
+        self.assertIn('CXX', cmd_linux)
+        self.assertEqual(cmd_linux[-4:], ['python3', '/src/host/build.py', '--inside', '--clean'])
+
+        # _inside exports only requested program artifacts (e.g. soapy only vs all).
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / 'work'
+            src = Path(tmp) / 'src'
+            fake_bmod = mock.MagicMock()
+            fake_bmod.INSIDE_WORK = str(work)
+            fake_bmod.INSIDE_SOURCE = str(src)
+            fake_bmod.mirror.return_value = (1, 0)
+            fake_bmod.export.return_value = [Path('host/soapy/build/libw1700kSupport.so')]
+            with mock.patch.object(host_build_script, '_load_build_mod', return_value=fake_bmod), \
+                 mock.patch.object(host_build_script.subprocess, 'run',
+                                   return_value=subprocess.CompletedProcess(['python3'], 0)) as m_run:
+                rc = host_build_script._inside(['soapy'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(m_run.call_args[0][0][-2:], ['--native', 'soapy'])
+            fake_bmod.export.assert_called_once_with(
+                work / 'src', str(src), artifacts=(host_build_script.HOST_ARTIFACTS['soapy'],)
+            )
+
+        # Implicit soapy is skipped when headers are absent; explicit soapy still runs its builder.
+        calls = []
+        fake_builders = {
+            name: (lambda n: lambda install=False: (calls.append((n, install)), ROOT / f'host/{n}/build/{n}')[1])(name)
+            for name in host_build_script.PROGRAMS
+        }
+        with mock.patch.object(host_build_script.platform, 'system', return_value='Linux'), \
+             mock.patch.object(host_build_script, 'soapy_available', return_value=False), \
+             mock.patch.dict(host_build_script.BUILDERS, fake_builders, clear=True):
+            self.assertEqual(host_build_script.main(['--native']), 0)
+            self.assertEqual([n for n, _ in calls], ['stream', 'spectrum', 'recv'])
+            calls.clear()
+            self.assertEqual(host_build_script.main(['--native', 'soapy']), 0)
+            self.assertEqual([n for n, _ in calls], ['soapy'])
+
+        # Stand-in docker binary end-to-end check for `host/build.py --docker soapy`.
+        if os.name == 'posix':
+            with tempfile.TemporaryDirectory() as tmp:
+                bin_dir = Path(tmp) / 'bin'
+                bin_dir.mkdir()
+                log = Path(tmp) / 'calls'
+                script = bin_dir / 'docker'
+                script.write_text(f'#!/bin/sh\necho "$*" >> "{log}"\nexit 0\n', encoding='utf-8')
+                script.chmod(0o755)
+                sub_env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+                               W1700K_CONTAINER_ENGINE='docker')
+                res = subprocess.run([sys.executable, str(ROOT / 'host/build.py'), '--docker', 'soapy'],
+                                     capture_output=True, text=True, env=sub_env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                logged = log.read_text(encoding='utf-8').splitlines()
+                self.assertEqual(logged[0], f'image inspect {build.image_tag()}')
+                self.assertTrue(logged[1].startswith('run --rm --init '))
+                self.assertTrue(logged[1].endswith(f'{build.image_tag()} python3 /src/host/build.py --inside soapy'))
 
 
 class CrossPlatformBuildFixesTest(unittest.TestCase):

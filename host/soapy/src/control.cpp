@@ -8,12 +8,49 @@
 #include <stdexcept>
 #include <thread>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
+
+#ifdef MSG_NOSIGNAL
+constexpr int kMsgNoSignal = MSG_NOSIGNAL;
+#else
+constexpr int kMsgNoSignal = 0;
+#endif
+
+int open_socketpair_cloexec(int pair[2])
+{
+#ifdef SOCK_CLOEXEC
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) return -1;
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        const int flags = fcntl(pair[i], F_GETFD);
+        if (flags < 0 || fcntl(pair[i], F_SETFD, flags | FD_CLOEXEC) < 0) {
+            const int err = errno;
+            close(pair[0]);
+            close(pair[1]);
+            errno = err;
+            return -1;
+        }
+    }
+#endif
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int one = 1;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
+        const int err = errno;
+        close(pair[0]);
+        close(pair[1]);
+        errno = err;
+        return -1;
+    }
+#endif
+    return 0;
+}
 
 double now_s()
 {
@@ -35,7 +72,7 @@ void Control::spawn(double timeout_s)
     // A socket rather than pipes: this code runs inside whatever application loaded the module,
     // and a write to a controller that has gone must fail here, not signal the application.
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
+    if (open_socketpair_cloexec(pair))
         throw std::runtime_error(std::string("socketpair: ") + std::strerror(errno));
     // sh -c 'COMMAND "$@"' sh ARGUMENT...: the arguments reach the command as they are.
     const std::string text = arguments_.empty() ? command_ : command_ + " \"$@\"";
@@ -178,7 +215,7 @@ void Control::request(const std::string &op, const std::string &fields, double t
     const uint64_t id = next_id_++;
     const std::string text = "{\"id\":" + std::to_string(id) + ",\"op\":" + json_quote(op) + fields + "}\n";
     for (size_t sent = 0; sent < text.size();) {
-        const ssize_t n = send(fd_, text.data() + sent, text.size() - sent, MSG_NOSIGNAL);
+        const ssize_t n = send(fd_, text.data() + sent, text.size() - sent, kMsgNoSignal);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             close(fd_);

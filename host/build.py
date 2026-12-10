@@ -18,14 +18,17 @@
   soapy      the SoapySDR module (driver=w1700k): C++17 and           host/soapy/build/
              SoapySDR's headers; left out, with a note, without them
 
-The programs are for Linux (shared memory, epoll): on another system `uv run build.py host`
-builds them in a container. As with make before: CXX, CC, CXXFLAGS (default -O3; tune with
+The programs are for Linux (shared memory, epoll): on non-Linux hosts (macOS/Windows) or with
+`--docker`, this script automatically delegates to the `w1700k-sdr-build` Linux container unless
+`--native` is explicitly passed. As with make before: CXX, CC, CXXFLAGS (default -O3; tune with
 "-O3 -march=native"), CFLAGS (default -O2), WARNINGS (default -Wall -Wextra -Werror), LDFLAGS,
 LDLIBS, PREFIX, DESTDIR, and MODULE_DIR for the SoapySDR module; JOBS=N limits parallel compiles.
 """
 import argparse
+import importlib.util
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -37,6 +40,23 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 PROGRAMS = ('stream', 'spectrum', 'recv', 'soapy')
+HOST_ARTIFACTS = {
+    'stream': ('host/stream/build', ('w1700k-stream',)),
+    'spectrum': ('host/spectrum/build', ('w1700k-spectrum',)),
+    'recv': ('host/recv/build', ('sdr-recv',)),
+    'soapy': ('host/soapy/build', ('libw1700kSupport.so',)),
+}
+
+
+def _load_build_mod():
+    spec = importlib.util.spec_from_file_location('w1700k_top_build', ROOT / 'build.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rt_libs():
+    return [] if platform.system() == 'Darwin' else ['-lrt']
 
 
 def _cxx():
@@ -91,7 +111,7 @@ def stream(install=False):
     flags = _cxxflags(f'-I{here / "include"}', f'-I{ROOT / "include"}', f'-I{ROOT / "services/common/src"}')
     objects = cbuild.compile_all(_cxx(), flags, sorted((here / 'src').glob('*.cpp')), here / 'build')
     out = here / 'build/w1700k-stream'
-    cbuild.link(_cxx(), cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), '-pthread', '-lfftw3f', '-lrt'], out)
+    cbuild.link(_cxx(), cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), '-pthread', '-lfftw3f', *_rt_libs()], out)
     if install:
         cbuild.install(out, _prefix() / 'bin/w1700k-stream', 0o755)
         cbuild.install(here / 'include/w1700k_stream.h', _prefix() / 'include/w1700k_stream.h', 0o644)
@@ -111,7 +131,7 @@ def spectrum(install=False):
     objects += cbuild.compile_all(_cxx(), [*flags, f'-I{here / "src"}'], [build / 'web_assets.cpp'], build)
     out = build / 'w1700k-spectrum'
     cbuild.link(_cxx(), cbuild.words('LDFLAGS'), objects,
-                [*cbuild.words('LDLIBS'), '-pthread', '-lz', '-lfftw3f', '-lrt'], out)
+                [*cbuild.words('LDLIBS'), '-pthread', '-lz', '-lfftw3f', *_rt_libs()], out)
     if install:
         cbuild.install(out, _prefix() / 'bin/w1700k-spectrum', 0o755)
     return out
@@ -124,7 +144,7 @@ def recv(install=False):
              f'-I{HERE / "stream/include"}', *_warnings()]
     objects = cbuild.compile_all(compiler, flags, [here / 'sdr-recv.c', here / 'sigmf.c'], here / 'build')
     out = here / 'build/sdr-recv'
-    cbuild.link(compiler, cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), '-lrt', '-lm'], out)
+    cbuild.link(compiler, cbuild.words('LDFLAGS'), objects, [*cbuild.words('LDLIBS'), *_rt_libs(), '-lm'], out)
     if install:
         cbuild.install(out, _prefix() / 'bin/sdr-recv', 0o755)
     return out
@@ -164,7 +184,7 @@ def soapy(install=False):
     objects = cbuild.compile_all(_cxx(), flags, [*sources, HERE / 'spectrum/src/json.cpp'], here / 'build')
     out = here / 'build/libw1700kSupport.so'
     cbuild.link(_cxx(), ['-shared', *cbuild.words('LDFLAGS')], objects,
-                [*cbuild.words('LDLIBS'), *(_pkg_config('--libs') or ['-lSoapySDR']), '-pthread', '-lrt'], out)
+                [*cbuild.words('LDLIBS'), *(_pkg_config('--libs') or ['-lSoapySDR']), '-pthread', *_rt_libs()], out)
     if install:
         cbuild.install(out, soapy_module_dir() / 'libw1700kSupport.so', 0o755)
     return out
@@ -178,19 +198,111 @@ def clean(names):
         cbuild.rmtree(HERE / name / 'build')
 
 
+def container_command(bmod, tool, tag, programs, interactive, clean_only=False):
+    """Docker/Podman command that runs host/build.py inside the Linux build container."""
+    cmd = [
+        tool, 'run', '--rm', '--init',
+        '-v', f'{ROOT}:{bmod.INSIDE_SOURCE}',
+        '-v', f'{bmod.VOLUME}:{bmod.INSIDE_WORK}',
+        '-e', f'HOME={bmod.INSIDE_WORK}/home',
+    ]
+    if interactive:
+        cmd.append('-t')
+    cmd += bmod.container_user_args(tool)
+    for var in ('JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS'):
+        if var in os.environ:
+            cmd += ['-e', var]
+    if platform.system() == 'Linux':
+        for var in ('CC', 'CXX'):
+            parts = os.environ.get(var, '').split()
+            if parts and not os.path.isabs(parts[0]):
+                cmd += ['-e', var]
+    cmd += [tag, 'python3', f'{bmod.INSIDE_SOURCE}/host/build.py', '--inside']
+    if clean_only:
+        cmd.append('--clean')
+    return cmd + list(programs)
+
+
+def _in_container(programs, clean_only=False, tool=None):
+    bmod = _load_build_mod()
+    try:
+        tool = tool or bmod.engine()
+        tag = bmod.ensure_image(tool)
+    except bmod.Failed as exc:
+        print(f'host/build.py: {exc}', file=sys.stderr)
+        return 1
+    cmd = container_command(bmod, tool, tag, programs, sys.stdout.isatty(), clean_only=clean_only)
+    result = subprocess.run(cmd, env=bmod.container_env(tool))
+    if result.returncode:
+        what = 'clean' if clean_only else 'build'
+        print(f'host/build.py: the {what} in the container failed', file=sys.stderr)
+        return 1
+    return 0
+
+
+def _inside(programs, clean_only=False):
+    """Inside the container: mirror checkout into the volume, build (or clean), and export back."""
+    bmod = _load_build_mod()
+    tree = Path(bmod.INSIDE_WORK) / 'src'
+    if clean_only:
+        names = programs or list(PROGRAMS)
+        for name in names:
+            cbuild.rmtree(tree / 'host' / name / 'build')
+        return 0
+    Path(bmod.INSIDE_WORK, 'home').mkdir(parents=True, exist_ok=True)
+    copied, removed = bmod.mirror(bmod.INSIDE_SOURCE, tree)
+    print(f'host/build.py: {copied} files into the build tree, {removed} removed', flush=True)
+    cmd = [sys.executable, str(tree / 'host/build.py'), '--native', *programs]
+    status = subprocess.run(cmd, cwd=tree).returncode
+    selected = tuple(HOST_ARTIFACTS[name] for name in (programs or PROGRAMS))
+    files = bmod.export(tree, bmod.INSIDE_SOURCE, artifacts=selected)
+    print(f'host/build.py: {len(files)} built files back into the checkout', flush=True)
+    return status
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('programs', nargs='*', metavar='PROGRAM', help=', '.join(PROGRAMS) + ' (default: all)')
     parser.add_argument('--install', action='store_true', help='install what was built under PREFIX')
     parser.add_argument('--clean', action='store_true', help='remove the build directories instead')
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument('--docker', action='store_true', help='run inside the Linux build container')
+    where.add_argument('--native', action='store_true', help='run directly on this host without a container')
+    where.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     unknown = [name for name in args.programs if name not in PROGRAMS]
     if unknown:
         parser.error('unknown program: ' + ', '.join(unknown))
+    if args.inside:
+        if args.install:
+            parser.error('--install cannot be used with --inside')
+        return _inside(args.programs, clean_only=args.clean)
     names = args.programs or list(PROGRAMS)
+    elsewhere = not args.native and (args.docker or platform.system() != 'Linux')
     if args.clean:
+        if elsewhere:
+            bmod = _load_build_mod()
+            try:
+                tool = bmod.engine() if args.docker else bmod._find_engine()
+            except bmod.Failed as exc:
+                print(f'host/build.py: {exc}', file=sys.stderr)
+                return 1
+            if tool and bmod.volume_exists(tool):
+                rc = _in_container(names, clean_only=True, tool=tool)
+                if rc:
+                    return rc
         clean(names)
         return 0
+    if elsewhere:
+        if args.install:
+            print(
+                'host/build.py: --install cannot install into the host filesystem from inside the '
+                'ephemeral Docker container (run without --install to build Linux binaries in '
+                'host/*/build/, or pass --native --install to build and install natively on this host)',
+                file=sys.stderr,
+            )
+            return 1
+        return _in_container(args.programs)
     try:
         for name in names:
             if name == 'soapy' and not args.programs and not soapy_available():
@@ -200,6 +312,8 @@ def main(argv=None):
     except cbuild.BuildFailed as error:
         print(f'host/build.py: {error}', file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
