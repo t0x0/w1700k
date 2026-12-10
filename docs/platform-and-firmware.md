@@ -6,7 +6,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 
 ## 1. Build System (`build.py`)
 
-`uv run build.py` orchestrates all targets in dependency order with pinned SHA-256 upstream archives ([`platform/sources.json`](../platform/sources.json)). On macOS or Windows (or with `--docker`), all compiled targets (`firmware`, `dsp`, `host`, services, platform images) and `check` automatically run inside the Debian container defined by [`platform/docker/Dockerfile`](../platform/docker/Dockerfile) and copy built artifacts back into the checkout (failing closed if Docker/Podman is not running; `tools/sandbox_deploy.py` and `tools/fleet_ota.py` delegate cross-compilation and `mksquashfs`/`unsquashfs` gates into the same container). Pass `--native` to force local execution of portable targets/tests without a container; `bench` requires a Linux host.
+`uv run build.py` orchestrates all targets in dependency order with pinned SHA-256 upstream archives ([`platform/sources.json`](../platform/sources.json)). On macOS or Windows (or with `--docker`), all compiled targets (`firmware`, `dsp`, `host`, services, platform images) and `check` automatically run inside the Debian container defined by [`platform/docker/Dockerfile`](../platform/docker/Dockerfile) and copy built artifacts back into the checkout (failing closed if Docker/Podman is not running; `host/build.py`, `tools/dsp/build.py`, `tools/sandbox_deploy.py`, and `tools/fleet_ota.py` delegate compilation and `mksquashfs`/`unsquashfs` gates into the same container). Pass `--native` to force local execution of portable targets/tests without a container; `bench` requires a Linux host.
 
 | Target | Script | Output |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 | `images` | `platform/images.py` | `w1700k-system.itb`, `w1700k-recovery.itb`, `rootfs.squashfs`, `durable-*.ubifs`, `w1700k-update.tar` |
 | `dumper` / `restorer` | `platform/{dumper,restorer}/build.py` | Write-free NAND dumper and stock restorer FIT images |
 | `host` | `host/build.py` | `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, `libw1700kSupport.so` |
-| `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddc`, `fpv`, `wfb`, `auracast`, `tap`, `ism`, `hub`, `netd`, `mesh`, `tx` | `services/*/build.py host` | Host binaries for offline replay, benchmarks, and testing (`tx` is built in `all` only with `--with-tx`) |
+| `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddc`, `fpv`, `wfb`, `auracast`, `tap`, `wireguard`, `ism`, `hub`, `netd`, `mesh`, `tx` | `services/*/build.py host` | Host binaries for offline replay, benchmarks, and testing (`tx` is built in `all` only with `--with-tx`) |
 | `check` / `sweep` / `bench` | `tools/{check_hw_names,test_report,unit_sweep,host_bench}.py` | Full unit test suite (`tests/build/report.html`), live unit sweep, and host stream benchmark |
 
 **Two build paths (`--without-tx` vs `--with-tx`):**

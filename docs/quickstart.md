@@ -17,7 +17,7 @@ For full technical details, see [services.md](services.md), [host-tools.md](host
   - [`uv`](https://docs.astral.sh/uv/) (Python 3.10+) — runs both `build.py` and the cross-platform installer `init/install.py` on **Linux, macOS, and Windows** (PEP 723 handles `pyserial` automatically)
   - OpenSSH key pair (`~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, or `id_rsa.pub`)
   - On native Linux: `gcc`, `g++`, `clang` (≥ 17), `lld`, `make`, `git`, `patch`, `perl`, `rsync`, `bc`, `cpio`, `unzip`, `xxd`, `libfftw3-dev`, `zlib1g-dev`, `libssl-dev`, GNU coreutils `install`, and optionally `libsoapysdr-dev` for SoapySDR / GNU Radio
-  - On macOS/Windows (or to avoid installing native Buildroot deps): Docker Desktop, OrbStack, or Podman (`build.py`, `tools/dsp/build.py`, `tools/sandbox_deploy.py build/pack/push`, `tools/fleet_ota.py`, and `init/install.py` automatically delegate all non-Python compilation and SquashFS operations to `platform/docker/Dockerfile`)
+  - On macOS/Windows (or to avoid installing native Buildroot deps): Docker Desktop, OrbStack, or Podman (`build.py`, `host/build.py`, `tools/dsp/build.py`, `tools/sandbox_deploy.py build/pack/push`, `tools/fleet_ota.py`, and `init/install.py` automatically delegate all non-Python compilation and SquashFS operations to `platform/docker/Dockerfile`)
 
 ---
 
@@ -214,7 +214,9 @@ The MT7996 streams up to **320 Msps** of 14-bit complex IQ across **2.4 GHz (ban
 
 ### Step 1 — Start the Host Stream Receiver (`w1700k-stream`)
 
-On your host, start `w1700k-stream` first (or at any time — it waits for packets and re-syncs automatically). It receives the unit's UDP export, reorders/unpacks slices, and publishes complex `int16` IQ to POSIX shared memory (`/dev/shm/w1700k-stream`) so **multiple host tools can read the exact same stream simultaneously**:
+> **Linux host required for wideband RX tools:** `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR RX target **Linux** (`epoll`, `/dev/shm`). On macOS/Windows, use the on-unit Control Hub & web SPAs (`http://w1700k.local/`), connect native SDR apps to the unit's `w1700k-ddcd` (`rtl_tcp :1234` / VFOs), or run `w1700k-stream` + `SoapySDRServer` on Linux via SoapyRemote.
+
+On your Linux host, start `w1700k-stream` first (or at any time — it waits for packets and re-syncs automatically). It receives the unit's UDP export, reorders/unpacks slices, and publishes complex `int16` IQ to POSIX shared memory (`/dev/shm/w1700k-stream`) so **multiple host tools can read the exact same stream simultaneously**:
 
 ```sh
 # Build host tools if not already built:
@@ -295,7 +297,7 @@ Even when the stream was launched from the Control Hub, `host/bin/w1700k` attach
 
 ```sh
 host/bin/w1700k status                   # show band, LO, sample rate, packing, synth lock
-host/bin/w1700k tune 5785M               # retune LO mid-stream (2.09–2.75 GHz / 4.65–7.58 GHz)
+host/bin/w1700k tune 5785M               # retune LO mid-stream (2.08–2.75 GHz / 4.65–7.58 GHz)
 host/bin/w1700k band 0 --rate 160 --lo 2442M
 host/bin/w1700k gain --lna 2 --lpf 5     # or --agc
 host/bin/w1700k filter 160               # 20|40|80|160|320|auto
@@ -323,3 +325,4 @@ python3 host/soapy/examples/gnuradio_capture.py --freq 5250e6
 
 - For a **read-only** SoapySDR client that attaches directly to a Hub-launched stream without SSH (`w1700k serve`), pass `driver=w1700k,controller=none,service=none`.
 - In GNU Radio Companion, add a **Soapy Custom Source** with driver `w1700k`, output format `CS16` (native, fastest) or `CF32`, and sample rate `40e6`, `80e6`, `160e6`, or `320e6`.
+- On macOS, `uv run host/build.py soapy` builds a Linux ELF `.so` in Docker (for Linux SDR apps / `SoapySDRServer`); see [host-tools.md §5](host-tools.md#5-soapysdr-module-hostsoapy) for `--native` TX-only and macOS RX options (`w1700k-ddcd` or SoapyRemote).

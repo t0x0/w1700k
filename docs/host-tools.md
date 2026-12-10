@@ -2,6 +2,8 @@
 
 All host-side SDR software lives under [`host/`](../host/) and builds with `uv run build.py host` (or individually via `uv run host/build.py stream|spectrum|recv|soapy`). Hardware-tuning and DSP helper tools live under [`tools/`](../tools/).
 
+> **Linux host vs. macOS/Windows:** `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR RX target **Linux** (`epoll`, `/dev/shm` shared memory). On macOS or Windows, `uv run host/build.py` automatically delegates to the `w1700k-sdr-build` Linux container (matching `uv run build.py host`) and exports Linux ELF binaries into `host/*/build/`. Pass `--native` to compile locally (note `--install` is refused when delegating to Docker). The Python controller (`host/bin/w1700k`) runs cross-platform.
+
 ```text
 W1700K (10.77.0.1) ──UDP 7700──▶ w1700k-stream ──/dev/shm/w1700k-stream──┬──▶ w1700k-spectrum (browser UI :8073)
                                                                          ├──▶ sdr-recv (.ci16 recordings)
@@ -104,9 +106,11 @@ PATH="$PWD/host/bin:$PATH" host/spectrum/build/w1700k-spectrum --listen 127.0.0.
 | `--host NAME`, `--allow-origin URL`, `--behind-proxy` | — | Host/Origin validation and reverse-proxy `X-Forwarded-Host` support |
 | `--no-token` | Off | Disable access-token requirement when listening beyond loopback |
 | `--controller CMD` / `--no-controller` | `w1700k serve` | Control process command, or pure passive viewer mode |
+| `--center MHZ`, `--rate MSPS` | `5250`, `320` | Initial center frequency and sample rate until reported by the controller |
 | `--stream NAME`, `--fft-threads N` | `/w1700k-stream`, `4` | Shared memory object and `nice 15` FFT worker count |
 | `--web DIR` | Built-in | Serve web assets from disk for UI development |
 | `--dump-dir DIR`, `--dump-seconds S` | `/tmp`, `0.3` | Destination and length of `kill -USR1` raw `.bin` + `.json` IQ snapshots |
+| `--measure-plan N` | Off | Benchmark and cache FFTW wisdom for FFT size `N` without starting the server |
 
 - **Security:** Enforces strict `Host` / `Origin` checks (returning `421` to DNS-rebinding attempts). Beyond loopback, generates a random per-start bearer/query/cookie token (or uses `W1700K_SPECTRUM_TOKEN`, ≥16 chars) unless `--no-token` is passed. Use SSH port forwarding or a TLS reverse proxy on untrusted networks.
 - **Two-Channel Views:** Supports Channel 0, Channel 1, or Both (overlaid or side-by-side spectrum & waterfall).
@@ -122,7 +126,7 @@ uv run host/build.py recv
 host/recv/build/sdr-recv --seconds 10 --out capture.ci16
 ```
 
-Options: `--stream /w1700k-stream`, `--seconds 10`, `--idle-ms 1000`, `--wait 120`, `--out PATH`, `--sigmf PREFIX`, `--gps-url URL`, `--freq-hz HZ`, `--rate-hz HZ`, `--gain TEXT`, `--lat DEG`, `--lon DEG`, `--alt M`, `--capacity-mib 4096`, `--report 10`. Lost slices are zero-filled to preserve sample time; firmware events are omitted; metadata is written to `PATH.json` (or SigMF `PREFIX.sigmf-data` + `PREFIX.sigmf-meta` when `--sigmf` is used). In 2-channel mode, samples are interleaved per sample time (`I0, Q0, I1, Q1`).
+Options: `--stream /w1700k-stream`, `--seconds 10`, `--idle-ms 1000`, `--wait 120`, `--out PATH`, `--sigmf PREFIX`, `--gps-url URL`, `--freq-hz HZ`, `--rate-hz HZ`, `--gain TEXT`, `--packing MODE`, `--lat DEG`, `--lon DEG`, `--alt M`, `--description TEXT`, `--capacity-mib 4096`, `--report 10`. Lost slices are zero-filled to preserve sample time; firmware events are omitted; metadata is written to `PATH.json` (or SigMF `PREFIX.sigmf-data` + `PREFIX.sigmf-meta` when `--sigmf` is used). In 2-channel mode, samples are interleaved per sample time (`I0, Q0, I1, Q1`).
 
 ```python
 import json, numpy as np
@@ -135,11 +139,11 @@ iq = (raw[0::2].astype(np.float32) + 1j * raw[1::2].astype(np.float32)) / 8192.0
 
 ## 5. SoapySDR Module (`host/soapy/`)
 
-Exposes the W1700K as `driver=w1700k` to GNU Radio (`gr-soapy`), `SoapySDRUtil`, and any SoapySDR client by reading `/dev/shm/w1700k-stream` and controlling `w1700k serve`:
+Exposes the W1700K as `driver=w1700k` to GNU Radio (`gr-soapy`), `SoapySDRUtil`, and any SoapySDR client. `libw1700kSupport.so` is dynamically loaded **by your SDR software** (via `libSoapySDR`), not by `w1700k-stream` — it reads RX samples from `w1700k-stream`'s `/dev/shm/w1700k-stream` ring and controls the radio via `w1700k serve`:
 
 ```sh
 uv run host/build.py soapy
-sudo "$(command -v uv)" run host/build.py soapy --install   # or export SOAPY_SDR_PLUGIN_PATH=$PWD/host/soapy/build
+sudo "$(command -v uv)" run host/build.py soapy --install   # Linux native only (or export SOAPY_SDR_PLUGIN_PATH=$PWD/host/soapy/build)
 export W1700K_CONTROLLER="$PWD/host/bin/w1700k serve"
 
 SoapySDRUtil --find="driver=w1700k"
@@ -147,8 +151,9 @@ SoapySDRUtil --args="driver=w1700k" --rate=160e6 --direction=RX
 python3 host/soapy/examples/gnuradio_capture.py --freq 5250e6
 ```
 
-- **Capabilities:** 1 or 2 RX channels (`CS16` native full-scale `8192`, or `CF32`), rates `40 / 80 / 160 / 320 Msps`, antennas `2.4G / 5G / 6G`, `LNA` (`0–24 dB`) & `LPF` (`0–18 dB`) or AGC, analog bandwidth `20–320 MHz` (`0` = auto), settings `flatten` and `capture_640`, and live status sensors.
-- **Full-Duplex TX (`--with-tx` images):** Pass `tx_host=<ip>` (or `tx=true`, defaulting to `10.77.0.1`) with optional `tx_port=7701`, `tx_ctl_port=7702`, and `tx_mode=loopback|digital` (defaulting strictly to `loopback`, ePA OFF) to enable `SOAPY_SDR_TX` channel 0 (`CS8` / `CS16` / `CF32`, `0.05–17.78 Msps`, `TX_DIGITAL` gain `-16.0..+15.875 dB`, `2.4G / 5G / 6G`) backed by `w1700k-txd`. Combine with `controller=none,service=none` for pure TX without running `w1700k-stream`. See [tx-sdr.md](tx-sdr.md#7-standard-sdr-tx-api-compatibility-w1700k-tx-serve--soapysdr).
+- **Linux vs. macOS:** Because `libw1700kSupport.so` is loaded into the SDR application's process, its OS/ABI must match the SDR app. On macOS, `uv run host/build.py soapy` builds a **Linux ELF** `.so` in Docker (for Linux SDR apps or a Linux `SoapySDRServer`), which native macOS apps cannot load. Native macOS builds (`uv run host/build.py --native soapy`) compile cleanly for standalone **TX-only** use (`tx_host=10.77.0.1,controller=none,service=none`), while RX requires `w1700k-stream` (Linux-only): for RX in native macOS SDR apps, use the unit's `w1700k-ddcd` (`rtl_tcp :1234` / VFOs) over 1 GbE, or run `w1700k-stream` + `SoapySDRServer` on Linux and connect via SoapyRemote (`driver=remote`).
+- **Capabilities:** 1 or 2 RX channels (`CS16` native full-scale `8192`, or `CF32`), rates `40 / 80 / 160 / 320 Msps`, antennas `2.4G / 5G / 6G`, `LNA` (`0–24 dB`) & `LPF` (`0–18 dB`) or AGC, analog bandwidth `20–320 MHz` (`0` = auto), settings `flatten`, `capture_640`, and `tx_mode` (when TX is enabled), and live status sensors.
+- **Full-Duplex TX (`--with-tx` images):** Pass `tx_host=<ip>` (or `tx=true`, defaulting to `10.77.0.1`) with optional `tx_port=7701`, `tx_ctl_port=7702`, and `tx_mode=loopback|digital` (defaulting strictly to `loopback`, ePA OFF; `antenna` is also parsed by the module but rejected by unit-side `w1700k-txd` unless explicitly unlocked) to enable `SOAPY_SDR_TX` channel 0 (`CS8` / `CS16` / `CF32`, `0.05–17.78 Msps`, `TX_DIGITAL` gain `-16.0..+15.875 dB`, `2.4G / 5G / 6G`) backed by `w1700k-txd`. Combine with `controller=none,service=none` for pure TX without running `w1700k-stream`. See [tx-sdr.md](tx-sdr.md#7-standard-sdr-tx-api-compatibility-w1700k-tx-serve--soapysdr).
 - **Device Arguments:** `stream=/w1700k-stream`, `packing=<mode>`, `controller=none` (read-only listener), `service=none` (do not auto-launch `w1700k-stream`), plus optional `tx_host`, `tx`, `tx_port`, `tx_ctl_port`, `tx_mode`. External commands are configured strictly via environment variables (`W1700K_CONTROLLER`, `W1700K_STREAM_SERVICE`), never via device arguments (safe under SoapyRemote).
 - **Gap Semantics:** Lost or overwritten slices return `SOAPY_SDR_OVERFLOW` with monotonic sample-clock timestamps rather than silent zero-padding.
 

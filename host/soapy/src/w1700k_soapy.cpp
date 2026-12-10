@@ -2,7 +2,7 @@
 // The W1700K transceiver as a SoapySDR device ("driver=w1700k"): two receive channels via
 // w1700k-stream / `w1700k serve`, plus optional full-duplex TX channel 0 via w1700k-txd
 // (enabled with tx_host=<ip> or tx=true; defaults strictly to tx_mode=loopback with ePA OFF).
-// See ../README.md.
+// See docs/host-tools.md.
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
