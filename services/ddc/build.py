@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-ddcd'
-SOURCES = ('main.c', 'ddc_dsp.c', 'rtltcp.c', 'ddc_http.c')
+SOURCES = ('main.c', 'ddc_dsp.c', 'rtltcp.c', 'ddc_http.c', 'iiod.c')
 SHARED_COMMON = ('services/common/src/radio.c',)
 INCLUDES = ('services/ddc/src', 'services/common/src', 'include', 'include/uapi', 'firmware')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',

@@ -44,6 +44,7 @@ arguments() {
 		--http-port "${DDC_PORT:-57025}" \
 		--vfo-base-port "${DDC_VFO_PORT:-57026}" \
 		--rtltcp-port "${DDC_RTLTCP_PORT:-1234}" \
+		--iiod-port "${DDC_IIOD_PORT:-30431}" \
 		--band "${DDC_BAND:-0}" --lo "${DDC_LO:-2442e6}" \
 		--rate "${DDC_RATE:-80}" --filter "${DDC_FILTER:-80}" \
 		--decim "${DDC_DECIM:-16}" --offset-hz "${DDC_OFFSET_HZ:-0}" \

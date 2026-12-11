@@ -330,7 +330,8 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 
 	const char *mode_s = app->src_mode == DDC_SRC_FILE ? "file"
 			   : app->src_mode == DDC_SRC_SYNTH ? "synth" : "radio";
-	int total_clients = (app->rtltcp.client.fd >= 0) ? 1 : 0;
+	int iiod_cli = atomic_load_explicit(&app->iiod.clients_connected, memory_order_relaxed);
+	int total_clients = ((app->rtltcp.client.fd >= 0) ? 1 : 0) + (iiod_cli > 0 ? iiod_cli : 0);
 	int active_vfos = 0;
 
 	for (int i = 0; i < DDC_MAX_VFOS; i++) {
@@ -367,6 +368,26 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 		   app->rtltcp.dsp.decim ? app->rtltcp.dsp.decim : 32u,
 		   app->rtltcp.gain_mode, app->rtltcp.gain_tenth_db, app->rtltcp.ppm,
 		   app->rtltcp.cmds_rx, app->rtltcp.bytes_tx, app->rtltcp.drops);
+
+	const char *iio_gm = app->iiod.gain_mode == IIOD_GAIN_MANUAL ? "manual"
+			   : app->iiod.gain_mode == IIOD_GAIN_FAST_ATTACK ? "fast_attack"
+			   : "slow_attack";
+	int iio_streaming = atomic_load_explicit(&app->iiod.streaming, memory_order_relaxed);
+	uint64_t iio_cmds = atomic_load_explicit(&app->iiod.cmds_rx, memory_order_relaxed);
+	uint64_t iio_tx = atomic_load_explicit(&app->iiod.bytes_tx, memory_order_relaxed);
+	uint64_t iio_drops = atomic_load_explicit(&app->iiod.drops, memory_order_relaxed);
+
+	dsb_printf(&sb, ",\"iiod\":{\"port\":%d,\"clients\":%d,\"streaming\":%s,\"center_hz\":%" PRIu64
+			",\"sample_rate_hz\":%u,\"decim\":%u,\"rf_bandwidth_hz\":%u,"
+			"\"gain_control_mode\":\"%s\",\"hardwaregain_db\":%.1f,"
+			"\"cmds_rx\":%" PRIu64 ",\"bytes_tx\":%" PRIu64 ",\"drops\":%" PRIu64 "}",
+		   app->iiod.port, iiod_cli > 0 ? iiod_cli : 0,
+		   iio_streaming ? "true" : "false",
+		   app->iiod.center_hz, app->iiod.sample_rate_hz,
+		   app->iiod.decim ? app->iiod.decim : 32u,
+		   app->iiod.rf_bandwidth_hz, iio_gm,
+		   isfinite(app->iiod.gain_db) ? app->iiod.gain_db : 0.0,
+		   iio_cmds, iio_tx, iio_drops);
 
 	dsb_puts(&sb, ",\"vfos\":[");
 	for (int i = 0; i < DDC_MAX_VFOS; i++) {

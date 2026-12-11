@@ -29,6 +29,9 @@
 #define DDC_DEFAULT_HTTP_PORT 57025
 #define DDC_DEFAULT_VFO_BASE_PORT 57026
 #define DDC_DEFAULT_RTLTCP_PORT 1234
+#define DDC_DEFAULT_IIOD_PORT 30431
+#define IIOD_MAX_CLIENTS 8
+#define IIOD_RING_BYTES (512u * 1024u)	/* 512 KiB (131072 CS16 samples), power of 2 */
 #define DDC_FULL_SCALE 8192.0f
 
 /* rtl_tcp protocol constants */
@@ -142,6 +145,68 @@ struct ddc_vfo_chan {
 	struct ddc_dsp dsp;
 };
 
+enum iiod_gain_mode {
+	IIOD_GAIN_SLOW_ATTACK = 0,
+	IIOD_GAIN_FAST_ATTACK = 1,
+	IIOD_GAIN_MANUAL = 2
+};
+
+struct iiod_client_slot {
+	int used;
+	int fd;
+	int slot_id;
+	pthread_t thr;
+	struct ddc_app *app;
+};
+
+struct iiod_state {
+	int listen_fd;
+	int port;
+	int started;
+	pthread_t accept_thr;
+
+	/* Protected by app->cfg_lock */
+	uint64_t center_hz;
+	uint32_t sample_rate_hz;
+	uint32_t rf_bandwidth_hz;
+	unsigned decim;
+	enum iiod_gain_mode gain_mode;
+	double gain_db;
+	int32_t xo_correction;
+	int rx_lo_powerdown;
+	int filter_fir_en;
+	int quad_track_en;
+	int rf_dc_track_en;
+	int bb_dc_track_en;
+	struct ddc_dsp dsp;
+
+	/* Lock-free counters / fast-path flags */
+	atomic_int streaming;
+	atomic_int clients_connected;
+	_Atomic uint64_t cmds_rx;
+	_Atomic uint64_t bytes_tx;
+	_Atomic uint64_t drops;
+
+	/* Protected by buf_lock (strictly INNER to app->cfg_lock; never lock cfg_lock under buf_lock) */
+	pthread_mutex_t buf_lock;
+	pthread_cond_t buf_cond;
+	int buf_lock_init;
+	int buf_open;
+	int buf_owner_slot;
+	uint32_t buf_mask;
+	size_t buf_samples_count;
+	unsigned buf_count;
+	uint8_t *ring;
+	size_t ring_head;
+	size_t ring_tail;
+	size_t ring_used;
+
+	/* Protected by slots_lock (only used by accept_thr & client join/cleanup) */
+	pthread_mutex_t slots_lock;
+	int slots_lock_init;
+	struct iiod_client_slot slots[IIOD_MAX_CLIENTS];
+};
+
 struct ddc_app {
 	/* Configuration */
 	enum ddc_source_mode src_mode;
@@ -157,6 +222,7 @@ struct ddc_app {
 	int http_bound_port;
 	int vfo_base_port;
 	int rtltcp_port;
+	int iiod_port;
 	int band;		/* 0=2.4G, 1=5G, 2=6G */
 	double lo_hz;
 	double fs_in;		/* 40e6, 80e6, 160e6 */
@@ -179,6 +245,7 @@ struct ddc_app {
 
 	struct ddc_vfo_chan vfos[DDC_MAX_VFOS];
 	struct rtltcp_state rtltcp;
+	struct iiod_state iiod;
 	atomic_int stopping;
 };
 
@@ -229,6 +296,14 @@ int ddc_tcp_send_aligned_fn(struct ddc_tcp_client *cli, const uint8_t *buf, size
 			    ddc_send_fn send_fn, void *ctx);
 int ddc_tcp_send_aligned(struct ddc_tcp_client *cli, const uint8_t *buf, size_t len,
 			 size_t unit_bytes, uint64_t *bytes_tx, uint64_t *drops);
+
+/* ---- IIOD (libiio v0.25 network backend) server (iiod.c) ------------------------------------- */
+
+int iiod_init(struct ddc_app *app);
+int iiod_start(struct ddc_app *app, int listen_fd, int bound_port);
+void iiod_stop(struct ddc_app *app);
+void iiod_destroy(struct ddc_app *app);
+void iiod_push_cs16(struct iiod_state *iio, const uint8_t *cs16_bytes, size_t n_bytes);
 
 /* ---- HTTP & status helpers (ddc_http.c) ------------------------------------------------------ */
 

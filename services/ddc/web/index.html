@@ -43,6 +43,11 @@ button.primary{background:#1f6feb;border-color:#388bfd;color:#fff;font-weight:60
       <span id="rtl-pill" class="pill dim">—</span>
     </div>
     <div id="rtl-cmd" class="cmd">rtl_tcp=10.77.0.1:1234</div>
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <strong>IIOD / libiio PlutoSDR Compatibility Server (SDR++ / SDRangel / GNU Radio / MATLAB)</strong>
+      <span id="iio-pill" class="pill dim">—</span>
+    </div>
+    <div id="iio-cmd" class="cmd">ip:10.77.0.1 (TCP :30431) · iio_info -n 10.77.0.1</div>
     <div class="row">
       <label>Radio Center LO (MHz)
         <input id="inp-lo" type="number" step="0.1" value="2442.0" style="width:130px">
@@ -97,6 +102,13 @@ function render(d) {
     $('rtl-pill').textContent = (rt.connected ? 'CONNECTED' : 'Listening') + ' :' + rt.port + ' · ' + (rt.center_hz / 1e6).toFixed(3) + ' MHz @ ' + (rt.sample_rate_hz / 1e6).toFixed(2) + ' Msps · ' + fmtBytes(rt.bytes_tx);
     $('rtl-pill').className = 'pill ' + (rt.connected ? 'ok' : 'dim');
     $('rtl-cmd').textContent = 'SDR++ / GNU Radio osmocom: rtl_tcp=' + host + ':' + rt.port;
+  }
+  if (d.iiod) {
+    const ii = d.iiod;
+    const stateTxt = ii.port > 0 ? (ii.streaming ? 'STREAMING' : ii.clients > 0 ? (ii.clients + ' cli') : 'Listening') : 'Disabled';
+    $('iio-pill').textContent = stateTxt + (ii.port > 0 ? (' :' + ii.port + ' · ' + (ii.center_hz / 1e6).toFixed(3) + ' MHz @ ' + (ii.sample_rate_hz / 1e6).toFixed(2) + ' Msps · ' + fmtBytes(ii.bytes_tx)) : '');
+    $('iio-pill').className = 'pill ' + (ii.streaming ? 'ok' : ii.clients > 0 ? 'warn' : 'dim');
+    $('iio-cmd').textContent = ii.port > 0 ? ('PlutoSDR / libiio URI: ip:' + host + ' (TCP :' + ii.port + ')  # iio_info -n ' + host) : 'IIOD disabled (set DDC_IIOD_PORT=30431)';
   }
   const active = document.activeElement;
   const wrap = $('vfos');

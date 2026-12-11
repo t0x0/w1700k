@@ -582,6 +582,14 @@ static void process_iq_block(struct ddc_app *app, const int16_t *in_iq, size_t n
 						   ddc_fmt_sample_bytes(DDC_FMT_CU8),
 						   &app->rtltcp.bytes_tx, &app->rtltcp.drops);
 	}
+
+	if (atomic_load_explicit(&app->iiod.streaming, memory_order_acquire)) {
+		size_t n_samp = 0;
+		size_t n_bytes = ddc_dsp_process_ci16(&app->iiod.dsp, in_iq, n_in, out_buf, out_cap, &n_samp);
+
+		if (n_bytes > 0)
+			iiod_push_cs16(&app->iiod, out_buf, n_bytes);
+	}
 	pthread_mutex_unlock(&app->cfg_lock);
 }
 
@@ -887,15 +895,23 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	while (!atomic_load(&app->stopping) && !atomic_load(&dev.done)) {
 		accept_and_service_clients(app);
 
-		/* Handle pending live LO retune requests */
+		/* Handle pending live LO retune & gain requests */
 		int do_tune = 0;
 		double tune_lo = 0.0;
+		int do_gain = 0;
+		int req_lna = -1, req_lpf = 0;
 
 		pthread_mutex_lock(&app->cfg_lock);
 		if (app->radio_tune_pending) {
 			do_tune = 1;
 			tune_lo = app->radio_tune_lo_hz;
 			app->radio_tune_pending = 0;
+		}
+		if (app->radio_gain_pending) {
+			do_gain = 1;
+			req_lna = app->radio_req_lna;
+			req_lpf = app->radio_req_lpf;
+			app->radio_gain_pending = 0;
 		}
 		pthread_mutex_unlock(&app->cfg_lock);
 		if (do_tune) {
@@ -915,8 +931,25 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 				ddc_dsp_init(&app->rtltcp.dsp, app->fs_in, rtl_off,
 					     app->rtltcp.dsp.decim ? app->rtltcp.dsp.decim : 32u,
 					     DDC_FMT_CU8);
+				double iio_off = (double)app->iiod.center_hz - app->lo_hz;
+
+				if (fabs(iio_off) > max_off) {
+					app->iiod.center_hz = hz;
+					iio_off = 0.0;
+				}
+				ddc_dsp_init(&app->iiod.dsp, app->fs_in, iio_off,
+					     app->iiod.decim ? app->iiod.decim : 32u,
+					     DDC_FMT_CS16);
 				pthread_mutex_unlock(&app->cfg_lock);
 				write_radio_state(app);
+			}
+		}
+		if (do_gain) {
+			if (radio_gain(&io, req_lna, req_lpf, &rerr) == 0) {
+				pthread_mutex_lock(&app->cfg_lock);
+				app->lna = req_lna;
+				app->lpf = req_lpf;
+				pthread_mutex_unlock(&app->cfg_lock);
 			}
 		}
 
@@ -1053,6 +1086,7 @@ static int usage(void)
 		"  --http-port N         HTTP API/SPA port (default 57025)\n"
 		"  --vfo-base-port N     first TCP port for VFO 0..3 (default 57026)\n"
 		"  --rtltcp-port N       rtl_tcp port (default 1234; 0 disables)\n"
+		"  --iiod-port N         libiio iiod TCP port (default 30431; 0 disables)\n"
 		"  --band 0|1|2          RF band (default 0 = 2.4 GHz)\n"
 		"  --lo HZ               center LO frequency in Hz (default 2442e6)\n"
 		"  --rate MSPS           input capture rate: 40, 80, or 160 (default 80)\n"
@@ -1084,6 +1118,7 @@ int main(int argc, char **argv)
 	app->http_port = DDC_DEFAULT_HTTP_PORT;
 	app->vfo_base_port = DDC_DEFAULT_VFO_BASE_PORT;
 	app->rtltcp_port = DDC_DEFAULT_RTLTCP_PORT;
+	app->iiod_port = DDC_DEFAULT_IIOD_PORT;
 	app->band = 0;
 	app->lo_hz = 2442e6;
 	app->fs_in = 80e6;
@@ -1128,6 +1163,8 @@ int main(int argc, char **argv)
 			app->vfo_base_port = atoi(v);
 		} else if (strcmp(a, "--rtltcp-port") == 0) {
 			app->rtltcp_port = atoi(v);
+		} else if (strcmp(a, "--iiod-port") == 0) {
+			app->iiod_port = atoi(v);
 		} else if (strcmp(a, "--band") == 0) {
 			app->band = atoi(v);
 		} else if (strcmp(a, "--lo") == 0) {
@@ -1191,7 +1228,8 @@ int main(int argc, char **argv)
 	}
 	if (app->http_port < 0 || app->http_port > 65535 ||
 	    app->vfo_base_port < 0 || app->vfo_base_port > 65531 ||
-	    app->rtltcp_port < 0 || app->rtltcp_port > 65535) {
+	    app->rtltcp_port < 0 || app->rtltcp_port > 65535 ||
+	    app->iiod_port < 0 || app->iiod_port > 65535) {
 		say("port out of range");
 		free(app);
 		return 2;
@@ -1242,6 +1280,15 @@ int main(int argc, char **argv)
 		app->rtltcp.port = bp;
 	}
 
+	/* Initialize IIOD (libiio v0.25 network backend) listener */
+	if (iiod_init(app) == 0 && (app->iiod_port > 0 || app->src_mode != DDC_SRC_RADIO)) {
+		int bp = 0;
+		int lfd = open_tcp_listener(app->listen_addr, app->iiod_port, &bp);
+
+		if (lfd >= 0)
+			(void)iiod_start(app, lfd, bp);
+	}
+
 	pthread_t http_thr;
 	int http_ok = (pthread_create(&http_thr, NULL, ddc_http_thread, app) == 0);
 
@@ -1258,9 +1305,11 @@ int main(int argc, char **argv)
 	}
 
 	atomic_store(&app->stopping, 1);
+	iiod_stop(app);
 	if (http_ok)
 		pthread_join(http_thr, NULL);
 
+	iiod_destroy(app);
 	for (int i = 0; i < DDC_MAX_VFOS; i++) {
 		if (app->vfos[i].listen_fd >= 0)
 			close(app->vfos[i].listen_fd);

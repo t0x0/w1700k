@@ -214,7 +214,7 @@ The MT7996 streams up to **320 Msps** of 14-bit complex IQ across **2.4 GHz (ban
 
 ### Step 1 — Start the Host Stream Receiver (`w1700k-stream`)
 
-> **Linux host required for wideband RX tools:** `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR RX target **Linux** (`epoll`, `/dev/shm`). On macOS/Windows, use the on-unit Control Hub & web SPAs (`http://w1700k.local/`), connect native SDR apps to the unit's `w1700k-ddcd` (`rtl_tcp :1234` / VFOs), or run `w1700k-stream` + `SoapySDRServer` on Linux via SoapyRemote.
+> **Linux host required for wideband RX tools:** `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, and SoapySDR RX target **Linux** (`epoll`, `/dev/shm`). On macOS/Windows, use the on-unit Control Hub & web SPAs (`http://w1700k.local/`), connect native SDR apps (SDR++, GNU Radio `gr-iio`/PlutoSDR, SDRangel, MATLAB, `iio_info`) to `w1700k-ddcd`'s **IIOD / `libiio` server (`ip:w1700k.local`, TCP `:30431`)** or `rtl_tcp :1234`, or run `w1700k-stream` + `SoapySDRServer` on Linux via SoapyRemote.
 
 On your Linux host, start `w1700k-stream` first (or at any time — it waits for packets and re-syncs automatically). It receives the unit's UDP export, reorders/unpacks slices, and publishes complex `int16` IQ to POSIX shared memory (`/dev/shm/w1700k-stream`) so **multiple host tools can read the exact same stream simultaneously**:
 
@@ -325,4 +325,4 @@ python3 host/soapy/examples/gnuradio_capture.py --freq 5250e6
 
 - For a **read-only** SoapySDR client that attaches directly to a Hub-launched stream without SSH (`w1700k serve`), pass `driver=w1700k,controller=none,service=none`.
 - In GNU Radio Companion, add a **Soapy Custom Source** with driver `w1700k`, output format `CS16` (native, fastest) or `CF32`, and sample rate `40e6`, `80e6`, `160e6`, or `320e6`.
-- On macOS, `uv run host/build.py soapy` builds a Linux ELF `.so` in Docker (for Linux SDR apps / `SoapySDRServer`); see [host-tools.md §5](host-tools.md#5-soapysdr-module-hostsoapy) for `--native` TX-only and macOS RX options (`w1700k-ddcd` or SoapyRemote).
+- On macOS, `uv run host/build.py soapy` builds a Linux ELF `.so` in Docker (for Linux SDR apps / `SoapySDRServer`); see [host-tools.md §5](host-tools.md#5-soapysdr-module-hostsoapy) for `--native` TX-only and macOS RX options (`w1700k-ddcd` IIOD `:30431` / `rtl_tcp :1234` or SoapyRemote).

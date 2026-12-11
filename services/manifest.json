@@ -570,7 +570,7 @@
     {
       "id": "ddcd",
       "name": "1 GbE Narrowband DDC Exporter",
-      "description": "Multi-VFO wideband-to-narrowband digital downconverter exporting 1.25-20 Msps CS16/CF32/CU8 and rtl_tcp streams over 1 GbE (T1-07).",
+      "description": "Multi-VFO wideband-to-narrowband digital downconverter exporting 1.25-20 Msps CS16/CF32/CU8, rtl_tcp (:1234), and PlutoSDR/AD9361-compatible libiio IIOD (:30431) streams over 1 GbE (T1-07).",
       "category": "sdr",
       "required": false,
       "default_selected": true,
@@ -578,7 +578,7 @@
       "opt_in": false,
       "status": "implemented",
       "roadmap_id": "T1-07",
-      "ports": [57025, 57026, 57027, 57028, 57029, 1234],
+      "ports": [57025, 57026, 57027, 57028, 57029, 1234, 30431],
       "binaries": [
         "usr/sbin/w1700k-ddcd"
       ],
