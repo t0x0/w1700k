@@ -40,7 +40,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('key', nargs='?', metavar='FILE', help='the public key to send')
     parser.add_argument('--device-ip', default=None,
-                        help='unit IP or hostname (default: auto-probe w1700k.local, 10.77.0.1, 192.168.1.1, ...)')
+                        help='unit IP or hostname (default: auto-probe 10.77.0.1, 192.168.1.1, ..., w1700k.local)')
     parser.add_argument('--port', type=int, default=paperclip.PORT, help=argparse.SUPPRESS)
     parser.add_argument('--wait', type=float, default=paperclip.WAIT_SECONDS, metavar='SECONDS',
                         help='how long to wait for the unit to open its slot (default: %(default)s)')

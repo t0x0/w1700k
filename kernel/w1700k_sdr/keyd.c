@@ -349,9 +349,15 @@ static void sender_judge(struct wait *w, struct sender *s, int whole, double t)
 static void wait_keep(struct wait *w)
 {
 	char line[KEY_LINE_MAX + 1], answer[1200], text[1300];
+	int status;
 
 	snprintf(line, sizeof(line), "%s\n", w->key);
-	if (slot_run("program", line, answer, sizeof(answer))) {
+	status = slot_run("program", line, answer, sizeof(answer));
+	if (status == 3) {	/* w1700k-keyslot: the slot would pass what the loader hands over */
+		wait_end(w, "error: the unit's key slot is full; hold the reset button fifteen seconds to erase "
+			 "the slot keys, then send the key again");
+		say("failed", now(), "-");
+	} else if (status) {
 		wait_end(w, "error: the unit could not keep the key (its storage is in use or failed); try again");
 		say("failed", now(), "-");
 	} else {

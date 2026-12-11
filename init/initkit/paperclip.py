@@ -16,17 +16,20 @@ against exactly that key, and the line to keep is printed.
 import base64
 import binascii
 import hashlib
+import ipaddress
 import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 PORT = 7722
-DEFAULT_ADDRESSES = ('w1700k.local', '10.77.0.1', '192.168.1.1', '10.77.1.1', '192.168.77.1')
+DEFAULT_ADDRESSES = ('10.77.0.1', '192.168.1.1', '10.77.1.1', '192.168.77.1', 'w1700k.local')
 KEY_TYPES = ('ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa')
 WAIT_SECONDS = 180
+ANSWER_SECONDS = 5      # for the unit's first answer once connected
 OUTCOME_MARGIN = 15     # seconds past the unit's own limit to wait for what the button decided
 
 
@@ -110,36 +113,123 @@ def _targets(address):
     return tuple(out) or DEFAULT_ADDRESSES
 
 
-def _send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_connection,
+class _Lookup:
+    """One IPv4 name lookup, in a thread of its own so that a slow resolver cannot hold the probe."""
+
+    def __init__(self, host, port):
+        self.done, self.addresses, self.error = threading.Event(), [], None
+        threading.Thread(target=self._run, args=(host, port), daemon=True).start()
+
+    def _run(self, host, port):
+        try:
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+            self.addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        except OSError as error:
+            self.error = error
+        finally:
+            self.done.set()
+
+
+_LOOKUPS = {}
+
+
+def _connect_ipv4(address, timeout):
+    """A connection to the unit's key port over IPv4, which is all w1700k-key listens on.
+
+    A name is resolved before any connect timeout applies, and a host without mDNS
+    can take seconds to give up on w1700k.local: here the lookup gets no more than `timeout`.
+    A lookup that has not finished stays pending, at most one per name, and the next attempt
+    waits for that same lookup; a finished one is not kept, so the next attempt asks again."""
+    host, port = address
+    try:
+        addresses = [str(ipaddress.IPv4Address(host))]
+    except ValueError:
+        started = time.monotonic()
+        lookup = _LOOKUPS.get((host, port))
+        if lookup is None:
+            lookup = _LOOKUPS[(host, port)] = _Lookup(host, port)
+        if not lookup.done.wait(timeout):
+            raise TimeoutError(f'cannot resolve {host} (no answer in {timeout:g} s)')
+        _LOOKUPS.pop((host, port), None)
+        if lookup.error is not None:
+            raise lookup.error
+        if not lookup.addresses:
+            raise OSError(f'{host} has no IPv4 address')
+        addresses = lookup.addresses
+    else:
+        started = time.monotonic()
+    # One budget for all of a name's addresses (a unit on several links may answer with each).
+    until = started + timeout
+    problem = None
+    for ip in addresses:
+        left = until - time.monotonic()
+        if left <= 0 and problem is not None:
+            break
+        link = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            link.settimeout(max(0.2, left))
+            link.connect((ip, port))
+            return link
+        except OSError as error:
+            link.close()
+            if not isinstance(problem, ConnectionRefusedError):   # a refusal says the unit is there
+                problem = error
+    raise problem
+
+
+def _send(address, line, port=PORT, wait=WAIT_SECONDS, connect=None,
           clock=time.monotonic, sleep=time.sleep, say=print):
     """Send the key once the unit is waiting, and see it through the button; returns
-    (answer_dict, connected_address)."""
+    (answer_dict, connected_address).
+
+    Every target is tried once on the first pass, whatever `wait` is; later passes stop at the
+    deadline, and no attempt runs past it by more than a moment."""
+    connect = connect or _connect_ipv4
     targets = _targets(address)
     shown = ', '.join(targets)
     probe_timeout = 1.5 if len(targets) > 1 else 5
-    deadline, told, warned = clock() + wait, False, False
-    connected = targets[0]
+    deadline, told, warned, first = clock() + wait, False, False, True
+    connected, refused, non_refused = targets[0], None, None
     while True:
         link = None
-        last_error = None
-        last_addr = targets[0]
-        non_refused = None
+        before = refused, non_refused      # what the last pass that tried anything met
+        refused = non_refused = None
+        tried = False
         for target in targets:
+            timeout = probe_timeout
+            if not first:
+                left = deadline - clock()
+                if left <= 0:
+                    break
+                timeout = max(0.2, min(probe_timeout, left))
+            tried = True
             try:
-                link = connect((target, port), timeout=probe_timeout)
+                link = connect((target, port), timeout=timeout)
                 connected = target
                 break
             except OSError as error:
-                last_error = error
-                last_addr = target
-                if not isinstance(error, ConnectionRefusedError) and non_refused is None:
-                    non_refused = (target, error)
+                if isinstance(error, ConnectionRefusedError):
+                    refused = refused or (target, error)
+                else:
+                    non_refused = non_refused or (target, error)
+        first = False
+        if not tried:                      # the deadline came before this pass could try anything
+            refused, non_refused = before
         if link is not None:
+            link.settimeout(ANSWER_SECONDS)    # the probe's short connect timeout is not the unit's to answer in
             if len(targets) > 1:
                 say(f'key: connected to {connected}:{port}')
             break
+        if told and not warned and refused is None and non_refused is not None:
+            # Nothing answered at all, not even a refusal from a unit whose slot is still shut.
+            bad_addr, bad_err = non_refused
+            say(f'key: still waiting ({bad_addr}:{port}: {bad_err}; pass --device-ip <IP> if the unit is on '
+                'another address)')
+            warned = True
+        seen = refused or non_refused
         if clock() >= deadline:
-            raise KeyProblem(f'the unit at {shown} did not open its slot in {wait:.0f} s ({last_error}). '
+            why = f'{seen[0]}:{port}: {seen[1]}' if seen else 'no attempt'
+            raise KeyProblem(f'the unit at {shown} did not open its slot in {wait:.0f} s ({why}). '
                              'Hold the reset button ten seconds, until the LED pulses blue, and let go. If you '
                              'did, and the LED went on to flash magenta in pairs without this having sent a key, '
                              'the unit is holding a key from somewhere else: tap the button once to discard it')
@@ -147,12 +237,7 @@ def _send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_con
             say(f'key: waiting for the unit on {shown} (port {port}). Hold its reset button with a paperclip '
                 'until the LED flashes and pulses blue, ten seconds, and let go then.')
             told = True
-        elif not warned and non_refused is not None:
-            bad_addr, bad_err = non_refused
-            say(f'key: still waiting ({bad_addr}:{port}: {bad_err}; pass --device-ip <IP> if the unit is on '
-                'another address)')
-            warned = True
-        sleep(0.5)
+        sleep(max(0.0, min(0.5, deadline - clock())))
     with link, link.makefile('rb') as reader:
         link.sendall(line.encode() + b'\n')
         try:
@@ -190,7 +275,7 @@ def _send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_con
     return dict(word.split('=', 1) for word in words[1:] if '=' in word), connected
 
 
-def send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_connection,
+def send(address, line, port=PORT, wait=WAIT_SECONDS, connect=None,
          clock=time.monotonic, sleep=time.sleep, say=print):
     """Send the key once the unit is waiting, and see it through the button; what the unit
     answered when it kept the key, as {name: value}."""

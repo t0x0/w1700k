@@ -5,7 +5,8 @@
 #
 #   w1700k-keyslot boot      at start-up: root's login keys are the one built into the root, if
 #                            any, and the slot's key(s) if the loader says the slot is on
-#   w1700k-keyslot program   append the key on stdin ("TYPE:BASE64") to the slot (deduplicated), switched on
+#   w1700k-keyslot program   append the key on stdin ("TYPE:BASE64") to the slot (deduplicated), switched on;
+#                            exits 3, writing nothing, when the slot would pass 1600 bytes
 #   w1700k-keyslot toggle    the slot's key(s) are switched off, or on again
 #   w1700k-keyslot purge     all keys in the slot are erased
 #   w1700k-keyslot status    the slot as this boot knows it
@@ -132,36 +133,34 @@ program)
 		mkdir -p "$1"
 		existing=
 		if [ -r "$1/slot" ]; then
-			existing=$(sed -n "s/^key_line=//p" "$1/slot" | head -n 1)
+			existing=$(sed -n "s/^key_line=//p" "$1/slot" | head -n 1 | tr -d "\r")
 		fi
 		combined=
-		found=0
-		if [ -n "$existing" ]; then
-			old_ifs=$IFS
-			IFS=,
-			set -f
-			for k in $existing; do
-				case $k in
-				*[!A-Za-z0-9+/=:-]* | *:*:* | :* | *: | "") continue ;;
-				ssh-ed25519:* | ecdsa-sha2-nistp256:* | ecdsa-sha2-nistp384:* | ecdsa-sha2-nistp521:* | ssh-rsa:*)
-					[ "$k" = "$2" ] && found=1
-					combined=${combined:+$combined,}$k
-					;;
-				esac
-			done
-			set +f
-			IFS=$old_ifs
-		fi
-		if [ "$found" = 0 ]; then
-			combined=${combined:+$combined,}$2
-		fi
+		old_ifs=$IFS
+		IFS=,
+		set -f
+		for k in $existing $2; do
+			case $k in
+			*[!A-Za-z0-9+/=:-]* | *:*:* | :* | *: | "") continue ;;
+			ssh-ed25519:* | ecdsa-sha2-nistp256:* | ecdsa-sha2-nistp384:* | ecdsa-sha2-nistp521:* | ssh-rsa:*)
+				case ",$combined," in *",$k,"*) continue ;; esac
+				combined=${combined:+$combined,}$k
+				;;
+			esac
+		done
+		set +f
+		IFS=$old_ifs
 		if [ "${#combined}" -gt 1600 ]; then
-			echo "w1700k-keyslot: slot is full (bootargs limit); hold reset 15 s to purge first" >&2
-			exit 1
+			echo "slot: full"
+			exit 0
 		fi
 		printf "key_line=%s\nkey_on=1\n" "$combined" > "$1/slot.part"
 		mv "$1/slot.part" "$1/slot"
 		echo "slot: $combined"' "$key")
+	if [ "$combined" = full ]; then
+		echo "w1700k-keyslot: the slot is full (1600-byte bootargs limit); hold the reset button 15 s to erase the slot keys first" >&2
+		exit 3
+	fi
 	good_list "$combined" || fail "the slot could not be written"
 	apply on "$(persist)" "$combined"
 	host=
@@ -174,9 +173,9 @@ toggle)
 	now=$(in_durable '
 		set -e
 		[ -r "$1/slot" ] || { echo "slot: empty"; exit 0; }
-		key=$(sed -n "s/^key_line=//p" "$1/slot")
+		key=$(sed -n "s/^key_line=//p" "$1/slot" | head -n 1 | tr -d "\r")
 		[ -n "$key" ] || { echo "slot: empty"; exit 0; }
-		if [ "$(sed -n "s/^key_on=//p" "$1/slot")" = 1 ]; then on=0; else on=1; fi
+		if [ "$(sed -n "s/^key_on=//p" "$1/slot" | head -n 1 | tr -d "\r")" = 1 ]; then on=0; else on=1; fi
 		printf "key_line=%s\nkey_on=%s\n" "$key" "$on" > "$1/slot.part"
 		mv "$1/slot.part" "$1/slot"
 		echo "slot: $on $key"')

@@ -4,7 +4,7 @@
     {"unit": {"host": "192.168.1.1", "user": "root", "ssh_key": null,
               "bin_dir": "/usr/sbin", "module": "/lib/modules/w1700k_sdr.ko"},
      "eeprom": "~/.config/w1700k/eeprom.bin",
-     "firmware_dir": null,
+     "firmware_dir": "<repo>/firmware/build",
      "unknown_rom": false,
      "raw_access": false,
      "export": {"interface": "eth1", "src_ip": "10.77.0.1", "dst_ip": "10.77.0.10",
@@ -24,7 +24,9 @@ how many channels a stream has before it starts; null where the stream goes to a
 it is written for (radio.py: a load reads the ROM first and refuses any other): for studying a new
 hardware revision, and at that radio's risk. raw_access true unlocks our WM after every load
 (wm.py): its guard then no longer keeps raw programs and calls from the registers that could make
-the radio transmit, program an eFuse or wedge a die. For development.
+the radio transmit, program an eFuse or wedge a die. For development. firmware_dir unset loads the
+local build when there is one, otherwise the set installed on the unit (/usr/share/w1700k/firmware);
+a path loads only that build; null always loads the set installed on the unit.
 """
 import ipaddress
 import json
@@ -127,14 +129,14 @@ def parse(data):
     if 'eeprom' in data:
         if data['eeprom'] is None:
             config = replace(config, eeprom=None)
-        elif not isinstance(data['eeprom'], str):
+        elif not isinstance(data['eeprom'], str) or not data['eeprom'].strip():
             raise ConfigError('eeprom: expected a path string or null')
         else:
             config = replace(config, eeprom=Path(data['eeprom']).expanduser())
     if 'firmware_dir' in data:
         if data['firmware_dir'] is None:
             config = replace(config, firmware_dir=None, firmware_dir_explicit=False)
-        elif not isinstance(data['firmware_dir'], str):
+        elif not isinstance(data['firmware_dir'], str) or not data['firmware_dir'].strip():
             raise ConfigError('firmware_dir: expected a path string or null')
         else:
             config = replace(config, firmware_dir=Path(data['firmware_dir']).expanduser(),

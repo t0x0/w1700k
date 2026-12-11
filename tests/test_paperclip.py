@@ -292,6 +292,7 @@ class Service(Built):
 d={self.dir}
 echo "$1" >> $d/calls
 [ ! -e $d/slot-fails ] || exit 1
+[ ! -e $d/slot-full ] || exit 3
 case $1 in
 toggle) case $(cut -d' ' -f1 $d/slot-state) in on) new=off ;; off) new=on ;; *) new=empty ;; esac
         echo "$new 1" > $d/slot-state; echo $new ;;
@@ -559,6 +560,21 @@ esac
         self.press(self.TOGGLE + 0.15)
         self.phase('failed')
 
+    def test_a_full_slot_is_said_to_the_host_in_its_own_words_not_as_a_storage_failure(self):
+        (self.dir / 'slot-full').touch()
+        self.open_slot()
+        sender = self.sender(ed25519())
+        self.assertTrue(sender.readline().startswith('pending '))
+        self.press(self.CONFIRM + 0.15)
+        answer = sender.readline()
+        self.assertTrue(answer.startswith('error: '), answer)
+        self.assertIn('slot is full', answer)
+        self.assertIn('fifteen seconds', answer, 'what to do about it')
+        self.assertNotIn('try again', answer)
+        self.assertNotIn('storage is in use', answer)
+        self.phase('failed')
+        self.assertEqual(self.calls(), ['program'])
+
     def test_usage(self):
         for arguments in (['--nonsense', '1'], ['--toggle', '5', '--program', '3'], ['--purge', '8'], ['--port'],
                           ['--confirm', '5'], ['--apply', '2'], ['--pending', '0']):
@@ -672,9 +688,203 @@ class Slot(unittest.TestCase):
             b'\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01' + (513).to_bytes(4, 'big') + b'\x00' + b'\x3c' * 512
         ).decode()
         res = self.keyslot('program', self.slot_form(k3) + '\n', ok=False)
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 3, 'its own status, which the service reports as a full slot')
         self.assertIn('slot is full', res.stderr)
+        self.assertIn('15 s', res.stderr.replace('fifteen seconds', '15 s'), 'what to do')
+        self.assertNotIn('could not be written', res.stderr, 'one reason, not two')
+        self.assertEqual(res.stdout.strip(), '')
         self.assertEqual(self.keys(), [rsa(4096) + ' paperclip', k2 + ' paperclip'])
+
+    # --- adversarial: the additive slot (comma list, 1600 B cap, damaged slot files) ---
+
+    def slot_file(self, text):
+        path = self.dir / 'durable/key/slot'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode())
+
+    @staticmethod
+    def fabricated(length, kind='ssh-rsa'):
+        """A slot-form word of exactly `length` bytes: what the slot's own check takes (type and
+        base64 characters), whatever the body means."""
+        return kind + ':' + 'A' * (length - len(kind) - 1)
+
+    def slot_line(self):
+        text = (self.dir / 'durable/key/slot').read_text()
+        self.assertRegex(text, r'\Akey_line=[^\n,]+(,[^\n,]+)*\nkey_on=[01]\n\Z', 'one line each, no CR, no empty entry')
+        return text.split('\n')[0][len('key_line='):]
+
+    def assertAuthorized(self, expected):
+        """root's logins are exactly the built-in key(s) and `expected` slot words as `type body paperclip`."""
+        lines = self.keys()
+        for line in lines:
+            self.assertNotIn('\r', line)
+        self.assertEqual(lines, [w.replace(':', ' ', 1) + ' paperclip' for w in expected])
+
+    def test_the_bootargs_cap_is_exactly_1600_bytes_alone_and_summed_with_commas(self):
+        self.boot('w1700k.keyslot=empty')
+        self.keyslot('program', self.fabricated(1600) + '\n')
+        self.assertEqual(len(self.slot_line()), 1600)
+        self.assertAuthorized([self.fabricated(1600)])
+        self.keyslot('purge')
+        res = self.keyslot('program', self.fabricated(1601) + '\n', ok=False)
+        self.assertEqual(res.returncode, 3)
+        self.assertIn('slot is full', res.stderr)
+        self.assertFalse((self.dir / 'durable/key/slot').exists(), 'a refused key leaves no slot behind')
+        self.assertAuthorized([])
+        # 799 + ',' + 800 = 1600 fits; one more byte in either does not.
+        a, b = self.fabricated(799), self.fabricated(800, 'ssh-ed25519')
+        self.keyslot('program', a + '\n')
+        self.keyslot('program', b + '\n')
+        self.assertEqual(len(self.slot_line()), 1600)
+        self.assertAuthorized([a, b])
+        before = (self.dir / 'durable/key/slot').read_text()
+        for extra in (self.fabricated(8), 'ssh-rsa:A'):
+            self.assertNotEqual(self.keyslot('program', extra + '\n', ok=False).returncode, 0)
+        self.assertEqual((self.dir / 'durable/key/slot').read_text(), before, 'a full slot is not touched')
+        self.assertAuthorized([a, b])
+        # Already present: not an addition, so it is not refused for size either.
+        self.keyslot('program', a + '\n')
+        self.assertEqual((self.dir / 'durable/key/slot').read_text(), before)
+
+    def test_a_full_slot_still_boots_and_toggles(self):
+        a, b = self.fabricated(799), self.fabricated(800, 'ssh-ed25519')
+        self.boot('w1700k.keyslot=empty')
+        self.keyslot('program', a + '\n')
+        self.keyslot('program', b + '\n')
+        self.boot('w1700k.keyslot=on', f'w1700k.key={a},{b}')
+        self.assertAuthorized([a, b])
+        self.assertEqual(self.keyslot('toggle').stdout.strip(), 'off')
+        self.assertEqual(self.keyslot('toggle').stdout.strip(), 'on')
+        self.assertAuthorized([a, b])
+
+    def test_program_reads_one_clean_line_only(self):
+        self.boot('w1700k.keyslot=empty')
+        k1, k2 = self.slot_form(ed25519(5)), self.slot_form(ed25519(6))
+        for text in (k1 + '\r\n', k1 + '\r', k1 + ' \n', ' ' + k1 + '\n', k1 + ',' + k2 + '\n', ',' + k1 + '\n',
+                     k1 + ',\n', k1 + '*\n', k1 + '\\\n', k1 + '$IFS\n', k1 + '\x1b[2J\n'):
+            with self.subTest(text=repr(text[-12:])):
+                self.assertNotEqual(self.keyslot('program', text, ok=False).returncode, 0)
+                self.assertFalse((self.dir / 'durable/key/slot').exists())
+                self.assertAuthorized([])
+        # Anything after the first line is not read as another key.
+        self.keyslot('program', k1 + '\n' + k2 + '\n')
+        self.assertEqual(self.slot_line(), k1)
+        self.assertAuthorized([k1])
+        # No trailing newline at all is a key (read returns non-zero at EOF but the word is there).
+        self.keyslot('program', k2)
+        self.assertEqual(self.slot_line(), f'{k1},{k2}')
+
+    def test_programming_over_a_damaged_slot_file_keeps_only_what_is_a_key(self):
+        good1, good2 = self.slot_form(ed25519(5)), self.slot_form(ed25519(6))
+        new = self.slot_form(rsa())
+        damaged = {
+            'empty file': ('', [new]),
+            'no key_line': ('key_on=1\n', [new]),
+            'empty key_line': ('key_line=\nkey_on=0\n', [new]),
+            'only commas': ('key_line=,,,\nkey_on=1\n', [new]),
+            'a bad word between good ones': (f'key_line={good1},ssh-rsa:AAA$(reboot),{good2}\nkey_on=1\n', [good1, good2, new]),
+            'a word that is no key': (f'key_line=root:x:0:0,{good1}\nkey_on=1\n', [good1, new]),
+            'doubled commas': (f'key_line={good1},,{good2}\nkey_on=0\n', [good1, good2, new]),
+            'a trailing comma': (f'key_line={good1},\nkey_on=1\n', [good1, new]),
+            'a leading comma': (f'key_line=,{good1}\nkey_on=1\n', [good1, new]),
+            'a glob': (f'key_line={good1},*,ssh-rsa:*\nkey_on=1\n', [good1, new]),
+            'a second key_line is ignored': (f'key_line={good1}\nkey_line={good2}\nkey_on=1\n', [good1, new]),
+            'no final newline': (f'key_line={good1}', [good1, new]),
+            'a NUL byte': (f'key_line={good1}\x00,{good2}\nkey_on=1\n', None),
+        }
+        for what, (text, expected) in damaged.items():
+            with self.subTest(what):
+                shutil.rmtree(self.dir / 'durable', ignore_errors=True)
+                self.boot('w1700k.keyslot=empty')
+                self.slot_file(text)
+                self.keyslot('program', new + '\n')
+                if expected is not None:
+                    self.assertEqual(self.slot_line().split(','), expected)
+                    self.assertAuthorized(expected)
+                else:
+                    self.assertIn(new, self.slot_line().split(','))
+                self.assertEqual((self.dir / 'durable/key/slot').read_text().splitlines()[1], 'key_on=1')
+                self.assertEqual(os.listdir(self.dir / 'durable/key'), ['slot'])
+
+    def test_a_slot_file_with_crlf_never_puts_a_carriage_return_into_the_logins(self):
+        good1, new = self.slot_form(ed25519(5)), self.slot_form(rsa())
+        self.boot('w1700k.keyslot=empty')
+        self.slot_file(f'key_line={good1}\r\nkey_on=1\r\n')
+        res = self.keyslot('program', new + '\n', ok=False)
+        if res.returncode == 0:
+            self.assertAuthorized(self.slot_line().split(','))
+            self.assertIn(new, self.slot_line().split(','))
+        else:
+            self.assertAuthorized([])
+        for verb in ('toggle', 'toggle'):
+            self.keyslot(verb, ok=False)
+            for line in self.keys():
+                self.assertNotIn('\r', line)
+
+    def test_a_key_already_in_the_slot_twice_is_kept_once(self):
+        good1, good2, new = self.slot_form(ed25519(5)), self.slot_form(ed25519(6)), self.slot_form(rsa())
+        self.boot('w1700k.keyslot=empty')
+        self.slot_file(f'key_line={good1},{good2},{good1}\nkey_on=1\n')
+        self.keyslot('program', new + '\n')
+        self.assertEqual(self.slot_line().split(','), [good1, good2, new])
+        self.assertAuthorized([good1, good2, new])
+
+    def test_toggle_and_purge_over_a_damaged_slot_do_not_log_anything_in(self):
+        good1 = self.slot_form(ed25519(5))
+        self.boot('w1700k.keyslot=empty')
+        for what, text in {'bad word': 'key_line=ssh-rsa:AAA;reboot\nkey_on=0\n',
+                           'doubled comma': f'key_line={good1},,{good1}\nkey_on=0\n',
+                           'trailing comma': f'key_line={good1},\nkey_on=0\n',
+                           'only a comma': 'key_line=,\nkey_on=0\n'}.items():
+            with self.subTest(what):
+                self.slot_file(text)
+                res = self.keyslot('toggle', ok=False)          # off -> on: must refuse
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotIn('on', res.stdout.split())
+                self.assertAuthorized([])
+                self.assertEqual(self.keyslot('purge').stdout.strip(), 'purged')
+                self.assertFalse((self.dir / 'durable/key/slot').exists())
+                self.assertAuthorized([])
+
+    def test_a_loader_handing_over_a_damaged_list_gives_no_key_at_all(self):
+        good1, good2 = self.slot_form(ed25519(5)), self.slot_form(ed25519(6))
+        for what, key in {'doubled comma': f'{good1},,{good2}', 'leading comma': f',{good1}', 'trailing comma': f'{good1},',
+                          'only a comma': ',', 'a bad word among good ones': f'{good1},ssh-ed25519:AAAA$(reboot),{good2}',
+                          'a glob': f'{good1},*', 'a space': f'{good1}, {good2}', 'a second colon': f'{good1},ssh-rsa:AAA:BBB',
+                          'a path': f'{good1},/etc/passwd', 'an unknown type': f'{good1},ssh-dss:AAAA'}.items():
+            with self.subTest(what):
+                (self.dir / 'cmdline').write_text(f'ro w1700k.keyslot=on w1700k.key={key}\n')
+                self.keyslot('boot')
+                self.assertAuthorized([])
+                self.assertEqual(self.record(), 'off 1')
+
+    def test_a_loader_handing_over_several_keys_gives_every_one_in_order_beside_the_built_in_key(self):
+        (self.dir / 'built-in').write_text(self.BUILT_IN + '\n')
+        words = [self.slot_form(ed25519(n)) for n in (5, 6, 7)] + [self.slot_form(rsa(4096))]
+        self.boot('w1700k.keyslot=on', 'w1700k.key=' + ','.join(words))
+        self.assertEqual(self.keys(), [self.BUILT_IN] + [w.replace(':', ' ', 1) + ' paperclip' for w in words])
+        self.assertEqual(self.record(), 'on 1')
+
+    def test_the_slot_script_leaves_the_shells_globbing_and_field_splitting_alone(self):
+        """A key list never expands against the files in the directory the script runs in."""
+        words = [self.slot_form(ed25519(5)), self.slot_form(ed25519(6))]
+        trap = self.dir / 'cwd'
+        trap.mkdir()
+        for name in [w.split(':')[0] + ':' for w in words] + ['*', 'ssh-ed25519:*']:
+            (trap / name).touch()
+        for verb, stdin, args in (('boot', '', ('w1700k.keyslot=on', 'w1700k.key=' + ','.join(words))),
+                                  ('program', words[0] + '\n', ())):
+            (self.dir / 'cmdline').write_text(' '.join(('ro',) + args) + '\n')
+            res = subprocess.run(['sh', str(KEYSLOT), verb], input=stdin, capture_output=True, text=True, env=self.env,
+                                 cwd=trap)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertAuthorized(words if verb == 'boot' else words[:1])
+        # And whatever the caller's own `set -f` / IFS were, they are the callee's alone: a fresh
+        # `sh -f` run behaves the same.
+        (self.dir / 'cmdline').write_text('ro w1700k.keyslot=on w1700k.key=' + ','.join(words) + '\n')
+        res = subprocess.run(['sh', '-f', str(KEYSLOT), 'boot'], capture_output=True, text=True, env=self.env, cwd=trap)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertAuthorized(words)
 
     def test_what_is_not_a_key_never_reaches_the_slot(self):
         self.boot()
@@ -1046,7 +1256,7 @@ class Host(unittest.TestCase):
         self.assertIn('connected to 10.77.0.1:', '\n'.join(self.said))
 
     def test_non_refused_connect_errors_surface_target_ip_diagnostic(self):
-        ticks = iter(range(0, 1000, 10))
+        ticks = iter(range(0, 1000, 2))
 
         def connect(address, timeout):
             raise TimeoutError('timed out')
@@ -1058,6 +1268,461 @@ class Host(unittest.TestCase):
         self.assertIn('192.168.1.1 (port 7722)', text)
         self.assertIn('still waiting', text)
         self.assertIn('--device-ip', text)
+
+    # --- adversarial: candidate list, DNS, timeouts ---
+
+    def probe(self, targets, connect, *, wait=25, **options):
+        ticks = iter(range(0, 100000))
+        return paperclip.run(targets, self.dir / 'k.pub', port=7722, wait=wait, say=self.said.append, connect=connect,
+                             clock=lambda: next(ticks), sleep=lambda s: None, **options)
+
+    def test_candidates_are_one_deduplicated_list_of_the_non_empty_ones_in_order(self):
+        self.assertEqual(paperclip._targets('10.77.0.1'), ('10.77.0.1',))
+        self.assertEqual(paperclip._targets(['b', '', None, 'a', 'b', 'a']), ('b', 'a'))
+        self.assertEqual(paperclip._targets(iter(['x', 'y'])), ('x', 'y'))
+        for nothing in ((), [], ('', None), iter(())):
+            self.assertEqual(paperclip._targets(nothing), paperclip.DEFAULT_ADDRESSES)
+        self.assertEqual(len(set(paperclip.DEFAULT_ADDRESSES)), len(paperclip.DEFAULT_ADDRESSES))
+
+    def test_the_default_candidates_are_the_numeric_addresses_then_the_name_that_may_stall(self):
+        import ipaddress
+        *numeric, name = paperclip.DEFAULT_ADDRESSES
+        self.assertEqual(name, 'w1700k.local', 'mDNS last: a host without it costs time only after the others failed')
+        for address in numeric:
+            self.assertIsInstance(ipaddress.ip_address(address), ipaddress.IPv4Address)
+        self.assertEqual(numeric[0], '10.77.0.1')
+        self.assertIn('192.168.1.1', numeric)
+
+    def test_a_name_that_does_not_resolve_falls_through_to_the_next_candidate(self):
+        unit = self.unit(self.KEPT)
+        tried = []
+
+        def connect(address, timeout):
+            tried.append(address[0])
+            if address[0] == 'w1700k.local':
+                raise socket.gaierror(socket.EAI_NONAME, 'Name or service not known')
+            return socket.create_connection(('127.0.0.1', address[1]), timeout=timeout)
+        rc = paperclip.run(('w1700k.local', '192.168.1.1'), self.dir / 'k.pub', port=unit.port, say=self.said.append,
+                           run=self.ssh_run, connect=connect, sleep=lambda s: None)
+        self.assertEqual((rc, tried), (0, ['w1700k.local', '192.168.1.1']))
+        self.assertEqual(self.ssh[0][-2:], ['root@192.168.1.1', 'true'])
+        self.assertNotIn('still waiting', '\n'.join(self.said), 'it connected on the first pass')
+
+    def test_a_name_that_resolves_wins_and_is_what_ssh_and_known_hosts_use(self):
+        unit = self.unit(self.KEPT)
+        known = self.dir / 'known_hosts'
+        tried = []
+
+        def connect(address, timeout):
+            tried.append(address[0])
+            return socket.create_connection(('127.0.0.1', address[1]), timeout=timeout)
+        rc = paperclip.run('w1700k.local', self.dir / 'k.pub', port=unit.port, say=self.said.append, run=self.ssh_run,
+                           connect=connect, sleep=lambda s: None, known_hosts=known)
+        self.assertEqual((rc, tried), (0, ['w1700k.local']))
+        self.assertEqual(known.read_text(), f'w1700k.local {ed25519(8)}\n')
+        self.assertEqual(self.ssh[0][-2:], ['root@w1700k.local', 'true'])
+        self.assertIn('login works: ssh root@w1700k.local', '\n'.join(self.said))
+
+    def test_the_first_candidate_that_answers_wins_though_later_ones_would_too(self):
+        unit = self.unit(self.KEPT)
+        tried = []
+
+        def connect(address, timeout):
+            tried.append(address[0])
+            return socket.create_connection(('127.0.0.1', address[1]), timeout=timeout)
+        paperclip.run(('10.77.0.1', '192.168.1.1', '10.77.1.1'), self.dir / 'k.pub', port=unit.port,
+                      say=self.said.append, run=self.ssh_run, connect=connect, sleep=lambda s: None)
+        self.assertEqual(tried, ['10.77.0.1'])
+
+    def test_probe_timeouts_a_single_address_keeps_its_five_seconds_several_share_a_short_one(self):
+        seen = []
+
+        def connect(address, timeout):
+            seen.append(timeout)
+            raise ConnectionRefusedError('refused')
+        for targets, expected in ((('192.168.1.1',), 5), ('192.168.1.1', 5), (('a', 'b'), 1.5), (('a', 'a'), 5)):
+            seen.clear()
+            with self.assertRaises(paperclip.KeyProblem):
+                self.probe(targets, connect, wait=0)
+            self.assertEqual(set(seen), {expected}, targets)
+
+    def test_wait_zero_tries_every_candidate_exactly_once_and_names_them_all(self):
+        tried = []
+
+        def connect(address, timeout):
+            tried.append(address[0])
+            raise TimeoutError('timed out')
+        targets = ('w1700k.local', '10.77.0.1', '192.168.1.1')
+        with self.assertRaisesRegex(paperclip.KeyProblem, r'unit at w1700k\.local, 10\.77\.0\.1, 192\.168\.1\.1 did not open its slot in 0 s'):
+            self.probe(targets, connect, wait=0)
+        self.assertEqual(tried, list(targets))
+        self.assertNotIn('Hold its reset button', '\n'.join(self.said), 'nothing is asked of the hand when no time is given')
+
+    def test_every_candidate_failing_each_pass_is_said_once_with_the_first_unusual_error(self):
+        tried = []
+
+        def connect(address, timeout):
+            tried.append(address[0])
+            if address[0] == 'w1700k.local':
+                raise socket.gaierror(socket.EAI_NONAME, 'Name or service not known')
+            raise TimeoutError('timed out')
+        with self.assertRaises(paperclip.KeyProblem) as raised:
+            self.probe(('w1700k.local', '10.77.0.1', '192.168.1.1'), connect, wait=45)
+        order = ['w1700k.local', '10.77.0.1', '192.168.1.1']
+        self.assertGreater(len(tried), 3, 'more than one pass')
+        self.assertEqual(tried, (order * len(tried))[:len(tried)], 'in order, each pass (the last may stop at the deadline)')
+        text = '\n'.join(self.said)
+        self.assertEqual(text.count('waiting for the unit on w1700k.local, 10.77.0.1, 192.168.1.1 (port 7722)'), 1)
+        self.assertEqual(text.count('still waiting'), 1, 'warned once, not once a pass')
+        self.assertLess(text.index('waiting for the unit on'), text.index('still waiting'), 'after the first pass, not before')
+        self.assertIn('w1700k.local:7722: [Errno', text, 'the first error that was not a refusal: the name')
+        self.assertIn('--device-ip', text)
+        self.assertIn('w1700k.local:7722: [Errno', str(raised.exception), 'and the failure ends with the same one')
+
+    def test_a_unit_that_refuses_anywhere_in_a_pass_is_a_unit_waiting_and_there_is_no_warning(self):
+        """Refused is the unit saying its slot is shut: a name that does not resolve beside it is no news."""
+        def connect(address, timeout):
+            if address[0] == '10.77.0.1':
+                raise ConnectionRefusedError(111, 'Connection refused')
+            raise socket.gaierror(socket.EAI_NONAME, 'Name or service not known')
+        with self.assertRaises(paperclip.KeyProblem) as raised:
+            self.probe(('w1700k.local', '10.77.0.1', '192.168.1.1'), connect, wait=45)
+        text = '\n'.join(self.said)
+        self.assertNotIn('still waiting', text)
+        self.assertNotIn('--device-ip', text)
+        self.assertEqual(text.count('Hold its reset button'), 1)
+        self.assertIn('10.77.0.1:7722: [Errno 111]', str(raised.exception), 'the refusal is the reason given')
+
+    def test_a_unit_that_refuses_everywhere_is_just_waited_for_without_a_warning(self):
+        def connect(address, timeout):
+            raise ConnectionRefusedError('refused')
+        with self.assertRaisesRegex(paperclip.KeyProblem, 'did not open its slot'):
+            self.probe(('10.77.0.1', '192.168.1.1'), connect, wait=45)
+        text = '\n'.join(self.said)
+        self.assertEqual(text.count('Hold its reset button'), 1)
+        self.assertNotIn('still waiting', text)
+
+    def test_an_unreachable_candidate_alone_is_named_and_with_a_refusing_one_it_is_not(self):
+        def unreachable(address, timeout):
+            raise OSError(113, 'No route to host')
+        with self.assertRaises(paperclip.KeyProblem):
+            self.probe(('10.77.0.1', '192.168.1.1'), unreachable, wait=25)
+        self.assertIn('10.77.0.1:7722: [Errno 113] No route to host', '\n'.join(self.said))
+        self.said.clear()
+
+        def mixed(address, timeout):
+            if address[0] == '10.77.0.1':
+                raise ConnectionRefusedError(111, 'Connection refused')
+            raise OSError(113, 'No route to host')
+        with self.assertRaises(paperclip.KeyProblem):
+            self.probe(('10.77.0.1', '192.168.1.1'), mixed, wait=25)
+        self.assertNotIn('No route', '\n'.join(self.said))
+
+    def test_later_passes_stop_at_the_deadline_and_their_timeouts_shrink_to_what_is_left(self):
+        now = [0.0]
+        seen = []
+
+        def connect(address, timeout):
+            seen.append((address[0], timeout))
+            now[0] += 1.0
+            raise TimeoutError('timed out')
+
+        def sleep(seconds):
+            now[0] += seconds
+        with self.assertRaises(paperclip.KeyProblem):
+            paperclip.run(('a.example', 'b.example'), self.dir / 'k.pub', port=7722, wait=3, say=self.said.append,
+                          connect=connect, clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(seen, [('a.example', 1.5), ('b.example', 1.5), ('a.example', 0.5)], 'no attempt past the deadline')
+
+    def test_a_late_pass_never_sets_a_timeout_below_the_floor(self):
+        now = [0.0]
+        seen = []
+
+        def connect(address, timeout):
+            seen.append(timeout)
+            now[0] += 1.99
+            raise TimeoutError('t')
+        with self.assertRaises(paperclip.KeyProblem):
+            paperclip.run(('a.example', 'b.example'), self.dir / 'k.pub', port=7722, wait=4, say=self.said.append,
+                          connect=connect, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + 0.01))
+        self.assertTrue(all(t >= 0.2 for t in seen), seen)
+
+    def test_the_connected_link_is_given_time_for_the_units_answer_not_the_probes_timeout(self):
+        unit = self.unit(self.KEPT)
+        timeouts = []
+
+        class Recording(socket.socket):
+            def settimeout(self, value):
+                timeouts.append(value)
+                super().settimeout(value)
+
+        def connect(address, timeout):
+            link = Recording()
+            link.settimeout(timeout)
+            link.connect(('127.0.0.1', address[1]))
+            return link
+        paperclip.run(('10.77.0.1', '192.168.1.1'), self.dir / 'k.pub', port=unit.port, say=self.said.append,
+                      run=self.ssh_run, connect=connect, sleep=lambda s: None)
+        self.assertEqual(timeouts[:2], [1.5, paperclip.ANSWER_SECONDS], 'probe, then the unit\'s first answer')
+        self.assertGreater(paperclip.ANSWER_SECONDS, 1.5)
+
+    def test_a_candidate_that_starts_answering_on_a_later_pass_is_taken(self):
+        unit = self.unit(self.KEPT)
+        calls = []
+
+        def connect(address, timeout):
+            calls.append(address[0])
+            if len(calls) < 5:
+                raise (ConnectionRefusedError if len(calls) % 2 else TimeoutError)('no')
+            return socket.create_connection(('127.0.0.1', address[1]), timeout=timeout)
+        rc = paperclip.run(('10.77.0.1', '192.168.1.1'), self.dir / 'k.pub', port=unit.port, say=self.said.append,
+                           run=self.ssh_run, connect=connect, sleep=lambda s: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ['10.77.0.1', '192.168.1.1', '10.77.0.1', '192.168.1.1', '10.77.0.1'])
+        self.assertEqual(self.ssh[0][-2:], ['root@10.77.0.1', 'true'])
+        self.assertEqual(sum('Hold its reset button' in line for line in self.said), 1)
+
+    def test_ipv6_and_hostname_candidates_are_passed_through_untouched(self):
+        seen = []
+
+        def connect(address, timeout):
+            seen.append(address)
+            raise ConnectionRefusedError('refused')
+        with self.assertRaises(paperclip.KeyProblem):
+            self.probe(('fe80::1%eth0', 'unit.example'), connect, wait=0)
+        self.assertEqual(seen, [('fe80::1%eth0', 7722), ('unit.example', 7722)])
+
+    def test_the_key_is_never_sent_to_a_candidate_that_did_not_answer(self):
+        unit = self.unit(self.KEPT)
+        paperclip.run(('203.0.113.9', '127.0.0.1'), self.dir / 'k.pub', port=unit.port, say=self.said.append, run=self.ssh_run,
+                      connect=lambda a, timeout: (_ for _ in ()).throw(TimeoutError('t')) if a[0] == '203.0.113.9'
+                      else socket.create_connection(a, timeout=timeout), sleep=lambda s: None)
+        self.assertEqual(unit.offered, [ed25519(2) + '\n'], 'once, to the one that answered')
+
+
+    def test_a_sleep_that_crosses_the_deadline_still_says_what_went_wrong(self):
+        now = [0.0]
+
+        def connect(address, timeout):
+            now[0] += 0.8
+            raise TimeoutError('timed out')
+        with self.assertRaises(paperclip.KeyProblem) as raised:
+            paperclip.run('a.example', self.dir / 'k.pub', port=7722, wait=1.0, say=self.said.append, connect=connect,
+                          clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertNotIn('no attempt', str(raised.exception))
+        self.assertIn('a.example:7722: timed out', str(raised.exception))
+
+    def test_a_sleep_that_crosses_the_deadline_across_several_targets_keeps_the_best_reason(self):
+        now = [0.0]
+
+        def connect(address, timeout):
+            now[0] += 0.3
+            if address[0] == 'b.example':
+                raise ConnectionRefusedError(111, 'Connection refused')
+            raise TimeoutError('timed out')
+        with self.assertRaises(paperclip.KeyProblem) as raised:
+            paperclip.run(('a.example', 'b.example'), self.dir / 'k.pub', port=7722, wait=0.8, say=self.said.append,
+                          connect=connect, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertNotIn('no attempt', str(raised.exception))
+        self.assertIn('b.example:7722: [Errno 111]', str(raised.exception), 'the refusal, not a bare "no attempt"')
+
+
+class Connect(unittest.TestCase):
+    """paperclip._connect_ipv4: the probe's own IPv4-only connector, its name lookups bounded."""
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen(8)
+        self.addCleanup(self.listener.close)
+        self.port = self.listener.getsockname()[1]
+        paperclip._LOOKUPS.clear()
+        self.addCleanup(paperclip._LOOKUPS.clear)
+        self.opened = []
+
+    def answer(self, *ips):
+        return lambda host, port, family=0, type=0, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, port)) for ip in ips]
+
+    def connected(self, link):
+        self.addCleanup(link.close)
+        return link
+
+    def test_a_numeric_ipv4_address_never_asks_the_resolver(self):
+        with self.mock.patch.object(socket, 'getaddrinfo', side_effect=AssertionError('resolver asked')):
+            link = self.connected(paperclip._connect_ipv4(('127.0.0.1', self.port), 1.0))
+        self.assertEqual(link.family, socket.AF_INET)
+        self.assertEqual(link.getpeername(), ('127.0.0.1', self.port))
+        self.assertEqual(paperclip._LOOKUPS, {})
+
+    def test_a_name_is_resolved_for_ipv4_only(self):
+        seen = []
+
+        def getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            seen.append((host, port, family, type))
+            return self.answer('127.0.0.1')(host, port)
+        with self.mock.patch.object(socket, 'getaddrinfo', getaddrinfo):
+            link = self.connected(paperclip._connect_ipv4(('w1700k.local', self.port), 1.0))
+        self.assertEqual(seen, [('w1700k.local', self.port, socket.AF_INET, socket.SOCK_STREAM)])
+        self.assertEqual(link.family, socket.AF_INET)
+        self.assertEqual(paperclip._LOOKUPS, {}, 'a finished lookup is not kept')
+
+    def test_an_ipv6_literal_is_not_a_candidate_for_an_ipv4_only_service(self):
+        with self.assertRaises(OSError):
+            paperclip._connect_ipv4(('::1', self.port), 0.5)
+        with self.assertRaises(OSError):
+            paperclip._connect_ipv4(('fe80::1%lo', self.port), 0.5)
+
+    def test_a_resolver_that_stalls_costs_no_more_than_the_timeout_and_one_thread_per_name(self):
+        release, calls = threading.Event(), []
+
+        def getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            calls.append(host)
+            release.wait(10)
+            return self.answer('127.0.0.1')(host, port)
+        self.addCleanup(release.set)
+        with self.mock.patch.object(socket, 'getaddrinfo', getaddrinfo):
+            for _ in range(3):
+                started = time.monotonic()
+                with self.assertRaisesRegex(TimeoutError, 'cannot resolve w1700k.local'):
+                    paperclip._connect_ipv4(('w1700k.local', self.port), 0.3)
+                self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(calls, ['w1700k.local'], 'the same lookup is waited for, not started again')
+            self.assertEqual(list(paperclip._LOOKUPS), [('w1700k.local', self.port)])
+            release.set()                                   # the resolver answers at last
+            link = self.connected(paperclip._connect_ipv4(('w1700k.local', self.port), 1.0))
+        self.assertEqual(link.getpeername(), ('127.0.0.1', self.port))
+        self.assertEqual(paperclip._LOOKUPS, {})
+        self.assertEqual(calls, ['w1700k.local'], 'the late answer was used')
+
+    def test_two_names_stall_independently(self):
+        release, calls = threading.Event(), []
+
+        def getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            calls.append(host)
+            release.wait(10)
+            return []
+        self.addCleanup(release.set)
+        with self.mock.patch.object(socket, 'getaddrinfo', getaddrinfo):
+            for host in ('a.local', 'b.local', 'a.local'):
+                with self.assertRaises(TimeoutError):
+                    paperclip._connect_ipv4((host, self.port), 0.1)
+        self.assertEqual(sorted(calls), ['a.local', 'b.local'])
+
+    def test_a_name_that_does_not_resolve_is_an_oserror_and_is_asked_again_next_time(self):
+        calls = []
+
+        def getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            calls.append(host)
+            raise socket.gaierror(socket.EAI_NONAME, 'Name or service not known')
+        with self.mock.patch.object(socket, 'getaddrinfo', getaddrinfo):
+            for _ in range(2):
+                with self.assertRaises(socket.gaierror):
+                    paperclip._connect_ipv4(('w1700k.local', self.port), 1.0)
+        self.assertEqual(calls, ['w1700k.local'] * 2)
+        self.assertEqual(paperclip._LOOKUPS, {})
+
+    def test_a_name_with_no_ipv4_address_is_an_oserror(self):
+        with self.mock.patch.object(socket, 'getaddrinfo', self.answer()):
+            with self.assertRaises(OSError):
+                paperclip._connect_ipv4(('w1700k.local', self.port), 1.0)
+
+    def test_every_address_of_a_name_is_tried_in_turn_and_the_first_that_answers_wins(self):
+        with self.mock.patch.object(socket, 'getaddrinfo', self.answer('127.0.0.2', '127.0.0.1')):
+            link = self.connected(paperclip._connect_ipv4(('w1700k.local', self.port), 1.0))
+        self.assertEqual(link.getpeername(), ('127.0.0.1', self.port), '127.0.0.2 refuses: nothing listens there')
+
+    def test_a_refusal_is_the_error_when_no_address_answers(self):
+        with self.mock.patch.object(socket, 'getaddrinfo', self.answer('127.0.0.2', '127.0.0.3')):
+            with self.assertRaises(ConnectionRefusedError):
+                paperclip._connect_ipv4(('w1700k.local', self.port), 1.0)
+
+    def test_the_addresses_of_one_name_share_one_timeout_budget_and_a_refusal_outlives_a_timeout(self):
+        now, timeouts = [100.0], []
+
+        class Slow:
+            def __init__(self, *args):
+                self.ip = None
+
+            def settimeout(self, value):
+                timeouts.append(value)
+
+            def connect(self, address):
+                self.ip = address[0]
+                if self.ip == '10.0.0.1':
+                    raise ConnectionRefusedError(111, 'Connection refused')
+                now[0] += timeouts[-1]                       # a silent address: the whole timeout passes
+                raise TimeoutError('timed out')
+
+            def close(self):
+                pass
+        with self.mock.patch.object(socket, 'getaddrinfo', self.answer('10.0.0.1', '10.0.0.2', '10.0.0.3', '10.0.0.4')), \
+                self.mock.patch.object(socket, 'socket', Slow), self.mock.patch.object(paperclip.time, 'monotonic', lambda: now[0]):
+            with self.assertRaises(ConnectionRefusedError):
+                paperclip._connect_ipv4(('w1700k.local', self.port), 1.5)
+        self.assertLessEqual(now[0] - 100.0, 1.5 + 0.2, f'{timeouts}: four A records are not four times the budget')
+        self.assertTrue(all(t <= 1.5 for t in timeouts), timeouts)
+
+
+class KeyCommand(unittest.TestCase):
+    """init/key: which candidate list the command hands to paperclip.run."""
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader('init_key_cli', str(ROOT / 'init/key'))
+        spec = importlib.util.spec_from_loader('init_key_cli', loader)
+        cls.cli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.cli)
+
+    def run_cli(self, argv, settings=None, result=0, raises=None):
+        from unittest import mock
+        merged = dict(config.DEFAULTS, **(settings or {}))
+        with mock.patch.object(sys, 'argv', ['key'] + argv), mock.patch.object(self.cli.config, 'load', return_value=merged), \
+                mock.patch.object(self.cli.paperclip, 'run', side_effect=raises, return_value=result) as run:
+            try:
+                code = self.cli.main()
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, run
+
+    def test_with_nothing_said_every_default_address_is_probed(self):
+        code, run = self.run_cli([])
+        self.assertEqual(code, 0)
+        self.assertEqual(tuple(run.call_args.args[0]), paperclip.DEFAULT_ADDRESSES)
+
+    def test_device_ip_on_the_command_line_is_the_only_target(self):
+        _, run = self.run_cli(['--device-ip', '10.0.0.7'], settings={'device_ip': '10.9.9.9'})
+        self.assertEqual(run.call_args.args[0], '10.0.0.7')
+        _, run = self.run_cli(['--device-ip', 'unit.lan'])
+        self.assertEqual(run.call_args.args[0], 'unit.lan')
+
+    def test_an_empty_device_ip_is_not_a_target(self):
+        _, run = self.run_cli(['--device-ip', ''])
+        self.assertEqual(tuple(run.call_args.args[0]), paperclip.DEFAULT_ADDRESSES)
+        _, run = self.run_cli(['--device-ip', ''], settings={'device_ip': '10.9.9.9'})
+        self.assertEqual(run.call_args.args[0], '10.9.9.9')
+
+    def test_a_configured_address_other_than_the_default_is_the_only_target(self):
+        _, run = self.run_cli([], settings={'device_ip': '10.9.9.9'})
+        self.assertEqual(run.call_args.args[0], '10.9.9.9')
+
+    def test_a_configured_default_address_still_leads_to_a_list_that_has_it(self):
+        _, run = self.run_cli([], settings={'device_ip': config.DEFAULTS['device_ip']})
+        self.assertIn(config.DEFAULTS['device_ip'], run.call_args.args[0])
+
+    def test_wait_port_key_and_known_hosts_are_passed_on(self):
+        _, run = self.run_cli(['--wait', '0', '--port', '7800', '--known-hosts', 'kh', 'k.pub'])
+        self.assertEqual((run.call_args.args[1], run.call_args.kwargs),
+                         ('k.pub', {'port': 7800, 'wait': 0.0, 'known_hosts': 'kh'}))
+        _, run = self.run_cli([], settings={'authorized_key': 'cfg.pub'})
+        self.assertEqual(run.call_args.args[1], 'cfg.pub')
+
+    def test_a_problem_ends_the_command_with_its_words_and_an_interrupt_sends_nothing(self):
+        code, _ = self.run_cli([], raises=paperclip.KeyProblem('the unit at x did not open its slot'))
+        self.assertEqual(code, 'key: the unit at x did not open its slot')
+        code, _ = self.run_cli([], raises=KeyboardInterrupt())
+        self.assertEqual(code, 'key: stopped; nothing was sent')
 
 
 if __name__ == '__main__':

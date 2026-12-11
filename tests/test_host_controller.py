@@ -4,6 +4,7 @@ protocol."""
 import hashlib
 import io
 import json
+import os
 import threading
 import time
 import unittest
@@ -155,6 +156,147 @@ class Load(ControllerTest):
         ctl.attach()
         with self.assertRaisesRegex(Exception, 'does not match firmware.json'):
             ctl.load(0)
+
+    # --- adversarial: where the firmware set comes from ---
+
+    def controller(self, **changes):
+        ctl = Controller(replace(self.config, **changes), emit=self.events.append, unit=self.unit)
+        self.addCleanup(ctl.close)
+        ctl.attach()
+        return ctl
+
+    def cat_of_unit_firmware(self):
+        return [c for c in self.unit.log if isinstance(c, str) and radio.UNIT_FW_DIR in c]
+
+    def assertNothingTouchedOnTheUnit(self):
+        self.assertEqual(self.unit.module_replacements, 0, 'the driver is not reloaded for a set that cannot be had')
+        self.assertEqual(self.dev.downloads, [])
+        self.assertFalse([c for c in self.unit.log if isinstance(c, str) and c.startswith('push /tmp/w1700k-fw/')])
+
+    def test_a_local_set_is_used_and_the_unit_is_not_asked_when_the_default_dir_has_one(self):
+        self._install_unit_firmware()
+        with mock.patch.object(host_config, 'DEFAULT_FIRMWARE_DIR', Path(self.tmp.name)):
+            ctl = self.controller(firmware_dir=Path(self.tmp.name), firmware_dir_explicit=False)
+            ctl.load(0)
+        self.assertEqual(self.cat_of_unit_firmware(), [], 'nothing read from the unit root')
+        self.assertEqual(len([c for c in self.unit.log if isinstance(c, str) and c.startswith('push /tmp/w1700k-fw/')]), 4)
+
+    def test_an_explicit_dir_that_has_a_set_beats_the_unit_even_if_it_is_the_default_path(self):
+        self._install_unit_firmware()
+        with mock.patch.object(host_config, 'DEFAULT_FIRMWARE_DIR', Path(self.tmp.name)):
+            self.controller(firmware_dir=Path(self.tmp.name), firmware_dir_explicit=True).load(0)
+        self.assertEqual(self.cat_of_unit_firmware(), [])
+
+    def test_an_explicit_dir_that_is_also_the_default_path_does_not_fall_back_when_empty(self):
+        self._install_unit_firmware()
+        empty = Path(self.tmp.name) / 'empty'
+        empty.mkdir()
+        with mock.patch.object(host_config, 'DEFAULT_FIRMWARE_DIR', empty):
+            ctl = self.controller(firmware_dir=empty, firmware_dir_explicit=True)
+            with self.assertRaisesRegex(Exception, 'uv run build.py firmware'):
+                ctl.load(0)
+        self.assertEqual(self.cat_of_unit_firmware(), [])
+        self.assertNothingTouchedOnTheUnit()
+
+    def test_an_empty_or_blank_dir_is_a_configuration_error_not_the_current_directory(self):
+        for blank in ('', ' ', '\t\n'):
+            with self.subTest(repr(blank)), self.assertRaisesRegex(host_config.ConfigError, 'firmware_dir'):
+                host_config.parse({'firmware_dir': blank})
+
+    def test_a_missing_unit_set_with_a_null_dir_says_how_to_get_one_and_touches_nothing(self):
+        ctl = self.controller(firmware_dir=None)
+        with self.assertRaisesRegex(Exception, r'firmware\.json not found on unit.*uv run build\.py firmware'):
+            ctl.load(0)
+        self.assertNothingTouchedOnTheUnit()
+        self.assertIn('not found on unit', ctl.state()['error'])
+        self.assertFalse(ctl.state()['radio']['loaded'])
+
+    def test_an_unreadable_unit_set_is_an_error_in_the_state_and_nothing_is_touched(self):
+        self._install_unit_firmware()
+        ctl = self.controller(firmware_dir=None)
+        for what, change in {'a manifest that is not JSON': b'{',
+                             'a manifest that is not UTF-8': b'\xff\xfe\x00{',
+                             'a manifest that is a list': b'[]',
+                             'a manifest that is null': b'null',
+                             'a manifest of another schema': json.dumps({'schema': 3, 'containers': []}).encode()}.items():
+            with self.subTest(what):
+                self.unit.files[f'{radio.UNIT_FW_DIR}/firmware.json'] = change
+                with self.assertRaises(Exception) as raised:
+                    ctl.load(0)
+                self.assertNotIsInstance(raised.exception, (TypeError, KeyError, AttributeError, ValueError), repr(raised.exception))
+                self.assertEqual(ctl.state()['error'], str(raised.exception))
+                self.assertNothingTouchedOnTheUnit()
+
+    def test_a_unit_that_cannot_be_asked_for_its_set_is_a_unit_error_before_the_driver_is_touched(self):
+        from w1700k.unit import UnitError
+        ctl = self.controller(firmware_dir=None)
+        with mock.patch.object(self.unit, 'read', side_effect=UnitError('cannot read /usr/share/w1700k/firmware/firmware.json')):
+            with self.assertRaisesRegex(UnitError, 'cannot read'):
+                ctl.load(0)
+        self.assertNothingTouchedOnTheUnit()
+        self.assertIn('cannot read', ctl.state()['error'])
+
+    def test_a_unit_set_with_a_container_missing_or_extra_or_wrong_is_refused(self):
+        self._install_unit_firmware()
+        ctl = self.controller(firmware_dir=None)
+        wm = f'{radio.UNIT_FW_DIR}/w1700k_wm.bin'
+        good = self.unit.files[wm]
+        for what, files in {'missing': {wm: None}, 'empty': {wm: b''}, 'truncated': {wm: good[:-1]},
+                            'one byte more': {wm: good + b'\0'}}.items():
+            with self.subTest(what):
+                self.unit.files[wm] = good
+                for path, data in files.items():
+                    if data is None:
+                        del self.unit.files[path]
+                    else:
+                        self.unit.files[path] = data
+                with self.assertRaisesRegex(Exception, 'w1700k_wm.bin on unit does not match firmware.json'):
+                    ctl.load(0)
+                self.assertNothingTouchedOnTheUnit()
+        self.unit.files[wm] = good
+        ctl.load(0)                                      # and the intact set loads again afterwards
+        self.assertTrue(ctl.state()['radio']['loaded'])
+
+    def test_a_unit_set_names_nothing_outside_its_directory(self):
+        self._install_unit_firmware()
+        manifest = json.loads(self.unit.files[f'{radio.UNIT_FW_DIR}/firmware.json'])
+        for name in ('../x.bin', '/etc/passwd', 'sub/w1700k_wm.bin'):
+            manifest['containers'][1]['file'] = name
+            self.unit.files[f'{radio.UNIT_FW_DIR}/firmware.json'] = json.dumps(manifest).encode()
+            with self.subTest(name), self.assertRaises(Exception):
+                self.controller(firmware_dir=None).load(0)
+            self.assertNothingTouchedOnTheUnit()
+
+    def test_the_unit_set_is_downloaded_from_the_units_own_directory_and_never_staged_in_tmp(self):
+        self._install_unit_firmware()
+        ctl = self.controller(firmware_dir=None)
+        ctl.load(0)
+        downloads = [c for c in self.unit.log if isinstance(c, list) and Path(c[0]).name == 'mt7996-download' and '--i-understand' in c]
+        self.assertEqual([Path(c[2]) for c in downloads], [Path(radio.UNIT_FW_DIR) / n for n in
+                                                          ('w1700k_rom_patch.bin', 'w1700k_wm.bin', 'w1700k_dsp.bin', 'w1700k_wa.bin')])
+        self.assertFalse([c for c in self.unit.log if isinstance(c, str) and ('/tmp/w1700k-fw' in c and c.startswith(('push', 'sha256sum')))])
+        self.assertTrue(any('using firmware installed on the unit' in line for line in self.logs()), self.logs())
+        ctl.load(0)                                      # a second load is the same, nothing pushed either
+        self.assertEqual(self.unit.module_replacements, 2)
+
+    def test_the_wm_loader_stages_a_local_set_and_not_a_unit_one(self):
+        from w1700k import firmware as fwmod
+        fw = fwmod.load(Path(self.tmp.name))
+        self.assertIsNone(fw.remote_dir)
+        unit_fw = fwmod.parse(json.loads((Path(self.tmp.name) / 'firmware.json').read_text()), Path(radio.UNIT_FW_DIR),
+                              remote_dir=radio.UNIT_FW_DIR)
+        self.assertEqual(unit_fw.remote_dir, radio.UNIT_FW_DIR)
+        self._install_unit_firmware()
+        unit_radio = radio.Radio(self.unit)
+        with mock.patch.object(unit_radio, 'stage') as stage, mock.patch.object(unit_radio, 'replace_module'), \
+                mock.patch.object(unit_radio, 'download') as download:
+            from w1700k import wm as wmmod
+            wmmod.load(unit_radio, unit_fw, '/lib/modules/w1700k_sdr.ko')
+            stage.assert_not_called()
+            self.assertEqual(download.call_args.kwargs['remote_dir'], radio.UNIT_FW_DIR)
+            wmmod.load(unit_radio, fw, '/lib/modules/w1700k_sdr.ko')
+            stage.assert_called_once_with(fw.containers)
+            self.assertIsNone(download.call_args.kwargs['remote_dir'])
 
     def test_radio_command_failure(self):
         """A refused radio command names the command, the firmware's reason and its failure record."""

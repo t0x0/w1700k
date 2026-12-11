@@ -33,6 +33,10 @@ def main():
     parser.add_argument('--container', type=Path, required=True)
     args = parser.parse_args()
     cfg = config.load(args.config)
+    if cfg.firmware_dir is None:
+        # The research set mixes a local DSP image with the built set, staged together from this host.
+        parser.error('needs a local firmware build: set "firmware_dir" in the configuration '
+                     '(or leave it unset) and run uv run build.py firmware')
     unit = Unit(cfg.unit)
     with Wm(unit) as w:
         healthy(w)
@@ -46,17 +50,16 @@ def main():
     base = tuple(c for c in base if c.role != 'dsp')
     images = base[:2] + (dsp,) + base[2:]
     emit(event='load_research_firmware', dsp_bytes=len(data), dsp_sha256=dsp.sha256)
-    # Scope the test container to this process. The production manifest and
-    # its strict validation remain unchanged.
-    original = firmware.load
+    # Scope the test container to this controller. The production manifest and
+    # its strict validation remain unchanged, and the unit-installed fallback is
+    # never taken: the set is always the local one with the test DSP image.
     controller = Controller(cfg, emit=lambda event: emit(**event), unit=unit)
-    firmware.load = lambda directory: firmware.Firmware(images, normal.rom)
+    controller._firmware = lambda: firmware.Firmware(images, normal.rom)
     try:
         controller.attach()
         controller.load(0)
     finally:
         controller._close_ctl()
-        firmware.load = original
     with Wm(unit) as w:
         healthy(w)
         for address, expected in ((0x81020010, 7), (0x81020014, 0),

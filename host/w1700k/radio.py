@@ -195,7 +195,9 @@ class Radio:
 
     def unit_firmware(self, directory=UNIT_FW_DIR):
         """Load and verify firmware.json + containers already installed in the unit's rootfs."""
-        manifest_path = f'{directory}/firmware.json'
+        directory = str(directory).rstrip('/') or '/'
+        base = directory.rstrip('/')            # '' for the root itself
+        manifest_path = f'{base}/firmware.json'
         raw = self.unit.read(manifest_path, missing_ok=True)
         if not raw:
             raise firmware.FirmwareError(
@@ -206,11 +208,15 @@ class Radio:
         except (UnicodeDecodeError, ValueError) as exc:
             raise firmware.FirmwareError(f'{manifest_path} on unit: {exc}')
         fw = firmware.parse(manifest, Path(directory), remote_dir=directory)
-        quoted_dir = shlex.quote(directory)
-        listing = self.unit.run(f'sha256sum {quoted_dir}/*.bin 2>/dev/null; true').stdout.decode()
-        present = {line.split()[1]: line.split()[0] for line in listing.splitlines() if len(line.split()) == 2}
+        listing = self.unit.run(f'sha256sum {shlex.quote(base)}/*.bin 2>/dev/null; true').stdout
+        listing = listing.decode(errors='replace')
+        present = {}
+        for line in listing.splitlines():
+            words = line.split(None, 1)
+            if len(words) == 2:                 # "DIGEST  PATH", or "DIGEST *PATH" (binary mode)
+                present[words[1].removeprefix('*')] = words[0]
         for image in fw.containers:
-            remote = f'{directory}/{image.path.name}'
+            remote = f'{base}/{image.path.name}'
             if present.get(remote) != image.sha256:
                 raise firmware.FirmwareError(
                     f'{remote} on unit does not match firmware.json; update the unit rootfs or build locally with '

@@ -50,7 +50,9 @@ def _image(entry, directory):
         flags = tuple(entry.get('flags', ()))
     except (KeyError, TypeError) as exc:
         raise FirmwareError(f'firmware.json: malformed entry ({exc})')
-    if '/' in name or not isinstance(size, int) or len(digest) != 64:
+    if (not isinstance(name, str) or name in ('', '.', '..') or any(c in name for c in '/\\\0')
+            or isinstance(size, bool) or not isinstance(size, int) or size <= 0
+            or not isinstance(digest, str) or len(digest) != 64):
         raise FirmwareError(f'firmware.json: malformed entry for {role}')
     return Image(role, directory / name, size, digest, flags)
 

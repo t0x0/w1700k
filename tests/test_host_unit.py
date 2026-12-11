@@ -144,6 +144,41 @@ class Configuration(unittest.TestCase):
             with self.assertRaises(config.ConfigError):
                 config.parse({'export': {'piece': bad}})
 
+    def test_firmware_dir(self):
+        """firmware_dir: absent, the repo's build (not explicit); null, the unit's own set; a string, that\n        directory and explicitly so (it is never replaced by the unit's set)."""
+        absent = config.parse({})
+        self.assertEqual((absent.firmware_dir, absent.firmware_dir_explicit), (config.DEFAULT_FIRMWARE_DIR, False))
+        null = config.parse({'firmware_dir': None})
+        self.assertEqual((null.firmware_dir, null.firmware_dir_explicit), (None, False))
+        local = config.parse({'firmware_dir': '~/fw'})
+        self.assertEqual((local.firmware_dir, local.firmware_dir_explicit), (Path('~/fw').expanduser(), True))
+        spelled = config.parse({'firmware_dir': str(config.DEFAULT_FIRMWARE_DIR)})
+        self.assertTrue(spelled.firmware_dir_explicit, 'spelling out the default path is still saying it')
+        for bad in (5, True, 1.5, ['a'], {'a': 1}, '', '  '):
+            with self.assertRaisesRegex(config.ConfigError, 'firmware_dir'):
+                config.parse({'firmware_dir': bad})
+
+    def test_eeprom_null_is_the_unit_calibration_and_other_types_are_refused(self):
+        self.assertIsNone(config.parse({'eeprom': None}).eeprom)
+        self.assertEqual(config.parse({'eeprom': '~/e.bin'}).eeprom, Path('~/e.bin').expanduser())
+        for bad in (5, False, ['a']):
+            with self.assertRaisesRegex(config.ConfigError, 'eeprom'):
+                config.parse({'eeprom': bad})
+        both = config.parse({'eeprom': None, 'firmware_dir': None})
+        self.assertEqual((both.eeprom, both.firmware_dir), (None, None))
+
+    def test_a_config_file_with_null_firmware_dir_loads_and_round_trips_through_replace(self):
+        import dataclasses
+        import json as jsonlib
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.json'
+            path.write_text(jsonlib.dumps({'firmware_dir': None, 'eeprom': None}))
+            cfg = config.load(path)
+        self.assertIsNone(cfg.firmware_dir)
+        self.assertIsNone(dataclasses.replace(cfg, unknown_rom=True).firmware_dir)
+        self.assertEqual(config.Config().firmware_dir, config.DEFAULT_FIRMWARE_DIR, 'the bare dataclass default as before')
+        self.assertFalse(config.Config().firmware_dir_explicit)
+
 
 if __name__ == '__main__':
     unittest.main()
