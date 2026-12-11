@@ -112,9 +112,9 @@ Units installed before the 17 Nov 2026 flash layout change must migrate once ove
 
 The recessed reset button (`GPIO 0`, watched by `w1700k-key` and managed by `w1700k-keyslot`) controls a persistent SSH key slot (`key/slot` in `durable`) without needing a serial console. LED feedback is detailed in [led.md](led.md#the-reset-button):
 
-- **Hold 5 s:** Toggle the slot key on (green rising) or off (red sinking).
-- **Hold 10 s:** Open TCP port `7722` on `lan3` for 3 minutes (blue breathing) to accept a public key from `init/key [FILE.pub]`. Incoming keys are held (magenta double-flash) and only saved when confirmed by holding the button **3 s** (a tap or 1-minute timeout discards).
-- **Hold 15 s:** Erase the slot key (red blinking hard).
+- **Hold 5 s:** Toggle the slot key(s) on (green rising) or off (red sinking).
+- **Hold 10 s:** Open TCP port `7722` on all unit interfaces (`0.0.0.0:7722`, or `KEYSLOT_LISTEN` in `/etc/w1700k/network.conf`) for 3 minutes (blue breathing) to accept a public key from `init/key [FILE.pub]`. `init/key` auto-probes `w1700k.local`, `10.77.0.1`, `192.168.1.1`, `10.77.1.1`, and `192.168.77.1` (or pass `--device-ip <IP>`). Incoming keys are held (magenta double-flash) and **appended** to `/durable/key/slot` (deduplicated, without replacing prior slot keys or the built-in key; up to 1600 B total for kernel `bootargs`) when confirmed by holding the button **3 s** (a tap or 1-minute timeout discards).
+- **Hold 15 s:** Erase all slot keys in `/durable/key/slot` (red blinking hard).
 - Pass `--no-login-key` to `init/install` or `init/flash` to build a rootfs with no baked-in key (relying solely on the paperclip slot).
 
 ---

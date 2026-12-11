@@ -9,13 +9,17 @@ download the radio's ROM is read and held to the one the set is written for.
 """
 import hashlib
 import json
+import shlex
 import struct
 import sys
 from dataclasses import dataclass, replace
+from pathlib import Path
 
+from . import firmware
 from .unit import DEVICE, OUT, Step, UnitError
 
 FW_DIR = '/tmp/w1700k-fw'         # unit-side copies of the firmware set
+UNIT_FW_DIR = '/usr/share/w1700k/firmware'  # firmware set installed in the unit's rootfs
 ROM_READ = 4096                   # bytes of the ROM to one mt7996-probe (the most it reads at once)
 SNIFFER = '/usr/sbin/w1700k-sniffer'   # the unit's own receiver of the radio, in roots that have it
 ELRS = '/usr/sbin/w1700k-elrs'         # the unit's ExpressLRS sniffer, mutually exclusive with sniffer
@@ -189,6 +193,30 @@ class Radio:
         self.unit = unit
         self.warn = warn or (lambda text: print(f'w1700k: {text}', file=sys.stderr))
 
+    def unit_firmware(self, directory=UNIT_FW_DIR):
+        """Load and verify firmware.json + containers already installed in the unit's rootfs."""
+        manifest_path = f'{directory}/firmware.json'
+        raw = self.unit.read(manifest_path, missing_ok=True)
+        if not raw:
+            raise firmware.FirmwareError(
+                f'{manifest_path} not found on unit; update the unit rootfs or build locally with '
+                'uv run build.py firmware')
+        try:
+            manifest = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise firmware.FirmwareError(f'{manifest_path} on unit: {exc}')
+        fw = firmware.parse(manifest, Path(directory), remote_dir=directory)
+        quoted_dir = shlex.quote(directory)
+        listing = self.unit.run(f'sha256sum {quoted_dir}/*.bin 2>/dev/null; true').stdout.decode()
+        present = {line.split()[1]: line.split()[0] for line in listing.splitlines() if len(line.split()) == 2}
+        for image in fw.containers:
+            remote = f'{directory}/{image.path.name}'
+            if present.get(remote) != image.sha256:
+                raise firmware.FirmwareError(
+                    f'{remote} on unit does not match firmware.json; update the unit rootfs or build locally with '
+                    'uv run build.py firmware')
+        return fw
+
     def stage(self, containers):
         """Copy firmware containers to the unit, skipping files that are already there."""
         listing = self.unit.run(f'sha256sum {FW_DIR}/*.bin 2>/dev/null; true').stdout.decode()
@@ -247,7 +275,7 @@ class Radio:
         except UnitError as exc:
             raise RadioError(f'driver reload failed: {exc}')
 
-    def download(self, containers, rom=None, unknown_rom=False):
+    def download(self, containers, rom=None, unknown_rom=False, remote_dir=None):
         """Host ownership, RESET_MT, ownership again (the reset revokes it); the ROM read and held
         to `rom` (firmware.Rom); then each container.
 
@@ -279,7 +307,8 @@ class Radio:
                         'set "unknown_rom": true in the configuration')
                 self.warn(f'the radio\'s ROM is not one our firmware is written for ({found}); loading all the same, as '
                           'the configuration says (unknown_rom)')
-        steps = [Step((download, DEVICE, f'{FW_DIR}/{c.path.name}', '--i-understand', *c.flags)) for c in containers]
+        fw_dir = remote_dir or FW_DIR
+        steps = [Step((download, DEVICE, f'{fw_dir}/{c.path.name}', '--i-understand', *c.flags)) for c in containers]
         self._steps(steps, [f'{c.role} download' for c in containers])
 
     def _steps(self, steps, names):

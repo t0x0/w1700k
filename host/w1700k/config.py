@@ -4,7 +4,7 @@
     {"unit": {"host": "192.168.1.1", "user": "root", "ssh_key": null,
               "bin_dir": "/usr/sbin", "module": "/lib/modules/w1700k_sdr.ko"},
      "eeprom": "~/.config/w1700k/eeprom.bin",
-     "firmware_dir": "<repo>/firmware/build",
+     "firmware_dir": null,
      "unknown_rom": false,
      "raw_access": false,
      "export": {"interface": "eth1", "src_ip": "10.77.0.1", "dst_ip": "10.77.0.10",
@@ -77,11 +77,15 @@ class ExportConfig:
     service: str | None = '/w1700k-stream'   # w1700k-stream's shared memory on this host; None: none here
 
 
+DEFAULT_FIRMWARE_DIR = REPO / 'firmware' / 'build'
+
+
 @dataclass(frozen=True)
 class Config:
     unit: UnitConfig = field(default_factory=UnitConfig)
     eeprom: Path | None = None        # None: see eeprom_path()
-    firmware_dir: Path = REPO / 'firmware' / 'build'
+    firmware_dir: Path | None = DEFAULT_FIRMWARE_DIR
+    firmware_dir_explicit: bool = False  # True when firmware_dir was explicitly set to a local path in config.json
     unknown_rom: bool = False         # load onto a radio whose ROM the firmware is not written for
     raw_access: bool = False          # unlock our WM after a load: raw programs and calls reach anything
     export: ExportConfig = field(default_factory=ExportConfig)
@@ -120,11 +124,21 @@ def parse(data):
             if not isinstance(data[key], bool):
                 raise ConfigError(f'{key}: expected true or false')
             config = replace(config, **{key: data[key]})
-    for key in ('eeprom', 'firmware_dir'):
-        if key in data:
-            if not isinstance(data[key], str):
-                raise ConfigError(f'{key}: expected a path string')
-            config = replace(config, **{key: Path(data[key]).expanduser()})
+    if 'eeprom' in data:
+        if data['eeprom'] is None:
+            config = replace(config, eeprom=None)
+        elif not isinstance(data['eeprom'], str):
+            raise ConfigError('eeprom: expected a path string or null')
+        else:
+            config = replace(config, eeprom=Path(data['eeprom']).expanduser())
+    if 'firmware_dir' in data:
+        if data['firmware_dir'] is None:
+            config = replace(config, firmware_dir=None, firmware_dir_explicit=False)
+        elif not isinstance(data['firmware_dir'], str):
+            raise ConfigError('firmware_dir: expected a path string or null')
+        else:
+            config = replace(config, firmware_dir=Path(data['firmware_dir']).expanduser(),
+                             firmware_dir_explicit=True)
     _validate(config)
     return config
 

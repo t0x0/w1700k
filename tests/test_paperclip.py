@@ -645,13 +645,36 @@ class Slot(unittest.TestCase):
         self.assertEqual(self.record(), 'on 1')
         self.assertEqual(os.listdir(self.dir / 'durable/key'), ['slot'])
 
-    def test_a_new_key_replaces_the_one_in_the_slot(self):
+    def test_a_new_key_is_added_to_the_slot_without_replacing_prior_keys(self):
+        (self.dir / 'built-in').write_text(self.BUILT_IN + '\n')
         self.boot('w1700k.keyslot=empty')
         self.keyslot('program', self.slot_form(ed25519(5)) + '\n')
         self.keyslot('program', self.slot_form(rsa()) + '\n')
-        self.assertEqual(self.keys(), [rsa() + ' paperclip'])
-        self.assertIn(self.slot_form(rsa()), (self.dir / 'durable/key/slot').read_text())
-        self.assertNotIn(ed25519(5).split()[1], (self.dir / 'durable/key/slot').read_text())
+        # Re-adding an already present key is idempotent (no duplicates).
+        self.keyslot('program', self.slot_form(ed25519(5)) + '\n')
+        self.assertEqual(self.keys(), [self.BUILT_IN, ed25519(5) + ' paperclip', rsa() + ' paperclip'])
+        expected_line = f'{self.slot_form(ed25519(5))},{self.slot_form(rsa())}'
+        self.assertEqual((self.dir / 'durable/key/slot').read_text(), f'key_line={expected_line}\nkey_on=1\n')
+        # Toggle switches both slot keys off and back on together.
+        self.assertEqual(self.keyslot('toggle').stdout.strip(), 'off')
+        self.assertEqual(self.keys(), [self.BUILT_IN])
+        self.assertEqual(self.keyslot('toggle').stdout.strip(), 'on')
+        self.assertEqual(self.keys(), [self.BUILT_IN, ed25519(5) + ' paperclip', rsa() + ' paperclip'])
+
+    def test_adding_past_bootargs_limit_fails_closed_without_losing_existing_keys(self):
+        self.boot('w1700k.keyslot=empty')
+        self.keyslot('program', self.slot_form(rsa(4096)) + '\n')
+        k2 = 'ssh-rsa ' + base64.b64encode(
+            b'\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01' + (513).to_bytes(4, 'big') + b'\x00' + b'\x5a' * 512
+        ).decode()
+        self.keyslot('program', self.slot_form(k2) + '\n')
+        k3 = 'ssh-rsa ' + base64.b64encode(
+            b'\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01' + (513).to_bytes(4, 'big') + b'\x00' + b'\x3c' * 512
+        ).decode()
+        res = self.keyslot('program', self.slot_form(k3) + '\n', ok=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('slot is full', res.stderr)
+        self.assertEqual(self.keys(), [rsa(4096) + ' paperclip', k2 + ' paperclip'])
 
     def test_what_is_not_a_key_never_reaches_the_slot(self):
         self.boot()
@@ -759,6 +782,21 @@ class AcrossAReboot(test_loader_update.Model):
         self.slot.keyslot('program', self.slot.slot_form(rsa(4096)) + '\n')
         self.reboot()
         self.assertEqual(self.slot.keys(), [rsa(4096) + ' paperclip'])
+
+    def test_multiple_additive_keys_survive_reboot_through_existing_loader(self):
+        self.reboot()
+        self.slot.keyslot('program', self.slot.slot_form(ed25519(5)) + '\n')
+        self.slot.keyslot('program', self.slot.slot_form(ed25519(6)) + '\n')
+        self.reboot()
+        self.assertEqual(self.slot.keys(), [ed25519(5) + ' paperclip', ed25519(6) + ' paperclip'])
+        self.assertEqual(self.slot.record(), 'on 1')
+        self.slot.keyslot('toggle')
+        self.reboot()
+        self.assertEqual(self.slot.keys(), [])
+        self.assertEqual(self.slot.record(), 'off 1')
+        self.slot.keyslot('toggle')
+        self.reboot()
+        self.assertEqual(self.slot.keys(), [ed25519(5) + ' paperclip', ed25519(6) + ' paperclip'])
 
 
 @unittest.skipUnless((config.SQUASHFS_TOOLS / 'unsquashfs').exists() and config.ROOTFS.exists(),
@@ -984,6 +1022,42 @@ class Host(unittest.TestCase):
         with self.assertRaises(paperclip.KeyProblem):
             self.send(unit)
         self.assertEqual(self.ssh, [])
+
+    def test_multi_address_probe_connects_to_responding_candidate_and_uses_it_for_ssh(self):
+        unit = self.unit(self.KEPT)
+        tried = []
+
+        def connect(address, timeout):
+            host, port = address
+            tried.append((host, port, timeout))
+            if host == '10.77.0.1':
+                return socket.create_connection(('127.0.0.1', port), timeout=timeout)
+            raise TimeoutError('timed out')
+
+        known = self.dir / 'known_hosts'
+        rc = paperclip.run(('w1700k.local', '10.77.0.1', '192.168.1.1'), self.dir / 'k.pub', port=unit.port,
+                           say=self.said.append, run=self.ssh_run, connect=connect, sleep=lambda s: None,
+                           known_hosts=known)
+        self.assertEqual(rc, 0)
+        self.assertEqual([t[0] for t in tried], ['w1700k.local', '10.77.0.1'])
+        self.assertEqual(tried[0][2], 1.5)
+        self.assertEqual(known.read_text(), f'10.77.0.1 {ed25519(8)}\n')
+        self.assertEqual(self.ssh[0][-2:], ['root@10.77.0.1', 'true'])
+        self.assertIn('connected to 10.77.0.1:', '\n'.join(self.said))
+
+    def test_non_refused_connect_errors_surface_target_ip_diagnostic(self):
+        ticks = iter(range(0, 1000, 10))
+
+        def connect(address, timeout):
+            raise TimeoutError('timed out')
+
+        with self.assertRaises(paperclip.KeyProblem):
+            paperclip.run('192.168.1.1', self.dir / 'k.pub', port=7722, wait=25, say=self.said.append,
+                          connect=connect, clock=lambda: next(ticks), sleep=lambda s: None)
+        text = '\n'.join(self.said)
+        self.assertIn('192.168.1.1 (port 7722)', text)
+        self.assertIn('still waiting', text)
+        self.assertIn('--device-ip', text)
 
 
 if __name__ == '__main__':

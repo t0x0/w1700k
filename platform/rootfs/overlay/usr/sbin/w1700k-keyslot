@@ -4,17 +4,21 @@
 # and switch on (w1700k-key watches the reset button and calls this).
 #
 #   w1700k-keyslot boot      at start-up: root's login keys are the one built into the root, if
-#                            any, and the slot's key if the loader says it is on
-#   w1700k-keyslot program   the key on stdin ("TYPE:BASE64") goes into the slot, switched on
-#   w1700k-keyslot toggle    the slot's key is switched off, or on again
-#   w1700k-keyslot purge     the slot's key is erased
+#                            any, and the slot's key(s) if the loader says the slot is on
+#   w1700k-keyslot program   append the key on stdin ("TYPE:BASE64") to the slot (deduplicated), switched on
+#   w1700k-keyslot toggle    the slot's key(s) are switched off, or on again
+#   w1700k-keyslot purge     all keys in the slot are erased
 #   w1700k-keyslot status    the slot as this boot knows it
-#   w1700k-keyslot serve     run w1700k-key on the management address (from inittab)
+#   w1700k-keyslot serve     run w1700k-key on all interfaces (or KEYSLOT_LISTEN) (from inittab)
 #
 # The slot is a file in durable storage, `key/slot`, in the form the loader imports:
 #
-#   key_line=TYPE:BASE64
+#   key_line=TYPE:BASE64[,TYPE:BASE64...]
 #   key_on=1
+#
+# Multiple keys are stored comma-separated with no whitespace so the existing U-Boot loader
+# hands the whole list through verbatim on `/proc/cmdline` as one word (`w1700k.key=...`) without
+# needing a loader update, capped at 1600 bytes to stay safely inside ARM64's 2048-byte cmdline.
 #
 # Linux opens durable storage only to change it. At every boot it is the loader that reads the
 # slot, and hands it over on the kernel command line: `w1700k.keyslot=on|off|empty`, and with
@@ -46,9 +50,32 @@ good()
 	esac
 }
 
+# One or more comma-separated keys, each valid per good().
+good_list()
+{
+	[ -n "${1:-}" ] || return 1
+	case $1 in
+	,* | *, | *,,*) return 1 ;;
+	esac
+	case $- in *f*) _gl_noglob=1 ;; *) _gl_noglob=0 ;; esac
+	_gl_ifs=$IFS
+	IFS=,
+	set -f
+	for _gl_k in $1; do
+		if ! good "$_gl_k"; then
+			[ "$_gl_noglob" = 1 ] || set +f
+			IFS=$_gl_ifs
+			return 1
+		fi
+	done
+	[ "$_gl_noglob" = 1 ] || set +f
+	IFS=$_gl_ifs
+	return 0
+}
+
 persist() { [ -r "$RUN" ] && cut -d' ' -f2 "$RUN" || echo 0; }
 
-# Root's login keys, and the record: STATE, PERSIST, and with `on` the key.
+# Root's login keys, and the record: STATE, PERSIST, and with `on` the comma-separated key list.
 apply()
 {
 	directory=$(dirname "$KEYS")
@@ -56,7 +83,17 @@ apply()
 	chmod 700 "$directory"
 	{
 		[ ! -r "$BUILT_IN" ] || cat "$BUILT_IN"
-		[ "$1" != on ] || echo "${3%%:*} ${3#*:} paperclip"
+		if [ "$1" = on ] && [ -n "${3:-}" ]; then
+			case $- in *f*) _ap_noglob=1 ;; *) _ap_noglob=0 ;; esac
+			_ap_ifs=$IFS
+			IFS=,
+			set -f
+			for _ap_k in $3; do
+				[ -n "$_ap_k" ] && echo "${_ap_k%%:*} ${_ap_k#*:} paperclip"
+			done
+			[ "$_ap_noglob" = 1 ] || set +f
+			IFS=$_ap_ifs
+		fi
 	} > "$KEYS.part"
 	chmod 600 "$KEYS.part"
 	mv "$KEYS.part" "$KEYS"
@@ -81,7 +118,7 @@ boot)
 		esac
 	done
 	set +f
-	if [ "$state" = on ] && ! good "$key"; then
+	if [ "$state" = on ] && ! good_list "$key"; then
 		echo "w1700k-keyslot: the loader handed over no usable key; the slot counts as off" >&2
 		state=off
 	fi
@@ -90,14 +127,43 @@ boot)
 program)
 	IFS= read -r key || :
 	good "$key" || fail "not a key as the slot holds one"
-	written=$(in_durable '
+	combined=$(in_durable '
 		set -e
 		mkdir -p "$1"
-		printf "key_line=%s\nkey_on=1\n" "$2" > "$1/slot.part"
+		existing=
+		if [ -r "$1/slot" ]; then
+			existing=$(sed -n "s/^key_line=//p" "$1/slot" | head -n 1)
+		fi
+		combined=
+		found=0
+		if [ -n "$existing" ]; then
+			old_ifs=$IFS
+			IFS=,
+			set -f
+			for k in $existing; do
+				case $k in
+				*[!A-Za-z0-9+/=:-]* | *:*:* | :* | *: | "") continue ;;
+				ssh-ed25519:* | ecdsa-sha2-nistp256:* | ecdsa-sha2-nistp384:* | ecdsa-sha2-nistp521:* | ssh-rsa:*)
+					[ "$k" = "$2" ] && found=1
+					combined=${combined:+$combined,}$k
+					;;
+				esac
+			done
+			set +f
+			IFS=$old_ifs
+		fi
+		if [ "$found" = 0 ]; then
+			combined=${combined:+$combined,}$2
+		fi
+		if [ "${#combined}" -gt 1600 ]; then
+			echo "w1700k-keyslot: slot is full (bootargs limit); hold reset 15 s to purge first" >&2
+			exit 1
+		fi
+		printf "key_line=%s\nkey_on=1\n" "$combined" > "$1/slot.part"
 		mv "$1/slot.part" "$1/slot"
-		echo "slot: written"' "$key")
-	[ "$written" = written ] || fail "the slot could not be written"
-	apply on "$(persist)" "$key"
+		echo "slot: $combined"' "$key")
+	good_list "$combined" || fail "the slot could not be written"
+	apply on "$(persist)" "$combined"
 	host=
 	[ ! -r "$HOST_KEY" ] || host=$(cut -d' ' -f1,2 "$HOST_KEY" | tr ' ' ':')
 	echo "persist=$(persist) hostkey=$host"
@@ -116,7 +182,7 @@ toggle)
 		echo "slot: $on $key"')
 	case $now in
 	empty) apply empty "$(persist)" ''; echo empty ;;
-	'1 '*) good "${now#1 }" || fail "the slot holds no usable key"; apply on "$(persist)" "${now#1 }"; echo on ;;
+	'1 '*) good_list "${now#1 }" || fail "the slot holds no usable key"; apply on "$(persist)" "${now#1 }"; echo on ;;
 	'0 '*) apply off "$(persist)" ''; echo off ;;
 	*) fail "the slot could not be read or written" ;;
 	esac

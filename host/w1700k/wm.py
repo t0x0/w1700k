@@ -68,9 +68,11 @@ class WmError(RuntimeError):
 
 def load(radio, firmware, module, unknown_rom=False):
     """A fresh driver, then our set, onto the ROM it is written for: patch, WM, WA."""
-    radio.stage(firmware.containers)
+    remote_dir = getattr(firmware, 'remote_dir', None)
+    if remote_dir is None:
+        radio.stage(firmware.containers)
     radio.replace_module(module)
-    radio.download(firmware.containers, firmware.rom, unknown_rom)
+    radio.download(firmware.containers, firmware.rom, unknown_rom, remote_dir=remote_dir)
 
 
 class Wm:

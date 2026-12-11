@@ -24,6 +24,7 @@ import tempfile
 import time
 
 PORT = 7722
+DEFAULT_ADDRESSES = ('w1700k.local', '10.77.0.1', '192.168.1.1', '10.77.1.1', '192.168.77.1')
 KEY_TYPES = ('ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa')
 WAIT_SECONDS = 180
 OUTCOME_MARGIN = 15     # seconds past the unit's own limit to wait for what the button decided
@@ -97,26 +98,61 @@ def _held(words):
     return 'a key it did not name', None
 
 
-def send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_connection,
-         clock=time.monotonic, sleep=time.sleep, say=print):
-    """Send the key once the unit is waiting, and see it through the button; what the unit
-    answered when it kept the key, as {name: value}."""
-    deadline, told = clock() + wait, False
+def _targets(address):
+    """Normalize a single address string or a sequence of candidate addresses."""
+    if isinstance(address, str):
+        return (address,)
+    seen, out = set(), []
+    for item in address:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out) or DEFAULT_ADDRESSES
+
+
+def _send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_connection,
+          clock=time.monotonic, sleep=time.sleep, say=print):
+    """Send the key once the unit is waiting, and see it through the button; returns
+    (answer_dict, connected_address)."""
+    targets = _targets(address)
+    shown = ', '.join(targets)
+    probe_timeout = 1.5 if len(targets) > 1 else 5
+    deadline, told, warned = clock() + wait, False, False
+    connected = targets[0]
     while True:
-        try:
-            link = connect((address, port), timeout=5)
+        link = None
+        last_error = None
+        last_addr = targets[0]
+        non_refused = None
+        for target in targets:
+            try:
+                link = connect((target, port), timeout=probe_timeout)
+                connected = target
+                break
+            except OSError as error:
+                last_error = error
+                last_addr = target
+                if not isinstance(error, ConnectionRefusedError) and non_refused is None:
+                    non_refused = (target, error)
+        if link is not None:
+            if len(targets) > 1:
+                say(f'key: connected to {connected}:{port}')
             break
-        except OSError as error:
-            if clock() >= deadline:
-                raise KeyProblem(f'the unit at {address} did not open its slot in {wait:.0f} s ({error}). '
-                                'Hold the reset button ten seconds, until the LED pulses blue, and let go. If you '
-                                'did, and the LED went on to flash magenta in pairs without this having sent a key, '
-                                'the unit is holding a key from somewhere else: tap the button once to discard it')
-            if not told:
-                say('key: waiting for the unit. Hold its reset button with a paperclip until the LED flashes and '
-                    'pulses blue, ten seconds, and let go then.')
-                told = True
-            sleep(0.5)
+        if clock() >= deadline:
+            raise KeyProblem(f'the unit at {shown} did not open its slot in {wait:.0f} s ({last_error}). '
+                             'Hold the reset button ten seconds, until the LED pulses blue, and let go. If you '
+                             'did, and the LED went on to flash magenta in pairs without this having sent a key, '
+                             'the unit is holding a key from somewhere else: tap the button once to discard it')
+        if not told:
+            say(f'key: waiting for the unit on {shown} (port {port}). Hold its reset button with a paperclip '
+                'until the LED flashes and pulses blue, ten seconds, and let go then.')
+            told = True
+        elif not warned and non_refused is not None:
+            bad_addr, bad_err = non_refused
+            say(f'key: still waiting ({bad_addr}:{port}: {bad_err}; pass --device-ip <IP> if the unit is on '
+                'another address)')
+            warned = True
+        sleep(0.5)
     with link, link.makefile('rb') as reader:
         link.sendall(line.encode() + b'\n')
         try:
@@ -143,7 +179,7 @@ def send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_conn
             try:
                 words = _line(reader)
             except OSError as error:
-                raise KeyProblem(f'the unit did not say what became of the key ({error}); try ssh root@{address}, '
+                raise KeyProblem(f'the unit did not say what became of the key ({error}); try ssh root@{connected}, '
                                  'and start again if it does not log in')
         elif words[:1] == ['ok']:
             say("key: this unit's software keeps the first key it is sent, without asking the button again. "
@@ -151,7 +187,15 @@ def send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_conn
     if not words or words[0] != 'ok':
         raise KeyProblem('the unit did not take the key: ' + (' '.join(words[1:] if words[:1] == ['error:'] else words)
                                                               or 'it gave no answer'))
-    return dict(word.split('=', 1) for word in words[1:] if '=' in word)
+    return dict(word.split('=', 1) for word in words[1:] if '=' in word), connected
+
+
+def send(address, line, port=PORT, wait=WAIT_SECONDS, connect=socket.create_connection,
+         clock=time.monotonic, sleep=time.sleep, say=print):
+    """Send the key once the unit is waiting, and see it through the button; what the unit
+    answered when it kept the key, as {name: value}."""
+    answer, _ = _send(address, line, port=port, wait=wait, connect=connect, clock=clock, sleep=sleep, say=say)
+    return answer
 
 
 def login(address, host_line, key_path, run=subprocess.run):
@@ -179,8 +223,8 @@ def run(address, key_path=None, port=PORT, wait=WAIT_SECONDS, known_hosts=None, 
         raise KeyProblem(f'cannot read {key_path}: {error.strerror}')
     kind, body = public_key(text.strip().splitlines()[0] if text.strip() else '')
     say(f'key: {key_path} ({kind}, {fingerprint(body)})')
-    answer = send(address, f'{kind} {body}', port=port, wait=wait, say=say,
-                  **{name: how[name] for name in ('connect', 'clock', 'sleep') if name in how})
+    answer, connected = _send(address, f'{kind} {body}', port=port, wait=wait, say=say,
+                              **{name: how[name] for name in ('connect', 'clock', 'sleep') if name in how})
     say('key: the unit has it, switched on')
     if answer.get('persist') != '1':
         say("key: this unit's loader does not hand the slot to the system, so the key works until the unit "
@@ -191,7 +235,7 @@ def run(address, key_path=None, port=PORT, wait=WAIT_SECONDS, known_hosts=None, 
         return 0
     host_kind, host_body = host.split(':', 1)
     public_key(f'{host_kind} {host_body}')
-    host_line = f'{address} {host_kind} {host_body}'
+    host_line = f'{connected} {host_kind} {host_body}'
     say(f"key: the unit's host key is {host_kind} {fingerprint(host_body)}")
     if known_hosts:
         path = Path(known_hosts).expanduser()
@@ -203,9 +247,9 @@ def run(address, key_path=None, port=PORT, wait=WAIT_SECONDS, known_hosts=None, 
         say(f'key: written to {path}')
     else:
         say(f'key: to have ssh know the unit: echo "{host_line}" >> ~/.ssh/known_hosts')
-    problem = login(address, host_line, key_path, **{name: how[name] for name in ('run',) if name in how})
+    problem = login(connected, host_line, key_path, **{name: how[name] for name in ('run',) if name in how})
     if problem:
         say(f'key: the unit took the key, but a login with it did not work: {problem}')
         return 1
-    say(f'key: login works: ssh root@{address}')
+    say(f'key: login works: ssh root@{connected}')
     return 0

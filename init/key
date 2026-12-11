@@ -21,10 +21,11 @@ flashes and pulses green, and let go: the key is kept, the LED flashes and stays
 logs in with it. When it is not, tap the button: that discards the key (red, twice). So does a
 minute without a press.
 
-The unit keeps one such key. Sending another replaces it. Holding the button five seconds (let go
-while the LED pulses red) switches the key off without forgetting it, and five seconds again
-(green) switches it back on. Fifteen seconds (let go while it blinks red, after the blue) erases
-it. A press while the unit waits for a key ends the wait. See docs/platform-and-firmware.md.
+The unit keeps paperclip keys in nonvolatile storage (/durable/key/slot). Sending another adds it
+alongside existing slot keys (without replacing them); holding the button five seconds (let go
+while the LED pulses red) switches the slot keys off without forgetting them, and five seconds again
+(green) switches them back on. Fifteen seconds (let go while it blinks red, after the blue) erases
+all slot keys. A press while the unit waits for a key ends the wait. See docs/platform-and-firmware.md.
 """
 import argparse
 from pathlib import Path
@@ -38,15 +39,22 @@ def main():
     settings = config.load()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('key', nargs='?', metavar='FILE', help='the public key to send')
-    parser.add_argument('--device-ip', default=settings['device_ip'], help='the unit (default: %(default)s)')
+    parser.add_argument('--device-ip', default=None,
+                        help='unit IP or hostname (default: auto-probe w1700k.local, 10.77.0.1, 192.168.1.1, ...)')
     parser.add_argument('--port', type=int, default=paperclip.PORT, help=argparse.SUPPRESS)
     parser.add_argument('--wait', type=float, default=paperclip.WAIT_SECONDS, metavar='SECONDS',
                         help='how long to wait for the unit to open its slot (default: %(default)s)')
     parser.add_argument('--known-hosts', metavar='FILE',
                         help="add the unit's host key to this known_hosts file")
     args = parser.parse_args()
+    if args.device_ip:
+        target = args.device_ip
+    elif settings['device_ip'] != config.DEFAULTS['device_ip']:
+        target = settings['device_ip']
+    else:
+        target = paperclip.DEFAULT_ADDRESSES
     try:
-        return paperclip.run(args.device_ip, args.key or settings.get('authorized_key'), port=args.port,
+        return paperclip.run(target, args.key or settings.get('authorized_key'), port=args.port,
                              wait=args.wait, known_hosts=args.known_hosts)
     except paperclip.KeyProblem as error:
         sys.exit(f'key: {error}')

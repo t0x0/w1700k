@@ -102,6 +102,60 @@ class Load(ControllerTest):
         self.assertEqual(again, pushes)
         self.assertEqual(self.unit.module_replacements, 2)
 
+    def _install_unit_firmware(self):
+        manifest = json.loads((Path(self.tmp.name) / 'firmware.json').read_text())
+        self.unit.files[f'{radio.UNIT_FW_DIR}/firmware.json'] = json.dumps(manifest).encode()
+        for entry in manifest['containers']:
+            name = entry['file']
+            self.unit.files[f'{radio.UNIT_FW_DIR}/{name}'] = (Path(self.tmp.name) / name).read_bytes()
+
+    def test_load_falls_back_to_unit_firmware_when_local_build_absent(self):
+        self._install_unit_firmware()
+        empty = Path(self.tmp.name) / 'no-local-fw'
+        empty.mkdir()
+        cfg = replace(self.config, firmware_dir=empty, firmware_dir_explicit=False)
+        with mock.patch.object(host_config, 'DEFAULT_FIRMWARE_DIR', empty):
+            ctl = Controller(cfg, emit=self.events.append, unit=self.unit)
+            self.addCleanup(ctl.close)
+            ctl.attach()
+            ctl.load(1)
+        pushes = [c for c in self.unit.log if isinstance(c, str) and c.startswith('push /tmp/w1700k-fw/')]
+        self.assertEqual(pushes, [], 'no upload needed when loading from /usr/share/w1700k/firmware')
+        self.assertEqual(self.dev.downloads, [('acquire',), ('--reset',), ('acquire',), ('rom',), ('w1700k_rom_patch.bin',),
+                                              ('w1700k_wm.bin',), ('w1700k_dsp.bin', '--dsp'), ('w1700k_wa.bin', '--wa')])
+
+    def test_load_uses_unit_firmware_when_firmware_dir_is_null(self):
+        self._install_unit_firmware()
+        parsed = host_config.parse({'firmware_dir': None})
+        self.assertIsNone(parsed.firmware_dir)
+        cfg = replace(self.config, firmware_dir=None, firmware_dir_explicit=False)
+        ctl = Controller(cfg, emit=self.events.append, unit=self.unit)
+        self.addCleanup(ctl.close)
+        ctl.attach()
+        ctl.load(0)
+        pushes = [c for c in self.unit.log if isinstance(c, str) and c.startswith('push /tmp/w1700k-fw/')]
+        self.assertEqual(pushes, [])
+
+    def test_explicit_missing_firmware_dir_fails_closed(self):
+        self._install_unit_firmware()
+        missing = Path(self.tmp.name) / 'explicit-missing'
+        cfg = replace(self.config, firmware_dir=missing, firmware_dir_explicit=True)
+        ctl = Controller(cfg, emit=self.events.append, unit=self.unit)
+        self.addCleanup(ctl.close)
+        ctl.attach()
+        with self.assertRaisesRegex(Exception, 'uv run build.py firmware'):
+            ctl.load(0)
+
+    def test_corrupted_unit_firmware_fails_closed(self):
+        self._install_unit_firmware()
+        self.unit.files[f'{radio.UNIT_FW_DIR}/w1700k_wm.bin'] = b'corrupted'
+        cfg = replace(self.config, firmware_dir=None, firmware_dir_explicit=False)
+        ctl = Controller(cfg, emit=self.events.append, unit=self.unit)
+        self.addCleanup(ctl.close)
+        ctl.attach()
+        with self.assertRaisesRegex(Exception, 'does not match firmware.json'):
+            ctl.load(0)
+
     def test_radio_command_failure(self):
         """A refused radio command names the command, the firmware's reason and its failure record."""
         self.dev.radio_failures['setup'] = (RADIO_ERR_HW, 2, 0x24CA7)

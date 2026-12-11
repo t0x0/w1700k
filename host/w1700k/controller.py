@@ -50,8 +50,8 @@ from . import config, firmware, occupancy, rf, wm
 from .config import local_link_for
 from dataclasses import replace
 
-from .radio import (DEFAULT_BANDS, DEFAULT_FILTER_MHZ, LO_RANGE, BandConfig, Radio, actual_lo, eeprom_image,
-                    unit_eeprom)
+from .radio import (DEFAULT_BANDS, DEFAULT_FILTER_MHZ, LO_RANGE, UNIT_FW_DIR, BandConfig, Radio, actual_lo,
+                    eeprom_image, unit_eeprom)
 from .stream import (GO_ADDR, PACKED_SHARE, REDUCED, REDUCED_MAX_RATE, SENDER_MAX_DATAGRAMS, SPLIT, Result,
                      Stream, StreamError, check_host_mtu, datagram_rate, wire_rate)
 from .service import announce_channels
@@ -381,6 +381,18 @@ class Controller:
             self._log('warn', f'another session has been {self.busy_other} for {BUSY_WAIT:.0f} s: going ahead')
             self.busy_other = None
         return False
+
+    def _firmware(self):
+        directory = self.config.firmware_dir
+        if directory is None:
+            self._log('info', f'using firmware installed on the unit ({UNIT_FW_DIR})')
+            return self.radio.unit_firmware()
+        if (directory / 'firmware.json').is_file():
+            return firmware.load(directory)
+        if not self.config.firmware_dir_explicit and directory == config.DEFAULT_FIRMWARE_DIR:
+            self._log('info', f'no local firmware at {directory}; using firmware installed on the unit ({UNIT_FW_DIR})')
+            return self.radio.unit_firmware()
+        return firmware.load(directory)
 
     def load(self, band=None):
         """Download our firmware and bring the radio up from cold, every band at its LO and sample rate."""
@@ -739,7 +751,7 @@ class Controller:
         if self.packing:
             self._stop()
         self._close_ctl()
-        fw = firmware.load(self.config.firmware_dir)
+        fw = self._firmware()
         eeprom = self._eeprom()
         self._sniffer_taken_over = True
         self.loaded, self.bands_ready, self.lo_lock = False, [], {}

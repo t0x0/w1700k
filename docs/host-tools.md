@@ -26,7 +26,7 @@ Override path with `$W1700K_CONFIG` or `--config`. Every key is optional:
 | `unit.transport`, `unit.ctl_port`, `unit.ctl_token`, `unit.ctl_token_file` | `ssh`, `7703`, unset | RF control transport (`ssh` or opt-in `<2 ms` authenticated TCP JSON-line `tcp` via `w1700k-ctld`) |
 | `unit.bin_dir`, `unit.module` | `/usr/sbin`, `/lib/modules/w1700k_sdr.ko` | Unit-side binaries and driver path (change to `/tmp/w1700k` after `w1700k push`) |
 | `eeprom` | Auto-read from unit's `calibration` partition | Optional path to 16 KiB MT7996 calibration EEPROM (`~/.config/w1700k/eeprom.bin` or unit backup) |
-| `firmware_dir` | `<repo>/firmware/build` | Built firmware directory (`firmware.json` + `.bin` containers) |
+| `firmware_dir` | `<repo>/firmware/build` (falls back to unit `/usr/share/w1700k/firmware`) | Built firmware directory (`firmware.json` + `.bin` containers); set `null` to always use firmware already installed on the unit without building locally |
 | `export.interface`, `src_ip`, `dst_ip` | `eth1`, `10.77.0.1`, `10.77.0.10` | 10 GbE export link endpoints |
 | `export.dst_mac` | Local MAC holding `dst_ip` | When unset, verifies local MTU fits the stream before starting |
 | `export.port`, `export.ports` | `7700`, `8` | UDP destination port and source-port spread count |

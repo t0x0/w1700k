@@ -41,6 +41,7 @@ class Rom:
 class Firmware:
     containers: tuple             # Images in download order
     rom: Rom
+    remote_dir: str | None = None  # unit directory when using firmware already installed on the unit
 
 
 def _image(entry, directory):
@@ -54,7 +55,7 @@ def _image(entry, directory):
     return Image(role, directory / name, size, digest, flags)
 
 
-def parse(manifest, directory):
+def parse(manifest, directory, remote_dir=None):
     """A Firmware from a decoded firmware.json whose files live in `directory`."""
     if not isinstance(manifest, dict) or manifest.get('schema') != SCHEMA:
         raise FirmwareError(f'firmware.json: expected schema {SCHEMA}; rebuild with uv run build.py firmware')
@@ -65,7 +66,7 @@ def parse(manifest, directory):
         raise FirmwareError(f'firmware.json: {exc}')
     if tuple(c.role for c in containers) != ROLES:
         raise FirmwareError(f'firmware.json: containers must be {", ".join(ROLES)} in that order')
-    return Firmware(containers, _rom(manifest.get('rom')))
+    return Firmware(containers, _rom(manifest.get('rom')), remote_dir=remote_dir)
 
 
 def _rom(entry):
