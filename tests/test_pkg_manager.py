@@ -40,7 +40,7 @@ class ManifestValidationTest(unittest.TestCase):
         expected_impl = {
             'base', 'hub', 'netd', 'mesh', 'sdr', 'sniffer', 'sigwatch', 'gps',
             'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddcd', 'fpvd',
-            'wfb', 'auracast', 'tap', 'wireguard', 'ism', 'tx',
+            'wfb', 'auracast', 'tap', 'wireguard', 'ism', 'soapyremote', 'tx',
         }
         expected_planned = set()
         impl_ids = {p.id for p in pm.list_packages(mf, include_planned=False)}

@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * RX-only W1700K radio control & /dev/w1700k-sdr DMA ring manager for w1700k-soapyremote.
+ * Also supports --mock mode for host testing without hardware.
+ */
+#ifndef W1700K_SOAPY_RADIO_H
+#define W1700K_SOAPY_RADIO_H
+
+#include "w1700k_sdr.h"
+
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define SOAPY_RADIO_SLICE_BYTES 8192U
+#define SOAPY_RADIO_SLICE_ELEMS 2048U
+#define SOAPY_RADIO_BANDS 3
+
+struct soapy_radio_cfg {
+	bool mock;
+	const char *dev_path;
+	const char *iface;
+	const char *load_cmd;
+	const char *eeprom_path;
+	int pump_cpu;
+	bool kernel_export_enable;
+	bool kernel_export_raw_cs16;
+	double mock_tone_hz;
+};
+
+struct soapy_radio {
+	pthread_mutex_t lock;
+	bool open;
+	bool mock;
+	bool radio_up;
+	bool band_ready[SOAPY_RADIO_BANDS];
+	bool config_dirty;
+
+	char dev_path[128];
+	char iface[16];
+	char load_cmd[256];
+	char eeprom_path[256];
+	int pump_cpu;
+	bool kernel_export_enable;
+	bool kernel_export_raw_cs16;
+	int kernel_export_probed;	/* 0 = unknown, 1 = supported, -1 = unsupported */
+	double mock_tone_hz;
+
+	/* /dev/w1700k-sdr state (live mode) */
+	int fd;
+	void *map;
+	size_t map_len;
+	const uint64_t *completed;
+	const uint32_t *ctrl;
+	const uint8_t *slices;
+	uint32_t n_slices;
+	uint32_t slots;
+	uint32_t slice_bytes;
+
+	/* Active hardware pump */
+	bool pumping;
+	bool pumping_export;
+	pthread_t pump_thr;
+	struct w1700k_sdr_stream_rx pump_rx;
+	atomic_int pump_done;
+	int pump_rc;
+	int pump_err;
+	uint32_t stream_req;
+
+	/* Current RF configuration */
+	int band;			/* 0=2.4G, 1=5G, 2=6G */
+	double lo_hz;
+	double rate_hz;			/* 40e6, 80e6, 160e6, 320e6 */
+	double bw_hz;			/* 20e6, 40e6, 80e6, 160e6, 320e6 */
+	bool agc;
+	int lna;			/* 0..4 (step 6 dB, 0..24 dB) */
+	int lpf;			/* 0..9 (step 2 dB, 0..18 dB) */
+	bool synth_locked;
+};
+
+void soapy_radio_init(struct soapy_radio *r, const struct soapy_radio_cfg *cfg);
+void soapy_radio_destroy(struct soapy_radio *r);
+
+/* Open/close radio session (called on MAKE / UNMAKE). Returns 0 or -1 with errbuf filled. */
+int soapy_radio_open(struct soapy_radio *r, char *errbuf, size_t errcap);
+void soapy_radio_close(struct soapy_radio *r);
+
+/* RF parameter controls (RX-only). */
+int soapy_radio_set_antenna(struct soapy_radio *r, const char *name, char *errbuf, size_t errcap);
+const char *soapy_radio_get_antenna(struct soapy_radio *r);
+int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t errcap);
+double soapy_radio_get_freq(struct soapy_radio *r);
+int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, size_t errcap);
+double soapy_radio_get_rate(struct soapy_radio *r);
+int soapy_radio_set_bw(struct soapy_radio *r, double bw_hz, char *errbuf, size_t errcap);
+double soapy_radio_get_bw(struct soapy_radio *r);
+int soapy_radio_set_gain_mode(struct soapy_radio *r, bool automatic, char *errbuf, size_t errcap);
+bool soapy_radio_get_gain_mode(struct soapy_radio *r);
+int soapy_radio_set_gain(struct soapy_radio *r, double gain_db, char *errbuf, size_t errcap);
+double soapy_radio_get_gain(struct soapy_radio *r);
+int soapy_radio_set_gain_elem(struct soapy_radio *r, const char *name, double gain_db,
+			      char *errbuf, size_t errcap);
+double soapy_radio_get_gain_elem(struct soapy_radio *r, const char *name);
+
+/* Resolve Ethernet interface + source IP + neighbor MAC for kernel export offload. */
+int soapy_radio_resolve_export(struct soapy_radio *r, const struct sockaddr_in *dst,
+			       uint16_t src_port_net, uint32_t mtu, uint16_t flags,
+			       struct w1700k_sdr_stream_export *out);
+
+/* Probe whether the loaded kernel module supports a SoapyRemote export flag. */
+bool soapy_radio_probe_export(struct soapy_radio *r, const struct w1700k_sdr_stream_export *cfg);
+
+/* Start/stop the hardware DMA pump (optional kernel export cfg; NULL = userspace mmap). */
+int soapy_radio_start_pump(struct soapy_radio *r, const struct w1700k_sdr_stream_export *export_cfg,
+			   char *errbuf, size_t errcap);
+void soapy_radio_stop_pump(struct soapy_radio *r);
+
+#endif /* W1700K_SOAPY_RADIO_H */

@@ -65,6 +65,7 @@ AURACAST = ROOT / 'services/auracast/build/unit/w1700k-auracastd'
 TAP = ROOT / 'services/tap/build/unit/w1700k-tapd'
 WIREGUARD = ROOT / 'services/wireguard/build/unit/w1700k-wgd'
 ISM = ROOT / 'services/ism/build/unit/w1700k-ismd'
+SOAPYREMOTE = ROOT / 'services/soapyremote/build/unit/w1700k-soapyremoted'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
 # Overlay files and inittab lines omitted from the default image unless explicitly selected.
 OPTIONAL_DEFAULT_OFF_OVERLAY = {
@@ -73,6 +74,7 @@ OPTIONAL_DEFAULT_OFF_OVERLAY = {
     'usr/sbin/w1700k-tap', 'etc/w1700k/tap.conf',
     'usr/sbin/w1700k-wireguard', 'etc/w1700k/wireguard.conf',
     'usr/sbin/w1700k-ism', 'etc/w1700k/ism.conf',
+    'usr/sbin/w1700k-soapyremote', 'etc/w1700k/soapyremote.conf',
 }
 OPTIONAL_DEFAULT_OFF_INITTAB = {
     '::respawn:/usr/sbin/w1700k-wfb run',
@@ -80,6 +82,7 @@ OPTIONAL_DEFAULT_OFF_INITTAB = {
     '::respawn:/usr/sbin/w1700k-tap run',
     '::respawn:/usr/sbin/w1700k-wireguard run',
     '::respawn:/usr/sbin/w1700k-ism run',
+    '::respawn:/usr/sbin/w1700k-soapyremote run',
 }
 # Overlay files and inittab line included only when building the --with-tx path.
 TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
@@ -331,6 +334,8 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             service_bins.append(('wireguard', WIREGUARD))
         if installed_set is not None and 'ism' in installed_set:
             service_bins.append(('ism', ISM))
+        if installed_set is not None and 'soapyremote' in installed_set:
+            service_bins.append(('soapyremote', SOAPYREMOTE))
         if with_tx:
             service_bins.append(('tx', TX))
         if installed_set is not None:

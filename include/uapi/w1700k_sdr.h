@@ -163,8 +163,25 @@ struct w1700k_sdr_stream_ring {
  * an export that falls too far behind passes over what it missed and goes on
  * (export_unsent counts it) instead of ending with -ENOBUFS.
  */
+/*
+ * W1700K_SDR_EXPORT_SOAPY_CS16: frame completed slices as upstream SoapyRemote
+ * UDP datagrams (24-byte big-endian StreamDatagramHeader + zero-copy raw 32-bit
+ * DMA slice elements via skb page fragments), sub-sliced to fit the endpoint
+ * MTU (src_ports when non-zero, else dev->mtu). src_port stays fixed (no port
+ * cycling) to match connected UDP peers.
+ *
+ * W1700K_SDR_EXPORT_SOAPY_CS12: convert MT7996 14-bit I/Q DMA words in-kernel
+ * to packed 3-byte SoapySDR CS12 complex samples behind the 24-byte big-endian
+ * StreamDatagramHeader, sub-sliced to fit the endpoint MTU.
+ *
+ * The SOAPY flags are mutually exclusive with each other and with
+ * W1700K_SDR_EXPORT_SHORT. Older modules reject unknown flag bits with -EINVAL.
+ */
 #define W1700K_SDR_EXPORT_SHORT 0x1U
-#define W1700K_SDR_EXPORT_FLAGS W1700K_SDR_EXPORT_SHORT
+#define W1700K_SDR_EXPORT_SOAPY_CS16 0x2U
+#define W1700K_SDR_EXPORT_SOAPY_CS12 0x4U
+#define W1700K_SDR_EXPORT_SOAPY_MASK (W1700K_SDR_EXPORT_SOAPY_CS16 | W1700K_SDR_EXPORT_SOAPY_CS12)
+#define W1700K_SDR_EXPORT_FLAGS (W1700K_SDR_EXPORT_SHORT | W1700K_SDR_EXPORT_SOAPY_MASK)
 struct w1700k_sdr_stream_export {
 	__u32 ifindex;		/* 0 = no export */
 	__u32 src_ip, dst_ip;	/* IPv4, network byte order */

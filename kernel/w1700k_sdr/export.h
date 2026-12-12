@@ -32,6 +32,10 @@ struct sdr_export {
 	const u64 *completed;
 	u64 next;			/* next completion to send */
 	u16 port_next, ip_id;
+	u32 soapy_mtu;			/* effective endpoint MTU in SOAPY modes */
+	u32 soapy_chunk_elems;		/* max complex samples per Soapy datagram */
+	u32 soapy_seq;			/* monotonic SoapyRemote datagram sequence */
+	u32 soapy_elem_off;		/* sub-slice resume offset on TX busy */
 	u64 drain_until;
 	bool stopping, done;
 	int result;

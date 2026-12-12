@@ -14,6 +14,7 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/highmem.h>
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -29,10 +30,14 @@
 #include <net/ip.h>
 #include <net/net_namespace.h>
 #include "export.h"
+#include "soapy_frame.h"
+#include "hw/mt7996/iq_format.h"
 #include "hw/mt7996/wfdma.h"
 
 #define SDR_EXPORT_HEAD (ETH_HLEN + sizeof(struct iphdr) + sizeof(struct udphdr) + \
 			 sizeof(struct w1700k_sdr_export_header))
+#define SDR_EXPORT_SOAPY_HEAD (ETH_HLEN + sizeof(struct iphdr) + sizeof(struct udphdr) + \
+			       SOAPY_DGRAM_HDR_BYTES)
 /* A DSA port (IFF_NO_QUEUE) never stops its queue: it hands every packet to
  * the conduit's qdisc, which drops when full. Keeping at most this many
  * datagrams outstanding keeps that qdisc from filling.
@@ -68,9 +73,41 @@ static int sdr_export_check_dev(const struct net_device *dev, u32 payload)
 	return 0;
 }
 
+static int sdr_export_setup_soapy(struct sdr_export *x,
+				  const struct w1700k_sdr_stream_export *cfg)
+{
+	const struct net_device *dev = x->dev;
+	const bool is_cs12 = !!(cfg->flags & W1700K_SDR_EXPORT_SOAPY_CS12);
+	const u32 elem_bytes = is_cs12 ? SOAPY_CS12_ELEM_BYTES : SOAPY_CS16_ELEM_BYTES;
+	u32 eff_mtu, chunk_elems, max_frags_elems;
+
+	if (dev->type != ARPHRD_ETHER || !netif_running(dev) || !cfg->src_port)
+		return -EINVAL;
+	if (!is_cs12 && !(dev->features & NETIF_F_SG))
+		return -EINVAL;
+	eff_mtu = cfg->src_ports ? min_t(u32, cfg->src_ports, dev->mtu) : dev->mtu;
+	eff_mtu = min_t(u32, eff_mtu, SOAPY_MAX_IP_MTU);
+	chunk_elems = soapy_dgram_max_elems(eff_mtu, elem_bytes);
+	if (!chunk_elems)
+		return -EINVAL;
+	if (!is_cs12) {
+		/* Guarantee page-fragment count fits MAX_SKB_FRAGS at any slice offset. */
+		max_frags_elems = (u32)(MAX_SKB_FRAGS > 1 ? MAX_SKB_FRAGS - 1 : 1) *
+				  (u32)(PAGE_SIZE / SOAPY_CS16_ELEM_BYTES);
+		if (chunk_elems > max_frags_elems)
+			chunk_elems = max_frags_elems;
+	}
+	if (dev->mtu < (SDR_EXPORT_SOAPY_HEAD - ETH_HLEN) + chunk_elems * elem_bytes)
+		return -EINVAL;
+	x->soapy_mtu = eff_mtu;
+	x->soapy_chunk_elems = chunk_elems;
+	return 0;
+}
+
 int sdr_export_open(struct sdr_export *x, const struct w1700k_sdr_stream_export *cfg,
 		    struct page **pages, const struct sdr_dma_stream_header_view *h)
 {
+	u16 soapy_flags;
 	int ret = -EINVAL;
 
 	memset(x, 0, sizeof(*x));
@@ -82,13 +119,22 @@ int sdr_export_open(struct sdr_export *x, const struct w1700k_sdr_stream_export 
 	    h->header_bytes % PAGE_SIZE ||
 	    h->slices <= h->slots + SDR_EXPORT_MARGIN)
 		return -EINVAL;
+	soapy_flags = cfg->flags & W1700K_SDR_EXPORT_SOAPY_MASK;
+	if (soapy_flags &&
+	    (soapy_flags == W1700K_SDR_EXPORT_SOAPY_MASK ||
+	     (cfg->flags & W1700K_SDR_EXPORT_SHORT)))
+		return -EINVAL;
 	if (cfg->cpu && (cfg->cpu > nr_cpu_ids || !cpu_online(cfg->cpu - 1)))
 		return -EINVAL;
 	x->dev = dev_get_by_index(&init_net, cfg->ifindex);
 	if (!x->dev)
 		return -ENODEV;
-	if (sdr_export_check_dev(x->dev, h->slice_bytes))
+	if (soapy_flags) {
+		if (sdr_export_setup_soapy(x, cfg))
+			goto fail;
+	} else if (sdr_export_check_dev(x->dev, h->slice_bytes)) {
 		goto fail;
+	}
 	x->cfg = *cfg;
 	x->pages = pages;
 	x->header_pages = h->header_bytes >> PAGE_SHIFT;
@@ -142,37 +188,26 @@ static void sdr_export_attach(struct sk_buff *skb, struct page **pages, u32 len)
 	skb->truesize += len;
 }
 
-/* One datagram carrying completion `seq` (`len` bytes of its slice). */
-static struct sk_buff *sdr_export_skb(struct sdr_export *x, u64 seq, u32 len)
+static void sdr_export_finish_headers(struct sdr_export *x, struct sk_buff *skb,
+				      u16 udp_payload_len, bool fixed_sport)
 {
 	const struct w1700k_sdr_stream_export *c = &x->cfg;
 	struct net_device *dev = x->dev;
-	struct w1700k_sdr_export_header *h;
-	unsigned int room = LL_RESERVED_SPACE(dev);
-	struct sk_buff *skb;
 	struct udphdr *uh;
 	struct ethhdr *eth;
 	struct iphdr *iph;
 	u16 udp_len, ports;
 
-	skb = alloc_skb(room + SDR_EXPORT_HEAD, GFP_KERNEL | __GFP_NOWARN);
-	if (!skb)
-		return NULL;
-	skb_reserve(skb, room + SDR_EXPORT_HEAD - sizeof(*h));
-	h = skb_put(skb, sizeof(*h));
-	h->magic = cpu_to_le32(W1700K_SDR_EXPORT_MAGIC);
-	h->offset = 0;
-	h->slice_bytes = cpu_to_le16(len);
-	h->seq = cpu_to_le64(seq);
-	sdr_export_attach(skb, x->pages + x->header_pages +
-			  (size_t)(seq % x->slices) * x->slice_pages, len);
-
-	udp_len = sizeof(*uh) + sizeof(*h) + len;
+	udp_len = sizeof(*uh) + udp_payload_len;
 	uh = skb_push(skb, sizeof(*uh));
 	skb_reset_transport_header(skb);
-	/* Cycling the source port spreads the flow over the receiver's queues. */
-	ports = c->src_ports ? c->src_ports : 1;
-	uh->source = htons(ntohs(c->src_port) + x->port_next++ % ports);
+	if (fixed_sport) {
+		uh->source = c->src_port;
+	} else {
+		/* Cycling the source port spreads the flow over the receiver's queues. */
+		ports = c->src_ports ? c->src_ports : 1;
+		uh->source = htons(ntohs(c->src_port) + x->port_next++ % ports);
+	}
 	uh->dest = c->dst_port;
 	uh->len = htons(udp_len);
 	uh->check = ~csum_tcpudp_magic(c->src_ip, c->dst_ip, udp_len, IPPROTO_UDP, 0);
@@ -199,7 +234,162 @@ static struct sk_buff *sdr_export_skb(struct sdr_export *x, u64 seq, u32 len)
 	skb->protocol = htons(ETH_P_IP);
 	skb->destructor = sdr_export_skb_free;
 	atomic_inc(&sdr_export_queued);
+}
+
+/* One datagram carrying completion `seq` (`len` bytes of its slice). */
+static struct sk_buff *sdr_export_skb(struct sdr_export *x, u64 seq, u32 len)
+{
+	struct net_device *dev = x->dev;
+	struct w1700k_sdr_export_header *h;
+	unsigned int room = LL_RESERVED_SPACE(dev);
+	struct sk_buff *skb;
+
+	skb = alloc_skb(room + SDR_EXPORT_HEAD, GFP_KERNEL | __GFP_NOWARN);
+	if (!skb)
+		return NULL;
+	skb_reserve(skb, room + SDR_EXPORT_HEAD - sizeof(*h));
+	h = skb_put(skb, sizeof(*h));
+	h->magic = cpu_to_le32(W1700K_SDR_EXPORT_MAGIC);
+	h->offset = 0;
+	h->slice_bytes = cpu_to_le16(len);
+	h->seq = cpu_to_le64(seq);
+	sdr_export_attach(skb, x->pages + x->header_pages +
+			  (size_t)(seq % x->slices) * x->slice_pages, len);
+	sdr_export_finish_headers(x, skb, (u16)(sizeof(*h) + len), false);
 	return skb;
+}
+
+/* Zero-copy SoapyRemote CS16 UDP datagram directly referencing DMA ring pages. */
+static struct sk_buff *sdr_export_soapy_cs16_skb(struct sdr_export *x, u64 slice_seq,
+						 u32 elem_off, u32 elems,
+						 u32 soapy_seq, u64 time_ns)
+{
+	struct net_device *dev = x->dev;
+	struct soapy_frag_desc frags[MAX_SKB_FRAGS];
+	struct page **slice_pages = x->pages + x->header_pages +
+				    (size_t)(slice_seq % x->slices) * x->slice_pages;
+	unsigned int room = LL_RESERVED_SPACE(dev);
+	u32 byte_off = elem_off * SOAPY_CS16_ELEM_BYTES;
+	u32 payload = elems * SOAPY_CS16_ELEM_BYTES;
+	struct sk_buff *skb;
+	u8 *hdr;
+	int nfrags, i;
+
+	nfrags = soapy_plan_page_frags(byte_off, payload, PAGE_SIZE, frags, MAX_SKB_FRAGS);
+	if (nfrags < 0)
+		return NULL;
+	for (i = 0; i < nfrags; i++) {
+		if (frags[i].page_idx >= x->slice_pages)
+			return NULL;
+	}
+
+	skb = alloc_skb(room + SDR_EXPORT_SOAPY_HEAD, GFP_KERNEL | __GFP_NOWARN);
+	if (!skb)
+		return NULL;
+	skb_reserve(skb, room + SDR_EXPORT_SOAPY_HEAD - SOAPY_DGRAM_HDR_BYTES);
+	hdr = skb_put(skb, SOAPY_DGRAM_HDR_BYTES);
+	soapy_dgram_write_header(hdr, SOAPY_DGRAM_HDR_BYTES + payload, soapy_seq,
+				 elems, SOAPY_SDR_FLAG_HAS_TIME, (s64)time_ns);
+	for (i = 0; i < nfrags; i++) {
+		struct page *pg = slice_pages[frags[i].page_idx];
+
+		get_page(pg);
+		skb_fill_page_desc(skb, i, pg, frags[i].page_off, frags[i].len);
+	}
+	skb->len += payload;
+	skb->data_len += payload;
+	skb->truesize += payload;
+	sdr_export_finish_headers(x, skb, (u16)(SOAPY_DGRAM_HDR_BYTES + payload), true);
+	return skb;
+}
+
+/* Kernel CS12 SoapyRemote UDP datagram packing MT7996 raw 14-bit DMA pages. */
+static struct sk_buff *sdr_export_soapy_cs12_skb(struct sdr_export *x, u64 slice_seq,
+						 u32 elem_off, u32 elems,
+						 u32 soapy_seq, u64 time_ns)
+{
+	struct net_device *dev = x->dev;
+	struct page **slice_pages = x->pages + x->header_pages +
+				    (size_t)(slice_seq % x->slices) * x->slice_pages;
+	unsigned int room = LL_RESERVED_SPACE(dev);
+	u32 cur_byte = elem_off * SOAPY_CS16_ELEM_BYTES;
+	u32 rem_bytes = elems * SOAPY_CS16_ELEM_BYTES;
+	u32 out_bytes = elems * SOAPY_CS12_ELEM_BYTES;
+	struct sk_buff *skb;
+	u8 *hdr, *dst;
+
+	if (cur_byte + rem_bytes > x->slice_bytes || cur_byte + rem_bytes < cur_byte)
+		return NULL;
+	skb = alloc_skb(room + SDR_EXPORT_SOAPY_HEAD + out_bytes, GFP_KERNEL | __GFP_NOWARN);
+	if (!skb)
+		return NULL;
+	skb_reserve(skb, room + SDR_EXPORT_SOAPY_HEAD - SOAPY_DGRAM_HDR_BYTES);
+	hdr = skb_put(skb, SOAPY_DGRAM_HDR_BYTES);
+	soapy_dgram_write_header(hdr, SOAPY_DGRAM_HDR_BYTES + out_bytes, soapy_seq,
+				 elems, SOAPY_SDR_FLAG_HAS_TIME, (s64)time_ns);
+	dst = skb_put(skb, out_bytes);
+	while (rem_bytes > 0) {
+		u32 pg_idx = cur_byte >> PAGE_SHIFT;
+		u32 pg_off = cur_byte & (PAGE_SIZE - 1U);
+		u32 take = min_t(u32, rem_bytes, PAGE_SIZE - pg_off);
+		u32 take_elems = take >> 2;
+		const u8 *va;
+
+		va = kmap_local_page(slice_pages[pg_idx]);
+		soapy_pack_raw14_to_cs12((const u32 *)(va + pg_off), take_elems, dst);
+		kunmap_local(va);
+		dst += take_elems * SOAPY_CS12_ELEM_BYTES;
+		cur_byte += take;
+		rem_bytes -= take;
+	}
+	sdr_export_finish_headers(x, skb, (u16)(SOAPY_DGRAM_HDR_BYTES + out_bytes), true);
+	return skb;
+}
+
+static int sdr_export_pump_soapy(struct sdr_export *x, u64 slice_seq, u32 len)
+{
+	const bool is_cs12 = !!(x->cfg.flags & W1700K_SDR_EXPORT_SOAPY_CS12);
+	u32 total_elems, chunk, queued;
+	struct sk_buff *skb;
+	u64 now_ns;
+	int ret;
+
+	/* Skip non-sample firmware event completions so IQ framing stays aligned. */
+	if (len <= MT7996_IQ_CHUNK_EVENT_MAX || (len & 3U)) {
+		x->soapy_elem_off = 0;
+		x->next++;
+		return 1;
+	}
+	total_elems = len >> 2;
+	while (x->soapy_elem_off < total_elems) {
+		if (sdr_export_full(x))
+			return 0;
+		chunk = min_t(u32, total_elems - x->soapy_elem_off, x->soapy_chunk_elems);
+		now_ns = ktime_get_ns();
+		skb = is_cs12 ?
+		      sdr_export_soapy_cs12_skb(x, slice_seq, x->soapy_elem_off, chunk,
+						x->soapy_seq, now_ns) :
+		      sdr_export_soapy_cs16_skb(x, slice_seq, x->soapy_elem_off, chunk,
+						x->soapy_seq, now_ns);
+		if (!skb)
+			return 0;
+		ret = __dev_direct_xmit(skb, 0);
+		if (ret != NETDEV_TX_OK) {
+			if (!dev_xmit_complete(ret))
+				kfree_skb(skb);
+			x->busy++;
+			return 0;
+		}
+		queued = atomic_read(&sdr_export_queued);
+		x->inflight_max = max(x->inflight_max, queued);
+		x->soapy_seq++;
+		x->soapy_elem_off += chunk;
+		x->last_ns = now_ns;
+	}
+	x->soapy_elem_off = 0;
+	x->sent++;
+	x->next++;
+	return 1;
 }
 
 /* Send what the device accepts of the completions below `completed`. Never
@@ -234,6 +424,11 @@ static int sdr_export_pump(struct sdr_export *x, u64 completed)
 		x->max_lag = max_t(u32, x->max_lag, lag);
 		len = HW_GET(WFDMA_DESC_CTRL_SD_LEN0, READ_ONCE(x->ctrl[x->next % x->slices]));
 		len = min(len, x->slice_bytes);
+		if (x->cfg.flags & W1700K_SDR_EXPORT_SOAPY_MASK) {
+			if (!sdr_export_pump_soapy(x, x->next, len))
+				return 0;
+			continue;
+		}
 		if ((x->cfg.flags & W1700K_SDR_EXPORT_SHORT) && len >= x->slice_bytes) {
 			x->next++;	/* a full slice: the mapping's reader sends it */
 			continue;

@@ -726,6 +726,38 @@
       "recommends": [],
       "conflicts_with": [],
       "est_squashfs_bytes": 42000
+    },
+    {
+      "id": "soapyremote",
+      "name": "Pure-C11 SoapyRemote SDR Server",
+      "description": "Zero-C++ upstream-compatible SoapyRemote v0x000400 RPC & high-throughput UDP/TCP IQ streaming daemon (:55132) with kernel export.c CS12/CS16 offload and AArch64 NEON + sendmmsg fast-path.",
+      "category": "sdr",
+      "required": false,
+      "default_selected": false,
+      "radio_owner": true,
+      "opt_in": false,
+      "status": "implemented",
+      "roadmap_id": null,
+      "ports": [55132],
+      "binaries": [
+        "usr/sbin/w1700k-soapyremoted"
+      ],
+      "built_artifacts": [
+        "services/soapyremote/build/unit/w1700k-soapyremoted"
+      ],
+      "overlay_files": [
+        "usr/sbin/w1700k-soapyremote",
+        "etc/w1700k/soapyremote.conf"
+      ],
+      "inittab_entries": [
+        "::respawn:/usr/sbin/w1700k-soapyremote run"
+      ],
+      "build_target": "soapyremote",
+      "build_script": "services/soapyremote/build.py",
+      "depends_on": ["base"],
+      "recommends": [],
+      "conflicts_with": [],
+      "est_squashfs_bytes": 75000
     }
   ],
   "profiles": [
@@ -884,6 +916,7 @@
         "tap",
         "wireguard",
         "ism",
+        "soapyremote",
         "tx"
       ]
     }

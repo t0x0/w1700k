@@ -100,6 +100,7 @@ RX_SERVICES = {
     'tap':       ('services/tap/build.py',       ['services/tap/build/unit/w1700k-tapd']),
     'wireguard': ('services/wireguard/build.py', ['services/wireguard/build/unit/w1700k-wgd']),
     'ism':       ('services/ism/build.py',       ['services/ism/build/unit/w1700k-ismd']),
+    'soapyremote': ('services/soapyremote/build.py', ['services/soapyremote/build/unit/w1700k-soapyremoted']),
 }
 TX_SERVICES = {
     'tx':        ('services/tx/build.py',        ['services/tx/build/unit/w1700k-txd']),
@@ -110,14 +111,14 @@ OVERLAY_SCRIPTS = (
     'w1700k-auracast', 'w1700k-ddc', 'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs',
     'w1700k-esb', 'w1700k-esb-video', 'w1700k-fpv', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub',
     'w1700k-ism', 'w1700k-keyslot', 'w1700k-mesh', 'w1700k-mesh-slice', 'w1700k-network', 'w1700k-radar', 'w1700k-sdr',
-    'w1700k-sigwatch', 'w1700k-sniffer', 'w1700k-spectrum', 'w1700k-tap', 'w1700k-wfb', 'w1700k-wireguard',
+    'w1700k-sigwatch', 'w1700k-sniffer', 'w1700k-soapyremote', 'w1700k-spectrum', 'w1700k-tap', 'w1700k-wfb', 'w1700k-wireguard',
 )
 TX_OVERLAY_SCRIPTS = ('w1700k-tx',)
 
 OVERLAY_CONFS = (
     'auracast.conf', 'ddc.conf', 'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf',
     'fpv.conf', 'gpsview.conf', 'hub.conf', 'ism.conf', 'mesh.conf', 'radar.conf', 'sdr.conf',
-    'sigwatch.conf', 'spectrum.conf', 'tap.conf', 'wfb.conf', 'wireguard.conf',
+    'sigwatch.conf', 'soapyremote.conf', 'spectrum.conf', 'tap.conf', 'wfb.conf', 'wireguard.conf',
 )
 TX_OVERLAY_CONFS = ('tx.conf',)
 TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'
