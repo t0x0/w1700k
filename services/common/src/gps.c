@@ -19,6 +19,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -30,6 +31,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -416,34 +418,176 @@ int gps_clock_off(struct gps_clock *c, int64_t off_ns)
 	return 0;
 }
 
-/* Optional fallback: when /dev/ttyS2 is held by w1700k-gpsd, connect to its clean
- * NMEA-only local TCP mirror on 127.0.0.1:57021 so sniffers & GPS Viewer coexist cleanly. */
-static int gps_open_local_mirror(void)
+static int gps_wait_connect(int s, int timeout_ms)
 {
-	int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	struct sockaddr_in sa;
+	struct pollfd pfd = { .fd = s, .events = POLLOUT };
+	int err = 0;
+	socklen_t elen = sizeof(err);
+	int pr;
+
+	do {
+		pr = poll(&pfd, 1, timeout_ms);
+	} while (pr < 0 && errno == EINTR);
+	if (pr <= 0) {
+		errno = (pr == 0) ? ETIMEDOUT : errno;
+		return -1;
+	}
+	if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) != 0)
+		return -1;
+	if (err != 0) {
+		errno = err;
+		return -1;
+	}
+	return 0;
+}
+
+static int gps_connect_unix(const char *upath)
+{
+	struct sockaddr_un su;
+
+	if (!upath || !*upath) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (strlen(upath) >= sizeof(su.sun_path)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
 	if (s < 0)
 		return -1;
-	memset(&sa, 0, sizeof(sa));
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons(57021);
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (connect(s, (const struct sockaddr *)&sa, sizeof(sa)) < 0) {
-		if (errno != EINPROGRESS) {
+	memset(&su, 0, sizeof(su));
+	su.sun_family = AF_UNIX;
+	memcpy(su.sun_path, upath, strlen(upath) + 1);
+	if (connect(s, (const struct sockaddr *)&su, sizeof(su)) < 0) {
+		if (errno != EINPROGRESS && errno != EAGAIN) {
+			int e = errno;
+
 			close(s);
+			errno = e;
 			return -1;
 		}
-		struct pollfd pfd = { .fd = s, .events = POLLOUT };
-		int err = 0;
-		socklen_t elen = sizeof(err);
+		if (gps_wait_connect(s, 200) < 0) {
+			int e = errno;
 
-		if (poll(&pfd, 1, 200) <= 0 || getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
 			close(s);
+			errno = e;
 			return -1;
 		}
 	}
 	return s;
+}
+
+static int gps_connect_tcp(const char *host, int port)
+{
+	struct sockaddr_in sa;
+
+	if (!host || !*host || port < 1 || port > 65535) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	if (strcmp(host, "localhost") == 0) {
+		sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	} else if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
+		errno = EINVAL;
+		return -1;
+	}
+	int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (s < 0)
+		return -1;
+	if (connect(s, (const struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		if (errno != EINPROGRESS) {
+			int e = errno;
+
+			close(s);
+			errno = e;
+			return -1;
+		}
+		if (gps_wait_connect(s, 300) < 0) {
+			int e = errno;
+
+			close(s);
+			errno = e;
+			return -1;
+		}
+	}
+	return s;
+}
+
+static int gps_open_mirror_spec(const char *spec)
+{
+	if (!spec || !*spec) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (strncmp(spec, "unix:", 5) == 0)
+		return gps_connect_unix(spec + 5);
+	if (strncmp(spec, "tcp://", 6) == 0) {
+		const char *hp = spec + 6;
+		const char *colon = strrchr(hp, ':');
+		char host[64];
+		char *end = NULL;
+		long port;
+
+		if (!colon || colon == hp || (size_t)(colon - hp) >= sizeof(host) ||
+		    !isdigit((unsigned char)colon[1])) {
+			errno = EINVAL;
+			return -1;
+		}
+		memcpy(host, hp, (size_t)(colon - hp));
+		host[colon - hp] = '\0';
+		errno = 0;
+		port = strtol(colon + 1, &end, 10);
+		if (errno != 0 || !end || *end != '\0' || port < 1 || port > 65535) {
+			errno = EINVAL;
+			return -1;
+		}
+		return gps_connect_tcp(host, (int)port);
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+/* Connect to the shared w1700k-gpsd NMEA mirror (Unix socket first, then 127.0.0.1:57021). */
+static int gps_open_shared_daemon(void)
+{
+	const char *upath = getenv("W1700K_GPS_NMEA_UNIX");
+	int last_err = ECONNREFUSED;
+
+	if (!upath)
+		upath = "/run/w1700k-gpsview/nmea.sock";
+	if (*upath) {
+		int s = gps_connect_unix(upath);
+
+		if (s >= 0)
+			return s;
+		last_err = errno;
+	}
+
+	int port = 57021;
+	const char *pstr = getenv("W1700K_GPS_NMEA_PORT");
+
+	if (pstr && *pstr) {
+		char *end = NULL;
+		long pv = strtol(pstr, &end, 10);
+
+		if (end && *end == '\0' && pv == 0) {
+			errno = last_err;
+			return -1;
+		}
+		if (end && *end == '\0' && pv >= 1 && pv <= 65535)
+			port = (int)pv;
+	}
+	int s = gps_connect_tcp("127.0.0.1", port);
+
+	if (s >= 0)
+		return s;
+	return -1;
 }
 
 int gps_open(const char *path, long baud)
@@ -452,6 +596,10 @@ int gps_open(const char *path, long baud)
 	struct stat st;
 	speed_t speed = B0;
 
+	if (!path || !*path) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (baud == 115200)
 		speed = B115200;
 	else if (baud == 230400)
@@ -470,6 +618,37 @@ int gps_open(const char *path, long baud)
 		errno = EINVAL;
 		return -1;
 	}
+
+	/* Explicit shared-daemon socket endpoints work anywhere (host or unit). */
+	if (strncmp(path, "unix:", 5) == 0 || strncmp(path, "tcp://", 6) == 0)
+		return gps_open_mirror_spec(path);
+
+	const char *hw_dev = getenv("W1700K_GPS_HW_DEV");
+
+	if (!hw_dev || !*hw_dev)
+		hw_dev = "/dev/ttyS2";
+	int is_hw_dev = (strcmp(path, hw_dev) == 0);
+	const char *mirror = is_hw_dev ? getenv("W1700K_GPS_MIRROR") : NULL;
+	int direct_only = (mirror && (!strcmp(mirror, "direct") || !strcmp(mirror, "off") || !strcmp(mirror, "0")));
+
+	/* For the hardware GPS UART, prefer the shared w1700k-gpsd daemon FIRST so no
+	 * consumer ever steals /dev/ttyS2 exclusively from other services. */
+	if (is_hw_dev && !direct_only) {
+		if (mirror && *mirror)
+			return gps_open_mirror_spec(mirror);
+		int mfd = gps_open_shared_daemon();
+
+		if (mfd >= 0)
+			return mfd;
+		int mirror_err = errno;
+		const char *no_direct = getenv("W1700K_GPS_NO_DIRECT");
+
+		if (no_direct && strcmp(no_direct, "1") == 0) {
+			errno = (mirror_err && mirror_err != ENOENT) ? mirror_err : ECONNREFUSED;
+			return -1;
+		}
+	}
+
 	fd = open(path, O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
@@ -485,12 +664,12 @@ int gps_open(const char *path, long baud)
 	if (flock(fd, LOCK_EX | LOCK_NB)) {
 		int flock_err = errno;
 
-		if (flock_err == EWOULDBLOCK && strcmp(path, "/dev/ttyS2") == 0) {
-			int mirror = gps_open_local_mirror();
+		if (flock_err == EWOULDBLOCK && is_hw_dev && !direct_only) {
+			int mfd = gps_open_shared_daemon();
 
-			if (mirror >= 0) {
+			if (mfd >= 0) {
 				close(fd);
-				return mirror;
+				return mfd;
 			}
 		}
 		err = flock_err == EWOULDBLOCK ? EBUSY : flock_err;
@@ -526,8 +705,8 @@ int gps_open(const char *path, long baud)
 		goto fail;
 	}
 	tcflush(fd, TCIFLUSH);
-	/* Default WAAS/SBAS on (volatile, zero NVRAM write) on the real AG3352 UART. */
-	if (strcmp(path, "/dev/ttyS2") == 0) {
+	/* Default WAAS/SBAS on (volatile, zero NVRAM write) on direct AG3352 UART fallback. */
+	if (is_hw_dev) {
 		int wfd = open(path, O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 
 		if (wfd >= 0) {

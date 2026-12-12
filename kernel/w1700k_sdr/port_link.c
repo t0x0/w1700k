@@ -39,10 +39,46 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include <linux/serial.h>
+
+static int connect_raw_unix(const char *path)
+{
+	struct sockaddr_un su;
+
+	if (!path || !*path || strlen(path) >= sizeof(su.sun_path))
+		return -1;
+	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (s < 0)
+		return -1;
+	memset(&su, 0, sizeof(su));
+	su.sun_family = AF_UNIX;
+	memcpy(su.sun_path, path, strlen(path) + 1);
+	if (connect(s, (const struct sockaddr *)&su, sizeof(su)) < 0) {
+		if (errno != EINPROGRESS && errno != EAGAIN) {
+			close(s);
+			return -1;
+		}
+		struct pollfd p = { .fd = s, .events = POLLOUT };
+		int err = 0;
+		socklen_t elen = sizeof(err);
+		int pr;
+
+		do {
+			pr = poll(&p, 1, 200);
+		} while (pr < 0 && errno == EINTR);
+		if (pr <= 0 || getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+			close(s);
+			return -1;
+		}
+	}
+	return s;
+}
 
 static int usage(void)
 {
@@ -92,7 +128,7 @@ int main(int argc, char **argv)
 	long baud = 115200;
 	speed_t speed;
 	char *end;
-	int fd, ends = 0;
+	int fd, ends = 0, is_sock = 0;
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--port") && i + 1 < argc) {
@@ -119,21 +155,37 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (flock(fd, LOCK_EX | LOCK_NB)) {
-		if (errno == EWOULDBLOCK)
-			fprintf(stderr, "w1700k-port-link: %s is being read by another program on the unit, and a port has "
-				"one reader (the 802.11 sniffer reads the GPS receiver's unless SNIFFER_GPS=0 in "
-				"/etc/w1700k/sniffer.conf)\n", port);
-		else
-			fprintf(stderr, "w1700k-port-link: %s: %s\n", port, strerror(errno));
-		return 1;
+		int flock_err = errno;
+		const char *unix_sock = getenv("W1700K_PORT_LINK_UNIX");
+
+		if (flock_err == EWOULDBLOCK && unix_sock && *unix_sock) {
+			int s = connect_raw_unix(unix_sock);
+
+			if (s >= 0) {
+				close(fd);
+				fd = s;
+				is_sock = 1;
+			}
+		}
+		if (!is_sock) {
+			if (flock_err == EWOULDBLOCK)
+				fprintf(stderr, "w1700k-port-link: %s is being read by another program on the unit, and a port has "
+					"one reader (the 802.11 sniffer reads the GPS receiver's unless SNIFFER_GPS=0 in "
+					"/etc/w1700k/sniffer.conf)\n", port);
+			else
+				fprintf(stderr, "w1700k-port-link: %s: %s\n", port, strerror(flock_err));
+			close(fd);
+			return 1;
+		}
 	}
 	/* A port the device tree leaves disabled still has its device file: it is of no type. */
-	if (isatty(fd) && !ioctl(fd, TIOCGSERIAL, &serial) && serial.type == PORT_UNKNOWN) {
+	if (!is_sock && isatty(fd) && !ioctl(fd, TIOCGSERIAL, &serial) && serial.type == PORT_UNKNOWN) {
 		fprintf(stderr, "w1700k-port-link: %s is not there: the device tree of this boot leaves the port "
 			"disabled\n", port);
+		close(fd);
 		return 1;
 	}
-	if (isatty(fd)) {
+	if (!is_sock && isatty(fd)) {
 		if (tcgetattr(fd, &tio) < 0) {
 			fprintf(stderr, "w1700k-port-link: %s: %s\n", port, strerror(errno));
 			return 1;
@@ -168,6 +220,8 @@ int main(int argc, char **argv)
 				if (put(STDOUT_FILENO, buffer, n) < 0)
 					return 0;		/* nobody reads any more */
 			} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+				if (n == 0 && ends)
+					return 0;
 				fprintf(stderr, "w1700k-port-link: %s: %s\n", port, n ? strerror(errno) : "closed");
 				return 1;
 			}

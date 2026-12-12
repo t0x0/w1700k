@@ -32,6 +32,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -41,11 +42,21 @@
 #define HAVE_SERIAL_TYPE 1
 #endif
 
-#define MAX_HTTP_CLIENTS 16
-#define MAX_TCP_CLIENTS  8
-#define PAIR_Q_MAX       32
-#define JSON_CAP         65536
-#define REQ_MAX          4096
+#define MAX_HTTP_CLIENTS     16
+#define MAX_RAW_CLIENTS      16
+#define MAX_NMEA_CLIENTS     24
+#define RAW_CLIENT_OBUF      32768u
+#define NMEA_CLIENT_OBUF     16384u
+#define CLIENT_STALL_MS      5000u
+#define NMEA_CACHE_MAX_AGE_MS 3000u
+#define NMEA_CACHE_MAX_GSA   6
+#define NMEA_CACHE_LINE_MAX  256
+#define PAIR_Q_MAX           32
+#define JSON_CAP             65536
+#define REQ_MAX              4096
+
+#define RAW_TAG_BASE         MAX_HTTP_CLIENTS
+#define NMEA_TAG_BASE        (RAW_TAG_BASE + MAX_RAW_CLIENTS)
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -344,11 +355,29 @@ struct http_client {
 	uint64_t stall_since_ms;
 };
 
+struct stream_client {
+	int fd;
+	int is_unix;
+	int allow_tx;		/* 1 only for root-only local --raw-unix bidirectional link */
+	uint8_t *obuf;
+	size_t ocap;
+	size_t olen;
+	uint64_t stall_since_ms;
+};
+
+struct nmea_cache_line {
+	char buf[NMEA_CACHE_LINE_MAX];
+	size_t len;
+	uint64_t ts_ms;
+};
+
 struct gpsd_app {
 	char listen_ip[64];
 	int http_port;
 	int raw_port;
 	int nmea_port;
+	char nmea_unix_path[104];
+	char raw_unix_path[104];
 	char dev_path[256];
 	long baud;
 	char status_path[256];
@@ -364,17 +393,28 @@ struct gpsd_app {
 	uint64_t uart_last_rx_ms;
 	uint64_t uart_last_kick_ms;
 	int uart_esc_pending;
+	uint8_t uart_tx_buf[4096];
+	size_t uart_tx_len;
 
 	int http_listen_fd;
 	int raw_listen_fd;
 	int nmea_listen_fd;
+	int raw_unix_listen_fd;
+	int nmea_unix_listen_fd;
 	int bound_http_port;
 
 	struct http_client http[MAX_HTTP_CLIENTS];
-	int raw_fds[MAX_TCP_CLIENTS];
-	int nmea_fds[MAX_TCP_CLIENTS];
-	uint64_t raw_stall_ms[MAX_TCP_CLIENTS];
-	uint64_t nmea_stall_ms[MAX_TCP_CLIENTS];
+	struct stream_client raw_clients[MAX_RAW_CLIENTS];
+	struct stream_client nmea_clients[MAX_NMEA_CLIENTS];
+	uint64_t dropped_slow_clients;
+
+	/* Latest clean NMEA epoch cache for instant fix replay on consumer connect */
+	struct nmea_cache_line cache_gga;
+	struct nmea_cache_line cache_rmc;
+	struct nmea_cache_line cache_gst;
+	struct nmea_cache_line cache_gsa[NMEA_CACHE_MAX_GSA];
+	int cache_gsa_count;
+	char cache_epoch_tod[16];
 
 	struct pair_cmd pq[PAIR_Q_MAX];
 	int pq_head;
@@ -734,7 +774,7 @@ static void pair_queue_query_info(struct gpsd_app *app)
 
 static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 {
-	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count <= 0)
+	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count <= 0 || app->uart_tx_len > 0)
 		return;
 	if (app->pq_hold_until_ms && now < app->pq_hold_until_ms)
 		return;
@@ -788,7 +828,7 @@ static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
  * inside that wake window (without burning retry budget) so commands land on epoch 1. */
 static void pair_queue_kick_on_rx(struct gpsd_app *app, uint64_t now)
 {
-	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count <= 0)
+	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count <= 0 || app->uart_tx_len > 0)
 		return;
 	if (app->pq_hold_until_ms && now < app->pq_hold_until_ms)
 		return;
@@ -884,31 +924,287 @@ static int tcp_listen(const char *ip, int port, int *bound_port)
 	return fd;
 }
 
-static void broadcast_fds(int *fds, uint64_t *stall_ms, int max_n, const void *buf, size_t len)
+static int unix_listen(const char *path, mode_t mode)
 {
-	uint64_t now = now_ms();
+	if (!path || !path[0])
+		return -1;
+	struct sockaddr_un su;
 
-	for (int i = 0; i < max_n; i++) {
-		if (fds[i] < 0)
-			continue;
-		ssize_t n = send(fds[i], buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+	if (strlen(path) >= sizeof(su.sun_path))
+		return -1;
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-			if (!stall_ms[i])
-				stall_ms[i] = now;
-			else if (now - stall_ms[i] > 15000u) {
-				close(fds[i]);
-				fds[i] = -1;
-				stall_ms[i] = 0;
+	if (fd < 0)
+		return -1;
+	unlink(path);
+	memset(&su, 0, sizeof(su));
+	su.sun_family = AF_UNIX;
+	memcpy(su.sun_path, path, strlen(path) + 1);
+	mode_t prev_mask = umask((mode_t)(~mode & 0777));
+	int rc = bind(fd, (const struct sockaddr *)&su, sizeof(su));
+	int saved_errno = errno;
+
+	umask(prev_mask);
+	if (rc < 0) {
+		close(fd);
+		errno = saved_errno;
+		return -1;
+	}
+	if (chmod(path, mode) < 0 || listen(fd, 16) < 0) {
+		saved_errno = errno;
+		close(fd);
+		unlink(path);
+		errno = saved_errno;
+		return -1;
+	}
+	return fd;
+}
+
+static void close_stream_client(struct stream_client *c)
+{
+	if (c->fd >= 0) {
+		close(c->fd);
+		c->fd = -1;
+	}
+	free(c->obuf);
+	c->obuf = NULL;
+	c->ocap = 0;
+	c->olen = 0;
+	c->is_unix = 0;
+	c->allow_tx = 0;
+	c->stall_since_ms = 0;
+}
+
+static void stream_client_flush(struct gpsd_app *app, struct stream_client *c, uint64_t now)
+{
+	while (c->fd >= 0 && c->olen > 0) {
+		ssize_t n = send(c->fd, c->obuf, c->olen, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+		if (n > 0) {
+			if ((size_t)n >= c->olen) {
+				c->olen = 0;
+				c->stall_since_ms = 0;
+			} else {
+				memmove(c->obuf, c->obuf + n, c->olen - (size_t)n);
+				c->olen -= (size_t)n;
 			}
-		} else if ((n < 0 && errno != EINTR) || (n >= 0 && (size_t)n != len)) {
-			close(fds[i]);
-			fds[i] = -1;
-			stall_ms[i] = 0;
-		} else if (n > 0) {
-			stall_ms[i] = 0;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!c->stall_since_ms)
+				c->stall_since_ms = now;
+			else if (now - c->stall_since_ms > CLIENT_STALL_MS) {
+				app->dropped_slow_clients++;
+				close_stream_client(c);
+			}
+			return;
+		}
+		close_stream_client(c);
+		return;
+	}
+}
+
+static void stream_client_enqueue(struct gpsd_app *app, struct stream_client *c,
+				  const void *buf, size_t len, uint64_t now)
+{
+	if (c->fd < 0 || len == 0)
+		return;
+	const uint8_t *p = (const uint8_t *)buf;
+
+	if (c->olen == 0) {
+		ssize_t n;
+
+		do {
+			n = send(c->fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+		} while (n < 0 && errno == EINTR);
+
+		if (n == (ssize_t)len) {
+			c->stall_since_ms = 0;
+			return;
+		}
+		if (n > 0) {
+			p += n;
+			len -= (size_t)n;
+			if (!c->stall_since_ms)
+				c->stall_since_ms = now;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!c->stall_since_ms)
+				c->stall_since_ms = now;
+		} else {
+			close_stream_client(c);
+			return;
 		}
 	}
+
+	if (!c->obuf || len > c->ocap - c->olen ||
+	    (c->stall_since_ms && now >= c->stall_since_ms &&
+	     now - c->stall_since_ms > CLIENT_STALL_MS)) {
+		app->dropped_slow_clients++;
+		close_stream_client(c);
+		return;
+	}
+	memcpy(c->obuf + c->olen, p, len);
+	c->olen += len;
+}
+
+static void broadcast_streams(struct gpsd_app *app, struct stream_client *arr, int max_n,
+			      const void *buf, size_t len, uint64_t now)
+{
+	for (int i = 0; i < max_n; i++) {
+		if (arr[i].fd >= 0)
+			stream_client_enqueue(app, &arr[i], buf, len, now);
+	}
+}
+
+static int nmea_extract_tod(const char *line, char *out, size_t cap)
+{
+	const char *c1 = strchr(line, ',');
+
+	if (!c1)
+		return 0;
+	c1++;
+	const char *c2 = strchr(c1, ',');
+	size_t n = c2 ? (size_t)(c2 - c1) : 0;
+
+	if (n < 6 || n >= cap)
+		return 0;
+	memcpy(out, c1, n);
+	out[n] = '\0';
+	return 1;
+}
+
+static void nmea_cache_clear(struct gpsd_app *app)
+{
+	app->cache_gga.len = 0;
+	app->cache_gga.ts_ms = 0;
+	app->cache_rmc.len = 0;
+	app->cache_rmc.ts_ms = 0;
+	app->cache_gst.len = 0;
+	app->cache_gst.ts_ms = 0;
+	app->cache_gsa_count = 0;
+	app->cache_epoch_tod[0] = '\0';
+}
+
+static void nmea_cache_record(struct gpsd_app *app, const char *buf, size_t len, uint64_t now)
+{
+	/* Cache only standard clean fix sentences ($GxGGA/RMC/GSA/GST, never $P* proprietary). */
+	if (len < 10 || len >= NMEA_CACHE_LINE_MAX || buf[0] != '$' || buf[1] == 'P' || buf[6] != ',')
+		return;
+	const char *kind = buf + 3;
+
+	if (memcmp(kind, "GGA", 3) == 0 || memcmp(kind, "RMC", 3) == 0) {
+		char tod[16];
+
+		if (!nmea_extract_tod(buf, tod, sizeof(tod))) {
+			nmea_cache_clear(app);
+			return;
+		}
+		if (strcmp(tod, app->cache_epoch_tod) != 0) {
+			nmea_cache_clear(app);
+			snprintf(app->cache_epoch_tod, sizeof(app->cache_epoch_tod), "%s", tod);
+		}
+		struct nmea_cache_line *dst = (memcmp(kind, "GGA", 3) == 0)
+						      ? &app->cache_gga
+						      : &app->cache_rmc;
+		memcpy(dst->buf, buf, len);
+		dst->buf[len] = '\0';
+		dst->len = len;
+		dst->ts_ms = now;
+	} else if (memcmp(kind, "GST", 3) == 0) {
+		char tod[16];
+
+		if (nmea_extract_tod(buf, tod, sizeof(tod)) &&
+		    app->cache_epoch_tod[0] && strcmp(tod, app->cache_epoch_tod) == 0) {
+			memcpy(app->cache_gst.buf, buf, len);
+			app->cache_gst.buf[len] = '\0';
+			app->cache_gst.len = len;
+			app->cache_gst.ts_ms = now;
+		}
+	} else if (memcmp(kind, "GSA", 3) == 0) {
+		if (app->cache_epoch_tod[0] && app->cache_gsa_count < NMEA_CACHE_MAX_GSA) {
+			struct nmea_cache_line *dst = &app->cache_gsa[app->cache_gsa_count++];
+
+			memcpy(dst->buf, buf, len);
+			dst->buf[len] = '\0';
+			dst->len = len;
+			dst->ts_ms = now;
+		}
+	}
+}
+
+static void nmea_cache_replay_to(struct gpsd_app *app, struct stream_client *c, uint64_t now)
+{
+	if (c->fd < 0)
+		return;
+	char burst[(3 + NMEA_CACHE_MAX_GSA) * NMEA_CACHE_LINE_MAX];
+	size_t used = 0;
+	const struct nmea_cache_line *items[3 + NMEA_CACHE_MAX_GSA];
+	int nitems = 0;
+
+	items[nitems++] = &app->cache_gga;
+	for (int i = 0; i < app->cache_gsa_count && i < NMEA_CACHE_MAX_GSA; i++)
+		items[nitems++] = &app->cache_gsa[i];
+	items[nitems++] = &app->cache_rmc;
+	items[nitems++] = &app->cache_gst;
+
+	for (int i = 0; i < nitems; i++) {
+		const struct nmea_cache_line *it = items[i];
+
+		if (it->len > 0 && now >= it->ts_ms && now - it->ts_ms <= NMEA_CACHE_MAX_AGE_MS &&
+		    used + it->len <= sizeof(burst)) {
+			memcpy(burst + used, it->buf, it->len);
+			used += it->len;
+		}
+	}
+	if (used > 0)
+		stream_client_enqueue(app, c, burst, used, now);
+}
+
+static void accept_stream_client(struct gpsd_app *app, int lfd, struct stream_client *arr, int max_n,
+				 size_t obuf_cap, int is_unix, int allow_tx, int replay_nmea, uint64_t now)
+{
+	int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+
+	if (cfd < 0)
+		return;
+	if (!is_unix) {
+		int one = 1;
+
+		setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	}
+	int sndbuf = (int)obuf_cap;
+
+	setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
+	struct stream_client *slot = NULL;
+
+	for (int i = 0; i < max_n; i++) {
+		if (arr[i].fd < 0) {
+			slot = &arr[i];
+			break;
+		}
+	}
+	if (!slot) {
+		close(cfd);
+		return;
+	}
+	uint8_t *obuf = malloc(obuf_cap);
+
+	if (!obuf) {
+		close(cfd);
+		return;
+	}
+	slot->fd = cfd;
+	slot->is_unix = is_unix;
+	slot->allow_tx = allow_tx;
+	slot->obuf = obuf;
+	slot->ocap = obuf_cap;
+	slot->olen = 0;
+	slot->stall_since_ms = 0;
+	if (replay_nmea)
+		nmea_cache_replay_to(app, slot, now);
 }
 
 static void on_clean_nmea(void *ctx, const char *line, size_t len)
@@ -921,7 +1217,10 @@ static void on_clean_nmea(void *ctx, const char *line, size_t len)
 	memcpy(buf, line, len);
 	buf[len] = '\r';
 	buf[len + 1] = '\n';
-	broadcast_fds(app->nmea_fds, app->nmea_stall_ms, MAX_TCP_CLIENTS, buf, len + 2);
+	uint64_t now = now_ms();
+
+	nmea_cache_record(app, buf, len + 2, now);
+	broadcast_streams(app, app->nmea_clients, MAX_NMEA_CLIENTS, buf, len + 2, now);
 }
 
 static void on_utc_fix(void *ctx, int64_t utc_epoch_ms, int64_t off_ms)
@@ -1709,14 +2008,70 @@ static void on_wf_sweep(void *ctx, int band, const struct wf_sweep *sw)
 	free(frame);
 }
 
-static int count_open_fds(const int *fds, int max_n)
+static int count_stream_clients(const struct stream_client *arr, int max_n, int filter_unix)
 {
 	int n = 0;
 
-	for (int i = 0; i < max_n; i++)
-		if (fds[i] >= 0)
-			n++;
+	for (int i = 0; i < max_n; i++) {
+		if (arr[i].fd < 0)
+			continue;
+		if (filter_unix >= 0 && arr[i].is_unix != filter_unix)
+			continue;
+		n++;
+	}
 	return n;
+}
+
+static void uart_tx_flush(struct gpsd_app *app)
+{
+	while (app->uart_fd >= 0 && app->uart_writable && app->uart_tx_len > 0) {
+		ssize_t w = write(app->uart_fd, app->uart_tx_buf, app->uart_tx_len);
+
+		if (w > 0) {
+			app->uart_tx_bytes += (uint64_t)w;
+			if ((size_t)w >= app->uart_tx_len) {
+				app->uart_tx_len = 0;
+			} else {
+				memmove(app->uart_tx_buf, app->uart_tx_buf + w,
+					app->uart_tx_len - (size_t)w);
+				app->uart_tx_len -= (size_t)w;
+			}
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+}
+
+static void uart_tx_enqueue(struct gpsd_app *app, const uint8_t *data, size_t len)
+{
+	if (app->uart_fd < 0 || !app->uart_writable || len == 0)
+		return;
+	if (app->uart_tx_len == 0) {
+		ssize_t w;
+
+		do {
+			w = write(app->uart_fd, data, len);
+		} while (w < 0 && errno == EINTR);
+		if (w > 0) {
+			app->uart_tx_bytes += (uint64_t)w;
+			data += w;
+			len -= (size_t)w;
+			if (len == 0)
+				return;
+		} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+			return;
+		}
+	}
+	size_t avail = sizeof(app->uart_tx_buf) - app->uart_tx_len;
+
+	if (len > avail)
+		len = avail;
+	if (len > 0) {
+		memcpy(app->uart_tx_buf + app->uart_tx_len, data, len);
+		app->uart_tx_len += len;
+	}
 }
 
 static int count_sse_clients(const struct gpsd_app *app)
@@ -1787,7 +2142,7 @@ static void try_open_uart(struct gpsd_app *app, uint64_t now)
 		snprintf(app->port_state, sizeof(app->port_state), e == EWOULDBLOCK ? "busy" : "error");
 		if (e == EWOULDBLOCK)
 			snprintf(app->port_error, sizeof(app->port_error),
-				 "%s is locked by another service (stop Wi-Fi Sniffer, then start Sniffer after GPS Viewer to share GPS live)",
+				 "%s is locked by another process (stop direct UART reader so w1700k-gpsd can share GPS across all services)",
 				 app->dev_path);
 		else
 			snprintf(app->port_error, sizeof(app->port_error), "flock %s: %s", app->dev_path, strerror(e));
@@ -1883,7 +2238,7 @@ static void uart_flush_pending_esc(struct gpsd_app *app, uint64_t now)
 	uint8_t lit = 0x77u;
 
 	app->uart_esc_pending = 0;
-	broadcast_fds(app->raw_fds, app->raw_stall_ms, MAX_TCP_CLIENTS, &lit, 1);
+	broadcast_streams(app, app->raw_clients, MAX_RAW_CLIENTS, &lit, 1, now);
 	gnss_feed(&app->st, &lit, 1, now);
 }
 
@@ -1958,12 +2313,21 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 	sb_puts(&sb, ",\"error\":");
 	sb_json_str(&sb, app->port_error);
 	sb_printf(&sb, ",\"rx_bytes\":%llu,\"tx_bytes\":%llu,\"raw_port\":%d,\"nmea_port\":%d,"
-		  "\"raw_clients\":%d,\"nmea_clients\":%d,\"sse_clients\":%d}",
+		  "\"shared\":true,\"raw_clients\":%d,\"nmea_clients\":%d,"
+		  "\"nmea_tcp_clients\":%d,\"nmea_unix_clients\":%d,"
+		  "\"dropped_slow_clients\":%llu,\"sse_clients\":%d,\"nmea_unix\":",
 		  (unsigned long long)app->uart_rx_bytes, (unsigned long long)app->uart_tx_bytes,
 		  app->raw_port, app->nmea_port,
-		  count_open_fds(app->raw_fds, MAX_TCP_CLIENTS),
-		  count_open_fds(app->nmea_fds, MAX_TCP_CLIENTS),
+		  count_stream_clients(app->raw_clients, MAX_RAW_CLIENTS, -1),
+		  count_stream_clients(app->nmea_clients, MAX_NMEA_CLIENTS, -1),
+		  count_stream_clients(app->nmea_clients, MAX_NMEA_CLIENTS, 0),
+		  count_stream_clients(app->nmea_clients, MAX_NMEA_CLIENTS, 1),
+		  (unsigned long long)app->dropped_slow_clients,
 		  count_sse_clients(app));
+	sb_json_str(&sb, app->nmea_unix_path);
+	sb_puts(&sb, ",\"raw_unix\":");
+	sb_json_str(&sb, app->raw_unix_path);
+	sb_puts(&sb, "}");
 
 	/* Fix & position */
 	sb_printf(&sb, ",\"fix\":{\"valid\":%s,\"quality\":%d,\"quality_label\":",
@@ -2219,7 +2583,7 @@ static void write_hub_status_file(struct gpsd_app *app, uint64_t now)
 		sats_view++;
 		if (st->sats[i].snr > max_snr) max_snr = st->sats[i].snr;
 	}
-	char buf[2560];
+	char buf[3072];
 	struct sb sb;
 
 	sb_init(&sb, buf, sizeof(buf));
@@ -2242,11 +2606,15 @@ static void write_hub_status_file(struct gpsd_app *app, uint64_t now)
 	sb_printf(&sb, ",\"hw_rtcm_mode\":%d,\"hw_rtcm_1005\":%d,\"hw_rtcm_ephem\":%d},\"rf_status\":",
 		  st->hw_rtcm_mode, st->hw_rtcm_1005, st->hw_rtcm_ephem);
 	sb_json_str(&sb, rf_status_name(st, now));
-	sb_printf(&sb, ",\"rtcm_frames\":%llu,"
-		  "\"raw_clients\":%d,\"nmea_clients\":%d,\"sentences\":%llu,\"rtk_solver\":",
+	sb_printf(&sb, ",\"rtcm_frames\":%llu,\"shared\":true,"
+		  "\"raw_clients\":%d,\"nmea_clients\":%d,\"nmea_tcp_clients\":%d,\"nmea_unix_clients\":%d,"
+		  "\"dropped_slow_clients\":%llu,\"sentences\":%llu,\"rtk_solver\":",
 		  (unsigned long long)st->rtcm_frames,
-		  count_open_fds(app->raw_fds, MAX_TCP_CLIENTS),
-		  count_open_fds(app->nmea_fds, MAX_TCP_CLIENTS),
+		  count_stream_clients(app->raw_clients, MAX_RAW_CLIENTS, -1),
+		  count_stream_clients(app->nmea_clients, MAX_NMEA_CLIENTS, -1),
+		  count_stream_clients(app->nmea_clients, MAX_NMEA_CLIENTS, 0),
+		  count_stream_clients(app->nmea_clients, MAX_NMEA_CLIENTS, 1),
+		  (unsigned long long)app->dropped_slow_clients,
 		  (unsigned long long)st->nmea_sentences);
 	sb_append_rtk_solver_json(&sb, app, 1);
 	sb_puts(&sb, ",\"error\":");
@@ -2839,10 +3207,36 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage: w1700k-gpsd [--listen IP] [--port 57019] [--raw-port 57020] [--nmea-port 57021]\n"
+		"                   [--nmea-unix PATH] [--raw-unix PATH]\n"
 		"                   [--device /dev/ttyS2] [--baud 921600]\n"
 		"                   [--mode waas|standard|rtk_msm4|rtk_msm7|rtk_base] [--rate-ms 1000]\n"
 		"                   [--mesh-state PATH] [--rtk-base HOST[:PORT]] [--set-clock]\n"
 		"                   [--status PATH] [--port-file PATH]\n");
+}
+
+static void handle_stream_client_event(struct gpsd_app *app, struct stream_client *c,
+				       short revents, uint64_t now)
+{
+	if (c->fd < 0)
+		return;
+	if ((revents & POLLERR) || ((revents & POLLHUP) && !(revents & POLLIN))) {
+		close_stream_client(c);
+		return;
+	}
+	if (revents & POLLIN) {
+		uint8_t ibuf[2048];
+		ssize_t n = recv(c->fd, ibuf, sizeof(ibuf), 0);
+
+		if (n > 0) {
+			if (c->allow_tx)
+				uart_tx_enqueue(app, ibuf, (size_t)n);
+		} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			close_stream_client(c);
+			return;
+		}
+	}
+	if (c->fd >= 0 && (revents & POLLOUT) && c->olen > 0)
+		stream_client_flush(app, c, now);
 }
 
 int main(int argc, char **argv)
@@ -2861,11 +3255,14 @@ int main(int argc, char **argv)
 	app->rtk_base_fd = -1;
 	app->rtk_backoff_ms = 500u;
 	app->http_listen_fd = app->raw_listen_fd = app->nmea_listen_fd = -1;
+	app->raw_unix_listen_fd = app->nmea_unix_listen_fd = -1;
 	snprintf(app->port_state, sizeof(app->port_state), "starting");
 	for (int i = 0; i < MAX_HTTP_CLIENTS; i++)
 		app->http[i].fd = -1;
-	for (int i = 0; i < MAX_TCP_CLIENTS; i++)
-		app->raw_fds[i] = app->nmea_fds[i] = -1;
+	for (int i = 0; i < MAX_RAW_CLIENTS; i++)
+		app->raw_clients[i].fd = -1;
+	for (int i = 0; i < MAX_NMEA_CLIENTS; i++)
+		app->nmea_clients[i].fd = -1;
 
 	gnss_init(&app->st);
 	rtk_solver_init(&app->rtk);
@@ -2887,6 +3284,24 @@ int main(int argc, char **argv)
 			app->raw_port = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--nmea-port") && i + 1 < argc) {
 			app->nmea_port = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--nmea-unix") && i + 1 < argc) {
+			const char *p = argv[++i];
+
+			if (!p[0] || strlen(p) >= sizeof(app->nmea_unix_path)) {
+				fprintf(stderr, "w1700k-gpsd: invalid --nmea-unix path\n");
+				free(app);
+				return 2;
+			}
+			snprintf(app->nmea_unix_path, sizeof(app->nmea_unix_path), "%s", p);
+		} else if (!strcmp(argv[i], "--raw-unix") && i + 1 < argc) {
+			const char *p = argv[++i];
+
+			if (!p[0] || strlen(p) >= sizeof(app->raw_unix_path)) {
+				fprintf(stderr, "w1700k-gpsd: invalid --raw-unix path\n");
+				free(app);
+				return 2;
+			}
+			snprintf(app->raw_unix_path, sizeof(app->raw_unix_path), "%s", p);
 		} else if (!strcmp(argv[i], "--device") && i + 1 < argc) {
 			snprintf(app->dev_path, sizeof(app->dev_path), "%s", argv[++i]);
 		} else if (!strcmp(argv[i], "--baud") && i + 1 < argc) {
@@ -2964,6 +3379,10 @@ int main(int argc, char **argv)
 		app->raw_listen_fd = tcp_listen(app->listen_ip, app->raw_port, NULL);
 	if (app->nmea_port > 0)
 		app->nmea_listen_fd = tcp_listen("127.0.0.1", app->nmea_port, NULL);
+	if (app->raw_unix_path[0])
+		app->raw_unix_listen_fd = unix_listen(app->raw_unix_path, 0600);
+	if (app->nmea_unix_path[0])
+		app->nmea_unix_listen_fd = unix_listen(app->nmea_unix_path, 0660);
 
 	if (app->http_listen_fd >= 0 && app->port_file[0]) {
 		char pbuf[32];
@@ -2997,11 +3416,33 @@ int main(int argc, char **argv)
 				app->raw_listen_fd = tcp_listen(app->listen_ip, app->raw_port, NULL);
 			if (app->nmea_port > 0 && app->nmea_listen_fd < 0)
 				app->nmea_listen_fd = tcp_listen("127.0.0.1", app->nmea_port, NULL);
+			if (app->raw_unix_path[0] && app->raw_unix_listen_fd < 0)
+				app->raw_unix_listen_fd = unix_listen(app->raw_unix_path, 0600);
+			if (app->nmea_unix_path[0] && app->nmea_unix_listen_fd < 0)
+				app->nmea_unix_listen_fd = unix_listen(app->nmea_unix_path, 0660);
 		}
 		for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
 			if (app->http[i].fd >= 0 && !app->http[i].is_sse && !app->http[i].is_rtcm_dl &&
 			    now - app->http[i].last_ms > 5000u)
 				close_http_client(&app->http[i]);
+		}
+		for (int i = 0; i < MAX_RAW_CLIENTS; i++) {
+			struct stream_client *sc = &app->raw_clients[i];
+
+			if (sc->fd >= 0 && sc->olen > 0 && sc->stall_since_ms &&
+			    now >= sc->stall_since_ms && now - sc->stall_since_ms > CLIENT_STALL_MS) {
+				app->dropped_slow_clients++;
+				close_stream_client(sc);
+			}
+		}
+		for (int i = 0; i < MAX_NMEA_CLIENTS; i++) {
+			struct stream_client *sc = &app->nmea_clients[i];
+
+			if (sc->fd >= 0 && sc->olen > 0 && sc->stall_since_ms &&
+			    now >= sc->stall_since_ms && now - sc->stall_since_ms > CLIENT_STALL_MS) {
+				app->dropped_slow_clients++;
+				close_stream_client(sc);
+			}
 		}
 		try_open_uart(app, now);
 		if (app->uart_esc_pending && app->uart_last_rx_ms > 0 && now >= app->uart_last_rx_ms + 40u)
@@ -3009,12 +3450,14 @@ int main(int argc, char **argv)
 		pair_queue_tick(app, now);
 		rtk_sync_and_tick(app, now);
 
-		struct pollfd pfds[5 + MAX_HTTP_CLIENTS];
-		int pmap[5 + MAX_HTTP_CLIENTS];
+		struct pollfd pfds[7 + MAX_HTTP_CLIENTS + MAX_RAW_CLIENTS + MAX_NMEA_CLIENTS];
+		int pmap[7 + MAX_HTTP_CLIENTS + MAX_RAW_CLIENTS + MAX_NMEA_CLIENTS];
 		int nfds = 0;
 
 		if (app->uart_fd >= 0) {
-			pfds[nfds] = (struct pollfd){ .fd = app->uart_fd, .events = POLLIN };
+			short uev = POLLIN | ((app->uart_writable && app->uart_tx_len > 0) ? POLLOUT : 0);
+
+			pfds[nfds] = (struct pollfd){ .fd = app->uart_fd, .events = uev };
 			pmap[nfds++] = -1;
 		}
 		if (app->http_listen_fd >= 0) {
@@ -3035,6 +3478,14 @@ int main(int argc, char **argv)
 			pfds[nfds] = (struct pollfd){ .fd = app->rtk_base_fd, .events = rev };
 			pmap[nfds++] = -5;
 		}
+		if (app->raw_unix_listen_fd >= 0) {
+			pfds[nfds] = (struct pollfd){ .fd = app->raw_unix_listen_fd, .events = POLLIN };
+			pmap[nfds++] = -6;
+		}
+		if (app->nmea_unix_listen_fd >= 0) {
+			pfds[nfds] = (struct pollfd){ .fd = app->nmea_unix_listen_fd, .events = POLLIN };
+			pmap[nfds++] = -7;
+		}
 		for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
 			if (app->http[i].fd < 0)
 				continue;
@@ -3049,9 +3500,27 @@ int main(int argc, char **argv)
 			pfds[nfds] = (struct pollfd){ .fd = app->http[i].fd, .events = ev };
 			pmap[nfds++] = i;
 		}
+		for (int i = 0; i < MAX_RAW_CLIENTS; i++) {
+			if (app->raw_clients[i].fd < 0)
+				continue;
+			short ev = POLLIN | (app->raw_clients[i].olen > 0 ? POLLOUT : 0);
+
+			pfds[nfds] = (struct pollfd){ .fd = app->raw_clients[i].fd, .events = ev };
+			pmap[nfds++] = RAW_TAG_BASE + i;
+		}
+		for (int i = 0; i < MAX_NMEA_CLIENTS; i++) {
+			if (app->nmea_clients[i].fd < 0)
+				continue;
+			short ev = POLLIN | (app->nmea_clients[i].olen > 0 ? POLLOUT : 0);
+
+			pfds[nfds] = (struct pollfd){ .fd = app->nmea_clients[i].fd, .events = ev };
+			pmap[nfds++] = NMEA_TAG_BASE + i;
+		}
 
 		int pr = poll(pfds, (nfds_t)nfds, app->uart_esc_pending ? 40 : 120);
 
+		if (pr < 0 && errno == EINTR)
+			continue;
 		now = now_ms();
 		if (pr > 0) {
 			for (int k = 0; k < nfds; k++) {
@@ -3060,35 +3529,41 @@ int main(int argc, char **argv)
 				int tag = pmap[k];
 
 				if (tag == -1) {
-					uint8_t buf[2048];
-					uint8_t clean[2049];
-					ssize_t n = read(app->uart_fd, buf, sizeof(buf));
+					if ((pfds[k].revents & POLLOUT) && app->uart_tx_len > 0)
+						uart_tx_flush(app);
+					if (pfds[k].revents & (POLLIN | POLLERR | POLLHUP)) {
+						uint8_t buf[2048];
+						uint8_t clean[2049];
+						ssize_t n = read(app->uart_fd, buf, sizeof(buf));
 
-					if (n > 0) {
-						int fresh_burst = (app->uart_last_rx_ms == 0 ||
-								   now >= app->uart_last_rx_ms + 80);
-						size_t cn = uart_unescape_swfc(clean, sizeof(clean),
-									       buf, (size_t)n,
-									       &app->uart_esc_pending);
+						if (n > 0) {
+							int fresh_burst = (app->uart_last_rx_ms == 0 ||
+									   now >= app->uart_last_rx_ms + 80);
+							size_t cn = uart_unescape_swfc(clean, sizeof(clean),
+										       buf, (size_t)n,
+										       &app->uart_esc_pending);
 
-						app->uart_rx_bytes += (uint64_t)n;
-						app->uart_last_rx_ms = now;
-						if (cn > 0) {
-							broadcast_fds(app->raw_fds, app->raw_stall_ms,
-								      MAX_TCP_CLIENTS, clean, cn);
-							gnss_feed(&app->st, clean, cn, now);
+							app->uart_rx_bytes += (uint64_t)n;
+							app->uart_last_rx_ms = now;
+							if (cn > 0) {
+								broadcast_streams(app, app->raw_clients,
+										  MAX_RAW_CLIENTS, clean, cn, now);
+								gnss_feed(&app->st, clean, cn, now);
+							}
+							if (fresh_burst &&
+							    (app->uart_last_kick_ms == 0 || now >= app->uart_last_kick_ms + 60))
+								pair_queue_kick_on_rx(app, now);
+						} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+							uart_flush_pending_esc(app, now);
+							nmea_cache_clear(app);
+							close(app->uart_fd);
+							app->uart_fd = -1;
+							app->uart_tx_len = 0;
+							app->uart_esc_pending = 0;
+							app->uart_last_rx_ms = 0;
+							app->uart_last_kick_ms = 0;
+							snprintf(app->port_state, sizeof(app->port_state), "disconnected");
 						}
-						if (fresh_burst &&
-						    (app->uart_last_kick_ms == 0 || now >= app->uart_last_kick_ms + 60))
-							pair_queue_kick_on_rx(app, now);
-					} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
-						uart_flush_pending_esc(app, now);
-						close(app->uart_fd);
-						app->uart_fd = -1;
-						app->uart_esc_pending = 0;
-						app->uart_last_rx_ms = 0;
-						app->uart_last_kick_ms = 0;
-						snprintf(app->port_state, sizeof(app->port_state), "disconnected");
 					}
 				} else if (tag == -2) {
 					int cfd = accept4(app->http_listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -3107,28 +3582,18 @@ int main(int argc, char **argv)
 						if (!placed)
 							close(cfd);
 					}
-				} else if (tag == -3 || tag == -4) {
-					int lfd = (tag == -3) ? app->raw_listen_fd : app->nmea_listen_fd;
-					int *arr = (tag == -3) ? app->raw_fds : app->nmea_fds;
-					uint64_t *stalls = (tag == -3) ? app->raw_stall_ms : app->nmea_stall_ms;
-					int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-
-					if (cfd >= 0) {
-						int one = 1;
-						int placed = 0;
-
-						setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-						for (int i = 0; i < MAX_TCP_CLIENTS; i++) {
-							if (arr[i] < 0) {
-								arr[i] = cfd;
-								stalls[i] = 0;
-								placed = 1;
-								break;
-							}
-						}
-						if (!placed)
-							close(cfd);
-					}
+				} else if (tag == -3) {
+					accept_stream_client(app, app->raw_listen_fd, app->raw_clients,
+							     MAX_RAW_CLIENTS, RAW_CLIENT_OBUF, 0, 0, 0, now);
+				} else if (tag == -4) {
+					accept_stream_client(app, app->nmea_listen_fd, app->nmea_clients,
+							     MAX_NMEA_CLIENTS, NMEA_CLIENT_OBUF, 0, 0, 1, now);
+				} else if (tag == -6) {
+					accept_stream_client(app, app->raw_unix_listen_fd, app->raw_clients,
+							     MAX_RAW_CLIENTS, RAW_CLIENT_OBUF, 1, 1, 0, now);
+				} else if (tag == -7) {
+					accept_stream_client(app, app->nmea_unix_listen_fd, app->nmea_clients,
+							     MAX_NMEA_CLIENTS, NMEA_CLIENT_OBUF, 1, 0, 1, now);
 				} else if (tag == -5) {
 					if (app->rtk_link_state == 1) {
 						int err = 0;
@@ -3161,6 +3626,12 @@ int main(int argc, char **argv)
 							rtk_solver_reset_base(&app->rtk);
 						}
 					}
+				} else if (tag >= NMEA_TAG_BASE) {
+					handle_stream_client_event(app, &app->nmea_clients[tag - NMEA_TAG_BASE],
+								   pfds[k].revents, now);
+				} else if (tag >= RAW_TAG_BASE) {
+					handle_stream_client_event(app, &app->raw_clients[tag - RAW_TAG_BASE],
+								   pfds[k].revents, now);
 				} else if (tag >= 0) {
 					struct http_client *c = &app->http[tag];
 
@@ -3296,11 +3767,19 @@ int main(int argc, char **argv)
 	if (app->http_listen_fd >= 0) close(app->http_listen_fd);
 	if (app->raw_listen_fd >= 0) close(app->raw_listen_fd);
 	if (app->nmea_listen_fd >= 0) close(app->nmea_listen_fd);
-	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) close_http_client(&app->http[i]);
-	for (int i = 0; i < MAX_TCP_CLIENTS; i++) {
-		if (app->raw_fds[i] >= 0) close(app->raw_fds[i]);
-		if (app->nmea_fds[i] >= 0) close(app->nmea_fds[i]);
+	if (app->raw_unix_listen_fd >= 0) {
+		close(app->raw_unix_listen_fd);
+		if (app->raw_unix_path[0])
+			unlink(app->raw_unix_path);
 	}
+	if (app->nmea_unix_listen_fd >= 0) {
+		close(app->nmea_unix_listen_fd);
+		if (app->nmea_unix_path[0])
+			unlink(app->nmea_unix_path);
+	}
+	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) close_http_client(&app->http[i]);
+	for (int i = 0; i < MAX_RAW_CLIENTS; i++) close_stream_client(&app->raw_clients[i]);
+	for (int i = 0; i < MAX_NMEA_CLIENTS; i++) close_stream_client(&app->nmea_clients[i]);
 	free(app->json_buf);
 	free(app);
 	return 0;

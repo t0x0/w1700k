@@ -402,7 +402,7 @@ tr:hover td{background:#1b222c}
           <code id="cmd-nc">curl -o capture.rtcm3 "./api/rtcm/download?seconds=300"</code>
           <button class="sm" data-copy="cmd-nc">Copy Capture</button>
         </div>
-        <p class="note">Downloads stream pure CRC-24Q-verified binary RTCM3 frames directly to your browser (zero NAND wear). Port <b>:57020</b> streams raw UART bytes for live RTKLIB; <b>127.0.0.1:57021</b> mirrors clean ASCII NMEA for Sniffer / DroneID / ELRS coexistence.</p>
+        <p class="note">Downloads stream pure CRC-24Q-verified binary RTCM3 frames directly to your browser (zero NAND wear). Port <b>:57020</b> streams raw UART bytes for live RTKLIB; <b>127.0.0.1:57021</b> (and <code>/run/w1700k-gpsview/nmea.sock</code>) fan out clean ASCII NMEA so Sniffer, DroneID, ELRS, ESB, Hub, Mesh, and <code>w1700k-gps link</code> share GPS simultaneously.</p>
       </div>
       <div class="kv-grid">
         <div class="kv"><span>RTCM3 Frames</span><b id="v-rtcm-f">0</b><small id="v-rtcm-b">0 B</small></div>

@@ -50,12 +50,16 @@ void gps_free(struct gps *g);
 void gps_feed(struct gps *g, const char *bytes, size_t n);
 void gps_stats(const struct gps *g, struct gps_stats *out);
 
-/* The receiver's port, for reading: a serial port, set to `baud` (115200, 230400, 460800 or
- * 921600) 8N1 without flow control, or a pipe that sentences are written to. The port has one
- * reader: it is locked (flock), as the unit's link to a host locks it (w1700k-port-link). A
- * descriptor, or -1 with errno: EBUSY when another program has the port, ENODEV when the device
- * tree of this boot leaves it disabled, ENOTTY for a file, EINVAL for a speed it does not
- * have. */
+/* The receiver's port, for reading:
+ *   - Explicit shared-daemon endpoints: `unix:/PATH` or `tcp://HOST:PORT`.
+ *   - Hardware UART (`/dev/ttyS2`, or `W1700K_GPS_HW_DEV`): connects to the shared
+ *     `w1700k-gpsd` NMEA mirror FIRST (`W1700K_GPS_MIRROR`, then `W1700K_GPS_NMEA_UNIX` /
+ *     `/run/w1700k-gpsview/nmea.sock`, then `127.0.0.1:57021`), falling back to direct UART
+ *     acquisition only when the daemon is not running and `W1700K_GPS_NO_DIRECT` is not `1`.
+ *   - Any other serial port (set to `baud`: 115200, 230400, 460800 or 921600, 8N1 without
+ *     flow control) or FIFO, locked with `flock`.
+ * Returns a non-blocking descriptor, or -1 with errno (EBUSY, ENODEV, ENOTTY, EINVAL,
+ * ECONNREFUSED, etc.). */
 int gps_open(const char *path, long baud);
 
 /* A clock kept to the receiver's time.

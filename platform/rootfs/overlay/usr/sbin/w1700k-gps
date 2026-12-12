@@ -49,6 +49,7 @@ SWITCH_DIR=${W1700K_GPS_DIR:-/durable/gps}
 LINK=${W1700K_GPS_LINK:-/usr/sbin/w1700k-port-link}
 PORT=${W1700K_GPS_PORT:-/dev/ttyS2}
 PORT_STATUS=${W1700K_GPS_PORT_STATUS:-/proc/device-tree/soc/serial@1fbe1000/status}
+GPSVIEW=${W1700K_GPSVIEW:-/usr/sbin/w1700k-gpsview}
 
 fail() { echo "w1700k-gps: $*" >&2; exit 1; }
 usage() { echo "usage: w1700k-gps status | on [--keep] | off [--keep] | link [--baud N]" >&2; exit 2; }
@@ -124,6 +125,10 @@ link)
 	[ "$state" = gps=on ] || fail "the receiver is switched off: nothing would be heard (w1700k-gps on)"
 	[ "$(port)" = on ] ||
 		fail "the receiver's port is not there: the loader enables it where the receiver is kept on (w1700k-gps on --keep, then restart)"
+	if [ "$baud" = 921600 ] || [ -n "${W1700K_GPS_RAW_UNIX:-}" ]; then
+		W1700K_PORT_LINK_UNIX=${W1700K_GPS_RAW_UNIX:-/run/w1700k-gpsview/raw.sock}
+		export W1700K_PORT_LINK_UNIX
+	fi
 	exec "$LINK" --port "$PORT" --baud "$baud"
 	;;
 on | off)
@@ -132,8 +137,18 @@ on | off)
 	2) [ "$2" = --keep ] || usage; kept=1 ;;
 	*) usage ;;
 	esac
+	if [ "$verb" = off ] && [ "$(port)" = on ] && [ -x "$GPSVIEW" ]; then
+		# Verify the board has a receiver before stopping the shared daemon,
+		# and stop it while the receiver is still powered so it exits cleanly.
+		if ignored=$("$LINE" status 2>&1); then
+			ignored=$("$GPSVIEW" stop 2>&1) || true
+		fi
+	fi
 	"$LINE" "$verb"
 	[ "$kept" = 0 ] || keep "$verb"
+	if [ "$verb" = on ] && [ "$(port)" = on ] && [ -x "$GPSVIEW" ]; then
+		ignored=$("$GPSVIEW" start 2>&1) || true
+	fi
 	echo "start=$(start)"
 	;;
 *)

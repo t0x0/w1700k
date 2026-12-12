@@ -11,8 +11,9 @@ set -u
 CONF=${W1700K_GPSVIEW_CONF:-/etc/w1700k/gpsview.conf}
 NETWORK=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
 RUN=${W1700K_GPSVIEW_RUN:-/run/w1700k-gpsview}
+GPS=${W1700K_GPS:-w1700k-gps}
 HOLD=$RUN/hold
-DAEMON=w1700k-gpsd
+DAEMON=${W1700K_GPSVIEW_DAEMON:-w1700k-gpsd}
 
 say() { echo "w1700k-gpsview: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -25,10 +26,32 @@ settings() {
 	port=${GPSVIEW_PORT:-57019}
 	raw_port=${GPSVIEW_RAW_PORT:-57020}
 	nmea_port=${GPSVIEW_NMEA_PORT:-57021}
+	nmea_unix=${GPSVIEW_NMEA_UNIX:-$RUN/nmea.sock}
+	raw_unix=${GPSVIEW_RAW_UNIX:-$RUN/raw.sock}
 	dev=${GPSVIEW_DEV:-/dev/ttyS2}
 	baud=${GPSVIEW_BAUD:-921600}
 	mode=${GPSVIEW_MODE:-waas}
 	rate_ms=${GPSVIEW_RATE_MS:-1000}
+	enable=${GPSVIEW_ENABLE:-auto}
+}
+
+# True when the unit's GPS hardware is powered on and its serial port is enabled in the DT
+# (reads GPIO + /proc only; never touches durable storage).
+gps_active() {
+	st=$("$GPS" status 2>/dev/null) || return 1
+	printf '%s\n' "$st" | grep -qx 'gps=on' || return 1
+	printf '%s\n' "$st" | grep -qx 'port=on' || return 1
+	return 0
+}
+
+should_run() {
+	[ -e "$HOLD" ] && return 1
+	[ -e "$RUN/wanted" ] && return 0
+	case "$enable" in
+	1) return 0 ;;
+	auto) gps_active ;;
+	*) return 1 ;;
+	esac
 }
 
 arguments() {
@@ -38,6 +61,8 @@ arguments() {
 		--port "$port" \
 		--raw-port "$raw_port" \
 		--nmea-port "$nmea_port" \
+		--nmea-unix "$nmea_unix" \
+		--raw-unix "$raw_unix" \
 		--device "$dev" \
 		--baud "$baud" \
 		--mode "$mode" \
@@ -52,12 +77,12 @@ arguments() {
 	fi
 }
 
-running() { pidof "$DAEMON" > /dev/null 2>&1; }
+running() { pidof "${DAEMON##*/}" > /dev/null 2>&1; }
 
 run() {
 	settings
 	mkdir -p "$RUN"
-	if [ -e "$HOLD" ] || { [ "${GPSVIEW_ENABLE:-0}" != 1 ] && [ ! -e "$RUN/wanted" ]; }; then
+	if ! should_run; then
 		exec sleep 5
 	fi
 	set --
@@ -74,7 +99,7 @@ stop() {
 	: > "$HOLD"
 	rm -f "$RUN/wanted"
 	n=0
-	while pids=$(pidof "$DAEMON"); do
+	while pids=$(pidof "${DAEMON##*/}"); do
 		if [ "$n" -eq 0 ] || [ "$n" -eq 25 ]; then
 			kill -TERM $pids 2>/dev/null || true
 		elif [ "$n" -ge 50 ]; then
@@ -84,7 +109,7 @@ stop() {
 		sleep 0.1
 		n=$((n + 1))
 	done
-	rm -f "$RUN/status.json"
+	rm -f "$RUN/status.json" "$RUN/nmea.sock" "$RUN/raw.sock"
 	return 0
 }
 

@@ -45,6 +45,7 @@ int main(int argc, char **argv)
 
 		for (int i = 2; i < argc; i++)
 			printf("%d%s", gps_clock_off(&clock, atoll(argv[i])), i + 1 < argc ? " " : "\n");
+		gps_free(g);
 		return 0;
 	}
 	if (argc == 4 && !strcmp(argv[1], "--open")) {
@@ -52,6 +53,7 @@ int main(int argc, char **argv)
 
 		if (fd < 0) {
 			printf("%s\n", strerror(errno));
+			gps_free(g);
 			return 1;
 		}
 		printf("open\n");
@@ -59,6 +61,7 @@ int main(int argc, char **argv)
 		while (read(STDIN_FILENO, buf, sizeof(buf)) > 0)
 			;
 		close(fd);
+		gps_free(g);
 		return 0;
 	}
 	if (!g || !chunk || chunk > sizeof(buf))

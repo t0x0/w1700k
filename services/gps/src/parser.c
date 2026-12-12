@@ -687,7 +687,12 @@ static void refresh_sat_used_flags(struct gnss_state *st, uint64_t now_ms)
 
 static void push_raw_tail(struct gnss_state *st, const char *line)
 {
-	snprintf(st->raw_tail[st->raw_tail_head], GPSD_RAW_LINE_MAX, "%s", line);
+	size_t n = strlen(line);
+
+	if (n >= GPSD_RAW_LINE_MAX)
+		n = GPSD_RAW_LINE_MAX - 1;
+	memcpy(st->raw_tail[st->raw_tail_head], line, n);
+	st->raw_tail[st->raw_tail_head][n] = '\0';
 	st->raw_tail_head = (st->raw_tail_head + 1) % GPSD_RAW_TAIL;
 	if (st->raw_tail_count < GPSD_RAW_TAIL)
 		st->raw_tail_count++;
@@ -977,25 +982,8 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 	st->dirty = 1;
 }
 
-static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t now_ms)
+static void parse_nmea_fields(struct gnss_state *st, const char *line, size_t blen, uint64_t now_ms)
 {
-	/* Ignore Airoha binary 0x232b ($+#) packets interleaved during $PAIR392 jam scans */
-	if (line[0] == '$' && line[1] == '+' && line[2] == '#')
-		return;
-	size_t blen = 0;
-	if (!nmea_verify_checksum(line, &blen)) {
-		if (!st->jam_scanning)
-			st->nmea_bad_csum++;
-		return;
-	}
-	st->nmea_sentences++;
-	if (strncmp(line, "$PAIRJAM,2,", 11) != 0 && strncmp(line, "$PAIRJAM,3,", 11) != 0)
-		push_raw_tail(st, line);
-	if (st->on_nmea &&
-	    strncmp(line, "$PAIRAGC", 8) != 0 &&
-	    strncmp(line, "$PAIRJAM", 8) != 0)
-		st->on_nmea(st->cb_ctx, line, strlen(line));
-
 	char copy[512];
 	if (blen >= sizeof(copy))
 		blen = sizeof(copy) - 1;
@@ -1284,6 +1272,28 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 		st->cnt_epe++;
 		apply_epe(st, f[1], f[2]);
 	}
+}
+
+static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t now_ms)
+{
+	/* Ignore Airoha binary 0x232b ($+#) packets interleaved during $PAIR392 jam scans */
+	if (line[0] == '$' && line[1] == '+' && line[2] == '#')
+		return;
+	size_t blen = 0;
+	if (!nmea_verify_checksum(line, &blen)) {
+		if (!st->jam_scanning)
+			st->nmea_bad_csum++;
+		return;
+	}
+	st->nmea_sentences++;
+	if (strncmp(line, "$PAIRJAM,2,", 11) != 0 && strncmp(line, "$PAIRJAM,3,", 11) != 0)
+		push_raw_tail(st, line);
+	parse_nmea_fields(st, line, blen, now_ms);
+	/* Forward clean NMEA after parsing (so system clock sync runs before consumers see RMC). */
+	if (st->on_nmea &&
+	    strncmp(line, "$PAIRAGC", 8) != 0 &&
+	    strncmp(line, "$PAIRJAM", 8) != 0)
+		st->on_nmea(st->cb_ctx, line, strlen(line));
 }
 
 void gnss_feed(struct gnss_state *st, const uint8_t *data, size_t len, uint64_t now_ms)

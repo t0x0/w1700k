@@ -27,6 +27,9 @@ AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
 GPS=${W1700K_GPS:-w1700k-gps}
 GPS_PORT=${W1700K_GPS_PORT:-/dev/ttyS2}
+GPSVIEW=${W1700K_GPSVIEW:-/usr/sbin/w1700k-gpsview}
+GPSVIEW_CONF=${W1700K_GPSVIEW_CONF:-/etc/w1700k/gpsview.conf}
+GPSVIEW_RUN=${W1700K_GPSVIEW_RUN:-/run/w1700k-gpsview}
 MESH_SLICE=${W1700K_MESH_SLICE:-/usr/sbin/w1700k-mesh-slice}
 HOLD=$RUN/hold
 DAEMON=w1700k-elrsd
@@ -44,6 +47,34 @@ settings() {
 gps_port() {
 	[ "${ELRS_GPS:-1}" = 1 ] || return 1
 	"$GPS" status 2>/dev/null | grep -qx 'port=on'
+}
+
+ensure_gpsd() {
+	gps_port || return 0
+	[ -x "$GPSVIEW" ] || return 0
+	gv_cfg=$([ -r "$GPSVIEW_CONF" ] && . "$GPSVIEW_CONF"; printf '%s\n%s\n%s\n' \
+		"${GPSVIEW_ENABLE:-auto}" "${GPSVIEW_NMEA_UNIX:-$GPSVIEW_RUN/nmea.sock}" "${GPSVIEW_NMEA_PORT:-57021}")
+	gv_enable=$(printf '%s\n' "$gv_cfg" | sed -n '1p')
+	gv_nmea_unix=$(printf '%s\n' "$gv_cfg" | sed -n '2p')
+	gv_nmea_port=$(printf '%s\n' "$gv_cfg" | sed -n '3p')
+	if [ "$gv_enable" = 0 ] && [ ! -e "$GPSVIEW_RUN/wanted" ]; then
+		return 0
+	fi
+	export W1700K_GPS_NO_DIRECT=1
+	export W1700K_GPS_NMEA_UNIX="$gv_nmea_unix"
+	export W1700K_GPS_NMEA_PORT="$gv_nmea_port"
+	[ -e "$GPSVIEW_RUN/hold" ] && return 0
+	if [ ! -S "$gv_nmea_unix" ]; then
+		if "$GPS" status 2>/dev/null | grep -qx 'gps=on'; then
+			"$GPSVIEW" start >/dev/null 2>&1 || true
+		fi
+		n=0
+		max=${W1700K_GPS_WAIT_TICKS:-15}
+		while [ "$n" -lt "$max" ] && [ ! -S "$gv_nmea_unix" ]; do
+			sleep 0.1
+			n=$((n + 1))
+		done
+	fi
 }
 
 arguments() {
@@ -125,6 +156,7 @@ run() {
 		exec sleep 5
 	fi
 	[ -c "$DEV" ] || { say "no $DEV: the radio driver is not loaded"; exec sleep 30; }
+	ensure_gpsd
 	set --
 	while IFS= read -r argument; do
 		set -- "$@" "$argument"
