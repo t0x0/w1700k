@@ -200,10 +200,10 @@ struct w1700k_sdr_export_header {
  * firmware command); if go_address is set, the driver writes go_value there.
  *
  * End: at timeout_ms, on any signal, after idle_ms without a completion (once
- * one has arrived), when the device is removed, or on a ring error, the pump
- * writes stop_value to stop_address (when set) and keeps re-arming until
- * max(idle_ms, 300 ms) pass without a completion, at most 5 s. A stream with a
- * stop word is therefore always told to stop, whatever ended it.
+ * one has arrived), when the device is removed, on an export error, or on a
+ * ring error, the pump writes stop_value to stop_address (when set) and keeps
+ * re-arming until max(idle_ms, 300 ms) pass without a completion, at most 5 s.
+ * A stream with a stop word is therefore always told to stop, whatever ended it.
  *
  * go_address and stop_address are word addresses in 0x0090b000-0x0090fffc.
  * Times are CLOCK_MONOTONIC ns.

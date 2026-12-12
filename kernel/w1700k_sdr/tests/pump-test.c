@@ -12,9 +12,9 @@ static u64 t;			/* simulated clock */
 static u64 produce_until;	/* the producer publishes until then */
 static u64 stop_tail;		/* and for this long after the stop word */
 static u64 period, next_at;	/* one completion per period */
-static u64 seq_next, signal_at, error_at;
+static u64 seq_next, signal_at, error_at, worker_fail_at;
 static unsigned int burst, stop_writes, idle_services, busy_services;
-static int stop_error, ring_error;
+static int stop_error, ring_error, worker_error;
 static bool fatal_signal, malformed_every_third;
 static u32 stop_seen_address, stop_seen_value;
 static u64 stop_seen_at;
@@ -66,13 +66,22 @@ static bool interrupted(void *ctx, bool *fatal)
 	return signal_at && t >= signal_at;
 }
 
+static int failed(void *ctx)
+{
+	(void)ctx;
+	return worker_fail_at && t >= worker_fail_at ? worker_error : 0;
+}
+
 static u64 now(void *ctx)
 {
 	(void)ctx;
 	return t;
 }
 
-static const struct sdr_pump_ops ops = { next, stop, service, interrupted, now };
+static const struct sdr_pump_ops ops = {
+	.next = next, .stop = stop, .service = service,
+	.interrupted = interrupted, .failed = failed, .now = now,
+};
 
 static struct w1700k_sdr_stream_rx request(u32 timeout_ms, u32 idle_ms, bool stop_word)
 {
@@ -97,9 +106,9 @@ static void producer(u64 until, u64 tail)
 	period = MS;
 	next_at = t;
 	seq_next = 77;
-	signal_at = error_at = 0;
+	signal_at = error_at = worker_fail_at = 0;
 	burst = stop_writes = idle_services = busy_services = 0;
-	stop_error = ring_error = 0;
+	stop_error = ring_error = worker_error = 0;
 	fatal_signal = malformed_every_third = false;
 }
 
@@ -202,6 +211,48 @@ static void failures(void)
 	ring_error = -EIO;
 	req = request(20, 0, false);
 	CHECK(sdr_pump_run(&ops, NULL, &req) == -EIO && !stop_writes);
+	/* Companion worker (export) failure: stop word once, keep ring armed to drain, return error. */
+	producer(0, 25 * MS);
+	worker_fail_at = t + 40 * MS;
+	worker_error = -ENOBUFS;
+	req = request(100000, 0, true);
+	CHECK(sdr_pump_run(&ops, NULL, &req) == -ENOBUFS);
+	stopped_and_drained(&req, 40 * MS);
+	CHECK(req.buffers == seq_next - 77 && req.buffers > 60);
+	check_lengths(&req);
+	/* Worker failure without a stop word ends immediately with the error. */
+	producer(0, 0);
+	worker_fail_at = t + 15 * MS;
+	worker_error = -ENOBUFS;
+	req = request(100000, 0, false);
+	CHECK(sdr_pump_run(&ops, NULL, &req) == -ENOBUFS);
+	CHECK(!stop_writes && !req.stop_ns && t >= 1015 * MS && t < 1016 * MS);
+	/* Worker failure when the stop write itself fails returns the stop error. */
+	producer(0, 10 * MS);
+	worker_fail_at = t + 20 * MS;
+	worker_error = -ENOBUFS;
+	stop_error = -ERANGE;
+	req = request(100000, 0, true);
+	CHECK(sdr_pump_run(&ops, NULL, &req) == -ERANGE);
+	CHECK(stop_writes == 1 && !req.stop_ns);
+	/* Fatal signal takes precedence over worker failure, still stops and drains. */
+	producer(0, 10 * MS);
+	signal_at = worker_fail_at = t + 20 * MS;
+	fatal_signal = true;
+	worker_error = -ENOBUFS;
+	req = request(100000, 0, true);
+	CHECK(sdr_pump_run(&ops, NULL, &req) == -EINTR);
+	stopped_and_drained(&req, 20 * MS);
+	/* Optional failed callback may be NULL. */
+	{
+		struct sdr_pump_ops no_failed = ops;
+
+		no_failed.failed = NULL;
+		producer(0, 5 * MS);
+		req = request(30, 0, true);
+		CHECK(sdr_pump_run(&no_failed, NULL, &req) == 0);
+		stopped_and_drained(&req, 30 * MS);
+	}
 }
 
 static void accounting(void)

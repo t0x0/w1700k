@@ -205,9 +205,11 @@ class FakeDevice:
         self.mem[occupancy.SEQ] = 2 * number
 
     def read(self, addr):
-        if self.wm_up and addr == wm.STATUS:
+        # In firmware, wm.beats and wa.beats increment only in their outer main loops; while a
+        # STREAM command runs producer() (and packer() for packed streams), both hold steady.
+        if self.wm_up and not self.stream_packing and addr == wm.STATUS:
             self.set_st('beats', self.st('beats') + 1)
-        if self.wa_up and addr == wm.WA_STATUS:
+        if self.wa_up and not (self.stream_packing and self.stream_packing != 'raw') and addr == wm.WA_STATUS:
             at = wm.WA_STATUS + 4 * wm.WA_STATUS_WORDS.index('beats')
             self.mem[at] = self.mem.get(at, 0) + 1
         return self.mem.get(addr, 0)
@@ -352,7 +354,7 @@ class FakeDevice:
             res32.update(status=status, wa_status=(1 | exited << 8) if wa else 0)
             res64 = dict.fromkeys(stream.RES64, 0)
             res64.update(chunks=1000, cycles=720_000_000)
-            words = [stream.DONE_MAGIC, status, 0, 0] + [res32[k] for k in stream.RES32]
+            words = [stream.DONE_MAGIC, status, stream.STOP_MAGIC, 0] + [res32[k] for k in stream.RES32]
             for k in stream.RES64:
                 words += [res64[k] & 0xFFFFFFFF, res64[k] >> 32]
             for i, w in enumerate(words):
@@ -602,6 +604,7 @@ class FakeUnit:
         self.target = 'root@unit'
         self.boot_id = BOOT_ID                            # changes when the unit reboots
         self.calibration = None                           # the EEPROM file in its own partition, if any
+        self.next_export = None                           # export summary dict for the next end_stream()
 
     def tool(self, name):
         return f'{self.bin_dir}/{name}'
@@ -609,10 +612,15 @@ class FakeUnit:
     def _done(self, stdout=b'', rc=0):
         return subprocess.CompletedProcess([], rc, stdout, b'')
 
-    def end_stream(self, status=7):
+    def end_stream(self, status=7, *, result=0, errno=0, export=None):
         """The stream job ends (SIGINT: stopped; or on its own): the pump's summary and done files."""
         if self.device.pump_end(status):
-            summary = {'at': 'stream', 'errno': 0, 'result': 0, 'buffers': 1000}
+            if export is None:
+                export = self.next_export
+                self.next_export = None
+            summary = {'at': 'stream', 'errno': errno, 'result': result, 'buffers': 1000}
+            if export is not None:
+                summary['export'] = dict(export)
             self.files[stream.OUT_FILE] = (json.dumps(summary, separators=(',', ':')) + '\n').encode()
             self.files[stream.DONE_FILE] = b'done\n'
 

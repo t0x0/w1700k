@@ -744,6 +744,7 @@ static int sdr_stream_start_locked(struct sdr_device *sdr,
 struct sdr_pump_ctx {
 	struct sdr_device *sdr;
 	struct sdr_dma_ring *rx;
+	struct sdr_export *export;
 };
 
 static int sdr_pump_next(void *ctx, u32 *ctrl, u64 *seq)
@@ -778,6 +779,13 @@ static bool sdr_pump_interrupted(void *ctx, bool *fatal)
 	return signal_pending(current) || READ_ONCE(p->sdr->removing);
 }
 
+static int sdr_pump_failed(void *ctx)
+{
+	struct sdr_pump_ctx *p = ctx;
+
+	return sdr_export_failed(p->export);
+}
+
 static u64 sdr_pump_now(void *ctx)
 {
 	return ktime_get_ns();
@@ -785,7 +793,7 @@ static u64 sdr_pump_now(void *ctx)
 
 static const struct sdr_pump_ops sdr_pump_ops = {
 	.next = sdr_pump_next, .stop = sdr_pump_stop, .service = sdr_pump_service,
-	.interrupted = sdr_pump_interrupted, .now = sdr_pump_now,
+	.interrupted = sdr_pump_interrupted, .failed = sdr_pump_failed, .now = sdr_pump_now,
 };
 
 static long sdr_do_stream_rx(struct sdr_device *sdr, void __user *user)
@@ -834,7 +842,7 @@ static long sdr_do_stream_rx(struct sdr_device *sdr, void __user *user)
 	if (!ret)
 		ret = sdr_stream_start_locked(sdr, &req);
 	if (!ret) {
-		struct sdr_pump_ctx pump = { sdr, rx };
+		struct sdr_pump_ctx pump = { sdr, rx, &x };
 
 		ret = sdr_pump_run(&sdr_pump_ops, &pump, &req);
 	}

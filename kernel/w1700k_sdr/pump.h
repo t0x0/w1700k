@@ -20,17 +20,19 @@ struct sdr_pump_ops {
 	 * signal.
 	 */
 	bool (*interrupted)(void *ctx, bool *fatal);
+	/* Non-zero negative errno if a companion worker (export) failed; optional. */
+	int (*failed)(void *ctx);
 	u64 (*now)(void *ctx);
 };
 
 /*
  * Pump the stream ring until the stream ends (timeout_ms, idle_ms without a
- * completion once one has arrived, an interruption, or a ring error), filling
- * the output fields of `req`. When it ends and stop_address is set, the stop
- * word is written and the ring kept armed until max(idle_ms, 300 ms) pass
- * without a completion, at most 5 s; after a ring error the stop word is
- * written without draining. Returns 0, -EINTR for a fatal signal, or the
- * ring or stop-write error.
+ * completion once one has arrived, an interruption, a companion worker failure,
+ * or a ring error), filling the output fields of `req`. When it ends and
+ * stop_address is set, the stop word is written and the ring kept armed until
+ * max(idle_ms, 300 ms) pass without a completion, at most 5 s; after a ring
+ * error the stop word is written without draining. Returns 0, -EINTR for a
+ * fatal signal, or the worker, ring or stop-write error.
  */
 int sdr_pump_run(const struct sdr_pump_ops *ops, void *ctx,
 		 struct w1700k_sdr_stream_rx *req);

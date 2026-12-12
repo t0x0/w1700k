@@ -279,7 +279,7 @@ static int sdr_export_thread(void *arg)
 		sent = x->sent;
 		ret = sdr_export_pump(x, end);
 		if (ret) {
-			x->result = ret;
+			WRITE_ONCE(x->result, ret);
 			break;
 		}
 		if (smp_load_acquire(&x->stopping) &&	/* drain_until is set first */
@@ -303,6 +303,18 @@ static int sdr_export_thread(void *arg)
 		schedule();
 	}
 	return 0;
+}
+
+int sdr_export_failed(const struct sdr_export *x)
+{
+	int res;
+
+	if (!x->dev || !smp_load_acquire(&x->done))
+		return 0;
+	res = READ_ONCE(x->result);
+	if (res)
+		return res;
+	return READ_ONCE(x->stopping) ? 0 : -EIO;
 }
 
 /*
@@ -333,10 +345,12 @@ void sdr_export_finish(struct sdr_export *x, u64 end, struct w1700k_sdr_stream_r
 	}
 	kthread_stop_put(x->task);
 	x->task = NULL;
-	result = x->result;
+	result = READ_ONCE(x->result);
 	if (!x->done) {
 		x->unsent = end > x->next ? end - x->next : 0;
 		result = result ? result : -ETIMEDOUT;
+	} else if (result && end > x->next && end - x->next > x->unsent) {
+		x->unsent = end - x->next;
 	}
 	for (waited = 0; waited < SDR_EXPORT_CLOSE_MS && sdr_export_inflight(); waited++)
 		usleep_range(1000, 2000);

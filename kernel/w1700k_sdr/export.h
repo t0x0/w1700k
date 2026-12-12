@@ -57,4 +57,7 @@ void sdr_export_finish(struct sdr_export *x, u64 end, struct w1700k_sdr_stream_r
  */
 int sdr_export_inflight(void);
 
+/* Non-zero negative errno once the export thread exited early on error. */
+int sdr_export_failed(const struct sdr_export *x);
+
 #endif

@@ -17,9 +17,18 @@
 
 static bool sdr_pump_should_end(const struct sdr_pump_ops *ops, void *ctx,
 				const struct w1700k_sdr_stream_rx *req, u64 now,
-				u64 deadline, u64 idle, bool *fatal)
+				u64 deadline, u64 idle, int *err)
 {
-	return ops->interrupted(ctx, fatal) || now >= deadline ||
+	bool fatal = false, intr;
+	int failed;
+
+	intr = ops->interrupted(ctx, &fatal);
+	failed = ops->failed ? ops->failed(ctx) : 0;
+	if (fatal)
+		*err = -EINTR;
+	else if (failed)
+		*err = failed;
+	return intr || failed || now >= deadline ||
 	       (idle && req->buffers && now - req->last_ns >= idle);
 }
 
@@ -45,7 +54,6 @@ int sdr_pump_run(const struct sdr_pump_ops *ops, void *ctx,
 {
 	u64 deadline, idle, quiet, now, seq = 0, last, drain_by = 0;
 	u32 ctrl = 0, sweep = 0;
-	bool fatal = false;
 	int ret = 0, r;
 
 	req->start_ns = ops->now(ctx);
@@ -75,9 +83,7 @@ int sdr_pump_run(const struct sdr_pump_ops *ops, void *ctx,
 			last = req->last_ns > req->stop_ns ? req->last_ns : req->stop_ns;
 			if (now >= drain_by || now - last >= quiet)
 				break;
-		} else if (sdr_pump_should_end(ops, ctx, req, now, deadline, idle, &fatal)) {
-			if (fatal)
-				ret = -EINTR;
+		} else if (sdr_pump_should_end(ops, ctx, req, now, deadline, idle, &ret)) {
 			if (!req->stop_address)
 				break;
 			r = ops->stop(ctx, req->stop_address, req->stop_value);

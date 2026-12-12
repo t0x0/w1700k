@@ -438,6 +438,8 @@ class Controller:
                 self.gain_was_agc = False
                 self._gain(True, None, None)
             self._save()
+        if result is not None and result.export_error:
+            raise ControlError(result.detail)
         return result
 
     def tune(self, hz, phase=None):
@@ -501,7 +503,7 @@ class Controller:
             return      # that session is stopping or restarting it: its end is not the stream's own
         if self.packing and self.stream.finished():
             result = self._finish_stream()
-            self.error = f'the stream ended: {result.text}'
+            self.error = f'the stream ended: {result.detail}'
             self._log('error', self.error)
             self._changed()
 
@@ -948,7 +950,7 @@ class Controller:
         try:
             self.stream.wait_finished()
             result = self._finish_stream()
-            self._log('error', f'stream start failed: {result.text}')
+            self._log('error', f'stream start failed: {result.detail}')
         except StreamError as exc:
             self._log('error', str(exc))
             self.packing = self.packing_manual = None
@@ -972,8 +974,9 @@ class Controller:
                       f'errors, {sent.get("busy", 0)} waits for the link')
         exported = (result.reader or {}).get('export') or {}
         if exported.get('result'):
-            self._log('warn', f'the driver\'s export ended with {exported.get("result")}: '
-                              f'{exported.get("unsent", 0)} completions were not sent')
+            self._log('error' if result.export_error else 'warn',
+                      f'the driver\'s export ended with {exported.get("result")}: '
+                      f'{exported.get("unsent", 0)} completions were not sent')
         elif exported.get('unsent'):
             # beside the unit's senders it goes on after falling behind (W1700K_SDR_EXPORT_SHORT)
             self._log('warn', f'the driver\'s export fell behind and passed over {exported.get("unsent")} '

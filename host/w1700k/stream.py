@@ -145,6 +145,36 @@ def check_host_mtu(interface, mtu, address, packing, piece=None, unit_mtu=None):
                           + ('' if piece else ' (or export.piece for small datagrams)'))
 
 
+# Linux negative errno codes reported by kernel/w1700k_sdr/export.c in stream.export.result.
+EXPORT_ENOBUFS = -105       # lag exceeded ring safety margin: export stopped permanently
+EXPORT_ETIMEDOUT = -110     # post-stop drain or close wait timed out (warning only)
+
+
+def export_error_text(reader):
+    """Description of a fatal driver export failure in `reader`, or None.
+
+    Drain/close timeouts (-ETIMEDOUT) remain non-fatal warnings and return None; fatal failures
+    (such as -ENOBUFS when the export thread fell behind the ring and stopped permanently)
+    return a concise message for status.error, logs and ControlError.
+    """
+    if not isinstance(reader, dict):
+        return None
+    exported = reader.get('export')
+    if not isinstance(exported, dict):
+        return None
+    code = exported.get('result')
+    if type(code) is not int or not code or code == EXPORT_ETIMEDOUT:
+        return None
+    unsent = exported.get('unsent', 0)
+    if code == EXPORT_ENOBUFS:
+        detail = f'fell behind the ring (-ENOBUFS, {code})'
+    else:
+        detail = f'failed ({code})'
+    if type(unsent) is int and unsent > 0:
+        detail += f', {unsent} completions not sent'
+    return f'driver export {detail}'
+
+
 @dataclass(frozen=True)
 class Result:
     status: int
@@ -154,12 +184,26 @@ class Result:
     reader: dict | None           # mt7996-stream's summary line
 
     @property
+    def export_error(self):
+        return export_error_text(self.reader)
+
+    @property
     def text(self):
         return STATUS.get(self.status, f'status {self.status}')
 
     @property
+    def detail(self):
+        """Outcome for error reporting: producer status plus any fatal export failure."""
+        export_err = self.export_error
+        if not export_err:
+            return self.text
+        if self.status == 7:
+            return export_err
+        return f'{self.text}; {export_err}'
+
+    @property
     def ok(self):
-        return self.status == 7
+        return self.status == 7 and self.export_error is None
 
 
 def wa_exited(page):
